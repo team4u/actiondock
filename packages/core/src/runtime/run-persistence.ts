@@ -125,12 +125,27 @@ export function buildInitialRunRecord(
 }
 
 /**
- * 尝试将初始记录写入存储（存储异常静默忽略，用于非法输入等弱依赖场景）。
+ * 尝试将初始记录写入存储（用于非法输入等弱依赖场景）。
+ *
+ * 落库失败不中断执行主链，但严禁静默：默认经 console.warn 输出告警，
+ * 或由调用方注入 onPersistError 接管告警通道。
  */
-export function tryCreateRun(storage: RuntimeStorage, record: RunRecord): void {
+export function tryCreateRun(
+  storage: RuntimeStorage,
+  record: RunRecord,
+  onPersistError?: (err: unknown) => void
+): void {
   try {
     storage.createRun(record);
-  } catch {}
+  } catch (err) {
+    if (onPersistError) {
+      onPersistError(err);
+    } else {
+      console.warn(
+        `Failed to persist initial failed-run record for run '${record.id}': ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
 }
 
 /**

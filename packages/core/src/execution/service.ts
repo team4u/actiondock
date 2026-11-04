@@ -75,6 +75,7 @@ import { createActionContext } from "../runtime/context";
 import type { ProcessOwner } from "../process";
 import { validateActionInputValue, validateJsonValue } from "../value-validator";
 import { validateSchemaOnly } from "../schema/validator";
+import { isActionTimeoutReason } from "../utils/timeout-reason";
 
 export type { ExecutionServiceOptions };
 
@@ -358,60 +359,34 @@ export class DefaultExecutionService implements ExecutionService {
       if (!inputCheck.valid) {
         releaseSlot();
         const error = buildInputValidationError(targetActionId, inputCheck);
-        tryCreateRun(
-          this.storage,
-          buildInitialRunRecord(
-            this.buildPersistenceInput({
-              runId,
-              rootRunId,
-              context,
-              targetPackageId,
-              targetActionId,
-              input,
-              effectiveClock,
-            }),
-            "failed",
-            error
-          )
-        );
-        bridge.emitEvent({ type: "status", status: "failed" });
-        bridge.emitEvent({ type: "finish", result: { ok: false, runId, error } });
-        return {
+        return this.persistAndEmitFailedTicket({
           runId,
-          status: "failed",
-          result: Promise.resolve({ ok: false, runId, error }),
-          cancel: () => false,
-        };
+          rootRunId,
+          context,
+          targetPackageId,
+          targetActionId,
+          input,
+          effectiveClock,
+          bridge,
+          error,
+        });
       }
 
       // 输入 Schema 校验
       const schemaError = this.checkActionInputSchema(currentAction, targetActionId, input);
       if (schemaError) {
         releaseSlot();
-        tryCreateRun(
-          this.storage,
-          buildInitialRunRecord(
-            this.buildPersistenceInput({
-              runId,
-              rootRunId,
-              context,
-              targetPackageId,
-              targetActionId,
-              input,
-              effectiveClock,
-            }),
-            "failed",
-            schemaError
-          )
-        );
-        bridge.emitEvent({ type: "status", status: "failed" });
-        bridge.emitEvent({ type: "finish", result: { ok: false, runId, error: schemaError } });
-        return {
+        return this.persistAndEmitFailedTicket({
           runId,
-          status: "failed",
-          result: Promise.resolve({ ok: false, runId, error: schemaError }),
-          cancel: () => false,
-        };
+          rootRunId,
+          context,
+          targetPackageId,
+          targetActionId,
+          input,
+          effectiveClock,
+          bridge,
+          error: schemaError,
+        });
       }
 
       // 持久化 running 初始记录
@@ -444,38 +419,8 @@ export class DefaultExecutionService implements ExecutionService {
         callStack.push(callKey);
       }
 
-      // 单一 AbortController 控制器
-      const controller = new AbortController();
-      let onAbort: (() => void) | undefined;
-      if (context.signal) {
-        if (context.signal.aborted) {
-          controller.abort(context.signal.reason);
-        } else {
-          onAbort = () => controller.abort(context.signal?.reason);
-          context.signal.addEventListener("abort", onAbort, { once: true });
-          finalizer.signal = context.signal;
-          finalizer.onAbort = onAbort;
-        }
-      }
-
-      if (typeof context.timeoutMs === "number" && context.timeoutMs > 0) {
-        if (context.deadline !== undefined) {
-          const remainingMs = Math.max(0, context.deadline - Date.now());
-          if (remainingMs <= 0) {
-            controller.abort(
-              new ActionDockError(
-                ACTION_TIMEOUT,
-                `Action exceeded timeout of ${context.initialTimeoutMs ?? context.timeoutMs}ms`,
-                { timeoutMs: context.initialTimeoutMs ?? context.timeoutMs }
-              )
-            );
-          } else {
-            finalizer.startTimeout(controller, remainingMs, context.initialTimeoutMs ?? context.timeoutMs);
-          }
-        } else {
-          finalizer.startTimeout(controller, context.timeoutMs, context.initialTimeoutMs);
-        }
-      }
+      // 单一 AbortController 控制器与超时定时器装配
+      const { controller, onAbort } = this.bindAbortAndTimeout(context, finalizer);
 
       const effectiveOwner: ProcessOwner =
         context.owner ||
@@ -603,7 +548,16 @@ export class DefaultExecutionService implements ExecutionService {
           ) {
             try {
               await (actionCtx as any).process.dispose();
-            } catch {}
+            } catch (err: any) {
+              // 进程句柄释放失败不可中断结果回传，但必须与心跳失败一致输出告警，避免句柄泄漏无声
+              const errDetail = err instanceof Error ? err.message : String(err);
+              const warnMsg = `[ExecutionService] Failed to dispose scoped process API for run '${runId}': ${errDetail}`;
+              if (this.logger) {
+                this.logger.warn(warnMsg, { runId, error: errDetail });
+              } else {
+                console.warn(warnMsg);
+              }
+            }
           }
         });
 
@@ -612,6 +566,92 @@ export class DefaultExecutionService implements ExecutionService {
       releaseSlot();
       throw err;
     }
+  }
+
+  /**
+   * 阶段函数：输入校验失败时的弱依赖落库、事件发射与失败票据返回。
+   * 落库失败不中断主链，但经 logger.warn 输出告警。
+   */
+  private persistAndEmitFailedTicket(args: {
+    runId: string;
+    rootRunId: string;
+    context: InvocationContext;
+    targetPackageId: string;
+    targetActionId: string;
+    input: unknown;
+    effectiveClock?: Clock;
+    bridge: ExecutionEventBridge;
+    error: RuntimeError;
+  }): ExecutionTicket & ExecutionHandle {
+    const { runId, rootRunId, context, targetPackageId, targetActionId, input, effectiveClock, bridge, error } = args;
+    tryCreateRun(
+      this.storage,
+      buildInitialRunRecord(
+        this.buildPersistenceInput({
+          runId,
+          rootRunId,
+          context,
+          targetPackageId,
+          targetActionId,
+          input,
+          effectiveClock,
+        }),
+        "failed",
+        error
+      ),
+      (err) => this.logger?.warn(`Failed to persist failed-run record for run '${runId}': ${err instanceof Error ? err.message : String(err)}`)
+    );
+    bridge.emitEvent({ type: "status", status: "failed" });
+    bridge.emitEvent({ type: "finish", result: { ok: false, runId, error } });
+    return {
+      runId,
+      status: "failed",
+      result: Promise.resolve({ ok: false, runId, error }),
+      cancel: () => false,
+    };
+  }
+
+  /**
+   * 阶段函数：装配单一 AbortController、外部中止信号桥接与超时定时器。
+   * 返回控制器与需在取消/收尾时注销的外部信号监听句柄。
+   */
+  private bindAbortAndTimeout(
+    context: InvocationContext,
+    finalizer: RunFinalizer
+  ): { controller: AbortController; onAbort: (() => void) | undefined } {
+    const controller = new AbortController();
+    let onAbort: (() => void) | undefined;
+    if (context.signal) {
+      if (context.signal.aborted) {
+        controller.abort(context.signal.reason);
+      } else {
+        onAbort = () => controller.abort(context.signal?.reason);
+        context.signal.addEventListener("abort", onAbort, { once: true });
+        finalizer.signal = context.signal;
+        finalizer.onAbort = onAbort;
+      }
+    }
+
+    if (typeof context.timeoutMs === "number" && context.timeoutMs > 0) {
+      if (context.deadline !== undefined) {
+        const remainingMs = Math.max(0, context.deadline - Date.now());
+        if (remainingMs <= 0) {
+          controller.abort(
+            new ActionDockError(
+              ACTION_TIMEOUT,
+              `Action exceeded timeout of ${context.initialTimeoutMs ?? context.timeoutMs}ms`,
+              { timeoutMs: context.initialTimeoutMs ?? context.timeoutMs }
+            )
+          );
+        } else {
+          finalizer.startTimeout(controller, remainingMs, context.initialTimeoutMs ?? context.timeoutMs);
+        }
+      } else {
+        finalizer.startTimeout(controller, context.timeoutMs, context.initialTimeoutMs);
+      }
+    }
+
+    return { controller, onAbort };
   }
 
   private normalizeContext(
@@ -725,18 +765,11 @@ export class DefaultExecutionService implements ExecutionService {
 
     if (controller.signal.aborted) {
       const reason = controller.signal.reason;
-      const reasonCode = (reason as any)?.code;
-      const isTimeoutReason =
-        reasonCode === ACTION_TIMEOUT ||
-        (reason?.details && (reason.details as any).code === ACTION_TIMEOUT) ||
-        (reason instanceof Error && reason.message?.includes("exceeded timeout")) ||
-        (typeof reason === "string" && reason.includes("exceeded timeout"));
-
-      if (isTimeoutReason) {
+      if (isActionTimeoutReason(reason)) {
         const error: RuntimeError = {
           code: ACTION_TIMEOUT,
           message:
-            (reason instanceof Error && reason.message?.includes("exceeded timeout"))
+            reason instanceof Error
               ? reason.message
               : `Action exceeded timeout of ${timeoutBudget}ms`,
         };

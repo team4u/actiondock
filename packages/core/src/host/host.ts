@@ -110,6 +110,7 @@ import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
 import { applyRunFilters, compareRunsByStartedAtDesc, fetchRunsBatch } from "../utils/run-filter";
+import { isActionTimeoutReason } from "../utils/timeout-reason";
 import {
   assertConcreteConfigKey,
   isConfigTemplate,
@@ -168,13 +169,6 @@ function withAbortSignal<T>(op: () => Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
-function isActionTimeoutReason(reason: unknown): boolean {
-  if (!reason) return false;
-  const code = (reason as any)?.code;
-  if (code === ACTION_TIMEOUT) return true;
-  if ((reason as any)?.details?.code === ACTION_TIMEOUT) return true;
-  return false;
-}
 
 export class DefaultActionDockHost implements ActionDockHost {
   public readonly hostSessionId: string;
