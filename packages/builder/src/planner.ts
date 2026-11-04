@@ -144,6 +144,73 @@ interface DeclaredFilesResult {
   files: string[];
 }
 
+/** 收集声明路径类型：files 声明块、assets 声明块与默认 assets 目录共用同一套收集流程。 */
+type DeclaredPathKind = "files" | "assets";
+
+/**
+ * 将扫描结果过滤断言后推送至收集集：
+ * 过滤 isIgnoredPath 与运行时配置文件，按相对路径去重，
+ * 再经排除谓词節选（files 声明用它排除已收录的 Action 入口），
+ * 最后追加至 modulesAndAssets（type 按声明类型区分）。
+ */
+function pushWalkedEntries(
+  root: string,
+  walkedFiles: string[],
+  kind: DeclaredPathKind,
+  modulesAndAssets: AssetDependency[],
+  seenPaths: Set<string>,
+  isExcluded: (absPath: string) => boolean = () => false
+): void {
+  const type = kind === "files" ? "module" : "asset";
+  for (const file of walkedFiles) {
+    const rel = relative(root, file).replace(/\\/g, "/");
+    if (
+      isIgnoredPath(rel) ||
+      isRuntimeConfigFile(rel) ||
+      isExcluded(file) ||
+      seenPaths.has(rel)
+    ) {
+      continue;
+    }
+    seenPaths.add(rel);
+    modulesAndAssets.push({ path: rel, resolvedPath: file, type });
+  }
+}
+
+/**
+ * 解析单条声明路径并收录（目录递归展开，文件直收）：
+ * 拒绝运行时配置文件、越界路径与不存在路径，错误码与提示按声明类型区分。
+ */
+function collectDeclaredPath(
+  root: string,
+  declaredRel: string,
+  kind: DeclaredPathKind,
+  modulesAndAssets: AssetDependency[],
+  seenPaths: Set<string>,
+  isExcluded: (absPath: string) => boolean = () => false
+): void {
+  const label = kind === "files" ? "files" : "assets";
+  if (isRuntimeConfigFile(declaredRel)) {
+    throw new PlannerError(
+      `Runtime configuration file '${declaredRel}' cannot be explicitly declared as build asset or file`,
+      "RESTRICTED_CONFIG_ASSET"
+    );
+  }
+  const resolvedPath = resolve(root, declaredRel);
+  assertPathWithinRoot(root, resolvedPath, label);
+  if (!existsSync(resolvedPath)) {
+    throw new PlannerError(
+      kind === "files"
+        ? `File or directory declared in 'files' not found: ${declaredRel}`
+        : `Asset declared in 'assets' not found: ${declaredRel}`,
+      kind === "files" ? "FILE_NOT_FOUND" : "ASSET_NOT_FOUND"
+    );
+  }
+  const stat = statSync(resolvedPath);
+  const walked = stat.isDirectory() ? walkDirectory(resolvedPath) : [resolvedPath];
+  pushWalkedEntries(root, walked, kind, modulesAndAssets, seenPaths, isExcluded);
+}
+
 /**
  * 声明式选择集与构建规划器 (SelectionPlanner)。
  * 仅读取 actiondock.json、锁文件与显式构建参数，彻底移除 TypeScript AST 源码扫描。
@@ -598,55 +665,15 @@ export class SelectionPlanner {
     }
 
     for (const declaredRel of declaredFiles) {
-      if (isRuntimeConfigFile(declaredRel)) {
-        throw new PlannerError(
-          `Runtime configuration file '${declaredRel}' cannot be explicitly declared as build asset or file`,
-          "RESTRICTED_CONFIG_ASSET"
-        );
-      }
-      const resolvedFile = resolve(root, declaredRel);
-      assertPathWithinRoot(root, resolvedFile, "files");
-      if (!existsSync(resolvedFile)) {
-        throw new PlannerError(
-          `File or directory declared in 'files' not found: ${declaredRel}`,
-          "FILE_NOT_FOUND"
-        );
-      }
-      const stat = statSync(resolvedFile);
-      if (stat.isDirectory()) {
-        const walked = walkDirectory(resolvedFile);
-        for (const f of walked) {
-          const rel = relative(root, f).replace(/\\/g, "/");
-          if (
-            !isIgnoredPath(rel) &&
-            !isRuntimeConfigFile(rel) &&
-            !actionPathSet.has(f) &&
-            !filePathSet.has(rel)
-          ) {
-            filePathSet.add(rel);
-            modulesAndAssets.push({
-              path: rel,
-              resolvedPath: f,
-              type: "module",
-            });
-          }
-        }
-      } else if (stat.isFile()) {
-        const rel = relative(root, resolvedFile).replace(/\\/g, "/");
-        if (
-          !isIgnoredPath(rel) &&
-          !isRuntimeConfigFile(rel) &&
-          !actionPathSet.has(resolvedFile) &&
-          !filePathSet.has(rel)
-        ) {
-          filePathSet.add(rel);
-          modulesAndAssets.push({
-            path: rel,
-            resolvedPath: resolvedFile,
-            type: "module",
-          });
-        }
-      }
+      // files 声明额外排除已收录的 Action 入口（按物理绝对路径比对），去重与收集流程与 assets 声明同源
+      collectDeclaredPath(
+        root,
+        declaredRel,
+        "files",
+        modulesAndAssets,
+        filePathSet,
+        (absPath) => actionPathSet.has(absPath)
+      );
     }
 
     // 收集 assets 声明（来源：options.assets、manifest.assets、config.assets）
@@ -662,62 +689,13 @@ export class SelectionPlanner {
     }
 
     for (const declaredRel of declaredAssets) {
-      if (isRuntimeConfigFile(declaredRel)) {
-        throw new PlannerError(
-          `Runtime configuration file '${declaredRel}' cannot be explicitly declared as build asset or file`,
-          "RESTRICTED_CONFIG_ASSET"
-        );
-      }
-      const resolvedAsset = resolve(root, declaredRel);
-      assertPathWithinRoot(root, resolvedAsset, "assets");
-      if (!existsSync(resolvedAsset)) {
-        throw new PlannerError(
-          `Asset declared in 'assets' not found: ${declaredRel}`,
-          "ASSET_NOT_FOUND"
-        );
-      }
-      const stat = statSync(resolvedAsset);
-      if (stat.isDirectory()) {
-        const walked = walkDirectory(resolvedAsset);
-        for (const f of walked) {
-          const rel = relative(root, f).replace(/\\/g, "/");
-          if (!isIgnoredPath(rel) && !isRuntimeConfigFile(rel) && !assetPathSet.has(rel)) {
-            assetPathSet.add(rel);
-            modulesAndAssets.push({
-              path: rel,
-              resolvedPath: f,
-              type: "asset",
-            });
-          }
-        }
-      } else if (stat.isFile()) {
-        const rel = relative(root, resolvedAsset).replace(/\\/g, "/");
-        if (!isIgnoredPath(rel) && !isRuntimeConfigFile(rel) && !assetPathSet.has(rel)) {
-          assetPathSet.add(rel);
-          modulesAndAssets.push({
-            path: rel,
-            resolvedPath: resolvedAsset,
-            type: "asset",
-          });
-        }
-      }
+      collectDeclaredPath(root, declaredRel, "assets", modulesAndAssets, assetPathSet);
     }
 
     // 默认 assets 目录扫描
     const defaultAssetsDir = join(root, "assets");
     if (existsSync(defaultAssetsDir)) {
-      const assetFiles = walkDirectory(defaultAssetsDir);
-      for (const file of assetFiles) {
-        const rel = relative(root, file).replace(/\\/g, "/");
-        if (!isIgnoredPath(rel) && !isRuntimeConfigFile(rel) && !assetPathSet.has(rel)) {
-          assetPathSet.add(rel);
-          modulesAndAssets.push({
-            path: rel,
-            resolvedPath: file,
-            type: "asset",
-          });
-        }
-      }
+      pushWalkedEntries(root, walkDirectory(defaultAssetsDir), "assets", modulesAndAssets, assetPathSet);
     }
 
     // Playbook 规程文档依赖
