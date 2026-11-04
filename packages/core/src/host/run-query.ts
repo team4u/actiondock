@@ -15,6 +15,69 @@ export interface HostRunQueryTarget {
   listRuntimes(): PackageRuntime[];
 }
 
+/**
+ * 统一中止检查：信号已中止时抛出标准中止错误。
+ * 收敛本模块十余处成对 if (signal?.aborted) 防御块。
+ */
+function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+}
+
+/** packageId 归一化单点：记录缺少包标识时回退到所属运行时。 */
+function normalizeRunRecord(runtime: PackageRuntime, r: RunRecord): RunRecord {
+  return {
+    ...r,
+    packageId: (r as any).packageId || runtime.packageId,
+  };
+}
+
+/** intent 分批扫描的批大小。 */
+const INTENT_SCAN_BATCH_SIZE = 100;
+
+/**
+ * intent 分批扫描生成器（listRuns 与 countRuns 的共享单一事实源）：
+ * 逐运行时按固定批大小拉取并应用 intent 内存过滤，每批产出命中记录；
+ * 到达运行时末尾自动推进，目标条数上界与提前停止由消费方控制。
+ */
+async function* scanRunsWithIntent(
+  runtimes: PackageRuntime[],
+  query: ListRunsOptions,
+  intentStr: string,
+  signal: AbortSignal | undefined
+): AsyncGenerator<RunRecord[], void, unknown> {
+  for (const runtime of runtimes) {
+    assertNotAborted(signal);
+    let batchOffset = 0;
+    while (true) {
+      assertNotAborted(signal);
+      const { records: filtered, rawCount, done } = await fetchRunsBatch(
+        runtime,
+        query,
+        batchOffset,
+        INTENT_SCAN_BATCH_SIZE,
+        signal
+      );
+      assertNotAborted(signal);
+      if (rawCount === 0) break;
+      batchOffset += rawCount;
+
+      const intentMatched = filterByIntent(
+        filtered,
+        intentStr,
+        [(r) => r.id, (r) => r.actionId, (r) => r.status, (r) => r.packageId],
+        false
+      );
+      yield intentMatched;
+
+      if (done) {
+        break;
+      }
+    }
+  }
+}
+
 /** 查询指定运行标识的记录详情（逐包探测首个命中）。 */
 export async function getRun(
   self: HostRunQueryTarget,
@@ -22,23 +85,17 @@ export async function getRun(
   signal?: AbortSignal
 ): Promise<RunRecord | undefined> {
   await self.ensureInitialized();
-  if (signal?.aborted) {
-    throw createAbortError(signal.reason);
-  }
+  assertNotAborted(signal);
   for (const runtime of self.listRuntimes()) {
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
-    }
+    assertNotAborted(signal);
     const record = await runtime.getRun(runId);
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
-    }
+    assertNotAborted(signal);
     if (record) return record;
   }
   return undefined;
 }
 
-/** 跨包联合查询运行记录：intent 场景分批扫描后内存过滤分页，其余下推或合并排序。 */
+/** 跨包联合查询运行记录：intent 场景经 scanRunsWithIntent 分批扫描后内存过滤分页，其余下推或合并排序。 */
 export async function listRuns(
   self: HostRunQueryTarget,
   query?: ListRunsOptions,
@@ -46,58 +103,20 @@ export async function listRuns(
 ): Promise<RunRecord[]> {
   await self.ensureInitialized();
   const effectiveSignal = signal ?? query?.signal;
-  if (effectiveSignal?.aborted) {
-    throw createAbortError(effectiveSignal.reason);
-  }
+  assertNotAborted(effectiveSignal);
   const runtimes = resolveQueryRuntimes(self, query);
 
-  // 当存在 intent 过滤时：分批读取并在内存中累积命中记录，先过滤后分页
+  // 当存在 intent 过滤时：分批扫描并在内存中累积命中记录，先过滤后分页
   if (query?.intent) {
-    const intentStr = query.intent;
-    const matchedRecords: RunRecord[] = [];
-    const BATCH_SIZE = 100;
     const targetLimit = query.limit;
     const targetOffset = query.offset ?? 0;
     const neededCount = targetLimit !== undefined ? targetOffset + targetLimit : Infinity;
+    const matchedRecords: RunRecord[] = [];
     const singleRuntime = runtimes.length === 1;
 
-    for (const runtime of runtimes) {
-      let batchOffset = 0;
-      let reachedNeeded = false;
-      while (true) {
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        const { records: filtered, rawCount, done } = await fetchRunsBatch(
-          runtime,
-          query,
-          batchOffset,
-          BATCH_SIZE,
-          effectiveSignal
-        );
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        if (rawCount === 0) break;
-        batchOffset += rawCount;
-
-        const intentMatched = filterByIntent(
-          filtered,
-          intentStr,
-          [(r) => r.id, (r) => r.actionId, (r) => r.status, (r) => r.packageId],
-          false
-        );
-        matchedRecords.push(...intentMatched);
-
-        if (matchedRecords.length >= neededCount) {
-          reachedNeeded = true;
-          break;
-        }
-        if (done) {
-          break;
-        }
-      }
-      if (reachedNeeded && singleRuntime) break;
+    for await (const batch of scanRunsWithIntent(runtimes, query, query.intent, effectiveSignal)) {
+      matchedRecords.push(...batch);
+      if (singleRuntime && matchedRecords.length >= neededCount) break;
     }
     matchedRecords.sort(compareRunsByStartedAtDesc);
 
@@ -107,18 +126,11 @@ export async function listRuns(
 
   // 当不存在 intent 过滤时：
   if (runtimes.length === 1) {
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
+    assertNotAborted(effectiveSignal);
     const runtime = runtimes[0];
     const recs = await runtime.listRuns(query ? { ...query, signal: effectiveSignal } : { signal: effectiveSignal });
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
-    return recs.map((r) => ({
-      ...r,
-      packageId: (r as any).packageId || runtime.packageId,
-    }));
+    assertNotAborted(effectiveSignal);
+    return recs.map((r) => normalizeRunRecord(runtime, r));
   }
 
   // 跨包联合查询：下推 limit/offset 或合并排序
@@ -127,23 +139,16 @@ export async function listRuns(
     ? (query.offset ?? 0) + query.limit
     : undefined;
   for (const runtime of runtimes) {
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
+    assertNotAborted(effectiveSignal);
     const recs = await runtime.listRuns({
       ...query,
       offset: 0,
       limit: fetchLimit,
       signal: effectiveSignal,
     });
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
+    assertNotAborted(effectiveSignal);
     for (const r of recs) {
-      records.push({
-        ...r,
-        packageId: (r as any).packageId || runtime.packageId,
-      });
+      records.push(normalizeRunRecord(runtime, r));
     }
   }
   records.sort(compareRunsByStartedAtDesc);
@@ -152,7 +157,7 @@ export async function listRuns(
   return records.slice(start, end);
 }
 
-/** 跨包统计符合条件的运行记录总数：intent 场景分批扫描，其余优先下推 countRuns。 */
+/** 跨包统计符合条件的运行记录总数：intent 场景经 scanRunsWithIntent 分批扫描，其余优先下推 countRuns。 */
 export async function countRuns(
   self: HostRunQueryTarget,
   query?: ListRunsOptions,
@@ -160,58 +165,20 @@ export async function countRuns(
 ): Promise<number> {
   await self.ensureInitialized();
   const effectiveSignal = signal ?? query?.signal;
-  if (effectiveSignal?.aborted) {
-    throw createAbortError(effectiveSignal.reason);
-  }
+  assertNotAborted(effectiveSignal);
   const runtimes = resolveQueryRuntimes(self, query);
 
   if (query?.intent) {
-    const intentStr = query.intent;
     let count = 0;
-    const BATCH_SIZE = 100;
-    for (const runtime of runtimes) {
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      let batchOffset = 0;
-      while (true) {
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        const { records: filtered, rawCount, done } = await fetchRunsBatch(
-          runtime,
-          query,
-          batchOffset,
-          BATCH_SIZE,
-          effectiveSignal
-        );
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        if (rawCount === 0) break;
-        batchOffset += rawCount;
-
-        const intentMatched = filterByIntent(
-          filtered,
-          intentStr,
-          [(r) => r.id, (r) => r.actionId, (r) => r.status, (r) => r.packageId],
-          false
-        );
-        count += intentMatched.length;
-
-        if (done) {
-          break;
-        }
-      }
+    for await (const batch of scanRunsWithIntent(runtimes, query, query.intent, effectiveSignal)) {
+      count += batch.length;
     }
     return count;
   }
 
   let total = 0;
   for (const runtime of runtimes) {
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
+    assertNotAborted(effectiveSignal);
     if (typeof runtime.countRuns === "function") {
       total += await runtime.countRuns(query ? { ...query, signal: effectiveSignal } : { signal: effectiveSignal });
     } else {
@@ -228,9 +195,7 @@ export async function countRuns(
         limit: 100_000,
         signal: effectiveSignal,
       });
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
+      assertNotAborted(effectiveSignal);
       total += applyRunFilters(all, query ?? {}).length;
     }
   }
