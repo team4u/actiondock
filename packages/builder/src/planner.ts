@@ -23,6 +23,8 @@ import {
   DefaultActionCatalog,
   PackageGraphBuilder,
   resolveAction,
+  type ActionCatalog,
+  type PackageGraph,
 } from "@actiondock/core/graph";
 import { PlannerError } from "./errors";
 import { assertRelativeDependenciesIntegrity } from "./dependency-check";
@@ -146,6 +148,24 @@ interface DeclaredFilesResult {
  * 声明式选择集与构建规划器 (SelectionPlanner)。
  * 仅读取 actiondock.json、锁文件与显式构建参数，彻底移除 TypeScript AST 源码扫描。
  */
+/**
+ * 宽松加载外部包工程配置：损坏时回退为最小可用声明，不中断闭包规划。
+ */
+function loadExternalConfigLoose(
+  extRoot: string,
+  resolvedPkgId: string
+): ProjectConfigWithDeclarations {
+  try {
+    return loadProjectConfig(extRoot) as ProjectConfigWithDeclarations;
+  } catch {
+    return {
+      id: resolvedPkgId,
+      name: resolvedPkgId,
+      version: "0.1.0",
+    };
+  }
+}
+
 export class SelectionPlanner {
   private projectRoot: string;
 
@@ -291,6 +311,84 @@ export class SelectionPlanner {
   }
 
   /**
+   * 阶段函数：解析条目的外部包来源（本地未命中时经图与目录消歧）。
+   *
+   * 三路解析：本地清单/配置 → 包图 resolveAction → 外部包清单与配置声明合并；
+   * 外部包配置损坏时回退为最小可用声明（loadExternalConfigLoose 语义）。
+   * 返回命中条目、条目根目录、目标包标识与解析错误；命中外部包时同步展开其传递 uses。
+   */
+  private resolveExternalEntry(args: {
+    currentId: string;
+    currentCallerPkgId?: string;
+    root: string;
+    config?: ProjectConfigWithDeclarations;
+    graph: PackageGraph;
+    catalog: ActionCatalog;
+    enqueueDependency: (ref: string, callerRoot: string, callerPkgId?: string) => void;
+  }): {
+    entry?: ActionManifestEntry;
+    entryRoot: string;
+    targetPkgId?: string;
+    resolveError: any;
+  } {
+    const { currentId, currentCallerPkgId, config, graph, catalog, enqueueDependency } = args;
+    let entry: ActionManifestEntry | undefined;
+    let entryRoot = "";
+    let targetPkgId: string | undefined;
+    let resolveError: any = null;
+
+    let localResolved: any = null;
+    try {
+      localResolved = resolveAction(currentId, {
+        graph,
+        catalog,
+        caller: currentCallerPkgId || config?.id,
+      });
+    } catch (err: any) {
+      resolveError = err;
+    }
+
+    if (localResolved) {
+      const resolvedPkgId = localResolved.package.id;
+      const resolvedActionId = localResolved.ref.actionId;
+
+      const extNode = graph.packages.get(resolvedPkgId);
+      if (extNode && existsSync(extNode.root)) {
+        const extRoot = extNode.root;
+        // 外部包清单加载损坏回退：保持闭包可继续，不因单包配置损坏中断整体规划
+        const extConfig = loadExternalConfigLoose(extRoot, resolvedPkgId);
+        const externalManifest = loadManifest(extRoot);
+        const externalEntry =
+          externalManifest?.actions?.[resolvedActionId] ||
+          extConfig?.actions?.[resolvedActionId];
+        if (!externalEntry) {
+          resolveError = new ActionDockError(
+            UNDECLARED_ACTION_DEPENDENCY,
+            `UNDECLARED_ACTION_DEPENDENCY: Action '${resolvedActionId}' is not declared in package '${resolvedPkgId}' manifest`
+          );
+        } else {
+          entry = externalEntry;
+          entryRoot = extRoot;
+          targetPkgId = resolvedPkgId;
+
+          // 依赖包 actiondock.json 中声明的传递依赖闭包（按外部包自身作用域入队，不继承根配置）
+          const extPkgUses = extConfig?.uses;
+          if (Array.isArray(extPkgUses)) {
+            for (const u of extPkgUses) {
+              const trimmedUse = typeof u === "string" ? u.trim() : "";
+              if (trimmedUse) {
+                enqueueDependency(trimmedUse, extRoot, resolvedPkgId);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return { entry, entryRoot, targetPkgId, resolveError };
+  }
+
+  /**
    * 进行依赖闭包（uses）解析计算，自动处理环形依赖与传递依赖（支持当前清单与已链接外部包）。
    */
   private resolveClosure(
@@ -347,62 +445,21 @@ export class SelectionPlanner {
       let targetPkgId: string | undefined = currentCallerRoot === root ? config?.id : undefined;
 
       if (!entry) {
-        let localResolved: any = null;
-        let resolveError: any = null;
-        try {
-          localResolved = resolveAction(currentId, {
-            graph,
-            catalog,
-            caller: currentCallerPkgId || config?.id,
-          });
-        } catch (err: any) {
-          resolveError = err;
+        const externalResolved = this.resolveExternalEntry({
+          currentId,
+          currentCallerPkgId,
+          root,
+          config,
+          graph,
+          catalog,
+          enqueueDependency,
+        });
+        entry = externalResolved.entry;
+        if (entry) {
+          entryRoot = externalResolved.entryRoot;
+          targetPkgId = externalResolved.targetPkgId;
         }
-
-        if (localResolved) {
-          const resolvedPkgId = localResolved.package.id;
-          const resolvedActionId = localResolved.ref.actionId;
-
-          const extNode = graph.packages.get(resolvedPkgId);
-          if (extNode && existsSync(extNode.root)) {
-            const extRoot = extNode.root;
-            let extConfig: ProjectConfigWithDeclarations;
-            try {
-              extConfig = loadProjectConfig(extRoot) as ProjectConfigWithDeclarations;
-            } catch {
-              extConfig = {
-                id: resolvedPkgId,
-                name: resolvedPkgId,
-                version: "0.1.0",
-              };
-            }
-            const externalManifest = loadManifest(extRoot);
-            const externalEntry =
-              externalManifest?.actions?.[resolvedActionId] ||
-              extConfig?.actions?.[resolvedActionId];
-            if (!externalEntry) {
-              resolveError = new ActionDockError(
-                UNDECLARED_ACTION_DEPENDENCY,
-                `UNDECLARED_ACTION_DEPENDENCY: Action '${resolvedActionId}' is not declared in package '${resolvedPkgId}' manifest`
-              );
-            } else {
-              entry = externalEntry;
-              entryRoot = extRoot;
-              targetPkgId = resolvedPkgId;
-
-              // 依赖包 actiondock.json 中声明的传递依赖闭包（按外部包自身作用域入队，不继承根配置）
-              const extPkgUses = extConfig?.uses;
-              if (Array.isArray(extPkgUses)) {
-                for (const u of extPkgUses) {
-                  const trimmedUse = typeof u === "string" ? u.trim() : "";
-                  if (trimmedUse) {
-                    enqueueDependency(trimmedUse, extRoot, resolvedPkgId);
-                  }
-                }
-              }
-            }
-          }
-        }
+        const resolveError = externalResolved.resolveError;
 
         if (!entry) {
           // 仅在明确为包未找到或动作未找到时允许回退至远端绑定检查；严禁掩盖损坏清单、无效引用或版本冲突等非缺失异常
