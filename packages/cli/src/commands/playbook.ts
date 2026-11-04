@@ -275,8 +275,12 @@ function listLinkedPlaybooks(
         path: pkg.path,
         playbooks: list,
       });
-    } catch {
-      // 单个链接包清单损坏或 Playbook 加载失败时跳过，继续聚合其余包
+    } catch (err: any) {
+      // 单个链接包清单损坏或 Playbook 加载失败时跳过，继续聚合其余包；
+      // 跳过必须可观测：输出告警留痕，保持不阻断聚合但不静默
+      process.stderr.write(
+        `[actiondock] Warning: Skipped linked package at '${pkg.path}' while listing playbooks: ${err?.message || String(err)}\n`
+      );
     }
   }
 
@@ -522,8 +526,12 @@ function registerPlaybookValidateCommand(pbCmd: Command, context?: CliContext): 
               packageId: pkg.id,
               playbooks: Array.from(playbooks.values()),
             });
-          } catch {
-            // 单个链接包清单损坏或 Playbook 加载失败时跳过，不阻断整体校验
+          } catch (err: any) {
+            // 单个链接包清单损坏或 Playbook 加载失败时跳过，不阻断整体校验；
+            // 校验命令是发现问题的入口，跳过必须可观测：输出告警留痕
+            process.stderr.write(
+              `[actiondock] Warning: Skipped linked package at '${pkg.path}' while collecting playbooks for validation: ${err?.message || String(err)}\n`
+            );
           }
         }
       }

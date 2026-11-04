@@ -103,7 +103,10 @@ export function scanLocalAggregatedPackages(context?: CliContext): {
       if (err?.code === "PACKAGE_ID_CONFLICT") {
         throw err;
       }
-      // 忽略异常工程根目录（清单损坏）
+      // 忽略异常工程根目录（清单损坏），但输出告警留痕，避免静默缺失无从排查
+      process.stderr.write(
+        `[actiondock] Warning: Skipped current project at '${currentRoot}' while aggregating packages: ${err?.message || String(err)}\n`
+      );
     }
   }
 
@@ -119,8 +122,11 @@ export function scanLocalAggregatedPackages(context?: CliContext): {
     try {
       aggregated.push(getPackageSummary(pkg.path));
       seenPaths.add(pkg.path);
-    } catch {
-      // 忽略失效链接（清单损坏或磁盘异常）
+    } catch (err: any) {
+      // 忽略失效链接（清单损坏或磁盘异常），但输出告警留痕，与 ad doctor 的可诊断性对齐
+      process.stderr.write(
+        `[actiondock] Warning: Skipped linked package at '${pkg.path}' while aggregating packages: ${err?.message || String(err)}\n`
+      );
     }
   }
 

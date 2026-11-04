@@ -269,8 +269,13 @@ async function renderLinkedPackagesStateList(args: StateListRenderArgs): Promise
       for (const k of keys) {
         aggregatedKeys.push(`${config.id}/${k}`);
       }
-    } catch {
-      // 单个链接包清单损坏或状态读取失败时跳过，继续聚合其余包
+    } catch (err: any) {
+      // 单个链接包清单损坏或状态读取失败时跳过，继续聚合其余包；
+      // 跳过必须可观测：输出告警留痕，避免键列表静默缺失无从排查
+      writeStderr(
+        `[actiondock] Warning: Skipped linked package at '${pkg.path}' while listing state keys: ${err?.message || String(err)}`,
+        context
+      );
     }
   }
 
