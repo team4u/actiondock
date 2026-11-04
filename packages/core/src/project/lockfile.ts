@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import fsp from "node:fs/promises";
 import { join } from "node:path";
 import { computeManifestDigest, parseJsonWithoutDuplicates } from "./digest";
 import { MANIFEST_FILE_NAME } from "./manifest";
@@ -62,12 +63,44 @@ export function loadLockfile(projectRoot: string): ActionDockLockfile | null {
   try {
     raw = readFileSync(filePath, "utf-8");
   } catch (err: any) {
-    throw new ActionDockError(
-      LOCKFILE_READ_FAILED,
-      `Failed to read lockfile at ${filePath}: ${err.message}`
-    );
+    throw createLockfileReadFailedError(filePath, err);
   }
 
+  return parseLockfileContent(raw, filePath);
+}
+
+/**
+ * 从指定工程根目录读取并解析 actiondock.lock.json 锁文件（异步版）。
+ * 异步建图等宿主初始化链路专用，磁盘读取走 fs/promises 不阻塞事件循环；
+ * 若文件不存在则返回 null，损坏语义与同步版一致（共用同一解析单一事实源）。
+ */
+export async function loadLockfileAsync(projectRoot: string): Promise<ActionDockLockfile | null> {
+  const filePath = join(projectRoot, LOCKFILE_NAME);
+  let raw: string;
+  try {
+    raw = await fsp.readFile(filePath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return null;
+    }
+    throw createLockfileReadFailedError(filePath, err);
+  }
+
+  return parseLockfileContent(raw, filePath);
+}
+
+/** 构造锁文件读取失败错误（同步与异步分支共用）。 */
+function createLockfileReadFailedError(filePath: string, err: any): ActionDockError {
+  return new ActionDockError(
+    LOCKFILE_READ_FAILED,
+    `Failed to read lockfile at ${filePath}: ${err.message}`
+  );
+}
+
+/**
+ * 解析并规范化锁文件文本内容（同步与异步读取分支共用的单一事实源）。
+ */
+function parseLockfileContent(raw: string, filePath: string): ActionDockLockfile {
   let parsed: any;
   try {
     parsed = parseJsonWithoutDuplicates(raw);

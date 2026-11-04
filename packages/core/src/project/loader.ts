@@ -15,7 +15,7 @@ import {
   PLAYBOOK_NOT_FOUND,
   PROJECT_CONFIG_NOT_FOUND,
 } from "../errors";
-import { loadManifest, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } from "./manifest";
+import { loadManifest, loadManifestAsync, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } from "./manifest";
 import { assertValidConfigDeclarations } from "./config-declarations";
 import { runPackageManager } from "./package-manager";
 import type {
@@ -464,17 +464,83 @@ export function loadPlaybooks(
         );
       }
       const content = readFileSync(fullPath, "utf-8");
-      const def = parsePlaybookContent(content, fullPath, {
-        id: playbookId,
-        name: (pbEntry as any)?.name,
-        description: pbEntry.description,
-        actions: pbEntry.actions,
-      });
-      playbooks.set(playbookId, def);
+      playbooks.set(playbookId, parsePlaybookDefinition(content, fullPath, playbookId, pbEntry));
     }
   }
 
   return playbooks;
+}
+
+/**
+ * 加载工程规程定义（异步版）。
+ * 异步建图链路专用，清单与规程正文读取走 fs/promises 不阻塞事件循环；
+ * 容错语义与同步版完全一致（损坏清单告警降级、单包损坏告警跳过）。
+ */
+export async function loadPlaybooksAsync(
+  projectRoot: string,
+  _playbooksDir = "playbooks",
+  customManifest?: ActionDockManifest | null
+): Promise<Map<string, PlaybookDefinition>> {
+  const playbooks = new Map<string, PlaybookDefinition>();
+
+  let manifest: ActionDockManifest | null = null;
+  if (customManifest !== undefined) {
+    manifest = customManifest;
+  } else {
+    try {
+      manifest = await loadManifestAsync(projectRoot);
+    } catch (err: any) {
+      // 容错语义与同步版一致：无清单按空规程集处理，损坏清单告警后安全降级。
+      const reason = err instanceof Error ? err.message : String(err ?? "Unknown error");
+      process.stderr.write(
+        `[actiondock] Warning: Failed to load manifest in ${projectRoot}: ${reason}\n`
+      );
+      return playbooks;
+    }
+  }
+
+  if (manifest?.playbooks && Object.keys(manifest.playbooks).length > 0) {
+    for (const [playbookId, pbEntry] of Object.entries(manifest.playbooks)) {
+      if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
+        throw new ActionDockError(
+          INVALID_PLAYBOOK_ID,
+          `Invalid playbook ID '${playbookId}' in actiondock.json. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`
+        );
+      }
+      const fullPath = resolve(projectRoot, pbEntry.entry);
+      assertPathWithinRoot(projectRoot, fullPath, `playbook entry '${pbEntry.entry}'`);
+      let content: string;
+      try {
+        content = await fsp.readFile(fullPath, "utf-8");
+      } catch (err: any) {
+        if (err?.code === "ENOENT") {
+          throw new ActionDockError(
+            PLAYBOOK_NOT_FOUND,
+            `Playbook file '${pbEntry.entry}' for '${playbookId}' not found in ${projectRoot}`
+          );
+        }
+        throw err;
+      }
+      playbooks.set(playbookId, parsePlaybookDefinition(content, fullPath, playbookId, pbEntry));
+    }
+  }
+
+  return playbooks;
+}
+
+/** 解析单条规程正文为定义（同步与异步分支共用的单一事实源）。 */
+function parsePlaybookDefinition(
+  content: string,
+  fullPath: string,
+  playbookId: string,
+  pbEntry: PlaybookManifestEntry
+): PlaybookDefinition {
+  return parsePlaybookContent(content, fullPath, {
+    id: playbookId,
+    name: (pbEntry as any)?.name,
+    description: pbEntry.description,
+    actions: pbEntry.actions,
+  });
 }
 
 /**

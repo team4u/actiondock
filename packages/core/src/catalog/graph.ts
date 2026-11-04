@@ -12,9 +12,9 @@ import {
   UNDECLARED_ACTION_DEPENDENCY,
 } from "../errors";
 import { computeManifestDigest, parseJsonWithoutDuplicates } from "../project/digest";
-import { loadLockfile, type ActionDockLockfile } from "../project/lockfile";
-import { loadPlaybooks, loadProjectConfig } from "../project/loader";
-import { loadManifest, MANIFEST_FILE_NAME } from "../project/manifest";
+import { loadLockfile, loadLockfileAsync, type ActionDockLockfile } from "../project/lockfile";
+import { loadPlaybooks, loadPlaybooksAsync, loadProjectConfig, loadProjectConfigAsync } from "../project/loader";
+import { loadManifest, loadManifestAsync, MANIFEST_FILE_NAME } from "../project/manifest";
 import type { ActionDockManifest, PlaybookDefinition } from "../project/types";import { listLinkedPackages } from "../registry/registry";
 import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
@@ -484,6 +484,61 @@ function collectDelegatedActions(
   return delegatedActions;
 }
 
+/**
+ * 聚合根包与其直接依赖包的可见 Playbook 并推导委托点名的 Action 集合（异步版）。
+ * 宿主初始化优先入口（buildAsync）专用：目录探测与规程正文读取全部走
+ * fs/promises，不阻塞事件循环；决策语义与同步版完全一致。
+ */
+async function collectDelegatedActionsAsync(
+  rootNode: PackageNode | undefined,
+  nodes: Map<string, PackageNode>
+): Promise<ReadonlySet<string>> {
+  const visiblePlaybooks = new Map<string, PlaybookDefinition>();
+  const delegatedActions = new Set<string>();
+  if (rootNode && rootNode.root && (await pathExists(rootNode.root))) {
+    try {
+      const rootPbs = await loadPlaybooksAsync(rootNode.root, undefined, rootNode.manifest);
+      for (const [id, pb] of rootPbs.entries()) {
+        visiblePlaybooks.set(id, pb);
+        visiblePlaybooks.set(`${rootNode.packageId}/${id}`, pb);
+      }
+    } catch (err: any) {
+      console.warn(
+        `[PackageGraph] Failed to load playbooks for root package '${rootNode.packageId}' from '${rootNode.root}': ${err?.message || String(err)}`
+      );
+    }
+
+    for (const depId of rootNode.directDependencies) {
+      if (depId === rootNode.packageId) continue;
+      const depNode = nodes.get(depId);
+      if (depNode && depNode.root && (await pathExists(depNode.root))) {
+        try {
+          const depPbs = await loadPlaybooksAsync(depNode.root, undefined, depNode.manifest);
+          for (const [id, pb] of depPbs.entries()) {
+            visiblePlaybooks.set(`${depId}/${id}`, pb);
+          }
+        } catch (err: any) {
+          console.warn(
+            `[PackageGraph] Failed to load playbooks for dependency package '${depId}' from '${depNode.root}': ${err?.message || String(err)}`
+          );
+        }
+      }
+    }
+  }
+
+  for (const pb of visiblePlaybooks.values()) {
+    if (Array.isArray(pb.actions)) {
+      for (const actRef of pb.actions) {
+        if (typeof actRef === "string" && actRef.trim()) {
+          delegatedActions.add(actRef.trim());
+        }
+      }
+    }
+  }
+
+  return delegatedActions;
+}
+
 /** 异步判定路径是否存在（基于 fs/promises stat，不阻塞事件循环）。 */
 async function pathExists(path: string): Promise<boolean> {
   try {
@@ -528,16 +583,41 @@ function loadRootManifestOrDefault(absProjectRoot: string): ActionDockManifest {
       return manifest;
     }
   } catch (err: any) {
-    if (err?.code !== "PROJECT_CONFIG_NOT_FOUND" && err?.code !== "MANIFEST_NOT_FOUND") {
-      console.warn(
-        `[PackageGraph] Failed to load manifest at '${absProjectRoot}', falling back to default root package: ${err?.message || String(err)}`
-      );
-    }
+    warnRootManifestFallback(absProjectRoot, err);
   }
   return {
     id: basename(absProjectRoot),
     version: "0.1.0",
   };
+}
+
+/**
+ * 读取工程根清单（异步版）：缺失时回退默认清单。
+ * 宿主初始化优先入口（buildAsync）专用，磁盘读取走 fs/promises 不阻塞事件循环；
+ * 容错语义与同步版完全一致（共用同一告警与回退单一事实源）。
+ */
+async function loadRootManifestOrDefaultAsync(absProjectRoot: string): Promise<ActionDockManifest> {
+  try {
+    const manifest = (await loadManifestAsync(absProjectRoot)) || (await loadProjectConfigAsync(absProjectRoot));
+    if (manifest) {
+      return manifest;
+    }
+  } catch (err: any) {
+    warnRootManifestFallback(absProjectRoot, err);
+  }
+  return {
+    id: basename(absProjectRoot),
+    version: "0.1.0",
+  };
+}
+
+/** 根清单损坏时的告警输出（同步与异步分支共用）。 */
+function warnRootManifestFallback(absProjectRoot: string, err: any): void {
+  if (err?.code !== "PROJECT_CONFIG_NOT_FOUND" && err?.code !== "MANIFEST_NOT_FOUND") {
+    console.warn(
+      `[PackageGraph] Failed to load manifest at '${absProjectRoot}', falling back to default root package: ${err?.message || String(err)}`
+    );
+  }
 }
 
 /**
@@ -1165,7 +1245,7 @@ export class PackageGraphBuilder {
 
     if (scanLinked) {
       for (const [devPkgId, devPkgDir] of devLinkMap.entries()) {
-        if (devPkgId !== rootPackageId && !nodes.has(devPkgId) && existsSync(devPkgDir)) {
+        if (devPkgId !== rootPackageId && !nodes.has(devPkgId) && (await pathExists(devPkgDir))) {
           const manifestPath = join(devPkgDir, MANIFEST_FILE_NAME);
           if (!(await pathExists(manifestPath))) continue;
           try {

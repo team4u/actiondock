@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import fsp from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { ActionDockManifest } from "./types";
 import { assertValidConfigDeclarations, validateConfigDeclarations } from "./config-declarations";
@@ -29,12 +30,42 @@ export function loadManifest(projectRoot: string): ActionDockManifest | null {
   try {
     raw = readFileSync(filePath, "utf-8");
   } catch (err: any) {
-    throw new ActionDockError(
-      MANIFEST_READ_FAILED,
-      `Failed to read manifest at ${filePath}: ${err.message}`
-    );
+    throw createManifestReadFailedError(filePath, err);
   }
+  return parseManifestContent(raw, filePath, projectRoot);
+}
 
+/**
+ * 读取并解析项目的声明式清单文件（异步版）。
+ * 异步建图等宿主初始化链路专用，磁盘读取走 fs/promises 不阻塞事件循环；
+ * 若文件不存在则返回 null，校验语义与同步版完全一致（共用同一解析单一事实源）。
+ */
+export async function loadManifestAsync(projectRoot: string): Promise<ActionDockManifest | null> {
+  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
+  let raw: string;
+  try {
+    raw = await fsp.readFile(filePath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return null;
+    }
+    throw createManifestReadFailedError(filePath, err);
+  }
+  return parseManifestContent(raw, filePath, projectRoot);
+}
+
+/** 构造清单读取失败错误（同步与异步分支共用）。 */
+function createManifestReadFailedError(filePath: string, err: any): ActionDockError {
+  return new ActionDockError(
+    MANIFEST_READ_FAILED,
+    `Failed to read manifest at ${filePath}: ${err.message}`
+  );
+}
+
+/**
+ * 解析并校验清单文本内容（同步与异步读取分支共用的单一事实源）。
+ */
+function parseManifestContent(raw: string, filePath: string, projectRoot: string): ActionDockManifest {
   let parsed: any;
   try {
     parsed = JSON.parse(raw);
