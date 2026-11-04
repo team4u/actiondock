@@ -14,6 +14,7 @@ import {
   PackageGraphBuilder,
   resolveAction,
   resolvePlaybook,
+  type PackageGraph,
 } from "@actiondock/core/graph";
 import {
   fetchRemotePlaybooks,

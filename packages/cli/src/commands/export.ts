@@ -15,6 +15,244 @@ import { renderResult, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
 import { getEffectiveOptions, parseListOption } from "../utils";
 
+/** skill 导出选项视图：根解析与导出执行阶段函数共用的归一化选项。 */
+interface SkillExportCliOptions {
+  all?: boolean;
+  workspace?: boolean;
+  package?: string[];
+  bundle?: boolean | string;
+  out?: string;
+  archive?: boolean;
+  playbook?: string[];
+  actions?: string[];
+  skillMd?: string;
+  customMd?: string;
+  skillMdOnly?: boolean;
+  vendorDeps?: boolean;
+  allowInstallScripts?: boolean;
+  requireReproducible?: boolean;
+  bundleDeps?: boolean;
+  standalone?: boolean;
+  json?: boolean;
+}
+
+/**
+ * 解析导出根目录集合：all / workspace / 显式 package / 当前工程四路各带独立错误分支。
+ */
+function resolveExportRoots(options: SkillExportCliOptions): string[] {
+  const roots: string[] = [];
+
+  if (options.all) {
+    const linked = listLinkedPackages();
+    const linkedRoots = linked.map((p) => p.path).filter((p) => existsSync(p));
+    if (linkedRoots.length === 0) {
+      throw new ExecutionError("No linked packages found in global registry.");
+    }
+    return linkedRoots;
+  }
+
+  if (options.workspace) {
+    const cwd = process.cwd();
+    const discovered = discoverProjects(cwd);
+    const wsRoots = discovered.length > 0 ? discovered : (findProjectRoot(cwd) ? [findProjectRoot(cwd)!] : []);
+    if (wsRoots.length === 0) {
+      throw new ExecutionError(
+        `No ActionDock packages found in workspace '${cwd}'.\nMake sure child directories contain actiondock.json.`
+      );
+    }
+    return wsRoots;
+  }
+
+  if (options.package && options.package.length > 0) {
+    for (const pkgIdOrPath of options.package) {
+      const root = resolvePackageRoot(pkgIdOrPath);
+      if (!root) {
+        throw packageNotFoundError(pkgIdOrPath);
+      }
+      if (!roots.includes(root)) {
+        roots.push(root);
+      }
+    }
+    return roots;
+  }
+
+  const root = findProjectRoot();
+  if (root) {
+    return [root];
+  }
+  throw notInProjectError(
+    "Please specify -P, --package <id>, --workspace, --all, or cd into a project directory."
+  );
+}
+
+/** 渲染复合套件导出结果。 */
+function renderCompositeResult(result: any, isMachine: boolean, context?: CliContext): void {
+  renderResult(result, {
+    json: isMachine,
+    humanFormatter: () => {
+      const lines: string[] = [];
+      lines.push(`[OK] Successfully exported Composite Skill: ${result.bundleName}`);
+      lines.push(`  Packages:   ${result.packagesCount}`);
+      lines.push(`  Actions:    ${result.actionsCount}`);
+      lines.push(`  Playbooks:   ${result.playbooksCount}`);
+      lines.push(`  Skill Dir:  ${result.skillDir}`);
+      if (result.skillMdFile) {
+        lines.push(`  SKILL.md:   Regenerated ${result.skillMdFile}`);
+      }
+      if (result.usedExistingSkillMd) {
+        lines.push(`  SKILL.md:   Reused existing file from ${result.usedExistingSkillMd}`);
+      }
+      if (result.archivePath) {
+        lines.push(`  Archive:    ${result.archivePath}`);
+      }
+      return lines.join("\n");
+    },
+    context,
+  });
+}
+
+/** 渲染单包导出结果。 */
+function renderSingleResult(result: any, isMachine: boolean, context?: CliContext): void {
+  renderResult(result, {
+    json: isMachine,
+    humanFormatter: () => {
+      const lines: string[] = [];
+      lines.push(`[OK] Successfully exported ${result.mode === "node" ? "Node Directory" : "Source"} Skill: ${result.packageId} (v${result.version})`);
+      lines.push(`  Mode:       ${result.mode}`);
+      lines.push(`  Actions:    ${result.actionsCount}`);
+      lines.push(`  Playbooks:  ${result.playbooksCount}`);
+      lines.push(`  Skill Dir:  ${result.skillDir}`);
+      if (result.usedExistingSkillMd) {
+        lines.push(`  SKILL.md:   Reused existing file from ${result.usedExistingSkillMd}`);
+      }
+      if (result.archivePath) {
+        lines.push(`  Archive:    ${result.archivePath}`);
+      }
+      return lines.join("\n");
+    },
+    context,
+  });
+}
+
+/** 渲染批量导出结果。 */
+function renderBatchResult(batchRes: any, isMachine: boolean, context?: CliContext): void {
+  renderResult(batchRes, {
+    json: isMachine,
+    humanFormatter: () => {
+      const lines: string[] = [];
+      lines.push(`[OK] Successfully batch exported ${batchRes.results.length} Skill packages to: ${batchRes.outDir}`);
+      for (const res of batchRes.results) {
+        lines.push(`  - ${res.packageId} (v${res.version}): ${res.actionsCount} actions, ${res.playbooksCount} playbooks -> ${res.skillDir}`);
+      }
+      lines.push(`  Total Actions:   ${batchRes.totalActions}`);
+      lines.push(`  Total Playbooks: ${batchRes.totalPlaybooks}`);
+      return lines.join("\n");
+    },
+    context,
+  });
+}
+
+/**
+ * 执行导出主流程（根集合已解析）：复合套件 / 批量多包 / 单包三路分发与结果渲染。
+ */
+async function runSkillExport(
+  roots: string[],
+  options: SkillExportCliOptions,
+  mode: "source" | "node",
+  context?: CliContext
+): Promise<void> {
+  const isMachine = Boolean(options.json);
+
+  const { allocatePackageDirName, exportCompositeSkill, exportSkill } = await import("@actiondock/builder");
+  if (options.bundle !== undefined) {
+    const bundleName =
+      typeof options.bundle === "string" && options.bundle.trim()
+        ? options.bundle.trim()
+        : basename(process.cwd());
+    if (!isMachine) {
+      writeStdout(`Exporting composite Skill bundle '${bundleName}' (${roots.length} package${roots.length > 1 ? "s" : ""})...`);
+    }
+    const result = await exportCompositeSkill({
+      bundleName,
+      projectRoots: roots,
+      outDir: options.out,
+      archive: options.archive,
+      workspaceRoot: options.workspace ? process.cwd() : undefined,
+      skillMdPath: options.skillMd,
+      customMdPath: options.customMd,
+      skillMdOnly: options.skillMdOnly,
+      bundleDeps: Boolean(options.bundleDeps),
+      standalone: Boolean(options.standalone),
+    });
+    renderCompositeResult(result, isMachine, context);
+    return;
+  }
+
+  if (roots.length > 1) {
+    if (!isMachine) {
+      writeStdout(`Batch exporting ${roots.length} Skill packages...`);
+    }
+    const baseOutDir = resolve(options.out || join(process.cwd(), "dist", "skills"));
+    mkdirSync(baseOutDir, { recursive: true });
+
+    const usedDirNames = new Set<string>();
+    const results = [];
+
+    for (const projectRoot of roots) {
+      const config = loadProjectConfig(projectRoot);
+      const pkgSlug = allocatePackageDirName(usedDirNames, config.id);
+
+      const pkgOutDir = join(baseOutDir, `${pkgSlug}-skill`);
+      const res = await exportSkill({
+        projectRoot,
+        mode,
+        outDir: pkgOutDir,
+        archive: options.archive,
+        playbooks: options.playbook,
+        actions: options.actions,
+        skillMdPath: options.skillMd,
+        customMdPath: options.customMd,
+        vendorDeps: options.vendorDeps,
+        allowInstallScripts: options.allowInstallScripts,
+        requireReproducible: options.requireReproducible,
+        bundleDeps: Boolean(options.bundleDeps),
+        standalone: Boolean(options.standalone),
+      });
+      results.push(res);
+    }
+
+    const totalActions = results.reduce((sum, r) => sum + r.actionsCount, 0);
+    const totalPlaybooks = results.reduce((sum, r) => sum + r.playbooksCount, 0);
+    renderBatchResult(
+      { results, outDir: baseOutDir, totalActions, totalPlaybooks },
+      isMachine,
+      context
+    );
+    return;
+  }
+
+  const root = roots[0];
+  if (!isMachine) {
+    writeStdout(`Exporting ${mode === "node" ? "Node.js directory" : "source"} Skill artifact...`);
+  }
+  const result = await exportSkill({
+    projectRoot: root,
+    mode,
+    outDir: options.out,
+    archive: options.archive,
+    playbooks: options.playbook,
+    actions: options.actions,
+    skillMdPath: options.skillMd,
+    customMdPath: options.customMd,
+    vendorDeps: options.vendorDeps,
+    allowInstallScripts: options.allowInstallScripts,
+    requireReproducible: options.requireReproducible,
+    bundleDeps: Boolean(options.bundleDeps),
+    standalone: Boolean(options.standalone),
+  });
+  renderSingleResult(result, isMachine, context);
+}
+
 export function registerExportCommand(program: Command, context?: CliContext): void {
   const exportCmd = program
     .command("export")
@@ -86,43 +324,7 @@ export function registerExportCommand(program: Command, context?: CliContext): v
         );
       }
 
-      let roots: string[] = [];
-
-      if (options.all) {
-        const linked = listLinkedPackages();
-        roots = linked.map((p) => p.path).filter((p) => existsSync(p));
-        if (roots.length === 0) {
-          throw new ExecutionError("No linked packages found in global registry.");
-        }
-      } else if (options.workspace) {
-        const cwd = process.cwd();
-        const discovered = discoverProjects(cwd);
-        roots = discovered.length > 0 ? discovered : (findProjectRoot(cwd) ? [findProjectRoot(cwd)!] : []);
-        if (roots.length === 0) {
-          throw new ExecutionError(
-            `No ActionDock packages found in workspace '${cwd}'.\nMake sure child directories contain actiondock.json.`
-          );
-        }
-      } else if (options.package && options.package.length > 0) {
-        for (const pkgIdOrPath of options.package) {
-          const root = resolvePackageRoot(pkgIdOrPath);
-          if (!root) {
-            throw packageNotFoundError(pkgIdOrPath);
-          }
-          if (!roots.includes(root)) {
-            roots.push(root);
-          }
-        }
-      } else {
-        const root = findProjectRoot();
-        if (root) {
-          roots.push(root);
-        } else {
-          throw notInProjectError(
-            "Please specify -P, --package <id>, --workspace, --all, or cd into a project directory."
-          );
-        }
-      }
+      const roots = resolveExportRoots(options);
 
       if ((roots.length > 1 || options.bundle !== undefined) && (options.actions || options.playbook)) {
         throw new ExecutionError(
@@ -130,154 +332,8 @@ export function registerExportCommand(program: Command, context?: CliContext): v
         );
       }
 
-      const isMachine = Boolean(options.json);
-
       try {
-        const { allocatePackageDirName, exportCompositeSkill, exportSkill } = await import("@actiondock/builder");
-        if (options.bundle !== undefined) {
-          const bundleName =
-            typeof options.bundle === "string" && options.bundle.trim()
-              ? options.bundle.trim()
-              : basename(process.cwd());
-          if (!isMachine) {
-            writeStdout(`Exporting composite Skill bundle '${bundleName}' (${roots.length} package${roots.length > 1 ? "s" : ""})...`);
-          }
-          const result = await exportCompositeSkill({
-            bundleName,
-            projectRoots: roots,
-            outDir: options.out,
-            archive: options.archive,
-            workspaceRoot: options.workspace ? process.cwd() : undefined,
-            skillMdPath: options.skillMd,
-            customMdPath: options.customMd,
-            skillMdOnly: options.skillMdOnly,
-            bundleDeps: Boolean(options.bundleDeps),
-            standalone: Boolean(options.standalone),
-          });
-
-          renderResult(result, {
-            json: isMachine,
-            humanFormatter: () => {
-              const lines: string[] = [];
-              lines.push(`[OK] Successfully exported Composite Skill: ${result.bundleName}`);
-              lines.push(`  Packages:   ${result.packagesCount}`);
-              lines.push(`  Actions:    ${result.actionsCount}`);
-              lines.push(`  Playbooks:   ${result.playbooksCount}`);
-              lines.push(`  Skill Dir:  ${result.skillDir}`);
-              if (result.skillMdFile) {
-                lines.push(`  SKILL.md:   Regenerated ${result.skillMdFile}`);
-              }
-              if (result.usedExistingSkillMd) {
-                lines.push(`  SKILL.md:   Reused existing file from ${result.usedExistingSkillMd}`);
-              }
-              if (result.archivePath) {
-                lines.push(`  Archive:    ${result.archivePath}`);
-              }
-              return lines.join("\n");
-            },
-            context,
-          });
-          return;
-        }
-
-        if (roots.length > 1) {
-          if (!isMachine) {
-            writeStdout(`Batch exporting ${roots.length} Skill packages...`);
-          }
-          const baseOutDir = resolve(options.out || join(process.cwd(), "dist", "skills"));
-          mkdirSync(baseOutDir, { recursive: true });
-
-          const usedDirNames = new Set<string>();
-          const results = [];
-
-          for (const projectRoot of roots) {
-            const config = loadProjectConfig(projectRoot);
-            const pkgSlug = allocatePackageDirName(usedDirNames, config.id);
-
-            const pkgOutDir = join(baseOutDir, `${pkgSlug}-skill`);
-            const res = await exportSkill({
-              projectRoot,
-              mode,
-              outDir: pkgOutDir,
-              archive: options.archive,
-              playbooks: options.playbook,
-              actions: options.actions,
-              skillMdPath: options.skillMd,
-              customMdPath: options.customMd,
-              vendorDeps: options.vendorDeps,
-              allowInstallScripts: options.allowInstallScripts,
-              requireReproducible: options.requireReproducible,
-              bundleDeps: Boolean(options.bundleDeps),
-              standalone: Boolean(options.standalone),
-            });
-            results.push(res);
-          }
-
-          const totalActions = results.reduce((sum, r) => sum + r.actionsCount, 0);
-          const totalPlaybooks = results.reduce((sum, r) => sum + r.playbooksCount, 0);
-          const batchRes = {
-            results,
-            outDir: baseOutDir,
-            totalActions,
-            totalPlaybooks,
-          };
-
-          renderResult(batchRes, {
-            json: isMachine,
-            humanFormatter: () => {
-              const lines: string[] = [];
-              lines.push(`[OK] Successfully batch exported ${batchRes.results.length} Skill packages to: ${batchRes.outDir}`);
-              for (const res of batchRes.results) {
-                lines.push(`  - ${res.packageId} (v${res.version}): ${res.actionsCount} actions, ${res.playbooksCount} playbooks -> ${res.skillDir}`);
-              }
-              lines.push(`  Total Actions:   ${batchRes.totalActions}`);
-              lines.push(`  Total Playbooks: ${batchRes.totalPlaybooks}`);
-              return lines.join("\n");
-            },
-            context,
-          });
-          return;
-        }
-
-        const root = roots[0];
-        if (!isMachine) {
-          writeStdout(`Exporting ${mode === "node" ? "Node.js directory" : "source"} Skill artifact...`);
-        }
-        const result = await exportSkill({
-          projectRoot: root,
-          mode,
-          outDir: options.out,
-          archive: options.archive,
-          playbooks: options.playbook,
-          actions: options.actions,
-          skillMdPath: options.skillMd,
-          customMdPath: options.customMd,
-          vendorDeps: options.vendorDeps,
-          allowInstallScripts: options.allowInstallScripts,
-          requireReproducible: options.requireReproducible,
-          bundleDeps: Boolean(options.bundleDeps),
-          standalone: Boolean(options.standalone),
-        });
-
-        renderResult(result, {
-          json: isMachine,
-          humanFormatter: () => {
-            const lines: string[] = [];
-            lines.push(`[OK] Successfully exported ${result.mode === "node" ? "Node Directory" : "Source"} Skill: ${result.packageId} (v${result.version})`);
-            lines.push(`  Mode:       ${result.mode}`);
-            lines.push(`  Actions:    ${result.actionsCount}`);
-            lines.push(`  Playbooks:  ${result.playbooksCount}`);
-            lines.push(`  Skill Dir:  ${result.skillDir}`);
-            if (result.usedExistingSkillMd) {
-              lines.push(`  SKILL.md:   Reused existing file from ${result.usedExistingSkillMd}`);
-            }
-            if (result.archivePath) {
-              lines.push(`  Archive:    ${result.archivePath}`);
-            }
-            return lines.join("\n");
-          },
-          context,
-        });
+        await runSkillExport(roots, options, mode, context);
       } catch (err: any) {
         // wrapAsExecutionError 保留原始错误码（含 UNSUPPORTED_BUILD_MODE）
         throw wrapAsExecutionError(err, "Export failed: ");
