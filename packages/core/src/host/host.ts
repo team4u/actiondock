@@ -614,15 +614,15 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   /**
-   * 兼容访问器：公开包标识集合（委托注册表；内部诊断与契约测试的既有访问面）。
+   * 兼容访问器：公开包标识集合（委托注册表测试钩子；内部诊断与契约测试的既有访问面）。
    * 读写均直接作用于注册表持有的集合，保持单一事实源。
    */
   private get hostPublicPackageIds(): Set<string> {
-    return (this.registry as any).hostPublicPackageIds as Set<string>;
+    return this.registry.hostPublicPackageIdsForTest();
   }
 
   private set hostPublicPackageIds(value: Set<string>) {
-    (this.registry as any).hostPublicPackageIds = value;
+    this.registry.replaceHostPublicPackageIdsForTest(value);
   }
 
   /** 兼容入口：重建包依赖图与动作目录（委托注册表单一事实源）。 */

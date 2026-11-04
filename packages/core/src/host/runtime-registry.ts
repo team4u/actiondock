@@ -48,7 +48,7 @@ export class HostRuntimeRegistry {
   private readonly runtimes = new Map<string, PackageRuntime>();
   private readonly extraRuntimes = new Set<PackageRuntime>();
   private readonly extraRuntimeScopes = new Map<PackageRuntime, string>();
-  private readonly hostPublicPackageIds = new Set<string>();
+  private hostPublicPackageIds = new Set<string>();
   private readonly actionBindings = new Map<string, ActionBindings>();
   private readonly remoteTargets = new Map<string, RemoteServiceOptions>();
   private graph: PackageGraph;
@@ -121,6 +121,22 @@ export class HostRuntimeRegistry {
       hostPublicPackageIds: this.hostPublicPackageIds as ReadonlySet<string>,
       graph: this.graph,
     };
+  }
+
+  /**
+   * 显式测试钩子：公开包标识集合的可变视图。
+   * 仅供架构契约测试经 Host 兼容访问器驱动根可见性场景（变更后须再重建图目录）；
+   * 运行时代码必须经 visibility() / markPublic() / isPublic() 公共面访问。
+   */
+  hostPublicPackageIdsForTest(): Set<string> {
+    return this.hostPublicPackageIds;
+  }
+
+  /**
+   * 显式测试钩子：整体替换公开包标识集合（替换后须再重建图目录）。
+   */
+  replaceHostPublicPackageIdsForTest(ids: Iterable<string>): void {
+    this.hostPublicPackageIds = new Set(ids);
   }
 
   /**
