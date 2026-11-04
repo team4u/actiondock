@@ -425,7 +425,22 @@ async function handleRunsClear(ctx: RouteContext): Promise<Response> {
     } else if (typeof rawOlderThan === "string" && rawOlderThan.trim()) {
       try {
         olderThanMs = parseDuration(rawOlderThan);
-      } catch {}
+      } catch (err: any) {
+        // 非法时间过滤条件禁止静默丢弃：破坏性清理操作一旦降级为无过滤全量清理，
+        // 语义将从“仅清理旧记录”变为“清空全部匹配记录”，必须以 400 结构化错误拒绝，
+        // 与 CLI 侧 ArgumentError 行为对齐
+        return jsonResponse(
+          {
+            ok: false,
+            error: {
+              code: INVALID_ARGUMENT,
+              message: `Invalid olderThan '${rawOlderThan}': ${err?.message || "unsupported duration format"}`,
+            },
+          },
+          400,
+          corsHeaders
+        );
+      }
     }
 
     const rawKeep = url.searchParams.get("keep") || body.keep;
