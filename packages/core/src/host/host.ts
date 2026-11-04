@@ -109,6 +109,7 @@ import { createGlobalStorage, redactConfigValueAtPaths, redactConfigValueForDecl
 import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
+import { applyRunFilters, compareRunsByStartedAtDesc, fetchRunsBatch } from "../utils/run-filter";
 import {
   assertConcreteConfigKey,
   isConfigTemplate,
@@ -1598,45 +1599,26 @@ export class DefaultActionDockHost implements ActionDockHost {
       const targetOffset = query.offset ?? 0;
       const neededCount = targetLimit !== undefined ? targetOffset + targetLimit : Infinity;
 
-      if (runtimes.length === 1) {
-        const runtime = runtimes[0];
+      const singleRuntime = runtimes.length === 1;
+      for (const runtime of runtimes) {
         let batchOffset = 0;
+        let reachedNeeded = false;
         while (true) {
           if (effectiveSignal?.aborted) {
             throw createAbortError(effectiveSignal.reason);
           }
-          const batch = await runtime.listRuns({
-            actionId: query.actionId,
-            status: query.status,
-            channel: query.channel,
-            view: query.view,
-            since: query.since,
-            until: query.until,
-            rootRunId: query.rootRunId,
-            parentRunId: query.parentRunId,
-            requestIds: query.requestIds,
-            limit: BATCH_SIZE,
-            offset: batchOffset,
-            signal: effectiveSignal,
-          });
+          const { records: filtered, rawCount, done } = await fetchRunsBatch(
+            runtime,
+            query,
+            batchOffset,
+            BATCH_SIZE,
+            effectiveSignal
+          );
           if (effectiveSignal?.aborted) {
             throw createAbortError(effectiveSignal.reason);
           }
-          if (batch.length === 0) break;
-          batchOffset += batch.length;
-
-          const normalized = batch.map((r) => ({
-            ...r,
-            packageId: (r as any).packageId || runtime.packageId,
-          }));
-
-          let filtered = normalized;
-          if (query.channel) filtered = filtered.filter((r) => r.origin?.channel === query.channel);
-          if (query.view) filtered = filtered.filter((r) => r.origin?.viewName === query.view);
-          if (query.since) filtered = filtered.filter((r) => r.startedAt >= query.since!);
-          if (query.until) filtered = filtered.filter((r) => r.startedAt <= query.until!);
-          if (query.rootRunId) filtered = filtered.filter((r) => r.rootRunId === query.rootRunId);
-          if (query.parentRunId) filtered = filtered.filter((r) => r.parentRunId === query.parentRunId);
+          if (rawCount === 0) break;
+          batchOffset += rawCount;
 
           const intentMatched = filterByIntent(
             filtered,
@@ -1647,71 +1629,16 @@ export class DefaultActionDockHost implements ActionDockHost {
           matchedRecords.push(...intentMatched);
 
           if (matchedRecords.length >= neededCount) {
+            reachedNeeded = true;
             break;
           }
-
-          if (batch.length < BATCH_SIZE) {
+          if (done) {
             break;
           }
         }
-      } else {
-        for (const runtime of runtimes) {
-          if (effectiveSignal?.aborted) {
-            throw createAbortError(effectiveSignal.reason);
-          }
-          let batchOffset = 0;
-          while (true) {
-            if (effectiveSignal?.aborted) {
-              throw createAbortError(effectiveSignal.reason);
-            }
-            const batch = await runtime.listRuns({
-              actionId: query.actionId,
-              status: query.status,
-              channel: query.channel,
-              view: query.view,
-              since: query.since,
-              until: query.until,
-              rootRunId: query.rootRunId,
-              parentRunId: query.parentRunId,
-              requestIds: query.requestIds,
-              limit: BATCH_SIZE,
-              offset: batchOffset,
-              signal: effectiveSignal,
-            });
-            if (effectiveSignal?.aborted) {
-              throw createAbortError(effectiveSignal.reason);
-            }
-            if (batch.length === 0) break;
-            batchOffset += batch.length;
-
-            const normalized = batch.map((r) => ({
-              ...r,
-              packageId: (r as any).packageId || runtime.packageId,
-            }));
-
-            let filtered = normalized;
-            if (query.channel) filtered = filtered.filter((r) => r.origin?.channel === query.channel);
-            if (query.view) filtered = filtered.filter((r) => r.origin?.viewName === query.view);
-            if (query.since) filtered = filtered.filter((r) => r.startedAt >= query.since!);
-            if (query.until) filtered = filtered.filter((r) => r.startedAt <= query.until!);
-            if (query.rootRunId) filtered = filtered.filter((r) => r.rootRunId === query.rootRunId);
-            if (query.parentRunId) filtered = filtered.filter((r) => r.parentRunId === query.parentRunId);
-
-            const intentMatched = filterByIntent(
-              filtered,
-              intentStr,
-              [(r) => r.id, (r) => r.actionId, (r) => r.status, (r) => r.packageId],
-              false
-            );
-            matchedRecords.push(...intentMatched);
-
-            if (batch.length < BATCH_SIZE) {
-              break;
-            }
-          }
-        }
-        matchedRecords.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+        if (reachedNeeded && singleRuntime) break;
       }
+      matchedRecords.sort(compareRunsByStartedAtDesc);
 
       const end = targetLimit !== undefined ? targetOffset + targetLimit : undefined;
       return matchedRecords.slice(targetOffset, end);
@@ -1789,38 +1716,18 @@ export class DefaultActionDockHost implements ActionDockHost {
           if (effectiveSignal?.aborted) {
             throw createAbortError(effectiveSignal.reason);
           }
-          const batch = await runtime.listRuns({
-            actionId: query.actionId,
-            status: query.status,
-            channel: query.channel,
-            view: query.view,
-            since: query.since,
-            until: query.until,
-            rootRunId: query.rootRunId,
-            parentRunId: query.parentRunId,
-            requestIds: query.requestIds,
-            limit: BATCH_SIZE,
-            offset: batchOffset,
-            signal: effectiveSignal,
-          });
+          const { records: filtered, rawCount, done } = await fetchRunsBatch(
+            runtime,
+            query,
+            batchOffset,
+            BATCH_SIZE,
+            effectiveSignal
+          );
           if (effectiveSignal?.aborted) {
             throw createAbortError(effectiveSignal.reason);
           }
-          if (batch.length === 0) break;
-          batchOffset += batch.length;
-
-          const normalized = batch.map((r) => ({
-            ...r,
-            packageId: (r as any).packageId || runtime.packageId,
-          }));
-
-          let filtered = normalized;
-          if (query.channel) filtered = filtered.filter((r) => r.origin?.channel === query.channel);
-          if (query.view) filtered = filtered.filter((r) => r.origin?.viewName === query.view);
-          if (query.since) filtered = filtered.filter((r) => r.startedAt >= query.since!);
-          if (query.until) filtered = filtered.filter((r) => r.startedAt <= query.until!);
-          if (query.rootRunId) filtered = filtered.filter((r) => r.rootRunId === query.rootRunId);
-          if (query.parentRunId) filtered = filtered.filter((r) => r.parentRunId === query.parentRunId);
+          if (rawCount === 0) break;
+          batchOffset += rawCount;
 
           const intentMatched = filterByIntent(
             filtered,
@@ -1830,7 +1737,7 @@ export class DefaultActionDockHost implements ActionDockHost {
           );
           count += intentMatched.length;
 
-          if (batch.length < BATCH_SIZE) {
+          if (done) {
             break;
           }
         }
@@ -1862,14 +1769,7 @@ export class DefaultActionDockHost implements ActionDockHost {
         if (effectiveSignal?.aborted) {
           throw createAbortError(effectiveSignal.reason);
         }
-        let filtered = all;
-        if (query?.channel) filtered = filtered.filter((r) => r.origin?.channel === query.channel);
-        if (query?.view) filtered = filtered.filter((r) => r.origin?.viewName === query.view);
-        if (query?.since) filtered = filtered.filter((r) => r.startedAt >= query.since!);
-        if (query?.until) filtered = filtered.filter((r) => r.startedAt <= query.until!);
-        if (query?.rootRunId) filtered = filtered.filter((r) => r.rootRunId === query.rootRunId);
-        if (query?.parentRunId) filtered = filtered.filter((r) => r.parentRunId === query.parentRunId);
-        total += filtered.length;
+        total += applyRunFilters(all, query ?? {}).length;
       }
     }
     return total;

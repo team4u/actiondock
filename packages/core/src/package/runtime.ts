@@ -43,6 +43,7 @@ import { createAbortError } from "../ipc/service";
 import { createRootInvocationContext, type InvocationContext, type RunOptions } from "../invocation/types";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import { buildStaticActionMap, buildStaticPlaybookMap } from "./static-index";
+import { applyRunFilters, compareRunsByStartedAtDesc } from "../utils/run-filter";
 import type {
   ActionSpec,
   ActionSummary,
@@ -1215,31 +1216,8 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         return [];
       }
       let records = storage.listRunsByRequestIds(options.requestIds, options);
-      if (options.actionId) {
-        records = records.filter((r) => r.actionId === options.actionId);
-      }
-      if (options.status) {
-        records = records.filter((r) => r.status === options.status);
-      }
-      if (options.channel) {
-        records = records.filter((r) => r.origin?.channel === options.channel);
-      }
-      if (options.view) {
-        records = records.filter((r) => r.origin?.viewName === options.view);
-      }
-      if (options.since) {
-        records = records.filter((r) => r.startedAt >= options.since!);
-      }
-      if (options.until) {
-        records = records.filter((r) => r.startedAt <= options.until!);
-      }
-      if (options.rootRunId) {
-        records = records.filter((r) => r.rootRunId === options.rootRunId);
-      }
-      if (options.parentRunId) {
-        records = records.filter((r) => r.parentRunId === options.parentRunId);
-      }
-      records.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+      records = applyRunFilters(records, options);
+      records.sort(compareRunsByStartedAtDesc);
       if (typeof options.offset === "number" && options.offset > 0) {
         records = records.slice(options.offset);
       }
@@ -1297,32 +1275,8 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     }
     if (options?.requestIds && options.requestIds.length > 0) {
       if (typeof storage.listRunsByRequestIds === "function") {
-        let records = storage.listRunsByRequestIds(options.requestIds, options);
-        if (options.actionId) {
-          records = records.filter((r) => r.actionId === options.actionId);
-        }
-        if (options.status) {
-          records = records.filter((r) => r.status === options.status);
-        }
-        if (options.channel) {
-          records = records.filter((r) => r.origin?.channel === options.channel);
-        }
-        if (options.view) {
-          records = records.filter((r) => r.origin?.viewName === options.view);
-        }
-        if (options.since) {
-          records = records.filter((r) => r.startedAt >= options.since!);
-        }
-        if (options.until) {
-          records = records.filter((r) => r.startedAt <= options.until!);
-        }
-        if (options.rootRunId) {
-          records = records.filter((r) => r.rootRunId === options.rootRunId);
-        }
-        if (options.parentRunId) {
-          records = records.filter((r) => r.parentRunId === options.parentRunId);
-        }
-        return records.length;
+        const records = storage.listRunsByRequestIds(options.requestIds, options);
+        return applyRunFilters(records, options).length;
       }
       return 0;
     }
@@ -1337,16 +1291,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       parentRunId: options?.parentRunId,
       limit: 100_000,
     });
-    let filtered = records;
-    if (options?.actionId) filtered = filtered.filter((r) => r.actionId === options.actionId);
-    if (options?.status) filtered = filtered.filter((r) => r.status === options.status);
-    if (options?.channel) filtered = filtered.filter((r) => r.origin?.channel === options.channel);
-    if (options?.view) filtered = filtered.filter((r) => r.origin?.viewName === options.view);
-    if (options?.since) filtered = filtered.filter((r) => r.startedAt >= options.since!);
-    if (options?.until) filtered = filtered.filter((r) => r.startedAt <= options.until!);
-    if (options?.rootRunId) filtered = filtered.filter((r) => r.rootRunId === options.rootRunId);
-    if (options?.parentRunId) filtered = filtered.filter((r) => r.parentRunId === options.parentRunId);
-    return filtered.length;
+    return applyRunFilters(records, options ?? {}).length;
   }
 
   async clearRuns(options?: {
