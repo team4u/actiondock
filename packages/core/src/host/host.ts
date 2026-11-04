@@ -120,6 +120,66 @@ async function findRunOwnerRuntime(
   return results.find((r) => r.record !== undefined)?.rt;
 }
 
+/** 统一失败票据构造：本地调度链各阶段的失败早退共用同一组装口径。 */
+function failTicket(
+  runId: string,
+  code: ErrorCode,
+  message: string,
+  details?: Record<string, unknown>
+): ExecutionTicket {
+  return {
+    runId,
+    status: "failed",
+    result: Promise.resolve({
+      ok: false,
+      runId,
+      error: buildRuntimeError(code, message, details),
+    }),
+  };
+}
+
+/** 将准备阶段异常归类为统一错误码与消息（超时/关闭/外部取消/透传原始错误码四级判定）。 */
+function classifyPrepareError(args: {
+  err: any;
+  initialTimeoutMs: number | undefined;
+  fallbackTimeoutMs: number | undefined;
+  timeoutAborted: boolean;
+  externalCancelled: boolean;
+  externalCancelReason: unknown;
+  hostClosed: boolean;
+}): { code: ErrorCode; message: string } {
+  const { err, initialTimeoutMs, fallbackTimeoutMs, timeoutAborted, externalCancelled, externalCancelReason, hostClosed } = args;
+  const errCode = err?.code;
+  const isTimeout =
+    timeoutAborted ||
+    isActionTimeoutReason(externalCancelReason) ||
+    errCode === ACTION_TIMEOUT ||
+    (err?.details && (err.details as any).code === ACTION_TIMEOUT);
+
+  if (isTimeout) {
+    return {
+      code: ACTION_TIMEOUT,
+      message:
+        err?.message && err.message.includes("exceeded timeout")
+          ? err.message
+          : `Action exceeded timeout of ${initialTimeoutMs ?? fallbackTimeoutMs}ms`,
+    };
+  }
+  if (err instanceof ActionDockError) {
+    return { code: err.code, message: err.message || "Package preparation failed" };
+  }
+  if (hostClosed) {
+    return { code: SERVICE_CLOSED, message: "ActionDockHost is closed: new tasks rejected" };
+  }
+  if (externalCancelled) {
+    return { code: ACTION_CANCELLED, message: "Action execution was cancelled" };
+  }
+  if (err?.code && typeof err.code === "string") {
+    return { code: err.code as ErrorCode, message: err?.message || "Package preparation failed" };
+  }
+  return { code: EXECUTION_FAILED, message: err?.message || "Package preparation failed" };
+}
+
 export class DefaultActionDockHost implements ActionDockHost {
   public readonly hostSessionId: string;
   public readonly options: ActionDockHostOptions;
@@ -851,17 +911,11 @@ export class DefaultActionDockHost implements ActionDockHost {
     context: InvocationContext
   ): Promise<ExecutionTicket> {
     if (this.isClosed) {
-      const runId = context.runId;
-      const error = buildRuntimeError(
-        SERVICE_CLOSED,
-        "ActionDockHost is closed: new tasks rejected",
-        { package: targetRuntime.packageId, action: targetActionId, phase: "dispatch" }
-      );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
+      return failTicket(context.runId, SERVICE_CLOSED, "ActionDockHost is closed: new tasks rejected", {
+        package: targetRuntime.packageId,
+        action: targetActionId,
+        phase: "dispatch",
+      });
     }
 
     const isRootCall = !context.caller;
@@ -869,20 +923,15 @@ export class DefaultActionDockHost implements ActionDockHost {
     const deadline = context.deadline ?? (initialTimeoutMs !== undefined ? Date.now() + initialTimeoutMs : undefined);
 
     if (context.signal.aborted) {
-      const runId = context.runId;
       const isTimeout = isActionTimeoutReason(context.signal.reason);
-      const error = buildRuntimeError(
+      return failTicket(
+        context.runId,
         isTimeout ? ACTION_TIMEOUT : ACTION_CANCELLED,
         isTimeout
           ? `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`
           : "Action execution was cancelled before starting",
         { package: targetRuntime.packageId, action: targetActionId, phase: "dispatch" }
       );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
     }
 
     let timeoutController: AbortController | undefined;
@@ -934,52 +983,24 @@ export class DefaultActionDockHost implements ActionDockHost {
           prepTimeoutTimer = undefined;
         }
 
-        const errCode = (err as any)?.code;
-        const isClosed = this.closeController.signal.aborted;
-        const isExternalCancelled = context.signal.aborted;
-        const isTimeout =
-          timeoutController?.signal.aborted ||
-          isActionTimeoutReason(context.signal.reason) ||
-          errCode === ACTION_TIMEOUT ||
-          (err?.details && (err.details as any).code === ACTION_TIMEOUT);
-
-        let code: ErrorCode;
-        let message = err?.message || "Package preparation failed";
-        if (isTimeout) {
-          code = ACTION_TIMEOUT;
-          message = (err?.message && err.message.includes("exceeded timeout"))
-            ? err.message
-            : `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`;
-        } else if (err instanceof ActionDockError) {
-          code = err.code;
-        } else if (isClosed) {
-          code = SERVICE_CLOSED;
-          message = "ActionDockHost is closed: new tasks rejected";
-        } else if (isExternalCancelled) {
-          code = ACTION_CANCELLED;
-          message = "Action execution was cancelled";
-        } else if (err?.code && typeof err.code === "string") {
-          code = err.code as ErrorCode;
-        } else {
-          code = EXECUTION_FAILED;
-        }
+        const { code, message } = classifyPrepareError({
+          err,
+          initialTimeoutMs,
+          fallbackTimeoutMs: context.timeoutMs,
+          timeoutAborted: Boolean(timeoutController?.signal.aborted),
+          externalCancelled: context.signal.aborted,
+          externalCancelReason: context.signal.reason,
+          hostClosed: this.closeController.signal.aborted,
+        });
 
         const hint = err?.details?.hint ?? (err as any)?.hint;
-        const details = {
+        return failTicket(context.runId, code, message, {
           ...(err?.details || {}),
           package: targetRuntime.packageId,
           action: targetActionId,
           phase: "preparation",
           ...(hint ? { hint } : {}),
-        };
-
-        const runId = context.runId;
-        const error = buildRuntimeError(code, message, details);
-        return {
-          runId,
-          status: "failed",
-          result: Promise.resolve({ ok: false, runId, error }),
-        };
+        });
       } finally {
         this.activePreparations.delete(prepPromise);
       }
@@ -992,51 +1013,35 @@ export class DefaultActionDockHost implements ActionDockHost {
 
     // 准备后再次复核取消与 Host 关闭状态
     if (this.isClosed || this.closeController.signal.aborted) {
-      const runId = context.runId;
-      const error = buildRuntimeError(
-        SERVICE_CLOSED,
-        "ActionDockHost is closed: new tasks rejected",
-        { package: targetRuntime.packageId, action: targetActionId, phase: "post-preparation" }
-      );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
+      return failTicket(context.runId, SERVICE_CLOSED, "ActionDockHost is closed: new tasks rejected", {
+        package: targetRuntime.packageId,
+        action: targetActionId,
+        phase: "post-preparation",
+      });
     }
 
     if (context.signal.aborted) {
-      const runId = context.runId;
       const isTimeout = isActionTimeoutReason(context.signal.reason);
-      const error = buildRuntimeError(
+      return failTicket(
+        context.runId,
         isTimeout ? ACTION_TIMEOUT : ACTION_CANCELLED,
         isTimeout
           ? `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`
           : "Action execution was cancelled after preparation",
         { package: targetRuntime.packageId, action: targetActionId, phase: "post-preparation" }
       );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
     }
 
     const remainingBudget = deadline !== undefined
       ? Math.max(0, deadline - Date.now())
       : context.timeoutMs;
     if (deadline !== undefined && typeof remainingBudget === "number" && remainingBudget <= 0) {
-      const runId = context.runId;
-      const error = buildRuntimeError(
+      return failTicket(
+        context.runId,
         ACTION_TIMEOUT,
         `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`,
         { package: targetRuntime.packageId, action: targetActionId, phase: "post-preparation" }
       );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
     }
 
     const effectiveContext: InvocationContext = {
