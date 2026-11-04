@@ -274,7 +274,7 @@ export async function buildProjectWithPlan(
         arch: process.arch,
         nodeAbi: process.versions.modules,
       };
-      vendorDependencies(root, stagingDir, plan);
+      await vendorDependencies(root, stagingDir, plan);
     }
 
     // 生成构建元数据 artifact.json
