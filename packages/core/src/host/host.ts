@@ -327,7 +327,8 @@ export class DefaultActionDockHost implements ActionDockHost {
         await this.projectLoader.registerLinkedPackages();
       }
 
-      this.registry.rebuildGraphAndCatalog();
+      // 图目录重建走异步委托收集（fs/promises），与初始化链路的非阻塞语义保持一致
+      await this.registry.rebuildGraphAndCatalogAsync();
 
       // 阶段四：持有者身份在工厂返回前显式预热全部内部包的存储与运行记录恢复；
       // 旁观身份（recoverOrphans: false）跳过预热，首次持久化调用时才按需打开
