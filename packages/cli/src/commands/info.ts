@@ -320,7 +320,7 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
 
       // 无关键字过滤场景
       if (!effectiveIntent) {
-        await renderLocalNoIntent(currentRoot, aggregated, outOpts);
+        await renderLocalNoIntent(currentRoot ?? undefined, aggregated, outOpts);
         return;
       }
 
