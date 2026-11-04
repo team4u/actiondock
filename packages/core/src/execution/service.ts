@@ -135,6 +135,103 @@ function buildInputValidationError(
 }
 
 /**
+ * 动作输入输出 Schema 门检纯函数（输入与输出共用同一决策逻辑）：
+ * 动作定义携带的 schema 优先，其次工程清单声明；存在 schema 且校验失败时
+ * 返回对应 RuntimeError，否则返回 undefined。
+ */
+function checkActionSchema(
+  direction: "input" | "output",
+  action: ActionDefinition | undefined,
+  projectConfig: ProjectConfig | undefined,
+  targetActionId: string,
+  value: unknown
+): RuntimeError | undefined {
+  const schemaKey = direction === "input" ? "inputSchema" : "outputSchema";
+  const schema =
+    (action as any)?.[schemaKey] !== undefined
+      ? (action as any)[schemaKey]
+      : projectConfig?.actions?.[targetActionId]?.[schemaKey];
+  if (schema === undefined) {
+    return undefined;
+  }
+  const val = validateSchemaOnly(schema, value);
+  if (!val.valid) {
+    return {
+      code: direction === "input" ? INPUT_VALIDATION_FAILED : OUTPUT_VALIDATION_FAILED,
+      message: `${direction === "input" ? "Input" : "Output"} schema validation failed for action '${targetActionId}'`,
+      details: val.errors,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * 执行事件桥工厂纯函数（事件发射、进度报告器与双写日志适配器装配）：
+ * 依赖全部参数化注入，不携带实例状态。
+ */
+function createExecutionEventBridge(deps: {
+  runId: string;
+  context: InvocationContext;
+  effectiveClock?: Clock;
+  clock: Clock;
+  eventSink: EventSink;
+  logger?: Logger;
+}): ExecutionEventBridge {
+  const { runId, context, effectiveClock, clock, eventSink, logger } = deps;
+  let sequence = 0;
+  type EventPayload =
+    | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; data?: JsonValue }
+    | { type: "progress"; current?: number; total?: number; message?: string }
+    | { type: "status"; status: RunStatus }
+    | { type: "finish"; result: ExecutionResult };
+
+  const emitEvent = (payload: EventPayload) => {
+    const evt: ExecutionEvent = {
+      ...payload,
+      runId,
+      rootRunId: context.rootRunId || context.parentRunId || runId,
+      sequence: sequence++,
+      timestamp: (effectiveClock?.now() ?? clock.now()).toISOString(),
+    };
+    eventSink.emit(evt);
+  };
+
+  const progressReporter: ProgressReporter = {
+    report(current: number, total?: number, message?: string) {
+      context.progress?.report(current, total, message);
+      emitEvent({
+        type: "progress",
+        current,
+        total,
+        message,
+      });
+    },
+  };
+
+  const mkLevelLogger =
+    (level: "debug" | "info" | "warn" | "error") =>
+    (message: string, data?: unknown) => {
+      logger?.[level]?.(message, data);
+      context.logger?.[level]?.(message, data);
+      emitEvent({
+        type: "log",
+        level,
+        message,
+        data: data as JsonValue | undefined,
+      });
+    };
+
+  const executionLogger: Logger = {
+    debug: mkLevelLogger("debug"),
+    info: mkLevelLogger("info"),
+    warn: mkLevelLogger("warn"),
+    error: mkLevelLogger("error"),
+  };
+
+  return { emitEvent, progressReporter, executionLogger };
+}
+
+/**
  * 统一执行引擎（融合原协调服务与运行器）。
  * 消除双层 AbortController 与重复参数透传，收敛唯一生命周期与存储落库。
  */
@@ -1309,21 +1406,13 @@ export class DefaultExecutionService implements ExecutionService {
     targetActionId: string,
     input: unknown
   ): RuntimeError | undefined {
-    const targetInputSchema =
-      (action as any)?.inputSchema !== undefined
-        ? (action as any).inputSchema
-        : this.projectConfig?.actions?.[targetActionId]?.inputSchema;
-    if (targetInputSchema !== undefined) {
-      const val = validateSchemaOnly(targetInputSchema, input);
-      if (!val.valid) {
-        return {
-          code: INPUT_VALIDATION_FAILED,
-          message: `Input schema validation failed for action '${targetActionId}'`,
-          details: val.errors,
-        };
-      }
-    }
-    return undefined;
+    return checkActionSchema(
+      "input",
+      action,
+      this.projectConfig,
+      targetActionId,
+      input
+    );
   }
 
   private checkActionOutputSchema(
@@ -1331,21 +1420,13 @@ export class DefaultExecutionService implements ExecutionService {
     targetActionId: string,
     rawOutput: unknown
   ): RuntimeError | undefined {
-    const targetOutputSchema =
-      (action as any)?.outputSchema !== undefined
-        ? (action as any).outputSchema
-        : this.projectConfig?.actions?.[targetActionId]?.outputSchema;
-    if (targetOutputSchema !== undefined) {
-      const outVal = validateSchemaOnly(targetOutputSchema, rawOutput);
-      if (!outVal.valid) {
-        return {
-          code: OUTPUT_VALIDATION_FAILED,
-          message: `Output schema validation failed for action '${targetActionId}'`,
-          details: outVal.errors,
-        };
-      }
-    }
-    return undefined;
+    return checkActionSchema(
+      "output",
+      action,
+      this.projectConfig,
+      targetActionId,
+      rawOutput
+    );
   }
 
   private createEventBridge(args: {
@@ -1353,58 +1434,14 @@ export class DefaultExecutionService implements ExecutionService {
     context: InvocationContext;
     effectiveClock?: Clock;
   }): ExecutionEventBridge {
-    const { runId, context, effectiveClock } = args;
-    let sequence = 0;
-    type EventPayload =
-      | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; data?: JsonValue }
-      | { type: "progress"; current?: number; total?: number; message?: string }
-      | { type: "status"; status: RunStatus }
-      | { type: "finish"; result: ExecutionResult };
-
-    const emitEvent = (payload: EventPayload) => {
-      const evt: ExecutionEvent = {
-        ...payload,
-        runId,
-        rootRunId: context.rootRunId || context.parentRunId || runId,
-        sequence: sequence++,
-        timestamp: (effectiveClock?.now() ?? this.clock.now()).toISOString(),
-      };
-      this.eventSink.emit(evt);
-    };
-
-    const progressReporter: ProgressReporter = {
-      report(current: number, total?: number, message?: string) {
-        context.progress?.report(current, total, message);
-        emitEvent({
-          type: "progress",
-          current,
-          total,
-          message,
-        });
-      },
-    };
-
-    const mkLevelLogger =
-      (level: "debug" | "info" | "warn" | "error") =>
-      (message: string, data?: unknown) => {
-        this.logger?.[level](message, data);
-        context.logger?.[level](message, data);
-        emitEvent({
-          type: "log",
-          level,
-          message,
-          data: data as JsonValue | undefined,
-        });
-      };
-
-    const executionLogger: Logger = {
-      debug: mkLevelLogger("debug"),
-      info: mkLevelLogger("info"),
-      warn: mkLevelLogger("warn"),
-      error: mkLevelLogger("error"),
-    };
-
-    return { emitEvent, progressReporter, executionLogger };
+    return createExecutionEventBridge({
+      runId: args.runId,
+      context: args.context,
+      effectiveClock: args.effectiveClock,
+      clock: this.clock,
+      eventSink: this.eventSink,
+      logger: this.logger,
+    });
   }
 
   public async get(runId: string): Promise<RunRecord | undefined> {
