@@ -294,6 +294,46 @@ function* tryAcquireReclaimGuard(reclaimPath: string, staleMs: number, clock: Cl
   return false;
 }
 
+/**
+ * 锁元数据回读核验失败哨兵错误：由调用方统一转译为具体错误语义。
+ */
+class LockMetadataVerificationError extends Error {
+  constructor() {
+    super("Lock metadata verification failed");
+    this.name = "LockMetadataVerificationError";
+  }
+}
+
+/**
+ * 写入锁元数据并回读核验 token（写临时文件 → rename 原子替换 → 回读核验）。
+ * 锁获取成功路径与守卫接管路径共用的单一事实源。
+ */
+function* writeAndVerifyLockMetadata(
+  lockPath: string,
+  token: string,
+  options: FileLockOptions | undefined,
+  clock: { now(): Date }
+): Generator<any, { metadata: FileLockMetadata }, any> {
+  const metadata: FileLockMetadata = {
+    pid: process.pid,
+    createdAt: clock.now().toISOString(),
+    ...options?.metadata,
+    token,
+  };
+
+  const metaPath = join(lockPath, LOCK_METADATA_FILE);
+  const tmpPath = join(lockPath, `meta.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
+  yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
+  yield (d: LockDriver<any>) => d.rename(tmpPath, metaPath);
+
+  const raw = yield (d: LockDriver<any>) => d.readFile(metaPath, "utf-8");
+  const verify = JSON.parse(raw);
+  if (verify?.token !== token) {
+    throw new LockMetadataVerificationError();
+  }
+  return { metadata };
+}
+
 function* acquireLockMachine(
   lockPath: string,
   options: FileLockOptions | undefined,
@@ -406,25 +446,17 @@ function* acquireLockMachine(
             if (mainLockClaimable) {
               // 在接管守卫独占保护下写入并核验元数据，杜绝外部并发读取到残余陈旧元数据
               token = randomUUID();
-              metadata = {
-                pid: process.pid,
-                createdAt: clock.now().toISOString(),
-                ...options?.metadata,
-                token,
-              };
-
-              const metaPath = join(lockPath, LOCK_METADATA_FILE);
-              const tmpPath = join(lockPath, `meta.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
-              yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
-              yield (d: LockDriver<any>) => d.rename(tmpPath, metaPath);
-
-              const raw = yield (d: LockDriver<any>) => d.readFile(metaPath, "utf-8");
-              const verify = JSON.parse(raw);
-              if (verify?.token !== token) {
-                if (options?.createLockError) {
-                  throw options.createLockError(`Failed to verify acquired lock ownership in '${lockPath}'`);
+              try {
+                const written = yield* writeAndVerifyLockMetadata(lockPath, token, options, clock);
+                metadata = written.metadata;
+              } catch (err) {
+                if (err instanceof LockMetadataVerificationError) {
+                  if (options?.createLockError) {
+                    throw options.createLockError(`Failed to verify acquired lock ownership in '${lockPath}'`);
+                  }
+                  throw new ActionDockError(STORAGE_BUSY, `Failed to verify acquired lock ownership in '${lockPath}'`);
                 }
-                throw new ActionDockError(STORAGE_BUSY, `Failed to verify acquired lock ownership in '${lockPath}'`);
+                throw err;
               }
 
               activeLockPaths.add(resolvedPath);
@@ -461,25 +493,10 @@ function* acquireLockMachine(
 
   if (!reclaimMetadataWritten) {
     token = randomUUID();
-    metadata = {
-      pid: process.pid,
-      createdAt: clock.now().toISOString(),
-      ...options?.metadata,
-      token,
-    };
-
-    const metaPath = join(lockPath, LOCK_METADATA_FILE);
-    const tmpPath = join(lockPath, `meta.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
 
     try {
-      yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
-      yield (d: LockDriver<any>) => d.rename(tmpPath, metaPath);
-
-      const raw = yield (d: LockDriver<any>) => d.readFile(metaPath, "utf-8");
-      const verify = JSON.parse(raw);
-      if (verify?.token !== token) {
-        throw new Error("Lock metadata verification failed");
-      }
+      const written = yield* writeAndVerifyLockMetadata(lockPath, token, options, clock);
+      metadata = written.metadata;
     } catch (err) {
       activeLockPaths.delete(resolvedPath);
       try {
