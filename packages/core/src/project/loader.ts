@@ -442,3 +442,78 @@ export function loadPlaybooks(
 
   return playbooks;
 }
+
+/**
+ * 宽松声明的 Playbook 条目（磁盘声明之外，允许直接内联正文等弱约束形式）。
+ */
+export interface LoosePlaybookEntry {
+  content?: string;
+  description?: string;
+  actions?: string[];
+  entry?: string;
+}
+
+/**
+ * 聚合单个包的 Playbook 单一事实源：磁盘声明扫描 + 宽松声明合并 + entry 正文回退。
+ *
+ * 合并语义：磁盘扫描结果为 base，宽松声明（manifest.playbooks 或其超集）同键覆盖，
+ * 缺省字段回退 base 既有值；声明无正文时按 entry 路径读盘回退。
+ * 错误策略：磁盘扫描失败与 entry 读取失败均输出 console.warn 告警后继续，不中断调用方。
+ */
+export function aggregatePackagePlaybooks(
+  packageRoot: string | undefined,
+  manifestPlaybooks: Record<string, any> | undefined,
+  options?: {
+    playbooksDir?: string;
+    customManifest?: Parameters<typeof loadPlaybooks>[2];
+    warnLabel?: string;
+  }
+): Map<string, PlaybookDefinition> {
+  const map = new Map<string, PlaybookDefinition>();
+  const label = options?.warnLabel || (packageRoot ? `package at '${packageRoot}'` : "package");
+
+  if (packageRoot && existsSync(packageRoot)) {
+    try {
+      const diskPlaybooks = loadPlaybooks(
+        packageRoot,
+        options?.playbooksDir,
+        options?.customManifest
+      );
+      for (const [k, v] of diskPlaybooks) {
+        map.set(k, v);
+      }
+    } catch (err: any) {
+      console.warn(
+        `[actiondock] Failed to scan playbooks for ${label}: ${err?.message || String(err)}`
+      );
+    }
+  }
+
+  if (manifestPlaybooks && typeof manifestPlaybooks === "object") {
+    for (const [id, item] of Object.entries(manifestPlaybooks)) {
+      const entry = (item ?? {}) as LoosePlaybookEntry;
+      const existing = map.get(id);
+      let content = entry.content ?? existing?.content ?? "";
+      const filePath = entry.entry && packageRoot
+        ? resolve(packageRoot, entry.entry)
+        : existing?.filePath;
+      if (!content && filePath && existsSync(filePath)) {
+        try {
+          content = readFileSync(filePath, "utf-8");
+        } catch (err: any) {
+          console.warn(
+            `[actiondock] Failed to read playbook '${id}' content from '${filePath}' for ${label}: ${err?.message || String(err)}`
+          );
+        }
+      }
+      map.set(id, {
+        id,
+        description: entry.description ?? existing?.description,
+        actions: entry.actions ?? existing?.actions ?? [],
+        content,
+        filePath: filePath || "",
+      });
+    }
+  }
+  return map;
+}

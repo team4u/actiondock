@@ -14,8 +14,7 @@ import { computeManifestDigest, parseJsonWithoutDuplicates } from "../project/di
 import { loadLockfile, type ActionDockLockfile } from "../project/lockfile";
 import { loadPlaybooks, loadProjectConfig } from "../project/loader";
 import { loadManifest, MANIFEST_FILE_NAME } from "../project/manifest";
-import type { ActionDockManifest, PlaybookDefinition } from "../project/types";
-import { listLinkedPackages } from "../registry/registry";
+import type { ActionDockManifest, PlaybookDefinition } from "../project/types";import { listLinkedPackages } from "../registry/registry";
 import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import { parseSemVer, type SemVer } from "../utils";
@@ -164,8 +163,6 @@ export interface PackageGraph {
   readonly directDependencyIds: ReadonlySet<string>;
   /** 根包传递依赖闭包标识集合 */
   readonly transitiveDependencyIds: ReadonlySet<string>;
-  /** 可见 Playbook 映射 */
-  readonly visiblePlaybooks: Map<string, PlaybookDefinition>;
   /** 可见 Playbook 委托点名的 Action 集合 */
   readonly delegatedActions: ReadonlySet<string>;
 
@@ -221,18 +218,15 @@ export interface PackageGraph {
 export class DefaultPackageGraph implements PackageGraph {
   readonly packages: Map<string, PackageNode>;
   readonly root?: PackageIdentity;
-  readonly visiblePlaybooks: Map<string, PlaybookDefinition>;
   readonly delegatedActions: ReadonlySet<string>;
 
   constructor(
     packages: Map<string, PackageNode>,
     root?: PackageIdentity,
-    visiblePlaybooks?: Map<string, PlaybookDefinition>,
     delegatedActions?: ReadonlySet<string>
   ) {
     this.packages = packages;
     this.root = root;
-    this.visiblePlaybooks = visiblePlaybooks ?? new Map();
     this.delegatedActions = delegatedActions ?? new Set();
   }
 
@@ -433,12 +427,16 @@ function computeTransitiveDependencies(nodes: Map<string, PackageNode>): void {
 }
 
 /**
- * 聚合根包与其直接依赖包的可见 Playbook 及委托点名的 Action（单一事实源）。
+ * 聚合根包与其直接依赖包的可见 Playbook，并推导委托点名的 Action 集合（单一事实源）。
+ *
+ * 可见 Playbook 仅作为推导 delegatedActions 的中间结果，不落入图字段；
+ * 运行时规程调阅走 resolvePlaybook 重新读盘（含声明合并与正文回退）。
+ * 单包 Playbook 清单损坏时输出告警后跳过，不中断图构建。
  */
-function collectVisiblePlaybooks(
+function collectDelegatedActions(
   rootNode: PackageNode | undefined,
   nodes: Map<string, PackageNode>
-): { visiblePlaybooks: Map<string, PlaybookDefinition>; delegatedActions: Set<string> } {
+): ReadonlySet<string> {
   const visiblePlaybooks = new Map<string, PlaybookDefinition>();
   const delegatedActions = new Set<string>();
   if (rootNode && rootNode.root && existsSync(rootNode.root)) {
@@ -448,8 +446,10 @@ function collectVisiblePlaybooks(
         visiblePlaybooks.set(id, pb);
         visiblePlaybooks.set(`${rootNode.packageId}/${id}`, pb);
       }
-    } catch {
-      // 忽略根包 Playbook 加载异常
+    } catch (err: any) {
+      console.warn(
+        `[PackageGraph] Failed to load playbooks for root package '${rootNode.packageId}' from '${rootNode.root}': ${err?.message || String(err)}`
+      );
     }
 
     for (const depId of rootNode.directDependencies) {
@@ -461,8 +461,10 @@ function collectVisiblePlaybooks(
           for (const [id, pb] of depPbs.entries()) {
             visiblePlaybooks.set(`${depId}/${id}`, pb);
           }
-        } catch {
-          // 忽略依赖包 Playbook 加载异常
+        } catch (err: any) {
+          console.warn(
+            `[PackageGraph] Failed to load playbooks for dependency package '${depId}' from '${depNode.root}': ${err?.message || String(err)}`
+          );
         }
       }
     }
@@ -478,7 +480,7 @@ function collectVisiblePlaybooks(
     }
   }
 
-  return { visiblePlaybooks, delegatedActions };
+  return delegatedActions;
 }
 
 /**
@@ -546,8 +548,8 @@ export class PackageGraphBuilder {
     computeTransitiveDependencies(nodes);
 
     const effectiveRootNode = rootIdentity ? nodes.get(rootIdentity.id) : undefined;
-    const { visiblePlaybooks, delegatedActions } = collectVisiblePlaybooks(effectiveRootNode, nodes);
-    return new DefaultPackageGraph(nodes, rootIdentity, visiblePlaybooks, delegatedActions);
+    const delegatedActions = collectDelegatedActions(effectiveRootNode, nodes);
+    return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
   }
 
   /**
@@ -842,8 +844,10 @@ export class PackageGraphBuilder {
                 })
               );
               rootNode.directDependencies.add(devPkgId);
-            } catch {
-              // 忽略解析失败的链接包
+            } catch (err: any) {
+              console.warn(
+                `[PackageGraph] Failed to parse linked package manifest '${devPkgId}' at '${devPkgDir}': ${err?.message || String(err)}`
+              );
             }
           }
         }
@@ -852,8 +856,8 @@ export class PackageGraphBuilder {
       linkDirectDependencies(nodes);
       computeTransitiveDependencies(nodes);
 
-      const { visiblePlaybooks, delegatedActions } = collectVisiblePlaybooks(rootNode, nodes);
-      return new DefaultPackageGraph(nodes, rootIdentity, visiblePlaybooks, delegatedActions);
+      const delegatedActions = collectDelegatedActions(rootNode, nodes);
+      return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
     }
 
     // 模式 C：全局包发现构建
