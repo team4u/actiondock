@@ -545,7 +545,7 @@ export class DefaultActionDockHost implements ActionDockHost {
         customHome: options.customHome,
       });
 
-      const graph = builder.buildSync();
+      const graph = await builder.buildAsync();
       if (graph.rootPackageId) {
         this.hostPublicPackageIds.add(graph.rootPackageId);
       }

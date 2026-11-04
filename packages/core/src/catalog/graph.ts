@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import fsp from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   ActionDockError,
@@ -483,6 +484,16 @@ function collectDelegatedActions(
   return delegatedActions;
 }
 
+/** 异步判定路径是否存在（基于 fs/promises stat，不阻塞事件循环）。 */
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await fsp.stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 逐级向上查找 node_modules 定位依赖包目录。
  * 优先锁定 npm 包名，其次原始引用规格与包标识，命中含清单目录即返回。
@@ -526,6 +537,62 @@ function loadRootManifestOrDefault(absProjectRoot: string): ActionDockManifest {
   return {
     id: basename(absProjectRoot),
     version: "0.1.0",
+  };
+}
+
+/**
+ * 校验已解析依赖清单并构建图节点（同步与异步闭包构建共用的纯函数）。
+ * 覆盖摘要核验、版本兼容裁决与节点字段装配，两套 IO 适配共用同一决策逻辑。
+ */
+function verifyAndCreateDependencyNode(args: {
+  pkgId: string;
+  pkgDir: string;
+  manifestRaw: string;
+  generation: string;
+  isDirect: boolean;
+  npmPackage: string;
+  lockedDigest?: string;
+  lockedVersion?: string;
+  versionRequirements: Map<string, Array<{ requester: string; rangeOrVersion: string }>>;
+}): PackageNode {
+  const { pkgId, pkgDir, manifestRaw, generation, isDirect, npmPackage, lockedDigest, lockedVersion } = args;
+  const depManifest = parseJsonWithoutDuplicates<ActionDockManifest>(manifestRaw);
+  const actualDigest = computeManifestDigest(depManifest);
+
+  if (lockedDigest && lockedDigest !== actualDigest) {
+    throw new ActionDockError(
+      MANIFEST_DIGEST_MISMATCH,
+      `Manifest digest mismatch for package '${pkgId}': expected '${lockedDigest}', got '${actualDigest}'. Re-resolution required.`
+    );
+  }
+
+  const pkgVersion = depManifest.version || lockedVersion || "0.1.0";
+  const reqs = args.versionRequirements.get(pkgId) || [];
+  for (const req of reqs) {
+    if (!areVersionsCompatible(req.rangeOrVersion, pkgVersion)) {
+      throw new ActionPackageVersionConflictError(pkgId, [
+        req,
+        { requester: pkgId, rangeOrVersion: pkgVersion },
+      ]);
+    }
+  }
+
+  const identity = createPackageIdentity({
+    id: pkgId,
+    instanceId: `${pkgId}:${pkgDir}`,
+    generation,
+  });
+
+  return {
+    ...createPackageNodeFields({
+      id: pkgId,
+      root: pkgDir,
+      manifest: depManifest,
+      npmPackage,
+      isDirect,
+      isRoot: false,
+      identity,
+    }),
   };
 }
 
@@ -781,47 +848,20 @@ export class PackageGraphBuilder {
         );
       }
 
-      const depManifest = parseJsonWithoutDuplicates<ActionDockManifest>(manifestRaw);
-      const actualDigest = computeManifestDigest(depManifest);
-
-      if (locked?.manifestDigest && locked.manifestDigest !== actualDigest) {
-        throw new ActionDockError(
-          MANIFEST_DIGEST_MISMATCH,
-          `Manifest digest mismatch for package '${item.pkgId}': expected '${locked.manifestDigest}', got '${actualDigest}'. Re-resolution required.`
-        );
-      }
-
-      const pkgVersion = depManifest.version || locked?.version || "0.1.0";
-      const reqs = versionRequirements.get(item.pkgId) || [];
-      for (const req of reqs) {
-        if (!areVersionsCompatible(req.rangeOrVersion, pkgVersion)) {
-          throw new ActionPackageVersionConflictError(item.pkgId, [
-            req,
-            { requester: item.pkgId, rangeOrVersion: pkgVersion },
-          ]);
-        }
-      }
-
-      const identity = createPackageIdentity({
-        id: item.pkgId,
-        instanceId: `${item.pkgId}:${pkgDir}`,
+      const newNode = verifyAndCreateDependencyNode({
+        pkgId: item.pkgId,
+        pkgDir,
+        manifestRaw,
         generation,
+        isDirect: item.isDirect,
+        npmPackage: locked?.npmPackage || item.rangeOrSpec,
+        lockedDigest: locked?.manifestDigest,
+        lockedVersion: locked?.version,
+        versionRequirements,
       });
-
-      const newNode: PackageNode = {
-        ...createPackageNodeFields({
-          id: item.pkgId,
-          root: pkgDir,
-          manifest: depManifest,
-          npmPackage: locked?.npmPackage || item.rangeOrSpec,
-          isDirect: item.isDirect,
-          isRoot: false,
-          identity,
-        }),
-      };
       nodes.set(item.pkgId, newNode);
 
-      for (const [subDepId, subSpec] of Object.entries(depManifest.dependencies || {})) {
+      for (const [subDepId, subSpec] of Object.entries(newNode.manifest.dependencies || {})) {
         recordRequirement(subDepId, item.pkgId, subSpec);
         if (!nodes.has(subDepId)) {
           queue.push({
@@ -872,7 +912,269 @@ export class PackageGraphBuilder {
   }
 
   /**
-   * 同步构建包依赖拓扑图。
+   * 异步构建包依赖拓扑图（宿主初始化与运行期注册的优先入口）。
+   *
+   * 模式 B（工程闭包）走真实异步 IO：逐级 node_modules 探测与清单读取均不阻塞事件循环，
+   * 决策逻辑与同步版共享 verifyAndCreateDependencyNode 单一事实源。
+   * 模式 A 与 C 仅内存计算，直接复用同步实现。
+   */
+  public async buildAsync(): Promise<PackageGraph> {
+    const projectRoot = this.options.projectRoot || this.options.root;
+    const absProjectRoot = projectRoot ? resolve(projectRoot) : undefined;
+    const generation = this.options.generationId || crypto.randomUUID();
+    const nodes = new Map<string, PackageNode>();
+
+    if (this.options.packages) {
+      return this.buildFromPackages(nodes, generation);
+    }
+
+    if (absProjectRoot) {
+      return await this.buildFromProjectClosureAsync(nodes, absProjectRoot, generation);
+    }
+
+    return this.buildFromGlobalDiscovery(nodes, generation);
+  }
+
+  /** 逐级向上异步探测 node_modules 定位依赖包目录（命中含清单目录即返回）。 */
+  private async resolvePackageDirAsync(
+    absProjectRoot: string,
+    candidateNames: string[]
+  ): Promise<string | null> {
+    let cur = absProjectRoot;
+    while (true) {
+      for (const candName of candidateNames) {
+        const candPath = join(cur, "node_modules", candName);
+        if (await pathExists(join(candPath, MANIFEST_FILE_NAME))) {
+          return candPath;
+        }
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return null;
+  }
+
+  /**
+   * 异步构建包依赖拓扑图（模式 B：工程闭包 BFS，全部磁盘访问走 fs/promises）。
+   */
+  private async buildFromProjectClosureAsync(
+    nodes: Map<string, PackageNode>,
+    absProjectRoot: string,
+    generation: string
+  ): Promise<PackageGraph> {
+    const rootManifest: ActionDockManifest = this.options.manifest || loadRootManifestOrDefault(absProjectRoot);
+
+    const rootPackageId = rootManifest.id;
+    const rootIdentity = createPackageIdentity({
+      id: rootPackageId,
+      instanceId: `${rootPackageId}:${absProjectRoot}`,
+      generation,
+    });
+
+    const rootNode: PackageNode = {
+      ...createPackageNodeFields({
+        id: rootPackageId,
+        root: absProjectRoot,
+        manifest: rootManifest,
+        npmPackage: rootPackageId,
+        isDirect: true,
+        isRoot: true,
+        identity: rootIdentity,
+      }),
+    };
+    nodes.set(rootPackageId, rootNode);
+
+    const lockfile = this.options.lockfile ?? loadLockfile(absProjectRoot);
+
+    const devLinkMap = new Map<string, string>();
+    const scanLinked = Boolean(
+      this.options.discoveryOptions?.scanLinkedPackages ?? this.options.allowDevLinks
+    );
+    if (scanLinked) {
+      try {
+        const linked = listLinkedPackages(this.options.customHome);
+        for (const entry of linked) {
+          if (existsSync(entry.path)) {
+            if (entry.id === rootPackageId && !isSameRealPath(entry.path, absProjectRoot)) {
+              throw createPackageIdConflictError(
+                { id: rootPackageId, path: absProjectRoot, isCurrentProject: true },
+                { id: entry.id, path: entry.path, workspaceRoot: entry.workspaceRoot }
+              );
+            }
+            devLinkMap.set(entry.id, entry.path);
+          }
+        }
+      } catch (err: any) {
+        if (err?.code === PACKAGE_ID_CONFLICT) {
+          throw err;
+        }
+        // 忽略扫描外部链接包非冲突异常
+      }
+    }
+
+    const versionRequirements = new Map<string, Array<{ requester: string; rangeOrVersion: string }>>();
+    const recordRequirement = (pkgId: string, requester: string, rangeOrVersion: string): void => {
+      const existing = versionRequirements.get(pkgId) || [];
+      for (const req of existing) {
+        if (!areVersionsCompatible(req.rangeOrVersion, rangeOrVersion)) {
+          throw new ActionPackageVersionConflictError(pkgId, [
+            req,
+            { requester, rangeOrVersion },
+          ]);
+        }
+      }
+      existing.push({ requester, rangeOrVersion });
+      versionRequirements.set(pkgId, existing);
+    };
+
+    const queue: Array<{
+      pkgId: string;
+      requester: string;
+      rangeOrSpec: string;
+      isDirect: boolean;
+    }> = [];
+
+    for (const [depId, spec] of Object.entries(rootManifest.dependencies || {})) {
+      rootNode.directDependencies.add(depId);
+      recordRequirement(depId, rootPackageId, spec);
+      queue.push({
+        pkgId: depId,
+        requester: rootPackageId,
+        rangeOrSpec: spec,
+        isDirect: true,
+      });
+    }
+
+    const packageRootsRecord =
+      this.options.packageRoots && !Array.isArray(this.options.packageRoots)
+        ? (this.options.packageRoots as Record<string, string>)
+        : undefined;
+
+    while (queue.length > 0) {
+      const item = queue.shift()!;
+      if (nodes.has(item.pkgId)) {
+        const existingNode = nodes.get(item.pkgId)!;
+        const pkgVer = existingNode.version || existingNode.manifest.version || "0.1.0";
+        const reqs = versionRequirements.get(item.pkgId) || [];
+        for (const req of reqs) {
+          if (!areVersionsCompatible(req.rangeOrVersion, pkgVer)) {
+            throw new ActionPackageVersionConflictError(item.pkgId, [
+              req,
+              { requester: item.pkgId, rangeOrVersion: pkgVer },
+            ]);
+          }
+        }
+        continue;
+      }
+
+      const locked = lockfile?.packages?.[item.pkgId];
+
+      let pkgDir: string | null = null;
+      if (packageRootsRecord?.[item.pkgId]) {
+        pkgDir = packageRootsRecord[item.pkgId];
+      } else if (devLinkMap.has(item.pkgId)) {
+        pkgDir = devLinkMap.get(item.pkgId)!;
+      } else {
+        const candidateNames: string[] = [];
+        if (locked?.npmPackage) {
+          candidateNames.push(locked.npmPackage);
+        }
+        candidateNames.push(item.rangeOrSpec);
+        candidateNames.push(item.pkgId);
+        pkgDir = await this.resolvePackageDirAsync(absProjectRoot, candidateNames);
+      }
+
+      if (!pkgDir || !(await pathExists(pkgDir))) {
+        throw new ActionDockError(
+          PACKAGE_NOT_FOUND,
+          `PACKAGE_NOT_FOUND: Package '${item.pkgId}' required by '${item.requester}' is not installed in ${absProjectRoot}. Please run 'ad add ${item.rangeOrSpec}'.`
+        );
+      }
+
+      const manifestPath = join(pkgDir, MANIFEST_FILE_NAME);
+      if (!(await pathExists(manifestPath))) {
+        throw new ActionDockError(
+          MANIFEST_NOT_FOUND,
+          `Action package '${item.pkgId}' at '${pkgDir}' misses required manifest 'actiondock.json'`
+        );
+      }
+
+      let manifestRaw: string;
+      try {
+        manifestRaw = await fsp.readFile(manifestPath, "utf-8");
+      } catch (err: any) {
+        throw new ActionDockError(
+          MANIFEST_READ_FAILED,
+          `Failed to read manifest for '${item.pkgId}': ${err.message}`
+        );
+      }
+
+      const newNode = verifyAndCreateDependencyNode({
+        pkgId: item.pkgId,
+        pkgDir,
+        manifestRaw,
+        generation,
+        isDirect: item.isDirect,
+        npmPackage: locked?.npmPackage || item.rangeOrSpec,
+        lockedDigest: locked?.manifestDigest,
+        lockedVersion: locked?.version,
+        versionRequirements,
+      });
+      nodes.set(item.pkgId, newNode);
+
+      for (const [subDepId, subSpec] of Object.entries(newNode.manifest.dependencies || {})) {
+        recordRequirement(subDepId, item.pkgId, subSpec);
+        if (!nodes.has(subDepId)) {
+          queue.push({
+            pkgId: subDepId,
+            requester: item.pkgId,
+            rangeOrSpec: subSpec,
+            isDirect: false,
+          });
+        }
+      }
+    }
+
+    if (scanLinked) {
+      for (const [devPkgId, devPkgDir] of devLinkMap.entries()) {
+        if (devPkgId !== rootPackageId && !nodes.has(devPkgId) && existsSync(devPkgDir)) {
+          const manifestPath = join(devPkgDir, MANIFEST_FILE_NAME);
+          if (!(await pathExists(manifestPath))) continue;
+          try {
+            const manifestRaw = await fsp.readFile(manifestPath, "utf-8");
+            const devManifest = parseJsonWithoutDuplicates<ActionDockManifest>(manifestRaw);
+            nodes.set(
+              devPkgId,
+              createPackageNodeFields({
+                id: devPkgId,
+                root: devPkgDir,
+                manifest: devManifest,
+                npmPackage: devPkgId,
+                isDirect: true,
+                isRoot: false,
+                generation,
+              })
+            );
+            rootNode.directDependencies.add(devPkgId);
+          } catch (err: any) {
+            console.warn(
+              `[PackageGraph] Failed to parse linked package manifest '${devPkgId}' at '${devPkgDir}': ${err?.message || String(err)}`
+            );
+          }
+        }
+      }
+    }
+
+    linkDirectDependencies(nodes);
+    computeTransitiveDependencies(nodes);
+
+    const delegatedActions = collectDelegatedActions(rootNode, nodes);
+    return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
+  }
+
+  /**
+   * 同步构建包依赖拓扑图（纯 CLI 诊断路径优先使用；宿主初始化请走 buildAsync）。
    */
   public buildSync(): PackageGraph {
     const projectRoot = this.options.projectRoot || this.options.root;
