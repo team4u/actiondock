@@ -1,1 +1,0 @@
-Delegated Playbook running pkg-c/c-echo
