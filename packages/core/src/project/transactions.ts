@@ -14,7 +14,11 @@ import {
   safeReleaseFileLockSync,
 } from "../storage/file-lock";
 import { isProcessAlive } from "../utils";
-import { isAutoInstallAllowed } from "./dependencies";
+import {
+  detectLockfilesAsync,
+  isAutoInstallAllowed,
+  type LockfilePresence,
+} from "./dependencies";
 import { ActionDockError, PROJECT_BUSY, PROJECT_RECOVERY_REQUIRED } from "../errors";
 import { LOCKFILE_NAME } from "./lockfile";
 import { MANIFEST_FILE_NAME } from "./manifest";
@@ -183,7 +187,23 @@ export async function acquireProjectLockAsync(
 }
 
 /**
+ * 依据锁文件归属推导恢复安装的包管理器与安装参数（探测单一事实源：dependencies）。
+ * 无锁文件时回退 npm 普通安装；bun 锁走冻结安装，npm 锁走 ci；
+ * pnpm/yarn 锁在恢复链路无自动安装语义，与历史行为一致按无锁回退 npm 普通安装。
+ */
+function resolveRecoveryInstallPlan(locks: LockfilePresence): { pm: "npm" | "bun"; args: string[] } {
+  if (locks.bun) {
+    return { pm: "bun", args: ["install", "--frozen-lockfile", "--ignore-scripts"] };
+  }
+  if (locks.npm) {
+    return { pm: "npm", args: ["ci", "--ignore-scripts"] };
+  }
+  return { pm: "npm", args: ["install", "--ignore-scripts"] };
+}
+
+/**
  * 依据恢复后的锁文件异步执行禁用安装脚本的冻结安装，使 node_modules 与声明重新一致。
+ * 锁文件归属判定委托 dependencies 的探测单一事实源，不再内联重复锁文件决策。
  */
 export async function runFrozenInstall(
   projectRoot: string,
@@ -201,19 +221,7 @@ export async function runFrozenInstall(
     return;
   }
 
-  const hasBunLock = existsSync(join(projectRoot, "bun.lock")) || existsSync(join(projectRoot, "bun.lockb"));
-  const hasNpmLock = existsSync(join(projectRoot, "package-lock.json")) || existsSync(join(projectRoot, "npm-shrinkwrap.json"));
-
-  let pm: "npm" | "bun" = "npm";
-  let args: string[] = ["install", "--ignore-scripts"];
-
-  if (hasBunLock) {
-    pm = "bun";
-    args = ["install", "--frozen-lockfile", "--ignore-scripts"];
-  } else if (hasNpmLock) {
-    pm = "npm";
-    args = ["ci", "--ignore-scripts"];
-  }
+  const { pm, args } = resolveRecoveryInstallPlan(await detectLockfilesAsync(projectRoot));
 
   const env: Record<string, string | undefined> = {
     ...process.env,

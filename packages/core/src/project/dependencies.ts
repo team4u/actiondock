@@ -569,35 +569,119 @@ export interface PackageManagerPlan {
   args: string[];
 }
 
+/** 锁文件归属探测结果（各包管理器独立布尔视图） */
+export interface LockfilePresence {
+  npm: boolean;
+  bun: boolean;
+  pnpm: boolean;
+  yarn: boolean;
+}
+
+/** 锁文件到包管理器的归属映射单一事实源（探测顺序即优先级顺序）。 */
+const LOCKFILE_MANAGER_ENTRIES: ReadonlyArray<{
+  file: string;
+  manager: keyof LockfilePresence;
+}> = [
+  { file: "bun.lockb", manager: "bun" },
+  { file: "bun.lock", manager: "bun" },
+  { file: "package-lock.json", manager: "npm" },
+  { file: "npm-shrinkwrap.json", manager: "npm" },
+  { file: "pnpm-lock.yaml", manager: "pnpm" },
+  { file: "yarn.lock", manager: "yarn" },
+];
+
 /**
- * 解析安装根的锁文件、packageManager 声明与环境变量，产出确定性的包管理器安装决策。
+ * 同步探测目录下各包管理器锁文件的存在性（锁文件归属判定单一事实源）。
+ * 仅供同步链路使用；异步链路必须改用 detectLockfilesAsync。
+ */
+export function detectLockfilesSync(installRoot: string): LockfilePresence {
+  const result: LockfilePresence = { npm: false, bun: false, pnpm: false, yarn: false };
+  for (const { file, manager } of LOCKFILE_MANAGER_ENTRIES) {
+    if (!result[manager] && existsSync(join(installRoot, file))) {
+      result[manager] = true;
+    }
+  }
+  return result;
+}
+
+/** 异步探测目录下各包管理器锁文件的存在性（fs/promises，不阻塞事件循环）。 */
+export async function detectLockfilesAsync(installRoot: string): Promise<LockfilePresence> {
+  const result: LockfilePresence = { npm: false, bun: false, pnpm: false, yarn: false };
+  for (const { file, manager } of LOCKFILE_MANAGER_ENTRIES) {
+    if (!result[manager] && (await pathExistsAsync(join(installRoot, file)))) {
+      result[manager] = true;
+    }
+  }
+  return result;
+}
+
+/**
+ * 解析 package.json 的 packageManager 声明字段（同步与异步读取分支共用的解析单一事实源）。
+ */
+function parseDeclaredPackageManager(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const match = raw.trim().match(/^([a-z0-9_-]+)/i);
+  return match ? match[1].toLowerCase() : undefined;
+}
+
+/** 同步读取安装根 package.json 的 packageManager 声明（错误语义与历史行为一致）。 */
+function readDeclaredPackageManagerSync(installRoot: string): string | undefined {
+  const rootPkgJsonPath = join(installRoot, "package.json");
+  if (!existsSync(rootPkgJsonPath)) {
+    return undefined;
+  }
+  let rootPkg: any;
+  try {
+    rootPkg = JSON.parse(readFileSync(rootPkgJsonPath, "utf-8"));
+  } catch (error: any) {
+    throw new ActionDockError(
+      DEPENDENCIES_NOT_READY,
+      `Cannot read package manager declaration at '${rootPkgJsonPath}': ${error?.message || String(error)}`,
+      { path: rootPkgJsonPath, cause: error }
+    );
+  }
+  return parseDeclaredPackageManager(rootPkg?.packageManager);
+}
+
+/** 异步读取安装根 package.json 的 packageManager 声明（错误语义与同步版一致）。 */
+async function readDeclaredPackageManagerAsync(installRoot: string): Promise<string | undefined> {
+  const rootPkgJsonPath = join(installRoot, "package.json");
+  if (!(await pathExistsAsync(rootPkgJsonPath))) {
+    return undefined;
+  }
+  let rootPkg: any;
+  try {
+    rootPkg = JSON.parse(await fsp.readFile(rootPkgJsonPath, "utf-8"));
+  } catch (error: any) {
+    throw new ActionDockError(
+      DEPENDENCIES_NOT_READY,
+      `Cannot read package manager declaration at '${rootPkgJsonPath}': ${error?.message || String(error)}`,
+      { path: rootPkgJsonPath, cause: error }
+    );
+  }
+  return parseDeclaredPackageManager(rootPkg?.packageManager);
+}
+
+/**
+ * 包管理器安装决策内核（同步与异步入口共用的单一事实源）。
  *
  * 决策契约（优先级从高到低）：
  * - 环境变量 ACTIONDOCK_INSTALLER 显式指定 > package.json packageManager 声明 > 锁文件归属 > 默认 npm；
  * - 多锁文件冲突、声明与环境变量互相冲突、声明或环境变量为不支持的工具时，一律显式拒绝；
  * - 检测到 pnpm 或 yarn 工程时引导手动准备，不自动安装；
  * - 有锁走冻结安装（npm ci / bun --frozen-lockfile），无锁走普通生产安装。
- *
- * @param installRoot 安装根目录
- * @param env 环境变量视图（默认 process.env，测试可注入确定性环境）
  */
-export function resolvePackageManagerPlan(
+function decidePackageManagerPlan(
   installRoot: string,
-  env: Record<string, string | undefined> = process.env
+  locks: LockfilePresence,
+  declaredPm: string | undefined,
+  env: Record<string, string | undefined>
 ): PackageManagerPlan {
-  const hasPnpmLock = existsSync(join(installRoot, "pnpm-lock.yaml"));
-  const hasYarnLock = existsSync(join(installRoot, "yarn.lock"));
-  const hasNpmLock =
-    existsSync(join(installRoot, "package-lock.json")) ||
-    existsSync(join(installRoot, "npm-shrinkwrap.json"));
-  const hasBunLock =
-    existsSync(join(installRoot, "bun.lock")) || existsSync(join(installRoot, "bun.lockb"));
-
   const lockTypes: string[] = [];
-  if (hasNpmLock) lockTypes.push("npm");
-  if (hasBunLock) lockTypes.push("bun");
-  if (hasPnpmLock) lockTypes.push("pnpm");
-  if (hasYarnLock) lockTypes.push("yarn");
+  if (locks.npm) lockTypes.push("npm");
+  if (locks.bun) lockTypes.push("bun");
+  if (locks.pnpm) lockTypes.push("pnpm");
+  if (locks.yarn) lockTypes.push("yarn");
 
   // 检测多锁文件冲突（即便设置 ACTIONDOCK_INSTALLER 也严禁忽略明确锁文件冲突）
   if (lockTypes.length > 1) {
@@ -608,39 +692,20 @@ export function resolvePackageManagerPlan(
     );
   }
 
-  // 识别 package.json.packageManager
-  let declaredPm: string | undefined;
   const rootPkgJsonPath = join(installRoot, "package.json");
-  if (existsSync(rootPkgJsonPath)) {
-    try {
-      const rootPkg = JSON.parse(readFileSync(rootPkgJsonPath, "utf-8"));
-      if (typeof rootPkg?.packageManager === "string") {
-        const match = rootPkg.packageManager.trim().match(/^([a-z0-9_-]+)/i);
-        if (match) {
-          declaredPm = match[1].toLowerCase();
-        }
-      }
-    } catch (error: any) {
-      throw new ActionDockError(
-        DEPENDENCIES_NOT_READY,
-        `Cannot read package manager declaration at '${rootPkgJsonPath}': ${error?.message || String(error)}`,
-        { path: rootPkgJsonPath, cause: error }
-      );
-    }
-  }
 
-  if (declaredPm === "pnpm" || (hasPnpmLock && lockTypes.length === 1)) {
+  if (declaredPm === "pnpm" || (locks.pnpm && lockTypes.length === 1)) {
     throw new ActionDockError(
       DEPENDENCIES_NOT_READY,
-      `Detected pnpm project (${hasPnpmLock ? "pnpm-lock.yaml found" : `packageManager: '${declaredPm}'`}) in '${installRoot}'. Automatic installation only supports npm and bun. Please install dependencies manually using pnpm.`,
+      `Detected pnpm project (${locks.pnpm ? "pnpm-lock.yaml found" : `packageManager: '${declaredPm}'`}) in '${installRoot}'. Automatic installation only supports npm and bun. Please install dependencies manually using pnpm.`,
       { stage: "planner", installRoot, manager: "pnpm" }
     );
   }
 
-  if (declaredPm === "yarn" || (hasYarnLock && lockTypes.length === 1)) {
+  if (declaredPm === "yarn" || (locks.yarn && lockTypes.length === 1)) {
     throw new ActionDockError(
       DEPENDENCIES_NOT_READY,
-      `Detected yarn project (${hasYarnLock ? "yarn.lock found" : `packageManager: '${declaredPm}'`}) in '${installRoot}'. Automatic installation only supports npm and bun. Please install dependencies manually using yarn.`,
+      `Detected yarn project (${locks.yarn ? "yarn.lock found" : `packageManager: '${declaredPm}'`}) in '${installRoot}'. Automatic installation only supports npm and bun. Please install dependencies manually using yarn.`,
       { stage: "planner", installRoot, manager: "yarn" }
     );
   }
@@ -693,14 +758,14 @@ export function resolvePackageManagerPlan(
 
   if (envInstaller) {
     manager = envInstaller as "npm" | "bun";
-    hasLock = manager === "npm" ? hasNpmLock : hasBunLock;
+    hasLock = manager === "npm" ? locks.npm : locks.bun;
   } else if (declaredPm) {
     manager = declaredPm as "npm" | "bun";
-    hasLock = manager === "npm" ? hasNpmLock : hasBunLock;
-  } else if (hasBunLock) {
+    hasLock = manager === "npm" ? locks.npm : locks.bun;
+  } else if (locks.bun) {
     manager = "bun";
     hasLock = true;
-  } else if (hasNpmLock) {
+  } else if (locks.npm) {
     manager = "npm";
     hasLock = true;
   } else {
@@ -724,6 +789,46 @@ export function resolvePackageManagerPlan(
   }
 
   return { manager, hasLock, args };
+}
+
+/**
+ * 解析安装根的包管理器安装决策（同步入口）。
+ * 决策内核与异步版共享 decidePackageManagerPlan 单一事实源；
+ * 锁文件探测与 packageManager 声明读取走同步 IO，仅供同步链路使用。
+ *
+ * @param installRoot 安装根目录
+ * @param env 环境变量视图（默认 process.env，测试可注入确定性环境）
+ */
+export function resolvePackageManagerPlan(
+  installRoot: string,
+  env: Record<string, string | undefined> = process.env
+): PackageManagerPlan {
+  return decidePackageManagerPlan(
+    installRoot,
+    detectLockfilesSync(installRoot),
+    readDeclaredPackageManagerSync(installRoot),
+    env
+  );
+}
+
+/**
+ * 解析安装根的包管理器安装决策（异步入口，执行分发链路专用）。
+ * 决策内核与同步版共享 decidePackageManagerPlan 单一事实源；
+ * 锁文件探测与 packageManager 声明读取走 fs/promises，不阻塞事件循环。
+ *
+ * @param installRoot 安装根目录
+ * @param env 环境变量视图（默认 process.env，测试可注入确定性环境）
+ */
+export async function resolvePackageManagerPlanAsync(
+  installRoot: string,
+  env: Record<string, string | undefined> = process.env
+): Promise<PackageManagerPlan> {
+  return decidePackageManagerPlan(
+    installRoot,
+    await detectLockfilesAsync(installRoot),
+    await readDeclaredPackageManagerAsync(installRoot),
+    env
+  );
 }
 
 /**
@@ -966,8 +1071,8 @@ export async function ensureProjectDependencies(
       );
     }
 
-    // 5. 包管理器决策与安装参数规划
-    const plan = resolvePackageManagerPlan(installRoot);
+    // 5. 包管理器决策与安装参数规划（锁内路径走 fs/promises 异步探测，不阻塞事件循环）
+    const plan = await resolvePackageManagerPlanAsync(installRoot);
     const pm = plan.manager;
 
     const reportProgress = (msg: string) => {

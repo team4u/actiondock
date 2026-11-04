@@ -17,6 +17,7 @@ import {
 } from "../errors";
 import { loadManifest, loadManifestAsync, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } from "./manifest";
 import { assertValidConfigDeclarations } from "./config-declarations";
+import { detectLockfilesSync } from "./dependencies";
 import { runPackageManager } from "./package-manager";
 import type {
   ActionDockManifest,
@@ -172,7 +173,7 @@ async function probePackageManager(command: "npm" | "bun"): Promise<boolean> {
  * 探测宿主系统中可用的包管理工具。
  * 优先级：
  * - 环境变量 ACTIONDOCK_INSTALLER 显式指定（严格白名单校验：npm, bun）；
- * - 依据项目根目录下现存的锁文件进行精确匹配（bun.lock/bun.lockb -> bun, package-lock.json/npm-shrinkwrap.json -> npm）；
+ * - 依据项目根目录下现存的锁文件进行精确匹配（锁文件归属判定委托 dependencies 单一事实源）；
  * - 候选回退优先级异步探测（npm > bun）。
  */
 export async function getInstallCommand(projectRoot?: string): Promise<string[]> {
@@ -187,16 +188,12 @@ export async function getInstallCommand(projectRoot?: string): Promise<string[]>
   }
 
   if (projectRoot) {
-    const lockfileMap: [string, string][] = [
-      ["bun.lockb", "bun"],
-      ["bun.lock", "bun"],
-      ["package-lock.json", "npm"],
-      ["npm-shrinkwrap.json", "npm"],
-    ];
-    for (const [lockFile, pm] of lockfileMap) {
-      if (existsSync(join(projectRoot, lockFile))) {
-        return [pm, "install"];
-      }
+    const locks = detectLockfilesSync(projectRoot);
+    if (locks.bun) {
+      return ["bun", "install"];
+    }
+    if (locks.npm) {
+      return ["npm", "install"];
     }
   }
 
