@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import {
   decodeStateKey,
+  decodeStateKeyLoose,
   encodeStateKey,
   escapeStateSegment,
   unescapeStateSegment,
@@ -36,6 +37,7 @@ import type { ConfigItemDefinition } from "../project/types";
 
 export {
   decodeStateKey,
+  decodeStateKeyLoose,
   encodeStateKey,
   escapeStateSegment,
   unescapeStateSegment,

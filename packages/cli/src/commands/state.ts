@@ -1,5 +1,5 @@
 import {
-  decodeStateKey,
+  decodeStateKeyLoose,
 } from "@actiondock/sdk";
 import {
   loadProjectConfig,
@@ -65,16 +65,13 @@ function resolveStateAddress(
   if (options.namespace !== undefined) {
     return { namespace: options.namespace, key: rawKey };
   }
-  try {
-    const decoded = decodeStateKey(rawKey);
-    return { namespace: decoded.namespace || undefined, key: decoded.key };
-  } catch {
+  const decoded = decodeStateKeyLoose(rawKey, (key) =>
     writeStderr(
-      `[WARN] State key '${rawKey}' contains multiple colon delimiters; treating it as a bare key. Use -n/--namespace to specify the namespace explicitly.`,
+      `[WARN] State key '${key}' contains multiple colon delimiters; treating it as a bare key. Use -n/--namespace to specify the namespace explicitly.`,
       context
-    );
-    return { namespace: undefined, key: rawKey };
-  }
+    )
+  );
+  return { namespace: decoded.namespace || undefined, key: decoded.key };
 }
 
 /**

@@ -27,7 +27,7 @@ import {
   resolveConfigDeclaration,
   validateConfigValue,
 } from "../project/config-declarations";
-import { decodeStateKey } from "../storage/sqlite";
+import { decodeStateKeyLoose } from "../storage/sqlite";
 import type { RuntimeStorage } from "../storage/types";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import {
@@ -960,12 +960,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
    * 解码失败时按无命名空间处理。
    */
   private decodeStateKeyParts(key: string): { namespace: string; key: string } {
-    try {
-      const decoded = decodeStateKey(key);
-      return { namespace: decoded.namespace, key: decoded.key };
-    } catch {
-      return { namespace: "", key };
-    }
+    return decodeStateKeyLoose(key);
   }
 
   private hasExplicitStateScope(options?: StateScopeOptions): boolean {

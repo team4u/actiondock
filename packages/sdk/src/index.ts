@@ -3,6 +3,7 @@ export type { ActionHandler } from "./action";
 export { ActionRuntimeError } from "./error";
 export {
   decodeStateKey,
+  decodeStateKeyLoose,
   encodeStateKey,
   escapeStateSegment,
   unescapeStateSegment,

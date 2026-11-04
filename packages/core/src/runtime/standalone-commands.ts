@@ -1,4 +1,4 @@
-import { decodeStateKey, type JsonValue } from "@actiondock/sdk";
+import { decodeStateKeyLoose, type JsonValue } from "@actiondock/sdk";
 import type { ActionSpec } from "../package/types";
 import { filterWithFallbackInfo } from "../utils/intent";
 import type { ActionDockService } from "../service/types";
@@ -483,11 +483,7 @@ export async function handleConfig(
 }
 
 function decodeStateKeyArg(key: string): { namespace: string; key: string } {
-  try {
-    return decodeStateKey(key);
-  } catch {
-    return { namespace: "", key };
-  }
+  return decodeStateKeyLoose(key);
 }
 
 export async function handleState(
