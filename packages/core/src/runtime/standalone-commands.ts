@@ -118,6 +118,210 @@ export async function handleDescribe(ctx: CommandContext, subArgs: string[]): Pr
   return ExitCode.SUCCESS;
 }
 
+/** run 子命令选项值集合（解析阶段产物）。 */
+interface RunOptionValues {
+  inputStr?: string;
+  inputFile?: string;
+  stdinField?: string;
+  timeoutMs?: number;
+}
+
+type RunOptionsParseResult =
+  | { ok: true; values: RunOptionValues }
+  | { ok: false; exitCode: number };
+
+/**
+ * 解析 run 子命令选项：`--timeout` / `--input` / `--input-file` / `--stdin-field`
+ * 及各自短名，统一支持「单参空格」与「等号」两种形态。
+ *
+ * 单一事实源：选项形态判定与取值只在本函数实现一次，禁止在分支中逐字重复。
+ */
+function parseRunOptions(
+  ctx: CommandContext,
+  subArgs: string[],
+  id: string,
+  isJson: boolean
+): RunOptionsParseResult {
+  const values: RunOptionValues = {};
+  const recognizedFlags = new Set(["--json", "--async"]);
+
+  // 读取选项值：命中返回值与额外消费的参数步长（等号形态不消费后续参数）
+  const readValue = (
+    i: number,
+    arg: string,
+    longName: string,
+    shortName?: string
+  ): { value: string; advance: number } | undefined => {
+    const equalsForm = (name: string) =>
+      arg.startsWith(`${name}=`) ? arg.slice(name.length + 1) : undefined;
+    if (arg === longName && i + 1 < subArgs.length) {
+      return { value: subArgs[i + 1], advance: 1 };
+    }
+    const longEq = equalsForm(longName);
+    if (longEq !== undefined) {
+      return { value: longEq, advance: 0 };
+    }
+    if (shortName) {
+      if (arg === shortName && i + 1 < subArgs.length) {
+        return { value: subArgs[i + 1], advance: 1 };
+      }
+      const shortEq = equalsForm(shortName);
+      if (shortEq !== undefined) {
+        return { value: shortEq, advance: 0 };
+      }
+    }
+    return undefined;
+  };
+
+  const readDuration = (i: number, arg: string): { handled: boolean; advance: number; error?: string } => {
+    const hit = readValue(i, arg, "--timeout");
+    if (!hit) return { handled: false, advance: 0 };
+    try {
+      values.timeoutMs = parseDuration(hit.value);
+      return { handled: true, advance: hit.advance };
+    } catch (err: any) {
+      return {
+        handled: true,
+        advance: hit.advance,
+        error: `Invalid timeout format: ${err?.message || err}`,
+      };
+    }
+  };
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const arg = subArgs[i];
+    if (arg === id || recognizedFlags.has(arg)) {
+      continue;
+    }
+
+    const timeout = readDuration(i, arg);
+    if (timeout.handled) {
+      if (timeout.error) {
+        return {
+          ok: false,
+          exitCode: ctx.emitError(isJson, "INVALID_ARGUMENT", timeout.error, ExitCode.INVALID_ARGUMENT),
+        };
+      }
+      i += timeout.advance;
+      continue;
+    }
+
+    const input = readValue(i, arg, "--input", "-i");
+    if (input) {
+      values.inputStr = input.value;
+      i += input.advance;
+      continue;
+    }
+
+    const inputFile = readValue(i, arg, "--input-file", "-f");
+    if (inputFile) {
+      values.inputFile = inputFile.value;
+      i += inputFile.advance;
+      continue;
+    }
+
+    const stdinField = readValue(i, arg, "--stdin-field");
+    if (stdinField) {
+      values.stdinField = stdinField.value;
+      i += stdinField.advance;
+      continue;
+    }
+
+    if (arg.startsWith("-")) {
+      const hint = "Hint: Separate action inputs from CLI options using '--', e.g.: ad run <id> [options] -- <param>=<val> or <param>:=<json>.";
+      return {
+        ok: false,
+        exitCode: ctx.emitError(
+          isJson,
+          "INVALID_ARGUMENT",
+          `error: unknown option '${arg}'`,
+          ExitCode.INVALID_ARGUMENT,
+          {
+            textMessage: `error: unknown option '${arg}'\n${hint}`,
+            hint,
+          }
+        ),
+      };
+    }
+  }
+
+  return { ok: true, values };
+}
+
+/**
+ * 渲染 run 成功结果的人类可读输出：正文嗅探（content/text/message 字段）
+ * 与元信息拼接，两段职责国一在本函数实现。
+ */
+function renderRunHumanResult(ctx: CommandContext, id: string, data: unknown): void {
+  let rawText: string;
+  let metaInfo: Record<string, unknown> | undefined;
+
+  if (typeof data === "string") {
+    rawText = data;
+  } else if (data !== null && typeof data === "object") {
+    if ("content" in data && data.content !== undefined) {
+      rawText =
+        typeof data.content === "object" && data.content !== null
+          ? JSON.stringify(data.content, null, 2)
+          : String(data.content);
+      const { content, ...rest } = data;
+      if (Object.keys(rest).length > 0) {
+        metaInfo = rest;
+      }
+    } else if ("text" in data && typeof data.text === "string") {
+      rawText = data.text;
+      const { text, ...rest } = data;
+      if (Object.keys(rest).length > 0) {
+        metaInfo = rest;
+      }
+    } else if ("message" in data && typeof data.message === "string") {
+      rawText = data.message;
+      const { message, ...rest } = data;
+      if (Object.keys(rest).length > 0) {
+        metaInfo = rest;
+      }
+    } else {
+      rawText = JSON.stringify(data, null, 2);
+    }
+  } else if (data !== undefined) {
+    rawText = String(data);
+  } else {
+    rawText = "";
+  }
+
+  if (metaInfo) {
+    const parts: string[] = [];
+    const title = metaInfo.path ? String(metaInfo.path) : id;
+    parts.push(title);
+
+    if (metaInfo.startLine !== undefined && metaInfo.endLine !== undefined) {
+      parts.push(`lines ${metaInfo.startLine}-${metaInfo.endLine}`);
+    } else if (metaInfo.line !== undefined) {
+      parts.push(`line ${metaInfo.line}`);
+    }
+
+    if (metaInfo.hasMore !== undefined) {
+      parts.push(`hasMore: ${metaInfo.hasMore}`);
+    }
+    if (metaInfo.truncated) {
+      parts.push("truncated: true");
+    }
+
+    const handled = new Set(["path", "startLine", "endLine", "line", "hasMore", "truncated"]);
+    for (const [k, v] of Object.entries(metaInfo)) {
+      if (!handled.has(k) && v !== undefined) {
+        parts.push(`${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`);
+      }
+    }
+
+    if (parts.length > 0) {
+      ctx.writeErr(`[${parts.join(" | ")}]`);
+    }
+  }
+
+  ctx.writeOut(rawText);
+}
+
 export async function handleRun(
   ctx: CommandContext,
   subArgs: string[],
@@ -136,73 +340,11 @@ export async function handleRun(
     );
   }
 
-  let inputStr: string | undefined;
-  let inputFile: string | undefined;
-  let stdinField: string | undefined;
-  let timeoutMs: number | undefined;
-
-  const recognizedFlags = new Set(["--json", "--async"]);
-  for (let i = 0; i < subArgs.length; i++) {
-    const arg = subArgs[i];
-    if (arg === id || recognizedFlags.has(arg)) {
-      continue;
-    }
-    if (arg === "--timeout" && i + 1 < subArgs.length) {
-      try {
-        timeoutMs = parseDuration(subArgs[++i]);
-      } catch (err: any) {
-        return ctx.emitError(
-          isJson,
-          "INVALID_ARGUMENT",
-          `Invalid timeout format: ${err?.message || err}`,
-          ExitCode.INVALID_ARGUMENT
-        );
-      }
-    } else if (arg.startsWith("--timeout=")) {
-      try {
-        timeoutMs = parseDuration(arg.slice(10));
-      } catch (err: any) {
-        return ctx.emitError(
-          isJson,
-          "INVALID_ARGUMENT",
-          `Invalid timeout format: ${err?.message || err}`,
-          ExitCode.INVALID_ARGUMENT
-        );
-      }
-    } else if (arg === "--input" && i + 1 < subArgs.length) {
-      inputStr = subArgs[++i];
-    } else if (arg.startsWith("--input=")) {
-      inputStr = arg.slice(8);
-    } else if (arg === "-i" && i + 1 < subArgs.length) {
-      inputStr = subArgs[++i];
-    } else if (arg.startsWith("-i=")) {
-      inputStr = arg.slice(3);
-    } else if (arg === "--input-file" && i + 1 < subArgs.length) {
-      inputFile = subArgs[++i];
-    } else if (arg.startsWith("--input-file=")) {
-      inputFile = arg.slice(13);
-    } else if (arg === "-f" && i + 1 < subArgs.length) {
-      inputFile = subArgs[++i];
-    } else if (arg.startsWith("-f=")) {
-      inputFile = arg.slice(3);
-    } else if (arg === "--stdin-field" && i + 1 < subArgs.length) {
-      stdinField = subArgs[++i];
-    } else if (arg.startsWith("--stdin-field=")) {
-      stdinField = arg.slice(14);
-    } else if (arg.startsWith("-")) {
-      const hint = "Hint: Separate action inputs from CLI options using '--', e.g.: ad run <id> [options] -- <param>=<val> or <param>:=<json>.";
-      return ctx.emitError(
-        isJson,
-        "INVALID_ARGUMENT",
-        `error: unknown option '${arg}'`,
-        ExitCode.INVALID_ARGUMENT,
-        {
-          textMessage: `error: unknown option '${arg}'\n${hint}`,
-          hint,
-        }
-      );
-    }
+  const parsed = parseRunOptions(ctx, subArgs, id, isJson);
+  if (!parsed.ok) {
+    return parsed.exitCode;
   }
+  const { inputStr, inputFile, stdinField, timeoutMs } = parsed.values;
 
   let input: JsonValue;
   try {
@@ -240,74 +382,7 @@ export async function handleRun(
     }
   } else {
     if (result.ok) {
-      const data: any = result.data;
-      let rawText: string;
-      let metaInfo: Record<string, unknown> | undefined;
-
-      if (typeof data === "string") {
-        rawText = data;
-      } else if (data !== null && typeof data === "object") {
-        if ("content" in data && data.content !== undefined) {
-          rawText =
-            typeof data.content === "object" && data.content !== null
-              ? JSON.stringify(data.content, null, 2)
-              : String(data.content);
-          const { content, ...rest } = data;
-          if (Object.keys(rest).length > 0) {
-            metaInfo = rest;
-          }
-        } else if ("text" in data && typeof data.text === "string") {
-          rawText = data.text;
-          const { text, ...rest } = data;
-          if (Object.keys(rest).length > 0) {
-            metaInfo = rest;
-          }
-        } else if ("message" in data && typeof data.message === "string") {
-          rawText = data.message;
-          const { message, ...rest } = data;
-          if (Object.keys(rest).length > 0) {
-            metaInfo = rest;
-          }
-        } else {
-          rawText = JSON.stringify(data, null, 2);
-        }
-      } else if (data !== undefined) {
-        rawText = String(data);
-      } else {
-        rawText = "";
-      }
-
-      if (metaInfo) {
-        const parts: string[] = [];
-        const title = metaInfo.path ? String(metaInfo.path) : id;
-        parts.push(title);
-
-        if (metaInfo.startLine !== undefined && metaInfo.endLine !== undefined) {
-          parts.push(`lines ${metaInfo.startLine}-${metaInfo.endLine}`);
-        } else if (metaInfo.line !== undefined) {
-          parts.push(`line ${metaInfo.line}`);
-        }
-
-        if (metaInfo.hasMore !== undefined) {
-          parts.push(`hasMore: ${metaInfo.hasMore}`);
-        }
-        if (metaInfo.truncated) {
-          parts.push("truncated: true");
-        }
-
-        const handled = new Set(["path", "startLine", "endLine", "line", "hasMore", "truncated"]);
-        for (const [k, v] of Object.entries(metaInfo)) {
-          if (!handled.has(k) && v !== undefined) {
-            parts.push(`${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`);
-          }
-        }
-
-        if (parts.length > 0) {
-          ctx.writeErr(`[${parts.join(" | ")}]`);
-        }
-      }
-
-      ctx.writeOut(rawText);
+      renderRunHumanResult(ctx, id, result.data);
     } else {
       renderExecutionFailure(id, result, ctx.writeErr);
     }
