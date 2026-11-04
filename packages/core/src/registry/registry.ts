@@ -535,6 +535,69 @@ export async function linkPackage(
   );
 }
 
+/** 存活配置重建条目：以磁盘上的最新身份覆盖登记条目的 id/name/version（损坏时返回原条目）。 */
+function liveEntry(entry: LinkedPackageEntry): LinkedPackageEntry {
+  if (!entry.path || !existsSync(entry.path)) {
+    return entry;
+  }
+  try {
+    const live = loadProjectConfig(entry.path);
+    return {
+      ...entry,
+      id: live.id,
+      name: live.name || live.id,
+      version: live.version || entry.version,
+    };
+  } catch (err: any) {
+    // 清单损坏时保留原登记条目供诊断：输出告警避免无声跳过，不影响后续优先级匹配
+    console.warn(
+      `[Registry] Skipping corrupted package manifest during unlink: '${entry.path}' (${err?.message || String(err)})`
+    );
+    return entry;
+  }
+}
+
+/** 在存活包中按谓词匹配并重建条目：仅存活且清单可加载的条目参与匹配。 */
+function matchByLiveState(
+  packages: Record<string, LinkedPackageEntry>,
+  matches: (live: ReturnType<typeof loadProjectConfig>) => boolean
+): LinkedPackageEntry | undefined {
+  for (const entry of Object.values(packages)) {
+    if (!entry || !entry.path || !existsSync(entry.path)) {
+      continue;
+    }
+    try {
+      const live = loadProjectConfig(entry.path);
+      if (matches(live)) {
+        return {
+          ...entry,
+          id: live.id,
+          name: live.name || live.id,
+          version: live.version || entry.version,
+        };
+      }
+    } catch (err: any) {
+      console.warn(
+        `[Registry] Skipping corrupted package manifest during unlink: '${entry.path}' (${err?.message || String(err)})`
+      );
+    }
+  }
+  return undefined;
+}
+
+/** 按登记条目短名（slug）匹配。 */
+function matchBySlug(
+  packages: Record<string, LinkedPackageEntry>,
+  identifier: string
+): LinkedPackageEntry | undefined {
+  for (const entry of Object.values(packages)) {
+    if (entry && getPackageSlug(entry.id) === identifier) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
 export async function unlinkPackage(
   identifier: string = process.cwd(),
   customHome?: string
@@ -601,86 +664,30 @@ export async function unlinkPackage(
       // 1. 优先精确物理路径匹配
       for (const entry of Object.values(registry.packages)) {
         if (entry && entry.path && (entry.path === absPath || isSameRealPath(entry.path, absPath))) {
-          if (existsSync(entry.path)) {
-            try {
-              const live = loadProjectConfig(entry.path);
-              targetEntry = { ...entry, id: live.id, name: live.name || live.id, version: live.version || entry.version };
-            } catch {
-              targetEntry = entry;
-            }
-          } else {
-            targetEntry = entry;
-          }
+          targetEntry = liveEntry(entry);
           break;
         }
       }
 
       // 2. 匹配当前存活项目的有效完整 ID
       if (!targetEntry) {
-        for (const entry of Object.values(registry.packages)) {
-          if (entry && entry.path && existsSync(entry.path)) {
-            try {
-              const live = loadProjectConfig(entry.path);
-              if (live.id === identifier) {
-                targetEntry = {
-                  ...entry,
-                  id: live.id,
-                  name: live.name || live.id,
-                  version: live.version || entry.version,
-                };
-                break;
-              }
-            } catch {
-              // 清单损坏忽略
-            }
-          }
-        }
+        targetEntry = matchByLiveState(registry.packages, (live) => live.id === identifier);
       }
 
       // 3. 匹配已登记的原始 ID 或 key（坏清单或失效来源）
       if (!targetEntry) {
-        if (registry.packages[identifier]) {
-          targetEntry = registry.packages[identifier];
-        } else {
-          for (const entry of Object.values(registry.packages)) {
-            if (entry && entry.id === identifier) {
-              targetEntry = entry;
-              break;
-            }
-          }
-        }
+        targetEntry = registry.packages[identifier]
+          ?? Object.values(registry.packages).find((entry) => entry && entry.id === identifier);
       }
 
       // 4. 匹配当前存活项目的短名（slug）
       if (!targetEntry) {
-        for (const entry of Object.values(registry.packages)) {
-          if (entry && entry.path && existsSync(entry.path)) {
-            try {
-              const live = loadProjectConfig(entry.path);
-              if (getPackageSlug(live.id) === identifier) {
-                targetEntry = {
-                  ...entry,
-                  id: live.id,
-                  name: live.name || live.id,
-                  version: live.version || entry.version,
-                };
-                break;
-              }
-            } catch {
-              // 忽略
-            }
-          }
-        }
+        targetEntry = matchByLiveState(registry.packages, (live) => getPackageSlug(live.id) === identifier);
       }
 
       // 5. 匹配已登记条目的短名（slug）
       if (!targetEntry) {
-        for (const entry of Object.values(registry.packages)) {
-          if (entry && getPackageSlug(entry.id) === identifier) {
-            targetEntry = entry;
-            break;
-          }
-        }
+        targetEntry = matchBySlug(registry.packages, identifier);
       }
     }
 
