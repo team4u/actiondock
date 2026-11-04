@@ -27,8 +27,7 @@ import type {
   ActionInvoker,
   CancelResult,
   ExecutionTicket,
-} from "../execution/types";
-import {
+} from "../execution/types";import {
   createRootInvocationContext,
   type InvocationContext,
   type LocalPackagePreparer,
@@ -92,6 +91,14 @@ import {
   resolveProjectRoot,
 } from "./routing";
 import type { ActionDockHost, ActionDockHostOptions, HostEventsPort } from "./types";
+import {
+  createDiscoveryPort,
+  createEventsPort,
+  createExecutionPort,
+  createManagementPort,
+  createRunsPort,
+  type HostPortTarget,
+} from "./ports";
 import type {
   RemoteServiceOptions,
   ConfigPort,
@@ -139,36 +146,6 @@ async function findRunOwnerRuntime(
   );
   return results.find((r) => r.record !== undefined)?.rt;
 }
-
-/**
- * 包装异步操作以响应 AbortSignal 取消信号。
- * 若信号已中止立即抛出 AbortError，否则挂载一次性中止监听并在操作完成时注销。
- */
-function withAbortSignal<T>(op: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (signal?.aborted) {
-    throw createAbortError(signal.reason);
-  }
-  if (!signal) {
-    return op();
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(createAbortError(signal.reason));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    op().then(
-      (res) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(res);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      }
-    );
-  });
-}
-
 
 export class DefaultActionDockHost implements ActionDockHost {
   public readonly hostSessionId: string;
@@ -246,213 +223,41 @@ export class DefaultActionDockHost implements ActionDockHost {
     this.graph = new DefaultPackageGraph(new Map());
     this.catalog = new DefaultActionCatalog(this.graph);
 
-    const self = this;
-
-    this.discovery = {
-      async listPackages(): Promise<PackageInfo[]> {
-        await self.ensureInitialized();
-        return self.info();
-      },
-
-      async listActions(opts?: ListActionsOptions): Promise<ActionSummary[]> {
-        await self.ensureInitialized();
-        return self.listActions(opts);
-      },
-
-      async describeAction(ref: ActionRef | string): Promise<ActionSpec> {
-        await self.ensureInitialized();
-        return self.describeAction(ref);
-      },
-
-      async listPlaybooks(opts?: { intent?: string; package?: string }): Promise<PlaybookSummary[]> {
-        await self.ensureInitialized();
-        return self.listPlaybooks(opts);
-      },
-
-      async describePlaybook(id: string): Promise<PlaybookSpec> {
-        await self.ensureInitialized();
-        return self.describePlaybook(id);
-      },
+    const self: HostPortTarget = {
+      portReady: () => this.ensureInitialized(),
+      portEvents: (runId, options) => this.subscribeEvents(runId, options),
+      info: ( ) => this.info(),
+      listActions: (options) => this.listActions(options),
+      describeAction: (ref) => this.describeAction(ref),
+      listPlaybooks: (options) => this.listPlaybooks(options),
+      describePlaybook: (id) => this.describePlaybook(id),
+      runAction: (ref, input, options) => this.runAction(ref, input, options),
+      startAction: (ref, input, options) => this.startAction(ref, input, options),
+      listRuns: (query, signal) => this.listRuns(query, signal),
+      countRuns: (query, signal) => this.countRuns(query, signal),
+      getRun: (runId, signal) => this.getRun(runId, signal),
+      cancelRun: (runId, reason) => this.cancelRun(runId, reason),
+      clearRuns: (options) => this.clearRuns(options),
+      cleanExpiredRuns: (policy) => this.cleanExpiredRuns(policy),
+      getConfig: (packageId, key) => this.getConfig(packageId, key),
+      setConfig: (packageId, key, value) => this.setConfig(packageId, key, value),
+      deleteConfig: (packageId, key) => this.deleteConfig(packageId, key),
+      listConfig: (packageId) => this.listConfig(packageId),
+      getState: (packageId, actionId, key, opts) => this.getState(packageId, actionId, key, opts),
+      setState: (packageId, actionId, key, value, opts) => this.setState(packageId, actionId, key, value, opts),
+      deleteState: (packageId, actionId, key, opts) => this.deleteState(packageId, actionId, key, opts),
+      listStateKeys: (packageId, actionId, opts) => this.listStateKeys(packageId, actionId, opts),
+      clearState: (packageId, actionId, opts) => this.clearState(packageId, actionId, opts),
+      listStateEntries: (packageId, options) => this.listStateEntries(packageId, options),
     };
 
-    this.execution = {
-      async run(
-        ref: ActionRef | string,
-        input?: unknown,
-        opts?: RunOptions
-      ): Promise<ExecutionResult> {
-        const origin = snapshotRunOrigin(opts?.origin);
-        await self.ensureInitialized();
-        const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
-        const cleanOpts: RunOptions = {
-          signal: opts?.signal,
-          timeoutMs: opts?.timeoutMs,
-          config: opts?.config,
-          requestId: opts?.requestId,
-          origin,
-        };
-        return self.runAction(actionRef, (input ?? {}) as JsonValue, cleanOpts);
-      },
-
-      async start(
-        ref: ActionRef | string,
-        input?: unknown,
-        opts?: RunOptions
-      ): Promise<ExecutionTicket> {
-        const origin = snapshotRunOrigin(opts?.origin);
-        await self.ensureInitialized();
-        const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
-        const cleanOpts: RunOptions = {
-          signal: opts?.signal,
-          timeoutMs: opts?.timeoutMs,
-          config: opts?.config,
-          requestId: opts?.requestId,
-          origin,
-        };
-        return self.startAction(actionRef, (input ?? {}) as JsonValue, cleanOpts);
-      },
-    };
-
-    this.runs = {
-      async list(query?: ListRunsOptions, options?: import("../service/types").RunReadOptions): Promise<RunRecord[]> {
-        await self.ensureInitialized();
-        const effectiveSignal = options?.signal ?? query?.signal;
-        return withAbortSignal(() => self.listRuns(query, effectiveSignal), effectiveSignal);
-      },
-
-      async count(query?: ListRunsOptions, options?: import("../service/types").RunReadOptions): Promise<number> {
-        await self.ensureInitialized();
-        const effectiveSignal = options?.signal ?? query?.signal;
-        return withAbortSignal(() => self.countRuns(query, effectiveSignal), effectiveSignal);
-      },
-
-      async get(runId: string, options?: import("../service/types").RunReadOptions): Promise<RunRecord | undefined> {
-        await self.ensureInitialized();
-        const effectiveSignal = options?.signal;
-        return withAbortSignal(() => self.getRun(runId, effectiveSignal), effectiveSignal);
-      },
-
-      async cancel(runId: string, reason?: string): Promise<CancelResult> {
-        await self.ensureInitialized();
-        return self.cancelRun(runId, reason);
-      },
-
-      async clear(opts?: { packageId?: string; actionId?: string; status?: string; olderThanMs?: number; keep?: number }): Promise<number> {
-        await self.ensureInitialized();
-        return self.clearRuns(opts);
-      },
-
-      async cleanExpired(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
-        await self.ensureInitialized();
-        return self.cleanExpiredRuns(policy);
-      },
-    };
-
-    const eventsFn = ((
-      runId: string,
-      opts?: { after?: number | string; signal?: AbortSignal; maxQueueSize?: number }
-    ): AsyncIterable<ExecutionEvent> => {
-      return (async function* () {
-        await self.ensureInitialized();
-        yield* self.subscribeEvents(runId, opts);
-      })();
-    }) as HostEventsPort;
-
-    eventsFn.events = (
-      runId: string,
-      opts?: RunEventSubscriptionOptions
-    ): AsyncIterable<ExecutionEvent> => {
-      return (async function* () {
-        await self.ensureInitialized();
-        yield* self.subscribeEvents(runId, opts);
-      })();
-    };
-
-    this.events = eventsFn;
+    this.discovery = createDiscoveryPort(self);
+    this.execution = createExecutionPort(self);
+    this.runs = createRunsPort(self);
+    this.events = createEventsPort(self);
 
     if (options.enableManagement !== false) {
-      this.management = {
-        config: {
-          async get(packageId: string, key: string): Promise<ConfigValueView> {
-            await self.ensureInitialized();
-            return self.getConfig(packageId, key);
-          },
-
-          async set(packageId: string, key: string, value: JsonValue): Promise<void> {
-            await self.ensureInitialized();
-            return self.setConfig(packageId, key, value);
-          },
-
-          async delete(packageId: string, key: string): Promise<boolean> {
-            await self.ensureInitialized();
-            return self.deleteConfig(packageId, key);
-          },
-
-          async list(packageId: string): Promise<ConfigValueView[]> {
-            await self.ensureInitialized();
-            return self.listConfig(packageId);
-          },
-        },
-
-        state: {
-          async get<T extends JsonValue = JsonValue>(
-            packageId: string,
-            actionId: string,
-            key: string,
-            opts?: StateScopeOptions
-          ): Promise<T | undefined> {
-            await self.ensureInitialized();
-            return self.getState<T>(packageId, actionId, key, opts);
-          },
-
-          async set<T extends JsonValue = JsonValue>(
-            packageId: string,
-            actionId: string,
-            key: string,
-            value: T,
-            opts?: StateScopeOptions
-          ): Promise<void> {
-            await self.ensureInitialized();
-            return self.setState<T>(packageId, actionId, key, value, opts);
-          },
-
-          async delete(
-            packageId: string,
-            actionId: string,
-            key: string,
-            opts?: StateScopeOptions
-          ): Promise<boolean> {
-            await self.ensureInitialized();
-            return self.deleteState(packageId, actionId, key, opts);
-          },
-
-          async list(
-            packageId: string,
-            actionId?: string,
-            opts?: StateScopeOptions
-          ): Promise<string[]> {
-            await self.ensureInitialized();
-            return self.listStateKeys(packageId, actionId, opts);
-          },
-
-          async clear(
-            packageId: string,
-            actionId?: string,
-            opts?: StateScopeOptions
-          ): Promise<number> {
-            await self.ensureInitialized();
-            return self.clearState(packageId, actionId, opts);
-          },
-
-          async listEntries(
-            packageId: string,
-            opts?: any
-          ): Promise<StateEntry[]> {
-            await self.ensureInitialized();
-            return self.listStateEntries(packageId, opts);
-          },
-        },
-      };
+      this.management = createManagementPort(self);
     }
 
   }
