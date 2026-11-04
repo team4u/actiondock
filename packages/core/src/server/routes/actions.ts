@@ -212,15 +212,18 @@ const EXECUTION_ERROR_HTTP_STATUS: Record<string, number> = {
   [PACKAGE_NOT_FOUND]: 404,
 };
 
-/** Action Execution: POST /api/v2/{packages/:pkg/actions/:action,actions/:action}/{run,start} */
-async function handleActionExecution(
-  ctx: RouteContext,
-  actionRef: string,
-  endpointMode: "run" | "start"
-): Promise<Response> {
-  const { req, corsHeaders, options, service, activePolicy: policy } = ctx;
+/**
+ * 解析执行目标的实际包与动作身份。
+ * 解析次序：全限定引用解析、发现层补查、宽松回退。
+ * describeAction 失败时保留原因供后续错误诊断，禁止静默丢弃。
+ */
+async function resolveActionIdentity(
+  service: RouteContext["service"],
+  actionRef: string
+): Promise<{ pkgId?: string; actId?: string; describeFailure?: string }> {
   let pkgId: string | undefined;
   let actId: string | undefined;
+
   try {
     const parsed = parseActionRef(actionRef);
     pkgId = parsed.packageId;
@@ -228,12 +231,15 @@ async function handleActionExecution(
   } catch {}
 
   // 查询实际包与动作身份，短名请求不能绕过全限定授权判断。
+  let describeFailure: string | undefined;
   if (!pkgId || !actId) {
     try {
       const spec = await service.discovery.describeAction(actionRef);
       pkgId = pkgId || spec?.packageId;
       actId = actId || spec?.id;
-    } catch {}
+    } catch (err: any) {
+      describeFailure = err?.message || String(err);
+    }
   }
 
   if (!actId) {
@@ -246,6 +252,19 @@ async function handleActionExecution(
     }
   }
 
+  return { pkgId, actId, describeFailure };
+}
+
+/** Action Execution: POST /api/v2/{packages/:pkg/actions/:action,actions/:action}/{run,start} */
+async function handleActionExecution(
+  ctx: RouteContext,
+  actionRef: string,
+  endpointMode: "run" | "start"
+): Promise<Response> {
+  const { req, corsHeaders, options, service, activePolicy: policy } = ctx;
+  const identity = await resolveActionIdentity(service, actionRef);
+  const { pkgId, actId } = identity;
+
   // 单动作授权只要求其所属包可见，不能用整包能力门禁将其拦截。
   if (!isPackageVisibleByPolicy(pkgId, policy)) {
     return jsonResponse(
@@ -256,7 +275,9 @@ async function handleActionExecution(
           code: PACKAGE_FORBIDDEN,
           message: pkgId
             ? `Package '${pkgId}' is not in the allowed package list`
-            : `Action '${actionRef}' does not belong to any allowed package`,
+            : `Action '${actionRef}' does not belong to any allowed package${
+                identity.describeFailure ? `: ${identity.describeFailure}` : ""
+              }`,
         },
       },
       403,
