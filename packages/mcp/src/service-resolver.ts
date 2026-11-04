@@ -42,7 +42,8 @@ export async function resolveService(
       autoLoadCurrentProject: false,
       scanLinkedPackages: false,
     });
-    host.registerRuntime(options.runtime);
+    // 异步注册端口：绑定文件读取与图重建走异步 IO，避免 MCP 启动链路成串同步读盘
+    await host.registerRuntimeAsync(options.runtime);
     return { service: host, ownsService: false };
   }
 

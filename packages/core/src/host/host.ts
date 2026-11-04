@@ -712,6 +712,11 @@ export class DefaultActionDockHost implements ActionDockHost {
     this.registry.registerWithBindings(runtime, true, bindings);
   }
 
+  async registerRuntimeAsync(runtime: PackageRuntime): Promise<void> {
+    // 异步公共端口：复用异步注册链，绑定文件读取与图重建走异步 IO 不阻塞事件循环
+    await this.registerRuntimeInternalAsync(runtime, true);
+  }
+
   async info(): Promise<PackageInfo[]> {
     await this.ensureInitialized();
     return collectPackageInfos(this.listRuntimes());
