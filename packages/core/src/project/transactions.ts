@@ -1,14 +1,11 @@
 import { randomUUID } from "node:crypto";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { join } from "node:path";
 import {
   acquireFileLockSync,
@@ -255,7 +252,7 @@ export async function beginTransaction(
     const txDir = join(projectRoot, ".actiondock", "transactions", txId);
     const snapshotDir = join(txDir, "snapshot");
 
-    mkdirSync(snapshotDir, { recursive: true });
+    await fsPromises.mkdir(snapshotDir, { recursive: true });
 
     const fileRecords: TransactionFileRecord[] = [];
 
@@ -263,7 +260,7 @@ export async function beginTransaction(
       const srcPath = join(projectRoot, file);
       if (existsSync(srcPath)) {
         const destPath = join(snapshotDir, file);
-        copyFileSync(srcPath, destPath);
+        await fsPromises.copyFile(srcPath, destPath);
         fileRecords.push({ name: file, existed: true });
       } else {
         fileRecords.push({ name: file, existed: false });
@@ -278,7 +275,7 @@ export async function beginTransaction(
       files: fileRecords,
     };
 
-    writeFileSync(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+    await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
 
     let isFinalized = false;
 
@@ -288,8 +285,8 @@ export async function beginTransaction(
 
       meta.status = "committed";
       try {
-        writeFileSync(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
-        rmSync(txDir, { recursive: true, force: true });
+        await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+        await fsPromises.rm(txDir, { recursive: true, force: true });
       } finally {
         releaseLock();
       }
@@ -305,11 +302,11 @@ export async function beginTransaction(
           const snapPath = join(snapshotDir, rec.name);
           if (rec.existed) {
             if (existsSync(snapPath)) {
-              copyFileSync(snapPath, targetPath);
+              await fsPromises.copyFile(snapPath, targetPath);
             }
           } else {
             if (existsSync(targetPath)) {
-              unlinkSync(targetPath);
+              await fsPromises.unlink(targetPath);
             }
           }
         }
@@ -319,8 +316,8 @@ export async function beginTransaction(
         }
 
         meta.status = "rolled_back";
-        writeFileSync(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
-        rmSync(txDir, { recursive: true, force: true });
+        await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+        await fsPromises.rm(txDir, { recursive: true, force: true });
       } finally {
         releaseLock();
       }
@@ -395,7 +392,7 @@ export async function recoverPendingTransactions(
   try {
     options?.signal?.throwIfAborted();
     const recoveredIds: string[] = [];
-    const entries = readdirSync(txBaseDir);
+    const entries = await fsPromises.readdir(txBaseDir);
 
     for (const entry of entries) {
       const txDir = join(txBaseDir, entry);
@@ -404,7 +401,7 @@ export async function recoverPendingTransactions(
 
       let meta: TransactionMetadata;
       try {
-        meta = JSON.parse(readFileSync(metaPath, "utf-8"));
+        meta = JSON.parse(await fsPromises.readFile(metaPath, "utf-8"));
       } catch {
         continue;
       }
@@ -428,11 +425,11 @@ export async function recoverPendingTransactions(
           const snapPath = join(snapshotDir, rec.name);
           if (rec.existed) {
             if (existsSync(snapPath)) {
-              copyFileSync(snapPath, targetPath);
+              await fsPromises.copyFile(snapPath, targetPath);
             }
           } else {
             if (existsSync(targetPath)) {
-              unlinkSync(targetPath);
+              await fsPromises.unlink(targetPath);
             }
           }
         }
@@ -443,7 +440,7 @@ export async function recoverPendingTransactions(
 
         meta.status = "rolled_back";
         try {
-          writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8");
+          await fsPromises.writeFile(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8");
         } catch (err: any) {
           // 状态落盘失败不得继续删除事务证据：保留目录并向上抛出，避免目标文件已恢复但元数据丢失导致无法审计
           throw new ActionDockError(
@@ -451,7 +448,7 @@ export async function recoverPendingTransactions(
             `PROJECT_RECOVERY_REQUIRED: Failed to mark transaction '${meta.id}' as rolled_back at '${metaPath}': ${err?.message || String(err)}. Transaction directory is preserved for manual inspection.`
           );
         }
-        rmSync(txDir, { recursive: true, force: true });
+        await fsPromises.rm(txDir, { recursive: true, force: true });
         recoveredIds.push(meta.id);
       }
     }
