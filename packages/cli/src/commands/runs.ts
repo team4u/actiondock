@@ -115,17 +115,9 @@ export function normalizeRequestIds(raw: unknown): string[] {
 
 
 /**
- * 注册 runs 动作执行历史管理命令（list、show、watch、clear、cancel）。
- *
- * @param program Commander 实例
- * @param context 命令行上下文
+ * 注册 runs list 子命令：列出近期执行记录。
  */
-export function registerRunsCommands(program: Command, context?: CliContext): void {
-  const runsCmd = program
-    .command("runs")
-    .description("Inspect action execution history");
-
-  // runs list
+function registerRunsListCommand(runsCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     runsCmd
       .command("list [patterns...]")
@@ -265,7 +257,12 @@ export function registerRunsCommands(program: Command, context?: CliContext): vo
       );
     });
 
-  // runs show <id>
+}
+
+/**
+ * 注册 runs show 子命令：查看单条执行记录详情。
+ */
+function registerRunsShowCommand(runsCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     runsCmd
       .command("show <id>")
@@ -308,7 +305,12 @@ export function registerRunsCommands(program: Command, context?: CliContext): vo
       );
     });
 
-  // runs watch [ids...] / --request-id <id>
+}
+
+/**
+ * 注册 runs watch 子命令：阻塞等待指定运行到达终态并聚合输出结果。
+ */
+function registerRunsWatchCommand(runsCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     runsCmd
       .command("watch [ids...]")
@@ -577,7 +579,12 @@ export function registerRunsCommands(program: Command, context?: CliContext): vo
       }
     });
 
-  // runs cancel
+}
+
+/**
+ * 注册 runs cancel 子命令：取消远端服务器上的在途执行。
+ */
+function registerRunsCancelCommand(runsCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     runsCmd
       .command("cancel <id>")
@@ -618,7 +625,12 @@ export function registerRunsCommands(program: Command, context?: CliContext): vo
       );
     });
 
-  // runs clear
+}
+
+/**
+ * 注册 runs clear 子命令：按条件清理执行记录。
+ */
+function registerRunsClearCommand(runsCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     runsCmd
       .command("clear")
@@ -697,4 +709,23 @@ export function registerRunsCommands(program: Command, context?: CliContext): vo
         { localRoot: targetPackageRoot }
       );
     });
+}
+
+/**
+ * 注册 runs 动作执行历史管理命令（list、show、watch、clear、cancel）。
+ * 仅做子命令挂载编排，各子命令逻辑在独立注册函数内。
+ *
+ * @param program Commander 实例
+ * @param context 命令行上下文
+ */
+export function registerRunsCommands(program: Command, context?: CliContext): void {
+  const runsCmd = program
+    .command("runs")
+    .description("Inspect action execution history");
+
+  registerRunsListCommand(runsCmd, context);
+  registerRunsShowCommand(runsCmd, context);
+  registerRunsWatchCommand(runsCmd, context);
+  registerRunsCancelCommand(runsCmd, context);
+  registerRunsClearCommand(runsCmd, context);
 }
