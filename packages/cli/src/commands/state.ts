@@ -143,6 +143,28 @@ function resolveStateScope(
 }
 
 /**
+ * 惰性作用域解析缓存（get、set、delete、clear 四命令共享的构建器）。
+ *
+ * 仅本地分支求值一次，避免远端模式触发包寻址副作用；
+ * withService 的 localRoot 惰性工厂与命令体消费同一缓存实例。
+ */
+function createLazyScopeResolver(
+  options: { package?: string },
+  rawKey?: string
+): {
+  resolveScope: (resolved: ResolvedTarget) => StateScope;
+  localRoot: (resolved: ResolvedTarget) => string | undefined;
+} {
+  let scope: StateScope | undefined;
+  const resolveScope = (resolved: ResolvedTarget): StateScope =>
+    (scope ??= resolveStateScope(resolved, options, rawKey));
+  return {
+    resolveScope,
+    localRoot: (resolved: ResolvedTarget) => resolveScope(resolved).localRoot,
+  };
+}
+
+/**
  * 状态键列表渲染参数视图。
  */
 interface StateListRenderArgs {
@@ -273,67 +295,46 @@ async function renderLinkedPackagesStateList(args: StateListRenderArgs): Promise
 }
 
 /**
- * 注册 state 状态管理命令（get、set、delete、clear、keys、list）。
- *
- * @param program Commander 根程序对象
- * @param context CLI 上下文
+ * state list / keys 共享处理器（远端、本地项目、链接包聚合三分支）。
  */
-export function registerStateCommands(program: Command, context?: CliContext): void {
-  const stateCmd = program
-    .command("state")
-    .description("Inspect and manage Shared State store");
+async function handleStateListKeys(prefix: string, rawOptions: any, cmd: any, context?: CliContext): Promise<void> {
+  const options = getEffectiveOptions(rawOptions, cmd);
+  const effectiveIntent = resolveIntent(options.intent, prefix ? [prefix] : []);
+  const { shouldFallback } = resolveFallbackStrategy(options);
 
-  // state list / keys 共享实现（远端、本地项目、链接包聚合三分支）
-  const handleListKeys = async (prefix: string = "", rawOptions: any, cmd: any) => {
-    const options = getEffectiveOptions(rawOptions, cmd);
-    const effectiveIntent = resolveIntent(options.intent, prefix ? [prefix] : []);
-    const { shouldFallback } = resolveFallbackStrategy(options);
+  await withService(options, context, async (service, resolved) => {
+    const actionId = options.action || "";
 
-    await withService(options, context, async (service, resolved) => {
-      const actionId = options.action || "";
+    // 远端服务模式：直接列举远端包作用域键
+    if (resolved.type === "remote") {
+      const keys = (await service.management?.state.list(options.package || "", actionId, {
+        namespace: options.namespace,
+        prefix,
+      })) ?? [];
 
-      // 远端服务模式：直接列举远端包作用域键
-      if (resolved.type === "remote") {
-        const keys = (await service.management?.state.list(options.package || "", actionId, {
-          namespace: options.namespace,
-          prefix,
-        })) ?? [];
+      renderResult(keys, {
+        json: options.json,
+        humanFormatter: () =>
+          renderStateList(
+            keys,
+            remoteTargetLabel(resolved),
+            false,
+            effectiveIntent
+          ),
+        context,
+      });
+      return;
+    }
 
-        renderResult(keys, {
-          json: options.json,
-          humanFormatter: () =>
-            renderStateList(
-              keys,
-              remoteTargetLabel(resolved),
-              false,
-              effectiveIntent
-            ),
-          context,
-        });
-        return;
-      }
+    // 本地工程与链接包模式：按目标根目录决策输出范围
+    const targetRoot = options.package
+      ? requirePackageRoot(options.package).root
+      : resolveLocalPackageRoot();
 
-      // 本地工程与链接包模式：按目标根目录决策输出范围
-      const targetRoot = options.package
-        ? requirePackageRoot(options.package).root
-        : resolveLocalPackageRoot();
-
-      if (targetRoot) {
-        await renderProjectScopedStateList({
-          service,
-          targetRoot,
-          actionId,
-          prefix,
-          options,
-          effectiveIntent,
-          shouldFallback,
-          context,
-        });
-        return;
-      }
-
-      await renderLinkedPackagesStateList({
+    if (targetRoot) {
+      await renderProjectScopedStateList({
         service,
+        targetRoot,
         actionId,
         prefix,
         options,
@@ -341,44 +342,74 @@ export function registerStateCommands(program: Command, context?: CliContext): v
         shouldFallback,
         context,
       });
-    });
-  };
+      return;
+    }
 
-  // state list
-  applyTargetOptions(
-    stateCmd
-      .command("list [prefix]")
-      .description("List state keys in current project or linked packages")
-      .option("-P, --package <id>", "Target package ID or path")
-      .option("-a, --action <id>", "Action identifier scope")
-      .option("-n, --namespace <ns>", "Filter keys under specific namespace (omit to list all namespaces)")
-  )
+    await renderLinkedPackagesStateList({
+      service,
+      actionId,
+      prefix,
+      options,
+      effectiveIntent,
+      shouldFallback,
+      context,
+    });
+  });
+}
+
+/**
+ * 为子命令挂载键列表类选项链（意图过滤、明细、回退与输出控制）。
+ * state list 与 state keys 两个子命令共享，消除重复粘贴。
+ */
+function applyStateListCommandOptions(cmd: Command): Command {
+  return cmd
     .option("-i, --intent <pattern>", "Regex or fuzzy intent filter; falls back to full list when no match")
     .option("--detail", "Include metadata (ttl, expiresAt, size, updatedAt) in JSON output")
     .option("--fallback", "Enable fallback to full list when no items match intent")
     .option("--no-fallback", "Disable fallback to full list when no items match intent")
     .option("--data-dir <path>", "Custom database storage directory")
-    .option("--json", "Output as JSON")
-    .action(handleListKeys);
+    .option("--json", "Output as JSON");
+}
+
+/**
+ * 注册 state list 与 state keys 子命令（共享处理器与选项链）。
+ */
+function registerStateListCommand(stateCmd: Command, context?: CliContext): void {
+  // state list
+  applyStateListCommandOptions(
+    applyTargetOptions(
+      stateCmd
+        .command("list [prefix]")
+        .description("List state keys in current project or linked packages")
+        .option("-P, --package <id>", "Target package ID or path")
+        .option("-a, --action <id>", "Action identifier scope")
+        .option("-n, --namespace <ns>", "Filter keys under specific namespace (omit to list all namespaces)")
+    )
+  )
+    .action((prefix: string, rawOptions: any, cmd: any) =>
+      handleStateListKeys(prefix, rawOptions, cmd, context)
+    );
 
   // state keys 别名
-  applyTargetOptions(
-    stateCmd
-      .command("keys [prefix]")
-      .description("Alias for 'ad state list [prefix]'")
-      .option("-P, --package <id>", "Target package ID or path")
-      .option("-a, --action <id>", "Action identifier scope")
-      .option("-n, --namespace <ns>", "Filter keys under specific namespace")
+  applyStateListCommandOptions(
+    applyTargetOptions(
+      stateCmd
+        .command("keys [prefix]")
+        .description("Alias for 'ad state list [prefix]'")
+        .option("-P, --package <id>", "Target package ID or path")
+        .option("-a, --action <id>", "Action identifier scope")
+        .option("-n, --namespace <ns>", "Filter keys under specific namespace")
+    )
   )
-    .option("-i, --intent <pattern>", "Regex or fuzzy intent filter")
-    .option("--detail", "Include metadata in JSON output")
-    .option("--fallback", "Enable fallback to full list when no items match intent")
-    .option("--no-fallback", "Disable fallback")
-    .option("--data-dir <path>", "Custom database storage directory")
-    .option("--json", "Output as JSON")
-    .action(handleListKeys);
+    .action((prefix: string, rawOptions: any, cmd: any) =>
+      handleStateListKeys(prefix, rawOptions, cmd, context)
+    );
+}
 
-  // state get <key>
+/**
+ * 注册 state get 子命令（读取状态键，支持复合键与明细模式）。
+ */
+function registerStateGetCommand(stateCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     stateCmd
       .command("get <key>")
@@ -396,9 +427,7 @@ export function registerStateCommands(program: Command, context?: CliContext): v
       }
 
       // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options, rawKey));
+      const { resolveScope, localRoot } = createLazyScopeResolver(options, rawKey);
 
       await withService(
         options,
@@ -429,11 +458,16 @@ export function registerStateCommands(program: Command, context?: CliContext): v
             }
           );
         },
-        { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot }
+        { localRoot: () => localRoot(resolveTargetFromOptions(options, context)) }
       );
     });
+}
 
-  // state set 只更换输入编码，不改变状态作用域和整键替换语义。
+/**
+ * 注册 state set 子命令（整键替换，支持完整值、stdin 与扁平赋值输入）。
+ * 只更换输入编码，不改变状态作用域和整键替换语义。
+ */
+function registerStateSetCommand(stateCmd: Command, context?: CliContext): void {
   addStoredValueOptions(applyTargetOptions(
     stateCmd
       .command("set <key> [values...]")
@@ -459,9 +493,7 @@ export function registerStateCommands(program: Command, context?: CliContext): v
       }, context);
 
       // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options, rawKey));
+      const { resolveScope, localRoot } = createLazyScopeResolver(options, rawKey);
 
       await withService(
         options,
@@ -481,11 +513,15 @@ export function registerStateCommands(program: Command, context?: CliContext): v
           const displayKey = resolved.type === "remote" ? rawKey : (address.namespace ? `${address.namespace}:${address.key}` : address.key);
           writeStdout(`[OK] State '${displayKey}' updated ${targetScope.scopeSuffix}`, context);
         },
-        { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot }
+        { localRoot: () => localRoot(resolveTargetFromOptions(options, context)) }
       );
     });
+}
 
-  // state delete <key>
+/**
+ * 注册 state delete 子命令（删除单个状态键条目）。
+ */
+function registerStateDeleteCommand(stateCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     stateCmd
       .command("delete <key>")
@@ -503,9 +539,7 @@ export function registerStateCommands(program: Command, context?: CliContext): v
       }
 
       // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options, rawKey));
+      const { resolveScope, localRoot } = createLazyScopeResolver(options, rawKey);
 
       await withService(
         options,
@@ -525,11 +559,15 @@ export function registerStateCommands(program: Command, context?: CliContext): v
 
           writeStdout(`[OK] State '${rawKey}' deleted ${targetScope.deleteSuffix}`, context);
         },
-        { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot }
+        { localRoot: () => localRoot(resolveTargetFromOptions(options, context)) }
       );
     });
+}
 
-  // state clear
+/**
+ * 注册 state clear 子命令（命名空间清理或 --all 全量清空）。
+ */
+function registerStateClearCommand(stateCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     stateCmd
       .command("clear")
@@ -550,9 +588,7 @@ export function registerStateCommands(program: Command, context?: CliContext): v
       }
 
       // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options));
+      const { resolveScope, localRoot } = createLazyScopeResolver(options);
 
       await withService(options, context, async (service, resolved) => {
         const actionId = options.action || "";
@@ -579,6 +615,25 @@ export function registerStateCommands(program: Command, context?: CliContext): v
           : `namespace '${options.namespace}'`;
         writeStdout(`[OK] Cleared ${count} state entry(s) in ${scopeDesc} for package '${targetScope.projConfig!.id}'`, context);
       },
-      { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot });
+      { localRoot: () => localRoot(resolveTargetFromOptions(options, context)) });
     });
+}
+
+/**
+ * 注册 state 状态管理命令（get、set、delete、clear、keys、list）。
+ * 仅做子命令挂载编排，各子命令逻辑在独立注册函数内。
+ *
+ * @param program Commander 根程序对象
+ * @param context CLI 上下文
+ */
+export function registerStateCommands(program: Command, context?: CliContext): void {
+  const stateCmd = program
+    .command("state")
+    .description("Inspect and manage Shared State store");
+
+  registerStateListCommand(stateCmd, context);
+  registerStateGetCommand(stateCmd, context);
+  registerStateSetCommand(stateCmd, context);
+  registerStateDeleteCommand(stateCmd, context);
+  registerStateClearCommand(stateCmd, context);
 }
