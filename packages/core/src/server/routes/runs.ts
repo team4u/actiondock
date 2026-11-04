@@ -4,7 +4,9 @@ import {
   EVENT_CURSOR_EXPIRED,
   EXECUTION_FAILED,
   INVALID_ARGUMENT,
+  INVALID_JSON,
   PACKAGE_FORBIDDEN,
+  REQUEST_TOO_LARGE,
   RUN_ALREADY_FINISHED,
   RUN_INTERRUPTED,
   RUN_NOT_FOUND,
@@ -15,7 +17,7 @@ import { isTerminalRunStatus } from "../../storage/types";
 import type { ExecutionEvent, RunRecord } from "@actiondock/sdk";
 import { createAbortError } from "../../ipc/service";
 import { parseDuration } from "../../utils";
-import { readJsonBody } from "../body";
+import { readOptionalJsonBody } from "../body";
 import { parseActionRef } from "../../catalog/resolve-action";
 import {
   actionForbiddenResponse,
@@ -376,13 +378,37 @@ async function handleRunsList(ctx: RouteContext): Promise<Response> {
   }
 }
 
+/** 可选 body 读取失败时的错误信封响应（与 actions 路由的 413/400 映射对齐）。 */
+function optionalBodyErrorResponse(
+  error: unknown,
+  corsHeaders: Record<string, string>
+): Response {
+  const anyError = error as any;
+  if (anyError?.name === "RequestTooLargeError" || anyError?.code === "REQUEST_TOO_LARGE") {
+    return jsonResponse(
+      { ok: false, error: { code: REQUEST_TOO_LARGE, message: anyError.message } },
+      413,
+      corsHeaders
+    );
+  }
+  return jsonResponse(
+    { ok: false, error: { code: INVALID_JSON, message: anyError.message } },
+    400,
+    corsHeaders
+  );
+}
+
 /** Runs Clear: POST /api/v2/runs/clear, DELETE /api/v2/runs */
 async function handleRunsClear(ctx: RouteContext): Promise<Response> {
   const { req, url, corsHeaders, options, service, activePolicy: policy } = ctx;
   try {
     let body: any = {};
     if (req.method === "POST" || req.headers.get("content-type")?.includes("json")) {
-      body = await readJsonBody(req, { maxBytes: options.maxBodyBytes }).catch(() => ({}));
+      const readResult = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+      if (!readResult.ok) {
+        return optionalBodyErrorResponse(readResult.error, corsHeaders);
+      }
+      body = readResult.body;
     }
     const packageId = url.searchParams.get("packageId") || body.packageId || undefined;
     const actionId = url.searchParams.get("actionId") || body.actionId || undefined;
@@ -469,7 +495,11 @@ async function handleRunsCleanExpired(ctx: RouteContext): Promise<Response> {
   try {
     let body: any = {};
     if (req.headers.get("content-type")?.includes("json")) {
-      body = await readJsonBody(req, { maxBytes: options.maxBodyBytes }).catch(() => ({}));
+      const readResult = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+      if (!readResult.ok) {
+        return optionalBodyErrorResponse(readResult.error, corsHeaders);
+      }
+      body = readResult.body;
     }
     let cleanedCount = 0;
     if (service.runs.cleanExpired) {
@@ -719,10 +749,11 @@ async function handleRunCancel(ctx: RouteContext, runId: string): Promise<Respon
       }
     }
   }
-  let body: any = {};
-  try {
-    body = await readJsonBody(req, { maxBytes: options.maxBodyBytes });
-  } catch {}
+  const bodyRead = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+  if (!bodyRead.ok) {
+    return optionalBodyErrorResponse(bodyRead.error, corsHeaders);
+  }
+  const body = bodyRead.body;
 
   const reason = body?.reason || "Cancelled by client request";
   const cancelResult = await service.runs.cancel(runId, reason);
