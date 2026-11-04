@@ -11,9 +11,9 @@ import {
   PATH_TRAVERSAL,
   isConfigEncryptionError,
 } from "../../errors";
-import { resolveEnvValue } from "../../runtime";
-import { isSecretConfigKey, sanitizeConfigDefinitions } from "../../storage";
-import { assertConcreteConfigKey, isConfigTemplate } from "../../project/config-declarations";
+import { sanitizeConfigDefinitions } from "../../storage";
+import { assertConcreteConfigKey } from "../../project/config-declarations";
+import { buildConfigEnvChecks } from "../../project/config-env";
 import { readJsonBody } from "../body";
 import {
   getSubPath,
@@ -76,22 +76,7 @@ async function handleConfigEnvCheck(ctx: RouteContext): Promise<Response> {
     const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
     const pkg = pkgs.find((p) => p.id === targetPackageId);
     const declared = pkg?.config || {};
-    const envChecks: any[] = [];
-    for (const [k, def] of Object.entries(declared as Record<string, any>)) {
-      if (isConfigTemplate(k)) {
-        continue;
-      }
-      const resolved = resolveEnvValue(k, def, targetPackageId);
-      const matchedEnv = resolved?.envKey || null;
-      envChecks.push({
-        key: k,
-        required: def.default === undefined,
-        satisfied: Boolean(resolved !== undefined || def.default !== undefined),
-        matchedEnv,
-        hasDefault: def.default !== undefined,
-        secret: isSecretConfigKey(k, def),
-      });
-    }
+    const envChecks = buildConfigEnvChecks(declared, targetPackageId);
     return jsonResponse({ ok: true, packageId: targetPackageId, envChecks }, 200, corsHeaders);
   } catch (err: any) {
     return configErrorResponse(err, corsHeaders, CONFIG_ENV_ERROR);

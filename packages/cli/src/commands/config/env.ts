@@ -1,9 +1,5 @@
-import { resolveEnvValue } from "@actiondock/core";
+import { buildConfigEnvChecks } from "@actiondock/core/project";
 import { fetchRemoteConfigEnv } from "@actiondock/core/profile";
-import {
-  isConfigTemplate,
-  isSecretConfigKey,
-} from "@actiondock/core/project";
 import type { Command } from "commander";
 import { renderConfigEnv, renderResult } from "../../renderer";
 import type { CliContext, EnvCheckItem } from "../../types";
@@ -58,26 +54,7 @@ export function registerConfigEnvCommand(configCmd: Command, context?: CliContex
       });
 
       const declared = projConfig.config || {};
-      const envChecks: EnvCheckItem[] = [];
-
-      for (const [key, itemDef] of Object.entries(declared)) {
-        // 通配模板项跳过环境诊断，不计入满足率统计
-        if (isConfigTemplate(key)) {
-          continue;
-        }
-
-        const resolved = resolveEnvValue(key, itemDef, projConfig.id);
-        const hasDefault = itemDef.default !== undefined;
-        const satisfied = resolved !== undefined || hasDefault;
-        envChecks.push({
-          key,
-          required: Boolean(itemDef.required),
-          satisfied,
-          matchedEnv: resolved ? resolved.matchedKey : null,
-          hasDefault,
-          secret: isSecretConfigKey(key, itemDef),
-        });
-      }
+      const envChecks: EnvCheckItem[] = buildConfigEnvChecks(declared, projConfig.id);
 
       const allSatisfied = envChecks.every((c) => !c.required || c.satisfied);
       const payload = {
