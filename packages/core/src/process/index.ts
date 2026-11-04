@@ -12,3 +12,4 @@ export * from "./context-process";
 export * from "./process-driver";
 export * from "./command-executor";
 export * from "./converters";
+export * from "./fallback";
