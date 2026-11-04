@@ -308,6 +308,205 @@ function registerRunsShowCommand(runsCmd: Command, context?: CliContext): void {
 }
 
 /**
+ * watch 来源解析预算与总预算的截止时间管理：统一挂接定时器与清理。
+ *
+ * 双定时器（总预算 + request-id 解析预算）的挂接与清理收敛于此，
+ * 杜绝清理逻辑分散在多个 finally 导致任一路径泄漏定时器。
+ */
+interface WatchDeadlineBudget {
+  /** 总预算截止时间（未指定 --timeout 时为 undefined） */
+  overallDeadline?: number;
+  /** 总预算定时器（随总截止时间挂接） */
+  timeoutTimer?: NodeJS.Timeout;
+  /** 清理全部已挂接定时器（幂等） */
+  dispose(): void;
+}
+
+/** 创建 watch 截止时间预算管理器：挂接总预算定时器并返回统一清理入口。 */
+function createWatchDeadlineBudget(
+  overallDeadline: number | undefined,
+  commandStartedAt: number,
+  timeoutController: AbortController | undefined
+): WatchDeadlineBudget {
+  let timeoutTimer: NodeJS.Timeout | undefined;
+  if (overallDeadline !== undefined) {
+    const remainingDelay = Math.max(0, overallDeadline - commandStartedAt);
+    timeoutTimer = setTimeout(() => {
+      timeoutController?.abort();
+    }, remainingDelay);
+    if (timeoutTimer.unref) timeoutTimer.unref();
+  }
+  return {
+    overallDeadline,
+    timeoutTimer,
+    dispose() {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+    },
+  };
+}
+
+/**
+ * 阶段函数：解析 watch 来源（request-id 解析、来源合并去重、存在性与归属校验）。
+ *
+ * 单一职责：将位置参数 run ID 与 --request-id 解析为去重后的 WatchRunSource
+ * 列表，并完成存在性与包归属校验；解析预算内未命中或校验失败时抛出对应错误。
+ */
+async function resolveWatchSources(args: {
+  service: ActionDockService;
+  watchIds: string[];
+  requestIds: string[];
+  resolvedType: "local" | "remote";
+  normalizedPackageId: string | undefined;
+  whereDescription: string;
+  resolveTimeoutLabel: string;
+  intervalMs: number;
+  commandStartedAt: number;
+  resolveTimeoutMs: number;
+  overallDeadline: number | undefined;
+  externalSignal: AbortSignal | undefined;
+  timeoutControllerSignal: AbortSignal | undefined;
+  readSignal: AbortSignal | undefined;
+}): Promise<WatchRunSource[]> {
+  const {
+    service,
+    watchIds,
+    requestIds,
+    resolvedType,
+    normalizedPackageId,
+    whereDescription,
+    resolveTimeoutLabel,
+    intervalMs,
+    commandStartedAt,
+    resolveTimeoutMs,
+    overallDeadline,
+    externalSignal,
+    timeoutControllerSignal,
+    readSignal,
+  } = args;
+
+  // 1. 解析 requestId
+  const resolvedMap = new Map<string, RequestIdResolution>();
+  if (requestIds.length > 0) {
+    const current = Date.now();
+    const resolveDeadline =
+      overallDeadline !== undefined
+        ? Math.min(overallDeadline, commandStartedAt + resolveTimeoutMs)
+        : commandStartedAt + resolveTimeoutMs;
+    const remainingResolveBudgetMs = Math.max(0, resolveDeadline - current);
+
+    const resolveTimeoutController = new AbortController();
+    let resolveTimer: NodeJS.Timeout | undefined;
+    if (remainingResolveBudgetMs < Infinity) {
+      resolveTimer = setTimeout(() => {
+        resolveTimeoutController.abort();
+      }, remainingResolveBudgetMs);
+      if (resolveTimer.unref) resolveTimer.unref();
+    }
+
+    const resolveSignals: AbortSignal[] = [resolveTimeoutController.signal];
+    if (externalSignal) resolveSignals.push(externalSignal);
+    if (timeoutControllerSignal) resolveSignals.push(timeoutControllerSignal);
+    const resolveSignal = AbortSignal.any(resolveSignals);
+
+    let hits: RequestIdResolution[] = [];
+    let unresolved: string[] = [];
+    try {
+      const res = await resolveRunsByRequestIds(
+        service,
+        requestIds,
+        {
+          packageId: normalizedPackageId,
+          intervalMs,
+          resolveTimeoutMs: remainingResolveBudgetMs,
+          deadline: resolveDeadline,
+          signal: resolveSignal,
+        }
+      );
+      hits = res.resolved;
+      unresolved = res.unresolved;
+    } finally {
+      if (resolveTimer) clearTimeout(resolveTimer);
+    }
+
+    // 查询返回后再次校验截止时间
+    if (unresolved.length > 0 || Date.now() >= resolveDeadline) {
+      const missingList = unresolved.length > 0 ? unresolved : requestIds;
+      throw new ExecutionError(
+        `Request ID(s) not found ${whereDescription} within ${resolveTimeoutLabel}: ${missingList.join(", ")}`
+      );
+    }
+
+    for (const hit of hits) {
+      resolvedMap.set(hit.requestId, hit);
+    }
+  }
+
+  // 2. 保持用户输入顺序与 runId 去重
+  const sources: WatchRunSource[] = [];
+  const seenRunIds = new Set<string>();
+
+  // 先按用户输入的位置参数添加
+  for (const id of watchIds) {
+    if (seenRunIds.has(id)) continue;
+    seenRunIds.add(id);
+    sources.push({ runId: id, source: resolvedType });
+  }
+
+  // 再按用户输入的 --request-id 顺序添加或补齐
+  for (const reqId of requestIds) {
+    const hit = resolvedMap.get(reqId);
+    if (!hit) continue;
+    const existing = sources.find((s) => s.runId === hit.runId);
+    if (existing) {
+      if (!existing.requestId) existing.requestId = hit.requestId;
+      if (!existing.initialRecord) existing.initialRecord = hit.record;
+    } else if (!seenRunIds.has(hit.runId)) {
+      seenRunIds.add(hit.runId);
+      sources.push({
+        runId: hit.runId,
+        source: resolvedType,
+        requestId: hit.requestId,
+        initialRecord: hit.record,
+      });
+    }
+  }
+
+  // 3. 校验位置参数 runId 是否存在与归属校验
+  const notFound: string[] = [];
+  for (const source of sources) {
+    if (!source.initialRecord) {
+      const record = await service.runs.get(source.runId, { signal: readSignal });
+      if (record) {
+        if (normalizedPackageId && record.packageId !== normalizedPackageId) {
+          notFound.push(source.runId);
+        } else {
+          source.initialRecord = record;
+        }
+      } else {
+        notFound.push(source.runId);
+      }
+    } else if (normalizedPackageId && source.initialRecord.packageId !== normalizedPackageId) {
+      notFound.push(source.runId);
+    }
+  }
+
+  if (notFound.length > 0) {
+    throw new ExecutionError(
+      `Run record(s) not found ${whereDescription}: ${notFound.join(", ")}`
+    );
+  }
+
+  if (sources.length === 0) {
+    throw new ArgumentError("At least one valid run is required for watch");
+  }
+
+  return sources;
+}
+
+/**
  * 注册 runs watch 子命令：阻塞等待指定运行到达终态并聚合输出结果。
  */
 function registerRunsWatchCommand(runsCmd: Command, context?: CliContext): void {
@@ -348,25 +547,21 @@ function registerRunsWatchCommand(runsCmd: Command, context?: CliContext): void 
         "--resolve-timeout"
       );
 
-      // 从命令入口开始计算统一绝对截止时间
+      // 从命令入口开始计算统一绝对截止时间，并经预算管理器统一挂接与清理定时器
       const commandStartedAt = Date.now();
       const overallDeadline =
         timeoutMs !== undefined ? commandStartedAt + timeoutMs : undefined;
 
-      const effectiveControl = context?.control;
-      const externalSignal = effectiveControl?.signal;
+      const externalSignal = context?.control?.signal;
 
       // 绑定统一超时与外部取消信号至读取取消控制器
       const timeoutController =
         overallDeadline !== undefined ? new AbortController() : undefined;
-      let timeoutTimer: NodeJS.Timeout | undefined;
-      if (overallDeadline !== undefined) {
-        const remainingDelay = Math.max(0, overallDeadline - commandStartedAt);
-        timeoutTimer = setTimeout(() => {
-          timeoutController?.abort();
-        }, remainingDelay);
-        if (timeoutTimer.unref) timeoutTimer.unref();
-      }
+      const budget = createWatchDeadlineBudget(
+        overallDeadline,
+        commandStartedAt,
+        timeoutController
+      );
 
       const readSignal =
         externalSignal && timeoutController
@@ -393,123 +588,25 @@ function registerRunsWatchCommand(runsCmd: Command, context?: CliContext): void 
                   ? `in package '${normalizedPackageId}'`
                   : "in current project or any linked packages";
 
-            // 1. 解析 requestId
-            const resolvedMap = new Map<string, RequestIdResolution>();
-            if (requestIds.length > 0) {
-              const current = Date.now();
-              const resolveDeadline =
-                overallDeadline !== undefined
-                  ? Math.min(overallDeadline, commandStartedAt + resolveTimeoutMs)
-                  : commandStartedAt + resolveTimeoutMs;
-              const remainingResolveBudgetMs = Math.max(0, resolveDeadline - current);
+            // 来源解析阶段：request-id 解析、合并去重与存在性/归属校验
+            const sources = await resolveWatchSources({
+              service,
+              watchIds,
+              requestIds,
+              resolvedType: resolved.type,
+              normalizedPackageId,
+              whereDescription,
+              resolveTimeoutLabel: options.resolveTimeout,
+              intervalMs,
+              commandStartedAt,
+              resolveTimeoutMs,
+              overallDeadline,
+              externalSignal,
+              timeoutControllerSignal: timeoutController?.signal,
+              readSignal,
+            });
 
-              const resolveTimeoutController = new AbortController();
-              let resolveTimer: NodeJS.Timeout | undefined;
-              if (remainingResolveBudgetMs < Infinity) {
-                resolveTimer = setTimeout(() => {
-                  resolveTimeoutController.abort();
-                }, remainingResolveBudgetMs);
-                if (resolveTimer.unref) resolveTimer.unref();
-              }
-
-              const resolveSignals: AbortSignal[] = [resolveTimeoutController.signal];
-              if (externalSignal) resolveSignals.push(externalSignal);
-              if (timeoutController) resolveSignals.push(timeoutController.signal);
-              const resolveSignal = AbortSignal.any(resolveSignals);
-
-              let hits: RequestIdResolution[] = [];
-              let unresolved: string[] = [];
-              try {
-                const res = await resolveRunsByRequestIds(
-                  service,
-                  requestIds,
-                  {
-                    packageId: normalizedPackageId,
-                    intervalMs,
-                    resolveTimeoutMs: remainingResolveBudgetMs,
-                    deadline: resolveDeadline,
-                    signal: resolveSignal,
-                  }
-                );
-                hits = res.resolved;
-                unresolved = res.unresolved;
-              } finally {
-                if (resolveTimer) clearTimeout(resolveTimer);
-              }
-
-              // 查询返回后再次校验截止时间
-              if (unresolved.length > 0 || Date.now() >= resolveDeadline) {
-                const missingList = unresolved.length > 0 ? unresolved : requestIds;
-                throw new ExecutionError(
-                  `Request ID(s) not found ${whereDescription} within ${options.resolveTimeout}: ${missingList.join(", ")}`
-                );
-              }
-
-              for (const hit of hits) {
-                resolvedMap.set(hit.requestId, hit);
-              }
-            }
-
-            // 2. 保持用户输入顺序与 runId 去重
-            const sources: WatchRunSource[] = [];
-            const seenRunIds = new Set<string>();
-
-            // 先按用户输入的位置参数添加
-            for (const id of watchIds) {
-              if (seenRunIds.has(id)) continue;
-              seenRunIds.add(id);
-              sources.push({ runId: id, source: resolved.type });
-            }
-
-            // 再按用户输入的 --request-id 顺序添加或补齐
-            for (const reqId of requestIds) {
-              const hit = resolvedMap.get(reqId);
-              if (!hit) continue;
-              const existing = sources.find((s) => s.runId === hit.runId);
-              if (existing) {
-                if (!existing.requestId) existing.requestId = hit.requestId;
-                if (!existing.initialRecord) existing.initialRecord = hit.record;
-              } else if (!seenRunIds.has(hit.runId)) {
-                seenRunIds.add(hit.runId);
-                sources.push({
-                  runId: hit.runId,
-                  source: resolved.type,
-                  requestId: hit.requestId,
-                  initialRecord: hit.record,
-                });
-              }
-            }
-
-            // 3. 校验位置参数 runId 是否存在与归属校验
-            const notFound: string[] = [];
-            for (const source of sources) {
-              if (!source.initialRecord) {
-                const record = await service.runs.get(source.runId, { signal: readSignal });
-                if (record) {
-                  if (normalizedPackageId && record.packageId !== normalizedPackageId) {
-                    notFound.push(source.runId);
-                  } else {
-                    source.initialRecord = record;
-                  }
-                } else {
-                  notFound.push(source.runId);
-                }
-              } else if (normalizedPackageId && source.initialRecord.packageId !== normalizedPackageId) {
-                notFound.push(source.runId);
-              }
-            }
-
-            if (notFound.length > 0) {
-              throw new ExecutionError(
-                `Run record(s) not found ${whereDescription}: ${notFound.join(", ")}`
-              );
-            }
-
-            if (sources.length === 0) {
-              throw new ArgumentError("At least one valid run is required for watch");
-            }
-
-            // 4. 等待结果
+            // 等待结果
             const remainingOverallMs =
               overallDeadline !== undefined
                 ? Math.max(0, overallDeadline - Date.now())
@@ -526,48 +623,14 @@ function registerRunsWatchCommand(runsCmd: Command, context?: CliContext): void 
               context,
             });
 
-            // 5. 输出结果（携带 reason、timedOut、interrupted 与逐运行结果）
-            if (options.json) {
-              writeStdout(
-                JSON.stringify(
-                  {
-                    ok: aggregation.ok,
-                    timedOut: aggregation.timedOut,
-                    interrupted: aggregation.interrupted,
-                    reason: aggregation.reason,
-                    runs: aggregation.runs.map((r) => ({
-                      runId: r.runId,
-                      source: r.source,
-                      ...(r.requestId !== undefined ? { requestId: r.requestId } : {}),
-                      status: r.status,
-                      terminal: r.terminal,
-                      ...(r.data !== undefined ? { data: r.data } : {}),
-                      ...(r.error !== undefined ? { error: r.error } : {}),
-                    })),
-                  },
-                  null,
-                  2
-                ),
-                context
-              );
-            } else {
-              writeStdout(
-                renderWatchSummary(
-                  aggregation,
-                  resolved.type === "remote" ? remoteTargetSuffix(resolved) : undefined
-                ),
-                context
-              );
-            }
-
-            if (!aggregation.ok) {
-              if (context) {
-                context.exitCode = 1;
-              }
-              if (!context?.control) {
-                process.exitCode = 1;
-              }
-            }
+            // 输出阶段：JSON 与人类双格式渲染与退出码设置
+            renderWatchOutcome({
+              aggregation,
+              json: options.json,
+              remoteSuffix:
+                resolved.type === "remote" ? remoteTargetSuffix(resolved) : undefined,
+              context,
+            });
           },
           {
             localRoot: () => resolveLocalRunScope(options.package).targetPackageRoot,
@@ -575,10 +638,59 @@ function registerRunsWatchCommand(runsCmd: Command, context?: CliContext): void 
           }
         );
       } finally {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        budget.dispose();
       }
     });
 
+}
+
+/**
+ * 阶段函数：渲染 watch 终态结果（JSON 与人类可读双格式）并设置退出码。
+ * 携带 reason、timedOut、interrupted 与逐运行结果，失败结果置退出码 1。
+ */
+function renderWatchOutcome(args: {
+  aggregation: Awaited<ReturnType<typeof pollRunsUntilTerminal>>;
+  json: boolean;
+  remoteSuffix: string | undefined;
+  context: CliContext | undefined;
+}): void {
+  const { aggregation, json, remoteSuffix, context } = args;
+
+  if (json) {
+    writeStdout(
+      JSON.stringify(
+        {
+          ok: aggregation.ok,
+          timedOut: aggregation.timedOut,
+          interrupted: aggregation.interrupted,
+          reason: aggregation.reason,
+          runs: aggregation.runs.map((r) => ({
+            runId: r.runId,
+            source: r.source,
+            ...(r.requestId !== undefined ? { requestId: r.requestId } : {}),
+            status: r.status,
+            terminal: r.terminal,
+            ...(r.data !== undefined ? { data: r.data } : {}),
+            ...(r.error !== undefined ? { error: r.error } : {}),
+          })),
+        },
+        null,
+        2
+      ),
+      context
+    );
+  } else {
+    writeStdout(renderWatchSummary(aggregation, remoteSuffix), context);
+  }
+
+  if (!aggregation.ok) {
+    if (context) {
+      context.exitCode = 1;
+    }
+    if (!context?.control) {
+      process.exitCode = 1;
+    }
+  }
 }
 
 /**
