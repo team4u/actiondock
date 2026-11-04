@@ -13,6 +13,7 @@ import {
 } from "../input";
 import { validateActionInputValue } from "../value-validator";
 import { assertConcreteConfigKey } from "../project/config-declarations";
+import { SECRET_MASK } from "../storage/mask";
 import { parseDuration } from "../utils";
 import { ExitCode, type StandaloneDispatcherOptions } from "./standalone";
 
@@ -470,7 +471,7 @@ export async function handleConfig(
     for (const v of views) {
       if (v.configured) {
         if (v.secret && v.value === undefined) {
-          dict[v.key] = "********";
+          dict[v.key] = SECRET_MASK;
         } else if (v.value !== undefined) {
           dict[v.key] = v.value;
         }

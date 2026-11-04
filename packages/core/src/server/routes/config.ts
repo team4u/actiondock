@@ -11,7 +11,7 @@ import {
   PATH_TRAVERSAL,
   isConfigEncryptionError,
 } from "../../errors";
-import { sanitizeConfigDefinitions } from "../../storage";
+import { sanitizeConfigDefinitions, SECRET_MASK } from "../../storage";
 import { assertConcreteConfigKey } from "../../project/config-declarations";
 import { buildConfigEnvChecks } from "../../project/config-env";
 import { readJsonBody } from "../body";
@@ -107,7 +107,7 @@ async function handleConfigQuery(ctx: RouteContext): Promise<Response> {
       maskedPaths[v.key] = v.redactedPaths || [];
       if (v.secret && v.value === undefined) {
         if (v.redactedPaths && v.redactedPaths.length > 0) {
-          maskedValues[v.key] = "********";
+          maskedValues[v.key] = SECRET_MASK;
         } else {
           maskedValues[v.key] = undefined;
         }

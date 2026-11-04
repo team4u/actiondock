@@ -10,6 +10,7 @@ import {
   redactConfigValueAtPaths,
   redactConfigValueForDeclarations,
   sanitizeConfigDefinitions,
+  SECRET_MASK,
 } from "../storage/mask";
 import type { RemoteClientRequestOptions } from "./transport";
 import { buildQueryString, fetchRemoteJson } from "./transport";
@@ -115,7 +116,7 @@ export function normalizeRemoteConfigResponse(
     declared: sanitizeConfigDefinitions({ ...localDeclared, ...remoteDeclared }) ?? {},
     items,
     values: Object.fromEntries(items.map((item) => [item.key,
-      item.value === undefined && item.redactedPaths.includes("") ? "********" : item.value,
+      item.value === undefined && item.redactedPaths.includes("") ? SECRET_MASK : item.value,
     ])),
     masked: Object.fromEntries(items.map((item) => [item.key, item.redactedPaths])),
   };
