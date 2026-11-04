@@ -201,6 +201,11 @@ export async function runFrozenInstall(
 
 /**
  * 检查项目是否存在未完成提交的悬空事务。
+ *
+ * 边界安全：事务目录不存在（ENOENT）视为无悬空事务；单条 transaction.json
+ * 解析失败按无事务处理（与恢复链路的客错语义一致）；其余读取异常（如目录
+ * 存在但不可读）输出告警并按存在悬空事务处理，杜绝损坏的悬空事务绕过
+ * 恢复链路被后续写操作静默覆盖。
  */
 export function hasPendingTransactions(projectRoot: string): boolean {
   if (isProjectLockHeld(projectRoot)) {
@@ -208,27 +213,48 @@ export function hasPendingTransactions(projectRoot: string): boolean {
   }
 
   const txBaseDir = join(projectRoot, ".actiondock", "transactions");
-  if (!existsSync(txBaseDir)) {
-    return false;
-  }
-
+  let entries: string[];
   try {
-    const entries = readdirSync(txBaseDir);
-    for (const entry of entries) {
-      const metaPath = join(txBaseDir, entry, "transaction.json");
-      if (existsSync(metaPath)) {
-        const raw = readFileSync(metaPath, "utf-8");
-        const meta = JSON.parse(raw);
-        if (meta.status === "pending") {
-          return true;
-        }
-      }
+    entries = readdirSync(txBaseDir);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return false;
     }
-  } catch {
-    return false;
+    console.warn(
+      `[Transactions] Failed to inspect pending transactions at '${txBaseDir}': ${err?.message || String(err)}`
+    );
+    return true;
   }
 
-  return false;
+  let sawUnreadableEntry = false;
+  for (const entry of entries) {
+    const metaPath = join(txBaseDir, entry, "transaction.json");
+    if (!existsSync(metaPath)) {
+      continue;
+    }
+    let raw: string;
+    try {
+      raw = readFileSync(metaPath, "utf-8");
+    } catch (err: any) {
+      console.warn(
+        `[Transactions] Failed to read transaction metadata at '${metaPath}': ${err?.message || String(err)}`
+      );
+      sawUnreadableEntry = true;
+      continue;
+    }
+    let meta: any;
+    try {
+      meta = JSON.parse(raw);
+    } catch {
+      // 损坏的元数据按无事务处理：无法判定状态的事务不触发恢复链路
+      continue;
+    }
+    if (meta?.status === "pending") {
+      return true;
+    }
+  }
+
+  return sawUnreadableEntry;
 }
 
 /**
