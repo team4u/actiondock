@@ -1,4 +1,5 @@
-import { cpSync, existsSync, renameSync, rmSync } from "node:fs";
+import { existsSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { ACTIONDOCK_VERSION } from "@actiondock/core";
 import { traverseDirectory } from "@actiondock/core/project";
 import { BuilderError } from "./errors";
@@ -7,6 +8,9 @@ import { BuilderError } from "./errors";
  * builder 包内共享的文件系统基础设施。
  * 消除 pack / build / exporter 三个业务模块中成体系的重复实现，
  * 保证目录扫描排序与原子移动等关键行为存在单一事实源。
+ *
+ * 全部目录移动采用 fs/promises 异步 IO（rename 本身原子），
+ * 构建大目录搬迁不阻塞事件循环，重试退避保持真实并发语义。
  */
 
 /**
@@ -16,11 +20,13 @@ import { BuilderError } from "./errors";
 const TRANSIENT_MOVE_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES", "ENOTEMPTY"]);
 const MOVE_RETRY_ATTEMPTS = 5;
 
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 export async function moveDirAtomic(src: string, dest: string): Promise<void> {
   let lastErr: any;
   for (let attempt = 1; attempt <= MOVE_RETRY_ATTEMPTS; attempt++) {
     try {
-      renameSync(src, dest);
+      await fsPromises.rename(src, dest);
       return;
     } catch (err: any) {
       lastErr = err;
@@ -31,7 +37,7 @@ export async function moveDirAtomic(src: string, dest: string): Promise<void> {
       if (!TRANSIENT_MOVE_ERROR_CODES.has(err?.code)) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 50 * attempt));
+      await sleep(50 * attempt);
     }
   }
 
@@ -42,23 +48,23 @@ export async function moveDirAtomic(src: string, dest: string): Promise<void> {
   // 跨设备场景：先复制到 dest 同父目录下的临时目录，再同设备 rename 保证 dest 提升的原子性
   const tempDest = `${dest}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    cpSync(src, tempDest, { recursive: true });
+    await fsPromises.cp(src, tempDest, { recursive: true });
     for (let attempt = 1; attempt <= MOVE_RETRY_ATTEMPTS; attempt++) {
       try {
-        renameSync(tempDest, dest);
+        await fsPromises.rename(tempDest, dest);
         break;
       } catch (err: any) {
         if (attempt === MOVE_RETRY_ATTEMPTS || !TRANSIENT_MOVE_ERROR_CODES.has(err?.code)) {
           throw err;
         }
-        await new Promise((r) => setTimeout(r, 50 * attempt));
+        await sleep(50 * attempt);
       }
     }
-    rmSync(src, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await fsPromises.rm(src, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } catch (err) {
     if (existsSync(tempDest)) {
       try {
-        rmSync(tempDest, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        await fsPromises.rm(tempDest, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       } catch {
         // 忽略临时目录清理异常
       }
@@ -106,7 +112,7 @@ export async function replaceDirAtomic(stagingDir: string, targetDir: string): P
       // staging 提升失败：清理可能残留的损坏目标目录，并将 backup 恢复至 targetDir
       if (existsSync(targetDir)) {
         try {
-          rmSync(targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+          await fsPromises.rm(targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         } catch {
           // 忽略清理残余异常
         }
@@ -123,14 +129,14 @@ export async function replaceDirAtomic(stagingDir: string, targetDir: string): P
     }
 
     // 只有新 target 完整成功后才能删除 backup
-    rmSync(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await fsPromises.rm(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } else {
     try {
       await moveDirAtomic(stagingDir, targetDir);
     } catch (err) {
       if (existsSync(targetDir)) {
         try {
-          rmSync(targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+          await fsPromises.rm(targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         } catch {
           // 忽略清理残余异常
         }
