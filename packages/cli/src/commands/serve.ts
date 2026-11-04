@@ -37,6 +37,319 @@ import {
 } from "../utils";
 
 /**
+ * 解析 HTTPS/TLS 传输配置：显式证书装载、成对校验与自签回退。
+ */
+async function resolveServeTls(options: any, host: string): Promise<ServerTlsOptions | undefined> {
+  const httpsEnabled = Boolean(
+    options.https ||
+      options.tlsCert ||
+      options.tlsKey ||
+      process.env?.ACTIONDOCK_HTTPS === "true" ||
+      process.env?.ACTIONDOCK_HTTPS === "1" ||
+      process.env?.ACTIONDOCK_TLS_CERT ||
+      process.env?.ACTIONDOCK_TLS_KEY
+  );
+  if (!httpsEnabled) {
+    return undefined;
+  }
+
+  const certPath = options.tlsCert || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_CERT : undefined);
+  const keyPath = options.tlsKey || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_KEY : undefined);
+  const caPath = options.tlsCa || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_CA : undefined);
+  const passphrase = options.tlsPassphrase || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_PASSPHRASE : undefined);
+
+  if (certPath && keyPath) {
+    try {
+      return {
+        certPath: resolve(certPath),
+        keyPath: resolve(keyPath),
+        ca: caPath ? readFileSync(resolve(caPath), "utf-8") : undefined,
+        passphrase,
+      };
+    } catch (err: any) {
+      throw new ArgumentError(`Failed to read TLS certificate/key files: ${err.message}`);
+    }
+  }
+  if (certPath || keyPath) {
+    throw new ArgumentError("Both --tls-cert and --tls-key must be provided together");
+  }
+  const selfSigned = await ensureSelfSignedCertificate({ host });
+  return {
+    cert: selfSigned.cert,
+    key: selfSigned.key,
+    certPath: selfSigned.certPath,
+    keyPath: selfSigned.keyPath,
+  };
+}
+
+/**
+ * 解析 --views 选项为视图配置对象，解析失败抛出 ArgumentError。
+ */
+function resolveCliViews(
+  rawViews: unknown
+): Record<string, ServerViewOptions> | ServerViewOptions[] | undefined {
+  if (!rawViews) {
+    return undefined;
+  }
+  try {
+    const parsed = typeof rawViews === "string" ? JSON.parse(rawViews) : rawViews;
+    return (
+      parsed &&
+      typeof parsed === "object" &&
+      "views" in parsed &&
+      (typeof (parsed as Record<string, unknown>).views === "object" || Array.isArray((parsed as Record<string, unknown>).views))
+        ? (parsed as Record<string, unknown>).views as Record<string, ServerViewOptions> | ServerViewOptions[]
+        : (parsed as Record<string, ServerViewOptions> | ServerViewOptions[])
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new ArgumentError(`Failed to parse --views option: ${msg}`);
+  }
+}
+
+/**
+ * 汇总三层视图配置：清单内嵌、文件、命令行，命令行优先级最高。
+ */
+function resolveServeViews(
+  options: any,
+  projectConfig: ActionDockManifest | undefined
+): Record<string, ServerViewOptions> | ServerViewOptions[] | undefined {
+  const fileViews = options.viewsFile ? loadViewsFromFile(options.viewsFile) : undefined;
+  const cliViews = resolveCliViews(options.views);
+  return mergeServerViews(
+    mergeServerViews(projectConfig?.server?.views, fileViews),
+    cliViews
+  );
+}
+
+/**
+ * 解析显式包集合：将 --package/--action 与视图白名单中的全部目标解析为
+ * 去重后的显式包目录列表、包白名单与已解析包标识列表。
+ * 当前工程根目录本身不进入显式包列表。
+ */
+function collectExplicitPackages(args: {
+  rawPackages: string[];
+  rawActions: string[];
+  viewsConfig?: Record<string, ServerViewOptions> | ServerViewOptions[];
+  projectRoot: string | null;
+  customHome?: string;
+  context?: CliContext;
+}): {
+  explicitPackages: Array<{ packageRoot: string }>;
+  packageAllowlist: string[] | undefined;
+  resolvedPackageIds: string[];
+} {
+  const { rawPackages, rawActions, viewsConfig, projectRoot, customHome, context } = args;
+  const packageAllowlist: string[] | undefined = rawPackages.length > 0 ? [] : undefined;
+  const resolvedPackageIds: string[] = [];
+  const explicitPackages: Array<{ packageRoot: string }> = [];
+
+  const appendExplicitPackage = (root: string): void => {
+    if (!projectRoot || root !== projectRoot) {
+      if (!explicitPackages.some((p) => p.packageRoot === root)) {
+        explicitPackages.push({ packageRoot: root });
+      }
+    }
+  };
+
+  if (rawPackages.length > 0) {
+    for (const pkgId of rawPackages) {
+      // * 是全授权标记而非真实包：不解析路径、不进 registry，直接透传至 packageAllowlist
+      if (pkgId === "*") {
+        if (!packageAllowlist!.includes("*")) {
+          packageAllowlist!.push("*");
+        }
+        continue;
+      }
+      const root = resolvePackageRoot(pkgId, projectRoot || undefined, customHome);
+      if (!root) {
+        throw packageNotFoundError(pkgId);
+      }
+      appendExplicitPackage(root);
+      let resolvedId = pkgId;
+      try {
+        const config = loadProjectConfig(root);
+        if (config.id) {
+          resolvedId = config.id;
+          if (!packageAllowlist!.includes(config.id)) {
+            packageAllowlist!.push(config.id);
+          }
+        }
+      } catch (err: unknown) {
+        // 防御与透明：清单解析失败时降级使用原始标识符，但输出告警保留诊断线索
+        const reason = err instanceof Error ? err.message : String(err);
+        writeStderr(
+          `Warning: Failed to load manifest for package '${pkgId}' at '${root}', using raw identifier: ${reason}`,
+          context
+        );
+      }
+      if (!packageAllowlist!.includes(pkgId)) {
+        packageAllowlist!.push(pkgId);
+      }
+      if (!resolvedPackageIds.includes(resolvedId)) {
+        resolvedPackageIds.push(resolvedId);
+      }
+    }
+  }
+
+  if (rawActions.length > 0) {
+    for (const actRef of rawActions) {
+      try {
+        const parsed = parseActionRef(actRef);
+        if (parsed.packageId) {
+          const root = resolvePackageRoot(parsed.packageId, projectRoot || undefined, customHome);
+          if (root) {
+            appendExplicitPackage(root);
+          } else {
+            writeStderr(
+              `Warning: Package '${parsed.packageId}' specified in action '${actRef}' was not found.`,
+              context
+            );
+          }
+        }
+      } catch {
+        // 忽略非标准或短引用形态
+      }
+    }
+  }
+
+  if (viewsConfig) {
+    const viewItems = Array.isArray(viewsConfig) ? viewsConfig : Object.values(viewsConfig);
+    for (const item of viewItems) {
+      if (!item || typeof item !== "object") continue;
+      if (Array.isArray(item.packageAllowlist)) {
+        for (const pkgId of item.packageAllowlist) {
+          if (typeof pkgId === "string" && pkgId !== "*") {
+            const root = resolvePackageRoot(pkgId, projectRoot || undefined, customHome);
+            if (root) {
+              appendExplicitPackage(root);
+            }
+          }
+        }
+      }
+      if (Array.isArray(item.actionAllowlist)) {
+        for (const actRef of item.actionAllowlist) {
+          if (typeof actRef === "string") {
+            try {
+              const parsed = parseActionRef(actRef);
+              if (parsed.packageId) {
+                const root = resolvePackageRoot(parsed.packageId, projectRoot || undefined, customHome);
+                if (root) {
+                  appendExplicitPackage(root);
+                }
+              }
+            } catch (err: unknown) {
+              // 防御与透明：解析动作白名单引用失败时输出警告，不中断服务启动但确保配置异常可观测
+              const reason = err instanceof Error ? err.message : String(err);
+              writeStderr(
+                `Warning: Invalid action reference '${actRef}' in action allowlist: ${reason}`,
+                context
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { explicitPackages, packageAllowlist, resolvedPackageIds };
+}
+
+/**
+ * 打印服务启动横幅与全部运行参数摘要。
+ */
+function printServeBannerDetails(args: {
+  server: { port: number };
+  scheme: string;
+  tls?: ServerTlsOptions;
+  host: string;
+  token?: string;
+  allowQueryToken: boolean;
+  enableManagement: boolean;
+  enableMcp: boolean;
+  corsOrigins: string[] | undefined;
+  maxBodyLabel: string;
+  viewsConfig?: Record<string, ServerViewOptions> | ServerViewOptions[];
+  projectName: string;
+  resolvedPackageIds: string[];
+  actionAllowlist: string[] | undefined;
+  projectRoot: string | null;
+  exposeDebugInfo: boolean;
+  context?: CliContext;
+}): void {
+  const {
+    server,
+    scheme,
+    tls,
+    host,
+    token,
+    allowQueryToken,
+    enableManagement,
+    enableMcp,
+    corsOrigins,
+    maxBodyLabel,
+    viewsConfig,
+    projectName,
+    resolvedPackageIds,
+    actionAllowlist,
+    projectRoot,
+    exposeDebugInfo,
+    context,
+  } = args;
+
+  const displayHost = formatHostForUrl(host);
+  const actualEndpointHost = formatHostForUrl(host === "0.0.0.0" ? "127.0.0.1" : host);
+
+  printServerBanner(
+    `ActionDock 2.0 HTTP Runner Server`,
+    scheme,
+    displayHost,
+    server.port,
+    context,
+    {
+      views: viewsConfig,
+      endpointHost: actualEndpointHost,
+      enableMcp,
+    }
+  );
+  if (resolvedPackageIds.length > 0) {
+    writeStdout(`  * Packages:        ${resolvedPackageIds.join(", ")}`, context);
+  } else {
+    writeStdout(`  * Project:         ${projectName}`, context);
+  }
+  if (actionAllowlist && actionAllowlist.length > 0) {
+    writeStdout(`  * Actions:         ${actionAllowlist.join(", ")}`, context);
+  }
+  if (projectRoot && exposeDebugInfo) {
+    writeStdout(`  * Root Path:       ${projectRoot}`, context);
+  }
+  if (tls) {
+    const tlsDesc = tls.certPath ? `Enabled (${tls.certPath})` : "Enabled (Self-Signed)";
+    writeStdout(`  * TLS / HTTPS:     ${tlsDesc}`, context);
+  }
+  const authDesc = token
+    ? (allowQueryToken ? "Bearer Token / Query Token Enabled" : "Bearer Token Enabled (Query Token Disabled)")
+    : "Disabled (Public/Local)";
+  writeStdout(`  * Authentication:  ${authDesc}`, context);
+  writeStdout(`  * Management APIs: ${enableManagement ? "Enabled" : "Disabled (Default)"}`, context);
+  writeStdout(`  * CORS Origins:    ${corsOrigins ? corsOrigins.join(", ") : "Disabled (Default)"}`, context);
+  writeStdout(`  * Max Body Size:   ${maxBodyLabel}`, context);
+  writeStdout(
+    `  * Health Endpoint: ${scheme}://${actualEndpointHost}:${server.port}/api/v2/health`,
+    context
+  );
+  if (enableMcp) {
+    writeStdout(
+      `  * MCP Endpoint:    ${scheme}://${actualEndpointHost}:${server.port}/mcp`,
+      context
+    );
+  }
+  writeStdout(`======================================================\n`, context);
+  writeStdout(`Server is ready to accept remote requests.`, context);
+  writeStdout(`Press Ctrl+C to terminate.\n`, context);
+}
+
+/**
  * 注册 serve HTTP 服务启动命令。
  * 
  * @param program Commander 实例
@@ -93,46 +406,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       const corsOrigins = normalizeCorsOrigins(options.corsOrigin);
       const exposeDebugInfo = Boolean(options.exposeDebugInfo);
 
-      const httpsEnabled = Boolean(
-        options.https ||
-        options.tlsCert ||
-        options.tlsKey ||
-        process.env?.ACTIONDOCK_HTTPS === "true" ||
-        process.env?.ACTIONDOCK_HTTPS === "1" ||
-        process.env?.ACTIONDOCK_TLS_CERT ||
-        process.env?.ACTIONDOCK_TLS_KEY
-      );
-
-      let tls: ServerTlsOptions | undefined;
-      if (httpsEnabled) {
-        const certPath = options.tlsCert || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_CERT : undefined);
-        const keyPath = options.tlsKey || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_KEY : undefined);
-        const caPath = options.tlsCa || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_CA : undefined);
-        const passphrase = options.tlsPassphrase || (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_PASSPHRASE : undefined);
-
-        if (certPath && keyPath) {
-          try {
-            tls = {
-              certPath: resolve(certPath),
-              keyPath: resolve(keyPath),
-              ca: caPath ? readFileSync(resolve(caPath), "utf-8") : undefined,
-              passphrase,
-            };
-          } catch (err: any) {
-            throw new ArgumentError(`Failed to read TLS certificate/key files: ${err.message}`);
-          }
-        } else if (certPath || keyPath) {
-          throw new ArgumentError("Both --tls-cert and --tls-key must be provided together");
-        } else {
-          const selfSigned = await ensureSelfSignedCertificate({ host });
-          tls = {
-            cert: selfSigned.cert,
-            key: selfSigned.key,
-            certPath: selfSigned.certPath,
-            keyPath: selfSigned.keyPath,
-          };
-        }
-      }
+      const tls = await resolveServeTls(options, host);
 
       const maxBodyBytes = resolveMaxBodyBytes(options.maxBody);
 
@@ -146,151 +420,30 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         try {
           projectConfig = loadProjectConfig(projectRoot);
           projectName = `${projectConfig.name} (${projectConfig.id})`;
-        } catch {
-          // 降级处理
-        }
-      }
-
-      const fileViews = options.viewsFile
-        ? loadViewsFromFile(options.viewsFile)
-        : undefined;
-
-      let cliViews: Record<string, ServerViewOptions> | ServerViewOptions[] | undefined;
-      if (options.views) {
-        try {
-          const parsed = typeof options.views === "string" ? JSON.parse(options.views) : options.views;
-          cliViews =
-            parsed && typeof parsed === "object" && "views" in parsed && (typeof (parsed as Record<string, unknown>).views === "object" || Array.isArray((parsed as Record<string, unknown>).views))
-              ? (parsed as Record<string, unknown>).views as Record<string, ServerViewOptions> | ServerViewOptions[]
-              : (parsed as Record<string, ServerViewOptions> | ServerViewOptions[]);
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          throw new ArgumentError(`Failed to parse --views option: ${msg}`);
+          // 防御与透明：清单损坏时降级为全局注册模式启动，但输出告警与 core 宿主自动加载口径对齐
+          const reason = err instanceof Error ? err.message : String(err);
+          writeStderr(
+            `Warning: Failed to load project at '${projectRoot}', falling back to Global Registry Mode: ${reason}`,
+            context
+          );
         }
       }
 
-      const configViews = projectConfig?.server?.views;
-      const viewsConfig = mergeServerViews(
-        mergeServerViews(configViews, fileViews),
-        cliViews
-      );
+      const viewsConfig = resolveServeViews(options, projectConfig);
 
       const rawPackages: string[] = options.package || [];
-      const packageAllowlist: string[] | undefined =
-        rawPackages.length > 0 ? [] : undefined;
-      const resolvedPackageIds: string[] = [];
-      const explicitPackages: Array<{ packageRoot: string }> = [];
-
       const rawActions: string[] = options.action || [];
+      const { explicitPackages, packageAllowlist, resolvedPackageIds } = collectExplicitPackages({
+        rawPackages,
+        rawActions,
+        viewsConfig,
+        projectRoot,
+        customHome: context?.customHome,
+        context,
+      });
       const actionAllowlist: string[] | undefined =
         rawActions.length > 0 ? [...rawActions] : undefined;
-
-      if (rawPackages.length > 0) {
-        for (const pkgId of rawPackages) {
-          // * 是全授权标记而非真实包：不解析路径、不进 registry，直接透传至 packageAllowlist
-          if (pkgId === "*") {
-            if (!packageAllowlist!.includes("*")) {
-              packageAllowlist!.push("*");
-            }
-            continue;
-          }
-          const root = resolvePackageRoot(pkgId, projectRoot || undefined, context?.customHome);
-          if (!root) {
-            throw packageNotFoundError(pkgId);
-          }
-          if (!projectRoot || root !== projectRoot) {
-            if (!explicitPackages.some((p) => p.packageRoot === root)) {
-              explicitPackages.push({ packageRoot: root });
-            }
-          }
-          let resolvedId = pkgId;
-          try {
-            const config = loadProjectConfig(root);
-            if (config.id) {
-              resolvedId = config.id;
-              if (!packageAllowlist!.includes(config.id)) {
-                packageAllowlist!.push(config.id);
-              }
-            }
-          } catch {
-            // 降级使用原始标识符
-          }
-          if (!packageAllowlist!.includes(pkgId)) {
-            packageAllowlist!.push(pkgId);
-          }
-          if (!resolvedPackageIds.includes(resolvedId)) {
-            resolvedPackageIds.push(resolvedId);
-          }
-        }
-      }
-
-      if (rawActions.length > 0) {
-        for (const actRef of rawActions) {
-          try {
-            const parsed = parseActionRef(actRef);
-            if (parsed.packageId) {
-              const root = resolvePackageRoot(parsed.packageId, projectRoot || undefined, context?.customHome);
-              if (root) {
-                if (!projectRoot || root !== projectRoot) {
-                  if (!explicitPackages.some((p) => p.packageRoot === root)) {
-                    explicitPackages.push({ packageRoot: root });
-                  }
-                }
-              } else {
-                writeStderr(
-                  `Warning: Package '${parsed.packageId}' specified in action '${actRef}' was not found.`,
-                  context
-                );
-              }
-            }
-          } catch {
-            // 忽略非标准或短引用形态
-          }
-        }
-      }
-
-      if (viewsConfig) {
-        const viewItems = Array.isArray(viewsConfig) ? viewsConfig : Object.values(viewsConfig);
-        for (const item of viewItems) {
-          if (!item || typeof item !== "object") continue;
-          if (Array.isArray(item.packageAllowlist)) {
-            for (const pkgId of item.packageAllowlist) {
-              if (typeof pkgId === "string" && pkgId !== "*") {
-                const root = resolvePackageRoot(pkgId, projectRoot || undefined, context?.customHome);
-                if (root && (!projectRoot || root !== projectRoot)) {
-                  if (!explicitPackages.some((p) => p.packageRoot === root)) {
-                    explicitPackages.push({ packageRoot: root });
-                  }
-                }
-              }
-            }
-          }
-          if (Array.isArray(item.actionAllowlist)) {
-            for (const actRef of item.actionAllowlist) {
-              if (typeof actRef === "string") {
-                try {
-                  const parsed = parseActionRef(actRef);
-                  if (parsed.packageId) {
-                    const root = resolvePackageRoot(parsed.packageId, projectRoot || undefined, context?.customHome);
-                    if (root && (!projectRoot || root !== projectRoot)) {
-                      if (!explicitPackages.some((p) => p.packageRoot === root)) {
-                        explicitPackages.push({ packageRoot: root });
-                      }
-                    }
-                  }
-                } catch (err: unknown) {
-                  // 防御与透明：解析动作白名单引用失败时输出警告，不中断服务启动但确保配置异常可观测
-                  const reason = err instanceof Error ? err.message : String(err);
-                  writeStderr(
-                    `Warning: Invalid action reference '${actRef}' in action allowlist: ${reason}`,
-                    context
-                  );
-                }
-              }
-            }
-          }
-        }
-      }
 
       const platform = createNodePlatform({
         customHome: context?.customHome,
@@ -370,57 +523,25 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           views: viewsConfig,
         });
 
-        const displayHost = formatHostForUrl(host);
-        const actualEndpointHost = formatHostForUrl(host === "0.0.0.0" ? "127.0.0.1" : host);
-        const scheme = tls ? "https" : "http";
-
-        printServerBanner(
-          `ActionDock 2.0 HTTP Runner Server`,
-          scheme,
-          displayHost,
-          server.port,
+        printServeBannerDetails({
+          server,
+          scheme: tls ? "https" : "http",
+          tls,
+          host,
+          token,
+          allowQueryToken,
+          enableManagement,
+          enableMcp,
+          corsOrigins,
+          maxBodyLabel: options.maxBody || "1mb",
+          viewsConfig,
+          projectName,
+          resolvedPackageIds,
+          actionAllowlist,
+          projectRoot,
+          exposeDebugInfo,
           context,
-          {
-            views: viewsConfig,
-            endpointHost: actualEndpointHost,
-            enableMcp,
-          }
-        );
-        if (resolvedPackageIds.length > 0) {
-          writeStdout(`  * Packages:        ${resolvedPackageIds.join(", ")}`, context);
-        } else {
-          writeStdout(`  * Project:         ${projectName}`, context);
-        }
-        if (actionAllowlist && actionAllowlist.length > 0) {
-          writeStdout(`  * Actions:         ${actionAllowlist.join(", ")}`, context);
-        }
-        if (projectRoot && exposeDebugInfo) {
-          writeStdout(`  * Root Path:       ${projectRoot}`, context);
-        }
-        if (tls) {
-          const tlsDesc = tls.certPath ? `Enabled (${tls.certPath})` : "Enabled (Self-Signed)";
-          writeStdout(`  * TLS / HTTPS:     ${tlsDesc}`, context);
-        }
-        const authDesc = token
-          ? (allowQueryToken ? "Bearer Token / Query Token Enabled" : "Bearer Token Enabled (Query Token Disabled)")
-          : "Disabled (Public/Local)";
-        writeStdout(`  * Authentication:  ${authDesc}`, context);
-        writeStdout(`  * Management APIs: ${enableManagement ? "Enabled" : "Disabled (Default)"}`, context);
-        writeStdout(`  * CORS Origins:    ${corsOrigins ? corsOrigins.join(", ") : "Disabled (Default)"}`, context);
-        writeStdout(`  * Max Body Size:   ${options.maxBody || "1mb"}`, context);
-        writeStdout(
-          `  * Health Endpoint: ${scheme}://${actualEndpointHost}:${server.port}/api/v2/health`,
-          context
-        );
-        if (enableMcp) {
-          writeStdout(
-            `  * MCP Endpoint:    ${scheme}://${actualEndpointHost}:${server.port}/mcp`,
-            context
-          );
-        }
-        writeStdout(`======================================================\n`, context);
-        writeStdout(`Server is ready to accept remote requests.`, context);
-        writeStdout(`Press Ctrl+C to terminate.\n`, context);
+        });
 
         registerStopSignalHandler(server, `ActionDock server`, context);
       } catch (err: any) {
