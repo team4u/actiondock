@@ -484,84 +484,133 @@ export class DefaultExecutionService implements ExecutionService {
         return true;
       };
 
-      const ticket: ExecutionTicket & ExecutionHandle = {
+      const ticket = this.registerActiveRun({
         runId,
-        status: "running",
-        result: executionPromise,
-        cancel: cancelFn,
-      };
-
-      const activeItem: ActiveRun = {
-        runId,
+        rootRunId,
         controller,
-        status: "running",
-        startedAt: (effectiveClock?.now() ?? this.clock.now()).toISOString(),
-        signal: context.signal,
         onAbort,
-        ticket,
-      };
-
-      this.activeRuns.set(runId, activeItem);
+        context,
+        effectiveClock,
+        bridge: bridge.emitEvent,
+        cancelFn,
+        executionPromise,
+        actionCtx,
+      });
       releaseSlot();
       this.ensureHeartbeatTimer();
-      bridge.emitEvent({ type: "status", status: "running" });
-
-      executionPromise
-        .then((result) => {
-          const finalStatus = resultStatusToRunStatus(
-            result.ok,
-            result.ok ? undefined : result.error?.code
-          );
-          activeItem.status = finalStatus;
-          bridge.emitEvent({ type: "status", status: finalStatus });
-          bridge.emitEvent({ type: "finish", result });
-        })
-        .catch((err: any) => {
-          activeItem.status = "failed";
-          bridge.emitEvent({ type: "status", status: "failed" });
-          bridge.emitEvent({
-            type: "finish",
-            result: {
-              ok: false,
-              runId,
-              error: {
-                code: UNHANDLED_EXECUTION_ERROR,
-                message: err?.message || String(err),
-              },
-            },
-          });
-        })
-        .finally(async () => {
-          if (activeItem.signal && activeItem.onAbort) {
-            activeItem.signal.removeEventListener("abort", activeItem.onAbort);
-            activeItem.onAbort = undefined;
-          }
-          this.activeRuns.delete(runId);
-          if (
-            actionCtx &&
-            (actionCtx as any).process?.runScoped === true &&
-            typeof (actionCtx as any).process.dispose === "function"
-          ) {
-            try {
-              await (actionCtx as any).process.dispose();
-            } catch (err: any) {
-              // 进程句柄释放失败不可中断结果回传，但必须与心跳失败一致输出告警，避免句柄泄漏无声
-              const errDetail = err instanceof Error ? err.message : String(err);
-              const warnMsg = `[ExecutionService] Failed to dispose scoped process API for run '${runId}': ${errDetail}`;
-              if (this.logger) {
-                this.logger.warn(warnMsg, { runId, error: errDetail });
-              } else {
-                console.warn(warnMsg);
-              }
-            }
-          }
-        });
 
       return ticket;
     } catch (err) {
       releaseSlot();
       throw err;
     }
+  }
+
+  /**
+   * 阶段函数：构造执行票据、登记 activeRuns 并挂接结果事件发射与收尾清理链。
+   *
+   * 单一职责：票据与在途登记（含心跳启动与 status/finish 事件发射、
+   * 外部取消监听注销、在途表删除与受管进程句柄释放）全部收敛于此，
+   * 主链 start 仅负责前置校验与装配。
+   */
+  private registerActiveRun(args: {
+    runId: string;
+    rootRunId: string;
+    controller: AbortController;
+    onAbort: (() => void) | undefined;
+    context: InvocationContext;
+    effectiveClock?: Clock;
+    bridge: ExecutionEventBridge["emitEvent"];
+    cancelFn: (reason?: string) => boolean;
+    executionPromise: Promise<ExecutionResult>;
+    actionCtx: any;
+  }): ExecutionTicket & ExecutionHandle {
+    const {
+      runId,
+      rootRunId,
+      controller,
+      onAbort,
+      context,
+      effectiveClock,
+      bridge: emitEvent,
+      cancelFn,
+      executionPromise,
+      actionCtx,
+    } = args;
+
+    const ticket: ExecutionTicket & ExecutionHandle = {
+      runId,
+      status: "running",
+      result: executionPromise,
+      cancel: cancelFn,
+    };
+
+    const activeItem: ActiveRun = {
+      runId,
+      controller,
+      status: "running",
+      startedAt: (effectiveClock?.now() ?? this.clock.now()).toISOString(),
+      signal: context.signal,
+      onAbort,
+      ticket,
+    };
+
+    this.activeRuns.set(runId, activeItem);
+    this.ensureHeartbeatTimer();
+    emitEvent({ type: "status", status: "running" });
+
+    executionPromise
+      .then((result) => {
+        const finalStatus = resultStatusToRunStatus(
+          result.ok,
+          result.ok ? undefined : result.error?.code
+        );
+        activeItem.status = finalStatus;
+        emitEvent({ type: "status", status: finalStatus });
+        emitEvent({ type: "finish", result });
+      })
+      .catch((err: any) => {
+        activeItem.status = "failed";
+        emitEvent({ type: "status", status: "failed" });
+        emitEvent({
+          type: "finish",
+          result: {
+            ok: false,
+            runId,
+            error: {
+              code: UNHANDLED_EXECUTION_ERROR,
+              message: err?.message || String(err),
+            },
+          },
+        });
+      })
+      .finally(async () => {
+        if (activeItem.signal && activeItem.onAbort) {
+          activeItem.signal.removeEventListener("abort", activeItem.onAbort);
+          activeItem.onAbort = undefined;
+        }
+        this.activeRuns.delete(runId);
+        if (
+          actionCtx &&
+          (actionCtx as any).process?.runScoped === true &&
+          typeof (actionCtx as any).process.dispose === "function"
+        ) {
+          try {
+            await (actionCtx as any).process.dispose();
+          } catch (err: any) {
+            // 进程句柄释放失败不可中断结果回传，但必须与心跳失败一致输出告警，避免句柄泄漏无声
+            const errDetail = err instanceof Error ? err.message : String(err);
+            const warnMsg = `[ExecutionService] Failed to dispose scoped process API for run '${runId}': ${errDetail}`;
+            if (this.logger) {
+              this.logger.warn(warnMsg, { runId, error: errDetail });
+            } else {
+              console.warn(warnMsg);
+            }
+          }
+        }
+      });
+
+    return ticket;
   }
 
   /**
