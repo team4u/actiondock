@@ -135,6 +135,104 @@ export async function handleRunsRoutes(ctx: RouteContext): Promise<Response | nu
   return null;
 }
 
+/** 策略下推的包可见性并集；仍须逐条校验动作，不能丢弃单动作授权包的记录。 */
+function resolveVisiblePackageIds(policy: EffectiveServerPolicy): string[] {
+  return [
+    ...(policy.packageAllowlist || []).filter((id) => id !== "*"),
+    ...(policy.actionAllowlist || []).map((ref) => parseActionRef(ref).packageId!),
+  ];
+}
+
+/**
+ * 受限策略下分页拉取并逐条鉴权：包可见性拦无关包，动作授权保留单动作授权目标。
+ * 返回页内记录与全量匹配总数。
+ */
+async function pageRunsWithPolicy(
+  ctx: RouteContext,
+  policy: EffectiveServerPolicy,
+  queryOptions: import("../../service/types").ListRunsOptions,
+  offset: number,
+  limit: number
+): Promise<{ runs: RunRecord[]; total: number }> {
+  const { req, service } = ctx;
+  const BATCH_SIZE = 100;
+  let cursorOffset = 0;
+  let matchedCount = 0;
+  const pagedRuns: RunRecord[] = [];
+
+  while (true) {
+    if (req.signal?.aborted) {
+      throw createAbortError(req.signal.reason);
+    }
+
+    const batch = await service.runs.list(
+      {
+        ...queryOptions,
+        limit: BATCH_SIZE,
+        offset: cursorOffset,
+        signal: req.signal,
+      },
+      { signal: req.signal }
+    );
+
+    if (req.signal?.aborted) {
+      throw createAbortError(req.signal.reason);
+    }
+
+    if (batch.length === 0) {
+      break;
+    }
+
+    for (const run of batch) {
+      const packageAllowed = isPackageVisibleByPolicy(run.packageId, policy);
+      const actionAllowed = isActionAllowedByPolicy(
+        { packageId: run.packageId, actionId: run.actionId },
+        policy
+      );
+      if (packageAllowed && actionAllowed) {
+        if (matchedCount >= offset && pagedRuns.length < limit) {
+          pagedRuns.push(run);
+        }
+        matchedCount++;
+      }
+    }
+
+    cursorOffset += batch.length;
+    if (batch.length < BATCH_SIZE) {
+      break;
+    }
+  }
+
+  return { runs: pagedRuns, total: matchedCount };
+}
+
+/** 全量授权下 total 的兕底推算：优先 count 接口，其次由页内记录数推断。 */
+async function resolveRunsTotal(
+  ctx: RouteContext,
+  queryOptions: import("../../service/types").ListRunsOptions,
+  runs: RunRecord[],
+  offset: number,
+  limit: number
+): Promise<number | undefined> {
+  const { req, service } = ctx;
+  if (typeof service.runs.count === "function") {
+    return await service.runs.count(
+      {
+        ...queryOptions,
+        signal: req.signal,
+      },
+      { signal: req.signal }
+    );
+  }
+  if (runs.length === 0 && offset === 0) {
+    return 0;
+  }
+  if (runs.length > 0 && runs.length < limit) {
+    return offset + runs.length;
+  }
+  return undefined;
+}
+
 /** Runs List: GET /api/v2/runs, GET /runs */
 async function handleRunsList(ctx: RouteContext): Promise<Response> {
   const { req, url, corsHeaders, service, activePolicy: policy } = ctx;
@@ -196,10 +294,7 @@ async function handleRunsList(ctx: RouteContext): Promise<Response> {
     }
 
     // 下推的是包可见性并集，仍须逐条校验动作，不能丢弃单动作授权包的记录。
-    const visiblePackageIds = new Set([
-      ...(policy.packageAllowlist || []).filter((id) => id !== "*"),
-      ...(policy.actionAllowlist || []).map((ref) => parseActionRef(ref).packageId!),
-    ]);
+    const visiblePackageIds = new Set(resolveVisiblePackageIds(policy));
     const backendPackageFilter = isFullAccessGranted(policy) ? undefined : [...visiblePackageIds];
     if (backendPackageFilter?.length === 0) {
       return jsonResponse({ ok: true, items: [], total: 0, limit, offset }, 200, corsHeaders);
@@ -228,58 +323,9 @@ async function handleRunsList(ctx: RouteContext): Promise<Response> {
     let total: number | undefined;
 
     if (hasPolicyFilter) {
-      const BATCH_SIZE = 100;
-      let cursorOffset = 0;
-      let matchedCount = 0;
-      const pagedRuns: RunRecord[] = [];
-
-      while (true) {
-        if (req.signal?.aborted) {
-          throw createAbortError(req.signal.reason);
-        }
-
-        const batch = await service.runs.list(
-          {
-            ...queryOptions,
-            limit: BATCH_SIZE,
-            offset: cursorOffset,
-            signal: req.signal,
-          },
-          { signal: req.signal }
-        );
-
-        if (req.signal?.aborted) {
-          throw createAbortError(req.signal.reason);
-        }
-
-        if (batch.length === 0) {
-          break;
-        }
-
-        for (const run of batch) {
-          // 逐条以实际 packageId/actionId 完整引用判定授权：
-          // 包可见性拦无关包，动作授权保留单动作授权目标（如 B/read）
-          const packageAllowed = isPackageVisibleByPolicy(run.packageId, policy);
-          const actionAllowed = isActionAllowedByPolicy(
-            { packageId: run.packageId, actionId: run.actionId },
-            policy
-          );
-          if (packageAllowed && actionAllowed) {
-            if (matchedCount >= offset && pagedRuns.length < limit) {
-              pagedRuns.push(run);
-            }
-            matchedCount++;
-          }
-        }
-
-        cursorOffset += batch.length;
-        if (batch.length < BATCH_SIZE) {
-          break;
-        }
-      }
-
-      runs = pagedRuns;
-      total = matchedCount;
+      const paged = await pageRunsWithPolicy(ctx, policy, queryOptions, offset, limit);
+      runs = paged.runs;
+      total = paged.total;
     } else {
       // 当 hasPolicyFilter 为 false 时：下推 limit 与 offset 到底层查询
       if (req.signal?.aborted) {
@@ -300,22 +346,7 @@ async function handleRunsList(ctx: RouteContext): Promise<Response> {
         throw createAbortError(req.signal.reason);
       }
 
-      // 统计总数 total 的可靠处理：
-      if (typeof service.runs.count === "function") {
-        total = await service.runs.count(
-          {
-            ...queryOptions,
-            signal: req.signal,
-          },
-          { signal: req.signal }
-        );
-      } else if (runs.length === 0 && offset === 0) {
-        total = 0;
-      } else if (runs.length > 0 && runs.length < limit) {
-        total = offset + runs.length;
-      } else {
-        total = undefined;
-      }
+      total = await resolveRunsTotal(ctx, queryOptions, runs, offset, limit);
     }
 
     const responseData: { ok: true; items: RunRecord[]; total?: number; limit: number; offset: number } = {
