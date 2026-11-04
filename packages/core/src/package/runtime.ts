@@ -8,6 +8,7 @@ import type {
   RunRecord,
 } from "@actiondock/sdk";
 import { DefaultExecutionService } from "../execution/service";
+import { createLocalActionLoader } from "../execution/local-action-loader";
 import type {
   ActionInvoker,
   CancelResult,
@@ -536,6 +537,13 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         maxActiveRuns: this.options.maxActiveRuns,
         ownerId: this.options.ownerId,
         actionResolver: this.options.actionResolver,
+        // 工程磁盘兑底装载器由包运行时装配注入，执行引擎只消费装载器端口
+        localActionLoader: createLocalActionLoader({
+          projectRoot: this.packageRoot,
+          projectConfig: this.projectConfig,
+          moduleLoader: this.platform.modules,
+          packageId: this.packageId,
+        }),
         customHome: this.options.customHome,
         moduleLoader: this.platform.modules,
         // 委托优先级：最后一次绑定的 pendingInvoker 优先，否则透传显式注入的构造选项委托

@@ -15,12 +15,11 @@ import type {
 } from "@actiondock/sdk";
 import { parseActionRef, parseActionRefLoose } from "../catalog/resolve-action";
 import { computeDigest } from "../project/digest";
-import { loadActions, loadProjectConfigAsync } from "../project/loader";
+import { createLocalActionLoader, type LocalActionLoader } from "./local-action-loader";
 import type { ProjectConfig } from "../project/types";
 import { type Clock, SystemClock } from "../storage/clock";
 import type { ModuleLoader } from "../platform/module-loader";
 import { type EventSink, InMemoryEventSink } from "../runtime/events";
-import { pathExistsAsync } from "../utils";
 import {
   ActionDockError,
   ACTION_CANCELLED,
@@ -39,7 +38,6 @@ import {
   RUN_REPOSITORY_UNAVAILABLE,
   SERVICE_CLOSED,
   UNHANDLED_EXECUTION_ERROR,
-  describeActionLoadFailure,
 } from "../errors";
 import { resultStatusToRunStatus, type RuntimeStorage } from "../storage/types";
 import { type PackageIdentity } from "../runtime/identity";
@@ -62,8 +60,7 @@ import {
   ActionRegistry,
   isActionDefinitionObject,
   resolveAnonymousActionId,
-} from "../runtime/action-registry";
-import {
+} from "../runtime/action-registry";import {
   buildInitialRunRecord,
   createRunFinalizer,
   createRunOrThrow,
@@ -248,12 +245,11 @@ export class DefaultExecutionService implements ExecutionService {
   private storage: RuntimeStorage;
   private globalStorage?: RuntimeStorage;
   private projectConfig?: ProjectConfig;
-  private projectRoot?: string;
   private configOverrides: Record<string, unknown>;
-  private moduleLoader?: ModuleLoader;
   private maxActiveRuns: number;
   private ownerId: string;
   private actionResolver?: LocalActionResolver;
+  private localActionLoader: LocalActionLoader;
   private logger?: Logger;
   private clock: Clock;
   private process?: ProcessAPI;
@@ -279,9 +275,7 @@ export class DefaultExecutionService implements ExecutionService {
     this.hostSessionId = options.hostSessionId;
     this.hostPid = process.pid;
     this.projectConfig = options.projectConfig;
-    this.projectRoot = options.projectRoot;
     this.configOverrides = options.configOverrides || {};
-    this.moduleLoader = options.moduleLoader;
     this.eventSink = options.eventSink || new InMemoryEventSink();
     this.maxActiveRuns = options.maxActiveRuns || 32;
     this.ownerId = options.ownerId || `host-${crypto.randomUUID().slice(0, 8)}`;
@@ -293,6 +287,16 @@ export class DefaultExecutionService implements ExecutionService {
     this.clock = options.clock ?? new SystemClock();
     this.process = options.process;
     this.registry = new ActionRegistry(options.actions);
+    // 工程磁盘兑底装载委托独立装载器（构造选项未显式注入时按既有行为
+    // 以自身工程上下文构造默认装载器，保持直接构造路径行为不变）
+    this.localActionLoader =
+      options.localActionLoader ??
+      createLocalActionLoader({
+        projectRoot: options.projectRoot,
+        projectConfig: options.projectConfig,
+        moduleLoader: options.moduleLoader,
+        packageId: this.packageId,
+      });
   }
 
   /** 获取运行底层存储实例 */
@@ -1222,59 +1226,19 @@ export class DefaultExecutionService implements ExecutionService {
   /**
    * 阶段函数：工程磁盘兑底加载。
    *
-   * 首跳未命中 registry 与注入解析器时，从工程根目录加载工程配置与
-   * Action 源文件；目录探测与配置读取走 fs/promises 不阻塞事件循环，
-   * 命中后回填 registry 缓存。失败统一经 describeActionLoadFailure 转译。
+   * 首跳未命中 registry 与注入解析器时，委托注入的工程装载器
+   * （LocalActionLoader 端口）完成工程配置与 Action 源文件加载；
+   * 命中后回填 registry 缓存。执行引擎不内嵌包装载细节。
    */
   private async resolveFromProjectDisk(
     targetPackageId: string,
     targetActionId: string
   ): Promise<{ action?: ActionDefinition; resolveError?: RuntimeError }> {
-    if (!this.projectRoot || !(await pathExistsAsync(this.projectRoot))) {
-      const resolveError: RuntimeError = {
-        code: ACTION_NOT_FOUND,
-        message: `Action '${targetActionId}' not found in package '${targetPackageId}'`,
-      };
-      return { action: undefined, resolveError };
+    const loaded = await this.localActionLoader(targetPackageId, targetActionId);
+    if (loaded.action) {
+      this.registry.registerAction(targetActionId, loaded.action);
     }
-
-    let config: ProjectConfig;
-    try {
-      config = this.projectConfig || (await loadProjectConfigAsync(this.projectRoot));
-    } catch (err: any) {
-      const resolveError = describeActionLoadFailure(err, {
-        actionId: targetActionId,
-        packageId: this.packageId,
-        projectRoot: this.projectRoot,
-      });
-      return { action: undefined, resolveError };
-    }
-
-    let actionsMap: Map<string, ActionDefinition>;
-    try {
-      actionsMap = await loadActions(this.projectRoot, config.actionsDir, {
-        loader: this.moduleLoader,
-      });
-    } catch (err: any) {
-      const resolveError = describeActionLoadFailure(err, {
-        actionId: targetActionId,
-        packageId: this.packageId,
-        projectRoot: this.projectRoot,
-      });
-      return { action: undefined, resolveError };
-    }
-
-    const matched = actionsMap.get(targetActionId);
-    if (matched) {
-      this.registry.registerAction(targetActionId, matched);
-      return { action: matched };
-    }
-
-    const resolveError: RuntimeError = {
-      code: ACTION_NOT_FOUND,
-      message: `Action '${targetActionId}' not found in package '${targetPackageId}'`,
-    };
-    return { action: undefined, resolveError };
+    return loaded;
   }
 
   public async resolveAction(ref: ActionRef | string): Promise<ActionDefinition | undefined> {
