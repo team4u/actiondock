@@ -15,7 +15,7 @@ import {
 } from "../../errors";
 import { isTerminalRunStatus } from "../../storage/types";
 import type { ExecutionEvent, RunRecord } from "@actiondock/sdk";
-import { createAbortError } from "../../ipc/service";
+import { createAbortError } from "../../utils/abort-error";
 import { parseDuration } from "../../utils";
 import { readOptionalJsonBody } from "../body";
 import { parseActionRef } from "../../catalog/resolve-action";

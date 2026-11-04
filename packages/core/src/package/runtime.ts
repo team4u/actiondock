@@ -39,7 +39,7 @@ import {
   NOT_FOUND,
   SERVICE_CLOSED,
 } from "../errors";
-import { createAbortError } from "../ipc/service";
+import { createAbortError } from "../utils/abort-error";
 import { createRootInvocationContext, type InvocationContext, type RunOptions } from "../invocation/types";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import { buildStaticActionMap, buildStaticPlaybookMap } from "./static-index";

@@ -43,6 +43,8 @@ import type {
   StateScopeOptions,
 } from "../service/types";
 import type { StateEntry } from "../storage/types";
+// AbortError 构造能力单一事实源位于 utils/abort-error，此处转引再导出维持既有导入路径兼容
+import { createAbortError } from "../utils/abort-error";
 import type {
   IpcAbortMessage,
   IpcCallMessage,
@@ -50,20 +52,7 @@ import type {
   IpcServiceOptions,
 } from "./types";
 
-/**
- * 创建标准 AbortError 异常对象。
- */
-export function createAbortError(reason?: unknown): Error {
-  const message =
-    reason instanceof Error
-      ? (reason.message || "The operation was aborted")
-      : reason !== undefined
-        ? String(reason)
-        : "The operation was aborted";
-  const err = new Error(message, reason !== undefined ? { cause: reason } : undefined);
-  err.name = "AbortError";
-  return err;
-}
+export { createAbortError };
 
 /**
  * 跨进程取消信号占位标记字段名。

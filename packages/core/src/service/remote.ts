@@ -22,7 +22,7 @@ import {
   INVALID_ARGUMENT,
   TIMEOUT,
 } from "../errors";
-import { createAbortError } from "../ipc/service";
+import { createAbortError } from "../utils/abort-error";
 import type {
   CancelResult,
   ExecutionTicket,

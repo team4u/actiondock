@@ -2,7 +2,7 @@ import type { RunRecord } from "@actiondock/sdk";
 import type { CancelResult } from "../execution/types";
 import type { ListRunsOptions } from "../service/types";
 import type { PackageRuntime } from "../package/types";
-import { createAbortError } from "../ipc/service";
+import { createAbortError } from "../utils/abort-error";
 import { filterByIntent } from "../utils/intent";
 import { applyRunFilters, compareRunsByStartedAtDesc, fetchRunsBatch } from "../utils/run-filter";
 

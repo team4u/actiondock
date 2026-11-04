@@ -26,7 +26,7 @@ import type {
   StatePort,
   StateScopeOptions,
 } from "../service/types";
-import { createAbortError } from "../ipc/service";
+import { createAbortError } from "../utils/abort-error";
 import type { HostEventsPort } from "./types";
 
 /**
