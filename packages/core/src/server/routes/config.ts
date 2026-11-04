@@ -7,7 +7,6 @@ import {
   CONFIG_VALUE_INVALID,
   INVALID_ARGUMENT,
   INVALID_PACKAGE_ID,
-  PACKAGE_NOT_ALLOWED,
   PACKAGE_NOT_FOUND,
   PATH_TRAVERSAL,
   isConfigEncryptionError,
@@ -19,7 +18,9 @@ import { readJsonBody } from "../body";
 import {
   getSubPath,
   isManagementAllowedByPolicy,
+  isPackageNotAllowedError,
   jsonResponse,
+  packageNotAllowedResponse,
   resolveTargetPackageId,
   type RouteContext,
 } from "./common";
@@ -45,12 +46,189 @@ function encryptionErrorResponse(err: any, corsHeaders: Record<string, string>):
   );
 }
 
+/** 配置路由统一错误映射：包鉴权 403、加密错误透传、客户端错误 400、其余按 fallbackCode 返回 500。 */
+function configErrorResponse(
+  err: any,
+  corsHeaders: Record<string, string>,
+  fallbackCode: string
+): Response {
+  if (isPackageNotAllowedError(err)) {
+    return packageNotAllowedResponse(err, corsHeaders);
+  }
+  if (isConfigEncryptionError(err)) {
+    return encryptionErrorResponse(err, corsHeaders);
+  }
+  const isClient = isClientConfigError(err);
+  return jsonResponse(
+    { ok: false, error: { code: isClient ? INVALID_ARGUMENT : fallbackCode, message: err.message } },
+    isClient ? 400 : 500,
+    corsHeaders
+  );
+}
+
+/** Config Env Check: GET /config/env */
+async function handleConfigEnvCheck(ctx: RouteContext): Promise<Response> {
+  const { req, url, corsHeaders, service, activePolicy: policy } = ctx;
+  const configPort = service.management!.config;
+  try {
+    const pkgs = await service.discovery.listPackages();
+    const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
+    const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
+    const pkg = pkgs.find((p) => p.id === targetPackageId);
+    const declared = pkg?.config || {};
+    const envChecks: any[] = [];
+    for (const [k, def] of Object.entries(declared as Record<string, any>)) {
+      if (isConfigTemplate(k)) {
+        continue;
+      }
+      const resolved = resolveEnvValue(k, def, targetPackageId);
+      const matchedEnv = resolved?.envKey || null;
+      envChecks.push({
+        key: k,
+        required: def.default === undefined,
+        satisfied: Boolean(resolved !== undefined || def.default !== undefined),
+        matchedEnv,
+        hasDefault: def.default !== undefined,
+        secret: isSecretConfigKey(k, def),
+      });
+    }
+    return jsonResponse({ ok: true, packageId: targetPackageId, envChecks }, 200, corsHeaders);
+  } catch (err: any) {
+    return configErrorResponse(err, corsHeaders, CONFIG_ENV_ERROR);
+  }
+}
+
+/** Config Query: GET /config */
+async function handleConfigQuery(ctx: RouteContext): Promise<Response> {
+  const { url, corsHeaders, service, activePolicy: policy } = ctx;
+  const configPort = service.management!.config;
+  try {
+    const pkgs = await service.discovery.listPackages();
+    const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
+    const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
+    const pkg = pkgs.find((p) => p.id === targetPackageId);
+    const rawDeclared = pkg?.config || {};
+    const declared = sanitizeConfigDefinitions(rawDeclared) || {};
+    const queryKey = url.searchParams.get("key");
+    if (queryKey !== null) {
+      assertConcreteConfigKey(queryKey);
+      const item = await configPort.get(targetPackageId, queryKey);
+      return jsonResponse({ ok: true, configViewVersion: 1, packageId: targetPackageId, declared, item }, 200, corsHeaders);
+    }
+    const views = await configPort.list(targetPackageId);
+    const maskedValues: Record<string, any> = Object.create(null);
+    const maskedPaths: Record<string, string[]> = Object.create(null);
+    for (const v of views) {
+      maskedPaths[v.key] = v.redactedPaths || [];
+      if (v.secret && v.value === undefined) {
+        if (v.redactedPaths && v.redactedPaths.length > 0) {
+          maskedValues[v.key] = "********";
+        } else {
+          maskedValues[v.key] = undefined;
+        }
+      } else {
+        maskedValues[v.key] = v.value;
+      }
+    }
+    return jsonResponse(
+      {
+        ok: true,
+        configViewVersion: 1,
+        packageId: targetPackageId,
+        declared,
+        values: maskedValues,
+        items: views,
+        masked: maskedPaths,
+      },
+      200,
+      corsHeaders
+    );
+  } catch (err: any) {
+    return configErrorResponse(err, corsHeaders, CONFIG_LIST_ERROR);
+  }
+}
+
+/** Config Update: PUT / POST /config */
+async function handleConfigUpdate(ctx: RouteContext): Promise<Response> {
+  const { req, url, corsHeaders, options, service, activePolicy: policy } = ctx;
+  const configPort = service.management!.config;
+  try {
+    const body = await readJsonBody(req, { maxBytes: options.maxBodyBytes });
+    const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || body.package || undefined;
+    const pkgs = await service.discovery.listPackages();
+    const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
+    const key = body.key;
+    if (!key) {
+      return jsonResponse(
+        { ok: false, error: { code: INVALID_ARGUMENT, message: "Config 'key' is required" } },
+        400,
+        corsHeaders
+      );
+    }
+    assertConcreteConfigKey(key);
+    await configPort.set(targetPackageId, key, body.value);
+    return jsonResponse({ ok: true, packageId: targetPackageId, key, message: "updated" }, 200, corsHeaders);
+  } catch (err: any) {
+    if (isPackageNotAllowedError(err)) {
+      return packageNotAllowedResponse(err, corsHeaders);
+    }
+    if (isConfigEncryptionError(err)) {
+      return encryptionErrorResponse(err, corsHeaders);
+    }
+    const isClient = isClientConfigError(err);
+    const errCode =
+      err?.code === CONFIG_VALUE_INVALID
+        ? CONFIG_VALUE_INVALID
+        : isClient
+        ? INVALID_ARGUMENT
+        : CONFIG_SET_ERROR;
+    return jsonResponse(
+      { ok: false, error: { code: errCode, message: err.message, details: err.details } },
+      isClient ? 400 : 500,
+      corsHeaders
+    );
+  }
+}
+
+/** Config Item Get: GET /config/:key */
+async function handleConfigItemGet(ctx: RouteContext, key: string): Promise<Response> {
+  const { url, corsHeaders, service, activePolicy: policy } = ctx;
+  const configPort = service.management!.config;
+  try {
+    assertConcreteConfigKey(key);
+    const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
+    const pkgs = await service.discovery.listPackages();
+    const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
+    const item = await configPort.get(targetPackageId, key);
+    const declared = sanitizeConfigDefinitions(pkgs.find((pkg) => pkg.id === targetPackageId)?.config) || {};
+    return jsonResponse({ ok: true, configViewVersion: 1, packageId: targetPackageId, declared, item }, 200, corsHeaders);
+  } catch (err: any) {
+    return configErrorResponse(err, corsHeaders, CONFIG_LIST_ERROR);
+  }
+}
+
+/** Config Item Delete: DELETE /config/:key */
+async function handleConfigItemDelete(ctx: RouteContext, key: string): Promise<Response> {
+  const { url, corsHeaders, service, activePolicy: policy } = ctx;
+  const configPort = service.management!.config;
+  try {
+    assertConcreteConfigKey(key);
+    const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
+    const pkgs = await service.discovery.listPackages();
+    const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
+    const deleted = await configPort.delete(targetPackageId, key);
+    return jsonResponse({ ok: true, packageId: targetPackageId, key, deleted }, 200, corsHeaders);
+  } catch (err: any) {
+    return configErrorResponse(err, corsHeaders, CONFIG_DELETE_ERROR);
+  }
+}
+
 /**
  * 处理配置元数据与当前值读取、更新及删除接口。
- * 在未显式开启管理功能时返回 403 拒绝。
+ * 在未显式开启管理功能时返回 403 拒绝；具体逻辑分派到独立子路由处理函数。
  */
 export async function handleConfigRoutes(ctx: RouteContext): Promise<Response | null> {
-  const { req, url, pathname, corsHeaders, options, service, activePolicy: policy } = ctx;
+  const { req, pathname, corsHeaders, service, activePolicy: policy } = ctx;
   const subpath = getSubPath(pathname);
 
   const isConfigRoute =
@@ -77,247 +255,25 @@ export async function handleConfigRoutes(ctx: RouteContext): Promise<Response | 
     );
   }
 
-  // 1. Config Env Check: GET /config/env
   if (subpath === "/config/env" && req.method === "GET") {
-    try {
-      const pkgs = await service.discovery.listPackages();
-      const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
-      const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
-      const pkg = pkgs.find((p) => p.id === targetPackageId);
-      const declared = pkg?.config || {};
-      const envChecks: any[] = [];
-      for (const [k, def] of Object.entries(declared as Record<string, any>)) {
-        if (isConfigTemplate(k)) {
-          continue;
-        }
-        const resolved = resolveEnvValue(k, def, targetPackageId);
-        const matchedEnv = resolved?.envKey || null;
-        envChecks.push({
-          key: k,
-          required: def.default === undefined,
-          satisfied: Boolean(resolved !== undefined || def.default !== undefined),
-          matchedEnv,
-          hasDefault: def.default !== undefined,
-          secret: isSecretConfigKey(k, def),
-        });
-      }
-      return jsonResponse({ ok: true, packageId: targetPackageId, envChecks }, 200, corsHeaders);
-    } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
-      }
-      if (isConfigEncryptionError(err)) {
-        return encryptionErrorResponse(err, corsHeaders);
-      }
-      const isClient = isClientConfigError(err);
-      return jsonResponse(
-        { ok: false, error: { code: isClient ? INVALID_ARGUMENT : CONFIG_ENV_ERROR, message: err.message } },
-        isClient ? 400 : 500,
-        corsHeaders
-      );
-    }
+    return handleConfigEnvCheck(ctx);
   }
 
-  // 2. Config Query: GET /config
   if (subpath === "/config" && req.method === "GET") {
-    try {
-      const pkgs = await service.discovery.listPackages();
-      const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
-      const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
-      const pkg = pkgs.find((p) => p.id === targetPackageId);
-      const rawDeclared = pkg?.config || {};
-      const declared = sanitizeConfigDefinitions(rawDeclared) || {};
-      const queryKey = url.searchParams.get("key");
-      if (queryKey !== null) {
-        assertConcreteConfigKey(queryKey);
-        const item = await service.management.config.get(targetPackageId, queryKey);
-        return jsonResponse({ ok: true, configViewVersion: 1, packageId: targetPackageId, declared, item }, 200, corsHeaders);
-      }
-      const views = await service.management.config.list(targetPackageId);
-      const maskedValues: Record<string, any> = Object.create(null);
-      const maskedPaths: Record<string, string[]> = Object.create(null);
-      for (const v of views) {
-        maskedPaths[v.key] = v.redactedPaths || [];
-        if (v.secret && v.value === undefined) {
-          if (v.redactedPaths && v.redactedPaths.length > 0) {
-            maskedValues[v.key] = "********";
-          } else {
-            maskedValues[v.key] = undefined;
-          }
-        } else {
-          maskedValues[v.key] = v.value;
-        }
-      }
-      return jsonResponse(
-        {
-          ok: true,
-          configViewVersion: 1,
-          packageId: targetPackageId,
-          declared,
-          values: maskedValues,
-          items: views,
-          masked: maskedPaths,
-        },
-        200,
-        corsHeaders
-      );
-    } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
-      }
-      if (isConfigEncryptionError(err)) {
-        return encryptionErrorResponse(err, corsHeaders);
-      }
-      const isClient = isClientConfigError(err);
-      return jsonResponse(
-        { ok: false, error: { code: isClient ? INVALID_ARGUMENT : CONFIG_LIST_ERROR, message: err.message } },
-        isClient ? 400 : 500,
-        corsHeaders
-      );
-    }
+    return handleConfigQuery(ctx);
   }
 
-  // 3. Config Update: PUT / POST /config
   if (subpath === "/config" && (req.method === "PUT" || req.method === "POST")) {
-    try {
-      const body = await readJsonBody(req, { maxBytes: options.maxBodyBytes });
-      const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || body.package || undefined;
-      const pkgs = await service.discovery.listPackages();
-      const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
-      const key = body.key;
-      if (!key) {
-        return jsonResponse(
-          { ok: false, error: { code: INVALID_ARGUMENT, message: "Config 'key' is required" } },
-          400,
-          corsHeaders
-        );
-      }
-      assertConcreteConfigKey(key);
-      await service.management.config.set(targetPackageId, key, body.value);
-      return jsonResponse({ ok: true, packageId: targetPackageId, key, message: "updated" }, 200, corsHeaders);
-    } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
-      }
-      if (isConfigEncryptionError(err)) {
-        return encryptionErrorResponse(err, corsHeaders);
-      }
-      const isClient = isClientConfigError(err);
-      const errCode =
-        err?.code === CONFIG_VALUE_INVALID
-          ? CONFIG_VALUE_INVALID
-          : isClient
-          ? INVALID_ARGUMENT
-          : CONFIG_SET_ERROR;
-      return jsonResponse(
-        { ok: false, error: { code: errCode, message: err.message, details: err.details } },
-        isClient ? 400 : 500,
-        corsHeaders
-      );
-    }
+    return handleConfigUpdate(ctx);
   }
 
-  // 4. Config Item Route: GET /config/:key or DELETE /config/:key
   const configKeyMatch = subpath.match(/^\/config\/([^/]+)$/);
   if (configKeyMatch && req.method === "GET") {
-    try {
-      const key = decodeURIComponent(configKeyMatch[1]);
-      assertConcreteConfigKey(key);
-      const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
-      const pkgs = await service.discovery.listPackages();
-      const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
-      const item = await service.management.config.get(targetPackageId, key);
-      const declared = sanitizeConfigDefinitions(pkgs.find((pkg) => pkg.id === targetPackageId)?.config) || {};
-      return jsonResponse({ ok: true, configViewVersion: 1, packageId: targetPackageId, declared, item }, 200, corsHeaders);
-    } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
-      }
-      if (isConfigEncryptionError(err)) {
-        return encryptionErrorResponse(err, corsHeaders);
-      }
-      const isClient = isClientConfigError(err);
-      return jsonResponse(
-        { ok: false, error: { code: isClient ? INVALID_ARGUMENT : CONFIG_LIST_ERROR, message: err.message } },
-        isClient ? 400 : 500,
-        corsHeaders
-      );
-    }
+    return handleConfigItemGet(ctx, decodeURIComponent(configKeyMatch[1]));
   }
 
   if (configKeyMatch && req.method === "DELETE") {
-    try {
-      const key = decodeURIComponent(configKeyMatch[1]);
-      assertConcreteConfigKey(key);
-      const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
-      const pkgs = await service.discovery.listPackages();
-      const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
-      const deleted = await service.management.config.delete(targetPackageId, key);
-      return jsonResponse({ ok: true, packageId: targetPackageId, key, deleted }, 200, corsHeaders);
-    } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
-      }
-      if (isConfigEncryptionError(err)) {
-        return encryptionErrorResponse(err, corsHeaders);
-      }
-      const isClient = isClientConfigError(err);
-      return jsonResponse(
-        { ok: false, error: { code: isClient ? INVALID_ARGUMENT : CONFIG_DELETE_ERROR, message: err.message } },
-        isClient ? 400 : 500,
-        corsHeaders
-      );
-    }
+    return handleConfigItemDelete(ctx, decodeURIComponent(configKeyMatch[1]));
   }
 
   return null;

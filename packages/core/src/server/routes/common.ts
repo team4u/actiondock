@@ -90,6 +90,29 @@ export function actionForbiddenResponse(
   );
 }
 
+/** 判定错误是否为包级鉴权拒绝（PACKAGE_NOT_ALLOWED 或任一 403）。 */
+export function isPackageNotAllowedError(err: any): boolean {
+  return err?.code === PACKAGE_NOT_ALLOWED || err?.status === 403;
+}
+
+/**
+ * 构造包不在允许清单的 403 响应（单一事实源，供各管理路由共用）。
+ * 命中条件见 isPackageNotAllowedError，消息透传原始错误或使用默认文案。
+ */
+export function packageNotAllowedResponse(err: any, corsHeaders: Record<string, string>): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      error: {
+        code: PACKAGE_NOT_ALLOWED,
+        message: err.message || "Package is not in the allowed package list",
+      },
+    },
+    403,
+    corsHeaders
+  );
+}
+
 export function assertActionAllowed(
   action: { actionId?: string; id?: string; packageId?: string } | string,
   options?: ServerOptions | EffectiveServerPolicy
