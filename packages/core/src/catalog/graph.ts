@@ -125,6 +125,23 @@ export function isUsesDeclared(
 }
 
 /**
+ * 判定单条 Action 或 Playbook 引用（uses / actions 项）是否指向目标包
+ * （反向依赖检查的单一事实源）。
+ *
+ * 基于引用的三种合法形态统一推导：裸包名、包级通配符与包内任意子路径
+ * （`<targetPackageId>/<任意子路径>`，涵盖具体 Action 与 Playbook 引用）。
+ * ad remove 的 uses 反向依赖检查与任何后续调用点必须统一消费本谓词，
+ * 禁止在调用点另建前缀匹配表达式分叉。
+ */
+export function isRefScopedToPackage(ref: string, targetPackageId: string): boolean {
+  return (
+    ref === targetPackageId ||
+    ref === `${targetPackageId}/*` ||
+    ref.startsWith(`${targetPackageId}/`)
+  );
+}
+
+/**
  * 包图拓扑节点定义。
  */
 export interface PackageNode {
