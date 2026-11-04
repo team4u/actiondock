@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { createActionCallKey } from "../invocation/policy";
 import type {
   ActionDefinition,
@@ -16,11 +15,12 @@ import type {
 } from "@actiondock/sdk";
 import { parseActionRef, parseActionRefLoose } from "../catalog/resolve-action";
 import { computeDigest } from "../project/digest";
-import { loadActions, loadProjectConfig } from "../project/loader";
+import { loadActions, loadProjectConfigAsync } from "../project/loader";
 import type { ProjectConfig } from "../project/types";
 import { type Clock, SystemClock } from "../storage/clock";
 import type { ModuleLoader } from "../platform/module-loader";
 import { type EventSink, InMemoryEventSink } from "../runtime/events";
+import { pathExistsAsync } from "../utils";
 import {
   ActionDockError,
   ACTION_CANCELLED,
@@ -1047,38 +1047,58 @@ export class DefaultExecutionService implements ExecutionService {
       }
     }
 
-    if (this.projectRoot && existsSync(this.projectRoot)) {
-      let config: ProjectConfig;
-      try {
-        config = this.projectConfig || loadProjectConfig(this.projectRoot);
-      } catch (err: any) {
-        const resolveError = describeActionLoadFailure(err, {
-          actionId: targetActionId,
-          packageId: this.packageId,
-          projectRoot: this.projectRoot,
-        });
-        return { action: undefined, resolveError };
-      }
+    return this.resolveFromProjectDisk(targetPackageId, targetActionId);
+  }
 
-      let actionsMap: Map<string, ActionDefinition>;
-      try {
-        actionsMap = await loadActions(this.projectRoot, config.actionsDir, {
-          loader: this.moduleLoader,
-        });
-      } catch (err: any) {
-        const resolveError = describeActionLoadFailure(err, {
-          actionId: targetActionId,
-          packageId: this.packageId,
-          projectRoot: this.projectRoot,
-        });
-        return { action: undefined, resolveError };
-      }
+  /**
+   * 阶段函数：工程磁盘兑底加载。
+   *
+   * 首跳未命中 registry 与注入解析器时，从工程根目录加载工程配置与
+   * Action 源文件；目录探测与配置读取走 fs/promises 不阻塞事件循环，
+   * 命中后回填 registry 缓存。失败统一经 describeActionLoadFailure 转译。
+   */
+  private async resolveFromProjectDisk(
+    targetPackageId: string,
+    targetActionId: string
+  ): Promise<{ action?: ActionDefinition; resolveError?: RuntimeError }> {
+    if (!this.projectRoot || !(await pathExistsAsync(this.projectRoot))) {
+      const resolveError: RuntimeError = {
+        code: ACTION_NOT_FOUND,
+        message: `Action '${targetActionId}' not found in package '${targetPackageId}'`,
+      };
+      return { action: undefined, resolveError };
+    }
 
-      const matched = actionsMap.get(targetActionId);
-      if (matched) {
-        this.registry.registerAction(targetActionId, matched);
-        return { action: matched };
-      }
+    let config: ProjectConfig;
+    try {
+      config = this.projectConfig || (await loadProjectConfigAsync(this.projectRoot));
+    } catch (err: any) {
+      const resolveError = describeActionLoadFailure(err, {
+        actionId: targetActionId,
+        packageId: this.packageId,
+        projectRoot: this.projectRoot,
+      });
+      return { action: undefined, resolveError };
+    }
+
+    let actionsMap: Map<string, ActionDefinition>;
+    try {
+      actionsMap = await loadActions(this.projectRoot, config.actionsDir, {
+        loader: this.moduleLoader,
+      });
+    } catch (err: any) {
+      const resolveError = describeActionLoadFailure(err, {
+        actionId: targetActionId,
+        packageId: this.packageId,
+        projectRoot: this.projectRoot,
+      });
+      return { action: undefined, resolveError };
+    }
+
+    const matched = actionsMap.get(targetActionId);
+    if (matched) {
+      this.registry.registerAction(targetActionId, matched);
+      return { action: matched };
     }
 
     const resolveError: RuntimeError = {
