@@ -556,6 +556,139 @@ export function resolvePackageManagerPlan(
 }
 
 /**
+ * 阶段函数：安装前的可安装断言（信号、悬空事务），锁前与锁内复用同一单一事实源。
+ */
+function assertInstallable(args: {
+  installRoot: string;
+  signal?: AbortSignal;
+}): void {
+  const { installRoot, signal } = args;
+  if (signal?.aborted) {
+    throw new ActionDockError(
+      ACTION_CANCELLED,
+      "Dependency installation was cancelled before starting."
+    );
+  }
+
+  if (hasPendingTransactions(installRoot)) {
+    throw new ActionDockError(
+      PROJECT_RECOVERY_REQUIRED,
+      `PROJECT_RECOVERY_REQUIRED: Project at '${installRoot}' has pending transactions requiring recovery before installing dependencies.`
+    );
+  }
+}
+
+/**
+ * 阶段函数：执行包管理器安装并完成错误码映射（取消/超时/失败统一转译）。
+ */
+async function executeInstall(args: {
+  installRoot: string;
+  plan: ReturnType<typeof resolvePackageManagerPlan>;
+  options: EnsureProjectDependenciesOptions;
+  reportProgress: (msg: string) => void;
+}): Promise<void> {
+  const { installRoot, plan, options, reportProgress } = args;
+  const pm = plan.manager;
+  const planArgs = plan.args;
+
+  reportProgress(
+    `[actiondock] Installing dependencies in ${installRoot} (${pm} ${planArgs.join(" ")})...\n`
+  );
+
+  const timeoutMs = options.timeoutMs ?? 300_000;
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    npm_config_allow_scripts: "",
+    NPM_CONFIG_ALLOW_SCRIPTS: "",
+    npm_config_ignore_scripts: "true",
+    NPM_CONFIG_IGNORE_SCRIPTS: "true",
+  };
+
+  let procResult: CommandExecutionResult;
+  try {
+    procResult = await runPackageManager(pm, planArgs, {
+      cwd: installRoot,
+      env,
+      timeoutMs,
+      signal: options.signal,
+      driver: options.processDriver,
+      onOutput: (_stream, text) => {
+        reportProgress(text);
+      },
+    });
+  } catch (err: any) {
+    if (err?.code === "PROCESS_CANCELLED" || err?.name === "AbortError" || options.signal?.aborted) {
+      throw new ActionDockError(
+        ACTION_CANCELLED,
+        `Dependency installation in '${installRoot}' was cancelled by signal.`,
+        { stage: "install", manager: pm, cwd: installRoot, cause: err }
+      );
+    }
+    if (err?.code === "PROCESS_TIMEOUT") {
+      throw new ActionDockError(
+        DEPENDENCY_INSTALL_FAILED,
+        `Dependency installation timed out after ${timeoutMs}ms in '${installRoot}'.`,
+        { stage: "install", manager: pm, cwd: installRoot, timeoutMs, cause: err }
+      );
+    }
+    if (err instanceof ActionDockError && err.code === DEPENDENCY_INSTALL_FAILED) {
+      throw err;
+    }
+    throw new ActionDockError(
+      DEPENDENCY_INSTALL_FAILED,
+      `Dependency installation failed in '${installRoot}': ${err?.message || String(err)}`,
+      { stage: "install", manager: pm, cwd: installRoot, cause: err }
+    );
+  }
+
+  if (procResult.status !== 0) {
+    if (procResult.status === 130 || procResult.signal === "SIGINT" || options.signal?.aborted) {
+      throw new ActionDockError(
+        ACTION_CANCELLED,
+        `Dependency installation in '${installRoot}' was cancelled by signal.`,
+        { stage: "install", manager: pm, cwd: installRoot, status: procResult.status, signal: procResult.signal }
+      );
+    }
+    const errMsg = (procResult.stderr || procResult.stdout || `Exit code ${procResult.status}`).trim();
+    throw new ActionDockError(
+      DEPENDENCY_INSTALL_FAILED,
+      `Dependency installation failed in '${installRoot}':\n${errMsg}`,
+      {
+        stage: "install",
+        installRoot,
+        manager: pm,
+        status: procResult.status,
+        stderr: procResult.stderr,
+        stdout: procResult.stdout,
+      }
+    );
+  }
+}
+
+/**
+ * 阶段函数：安装后检验，必需直接生产依赖元数据已物化。
+ */
+function verifyPostInstall(args: {
+  installRoot: string;
+  packageRoot: string;
+}): void {
+  const { installRoot, packageRoot } = args;
+  const postStatus = checkDependenciesMaterialized(packageRoot);
+  if (!postStatus.ready) {
+    throw new ActionDockError(
+      DEPENDENCY_INSTALL_FAILED,
+      `Dependencies in '${packageRoot}' are still not resolvable after installation: ${postStatus.missing.join(", ")}`,
+      {
+        stage: "post-install-verify",
+        installRoot,
+        packageRoot,
+        missingDependencies: postStatus.missing,
+      }
+    );
+  }
+}
+
+/**
  * 确保项目所需生产依赖处于就绪状态。
  *
  * 核心设计原则：
@@ -626,38 +759,14 @@ export async function ensureProjectDependencies(
     );
   }
 
-  // 3. 检查悬空事务与提前取消
-  if (options.signal?.aborted) {
-    throw new ActionDockError(
-      ACTION_CANCELLED,
-      "Dependency installation was cancelled before starting."
-    );
-  }
-
-  if (hasPendingTransactions(installRoot)) {
-    throw new ActionDockError(
-      PROJECT_RECOVERY_REQUIRED,
-      `PROJECT_RECOVERY_REQUIRED: Project at '${installRoot}' has pending transactions requiring recovery before installing dependencies.`
-    );
-  }
+  // 3. 检查悬空事务与提前取消（锁前与锁内复用同一断言单一事实源）
+  assertInstallable({ installRoot, signal: options.signal });
 
   // 4. 获取工程排他锁并在锁内复核状态
   const releaseLock = acquireProjectLock(installRoot);
 
   try {
-    if (options.signal?.aborted) {
-      throw new ActionDockError(
-        ACTION_CANCELLED,
-        "Dependency installation was cancelled before starting."
-      );
-    }
-
-    if (hasPendingTransactions(installRoot)) {
-      throw new ActionDockError(
-        PROJECT_RECOVERY_REQUIRED,
-        `PROJECT_RECOVERY_REQUIRED: Project at '${installRoot}' has pending transactions requiring recovery before installing dependencies.`
-      );
-    }
+    assertInstallable({ installRoot, signal: options.signal });
 
     const lockedStatus = checkDependenciesMaterialized(packageRoot);
     if (lockedStatus.ready) {
@@ -688,7 +797,6 @@ export async function ensureProjectDependencies(
     // 5. 包管理器决策与安装参数规划
     const plan = resolvePackageManagerPlan(installRoot);
     const pm = plan.manager;
-    const args = plan.args;
 
     const reportProgress = (msg: string) => {
       try {
@@ -706,93 +814,9 @@ export async function ensureProjectDependencies(
       }
     };
 
-    reportProgress(
-      `[actiondock] Installing dependencies in ${installRoot} (${pm} ${args.join(" ")})...\n`
-    );
-
-    const timeoutMs = options.timeoutMs ?? 300_000;
-    const env: Record<string, string | undefined> = {
-      ...process.env,
-      npm_config_allow_scripts: "",
-      NPM_CONFIG_ALLOW_SCRIPTS: "",
-      npm_config_ignore_scripts: "true",
-      NPM_CONFIG_IGNORE_SCRIPTS: "true",
-    };
-
-    let procResult: CommandExecutionResult;
-    try {
-      procResult = await runPackageManager(pm, args, {
-        cwd: installRoot,
-        env,
-        timeoutMs,
-        signal: options.signal,
-        driver: options.processDriver,
-        onOutput: (_stream, text) => {
-          reportProgress(text);
-        },
-      });
-    } catch (err: any) {
-      if (err?.code === "PROCESS_CANCELLED" || err?.name === "AbortError" || options.signal?.aborted) {
-        throw new ActionDockError(
-          ACTION_CANCELLED,
-          `Dependency installation in '${installRoot}' was cancelled by signal.`,
-          { stage: "install", manager: pm, cwd: installRoot, cause: err }
-        );
-      }
-      if (err?.code === "PROCESS_TIMEOUT") {
-        throw new ActionDockError(
-          DEPENDENCY_INSTALL_FAILED,
-          `Dependency installation timed out after ${timeoutMs}ms in '${installRoot}'.`,
-          { stage: "install", manager: pm, cwd: installRoot, timeoutMs, cause: err }
-        );
-      }
-      if (err instanceof ActionDockError && err.code === DEPENDENCY_INSTALL_FAILED) {
-        throw err;
-      }
-      throw new ActionDockError(
-        DEPENDENCY_INSTALL_FAILED,
-        `Dependency installation failed in '${installRoot}': ${err?.message || String(err)}`,
-        { stage: "install", manager: pm, cwd: installRoot, cause: err }
-      );
-    }
-
-    if (procResult.status !== 0) {
-      if (procResult.status === 130 || procResult.signal === "SIGINT" || options.signal?.aborted) {
-        throw new ActionDockError(
-          ACTION_CANCELLED,
-          `Dependency installation in '${installRoot}' was cancelled by signal.`,
-          { stage: "install", manager: pm, cwd: installRoot, status: procResult.status, signal: procResult.signal }
-        );
-      }
-      const errMsg = (procResult.stderr || procResult.stdout || `Exit code ${procResult.status}`).trim();
-      throw new ActionDockError(
-        DEPENDENCY_INSTALL_FAILED,
-        `Dependency installation failed in '${installRoot}':\n${errMsg}`,
-        {
-          stage: "install",
-          installRoot,
-          manager: pm,
-          status: procResult.status,
-          stderr: procResult.stderr,
-          stdout: procResult.stdout,
-        }
-      );
-    }
-
-    // 6. 安装后检验：必需直接生产依赖元数据已物化
-    const postStatus = checkDependenciesMaterialized(packageRoot);
-    if (!postStatus.ready) {
-      throw new ActionDockError(
-        DEPENDENCY_INSTALL_FAILED,
-        `Dependencies in '${packageRoot}' are still not resolvable after installation: ${postStatus.missing.join(", ")}`,
-        {
-          stage: "post-install-verify",
-          installRoot,
-          packageRoot,
-          missingDependencies: postStatus.missing,
-        }
-      );
-    }
+    // 执行安装（含错误码映射）与安装后检验均委托阶段函数
+    await executeInstall({ installRoot, plan, options, reportProgress });
+    verifyPostInstall({ installRoot, packageRoot });
 
     return { installed: true, installRoot, packageManager: pm };
   } finally {
