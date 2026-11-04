@@ -13,7 +13,7 @@ import type {
   PlaybookSpec,
   PlaybookSummary,
 } from "../package/types";
-import { parseActionRef } from "../catalog/resolve-action";
+import { formatActionRef, parseActionRefLoose } from "../catalog/resolve-action";
 import { assertConcreteConfigKey } from "../project/config-declarations";
 import {
   ActionDockError,
@@ -194,16 +194,8 @@ export class RemoteActionDockService implements ActionDockService {
 
       async describeAction(ref: ActionRef | string): Promise<ActionSpec> {
         self.assertNotClosed();
-        let parsed: ActionRef;
-        try {
-          parsed = parseActionRef(ref);
-        } catch {
-          parsed = typeof ref === "object" ? ref : { actionId: ref };
-        }
-
-        const actionId = parsed.packageId
-          ? `${parsed.packageId}/${parsed.actionId}`
-          : parsed.actionId;
+        const parsed = parseActionRefLoose(ref);
+        const actionId = formatActionRef(parsed);
         const raw = await fetchRemoteActionShow(self.serverUrl, actionId, self.token, {
           ...self.transportOptions(),
         });
@@ -261,16 +253,7 @@ export class RemoteActionDockService implements ActionDockService {
         opts?: RunOptions
       ): Promise<ExecutionResult> {
         self.assertNotClosed();
-        let parsed: ActionRef;
-        try {
-          parsed = parseActionRef(ref);
-        } catch {
-          parsed = typeof ref === "object" ? ref : { actionId: String(ref) };
-        }
-
-        const actionId = parsed.packageId
-          ? `${parsed.packageId}/${parsed.actionId}`
-          : parsed.actionId;
+        const actionId = formatActionRef(parseActionRefLoose(ref));
 
         return executeRemoteAction(
           self.serverUrl,
@@ -294,16 +277,7 @@ export class RemoteActionDockService implements ActionDockService {
         opts?: RunOptions
       ): Promise<ExecutionTicket> {
         self.assertNotClosed();
-        let parsed: ActionRef;
-        try {
-          parsed = parseActionRef(ref);
-        } catch {
-          parsed = typeof ref === "object" ? ref : { actionId: String(ref) };
-        }
-
-        const actionId = parsed.packageId
-          ? `${parsed.packageId}/${parsed.actionId}`
-          : parsed.actionId;
+        const actionId = formatActionRef(parseActionRefLoose(ref));
 
         const res = await executeRemoteAction(
           self.serverUrl,

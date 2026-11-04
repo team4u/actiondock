@@ -83,6 +83,28 @@ export function parseActionRef(ref: ActionRef | string): ActionRef {
 }
 
 /**
+ * 宽松解析动作引用：解析失败时回退为原对象或短名引用。
+ *
+ * 单一事实源：远端调用链（服务端口、远端执行器、执行服务）的宽松回退
+ * （对象透传、字符串色裴为短名）统一经由本函数，禁止在各调用点另写
+ * try/catch 回退表达式，避免行为漂移。
+ */
+export function parseActionRefLoose(ref: ActionRef | string): ActionRef {
+  try {
+    return parseActionRef(ref);
+  } catch {
+    return typeof ref === "object" && ref !== null ? ref : { actionId: String(ref) };
+  }
+}
+
+/**
+ * 将解析后的动作引用格式化为传输用字符串：限定引用拼为 `pkg/act`，短名原样返回。
+ */
+export function formatActionRef(ref: ActionRef): string {
+  return ref.packageId ? `${ref.packageId}/${ref.actionId}` : ref.actionId;
+}
+
+/**
  * 纯领域动作解析函数 resolveAction。
  * 铁律：ActionRef 解析只有一个事实源，禁止各模块各自编写短名匹配或启发式搜索。
  * 

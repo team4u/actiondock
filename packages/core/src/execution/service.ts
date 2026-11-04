@@ -14,7 +14,7 @@ import type {
   RunStatus,
   RuntimeError,
 } from "@actiondock/sdk";
-import { parseActionRef } from "../catalog/resolve-action";
+import { parseActionRef, parseActionRefLoose } from "../catalog/resolve-action";
 import { computeDigest } from "../project/digest";
 import { loadActions, loadProjectConfig } from "../project/loader";
 import type { ProjectConfig } from "../project/types";
@@ -300,11 +300,7 @@ export class DefaultExecutionService implements ExecutionService {
         this.registry.registerAction(targetActionId, ref);
         parsedRef = { packageId: this.packageId, actionId: targetActionId };
       } else {
-        try {
-          parsedRef = parseActionRef(ref);
-        } catch {
-          parsedRef = typeof ref === "object" ? ref : { actionId: ref };
-        }
+        parsedRef = parseActionRefLoose(ref);
       }
 
       const targetActionId = parsedRef.actionId;
@@ -1044,12 +1040,7 @@ export class DefaultExecutionService implements ExecutionService {
   }
 
   public async resolveAction(ref: ActionRef | string): Promise<ActionDefinition | undefined> {
-    let parsedRef: ActionRef;
-    try {
-      parsedRef = parseActionRef(ref);
-    } catch {
-      parsedRef = typeof ref === "object" ? ref : { actionId: ref };
-    }
+    const parsedRef = parseActionRefLoose(ref);
     const targetActionId = parsedRef.actionId;
     const targetPackageId = parsedRef.packageId || this.packageId;
     const target = await this.resolveExecutionTarget(parsedRef, targetPackageId, targetActionId);

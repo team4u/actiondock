@@ -12,7 +12,7 @@ import {
   TIMEOUT,
   type ErrorCode,
 } from "../errors";
-import { parseActionRef } from "../catalog/resolve-action";
+import { formatActionRef, parseActionRefLoose } from "../catalog/resolve-action";
 import { RemoteActionDockService } from "../service/remote";
 import type { ActionSpec } from "../package/types";
 import type { RemoteServiceOptions, RunOptions } from "../service/types";
@@ -296,15 +296,8 @@ export class RemoteInvocationExecutor {
     expectedContract?: ActionContract
   ): Promise<unknown> {
     const childRequestId = randomUUID();
-    let parsedRef: ActionRef;
-    try {
-      parsedRef = parseActionRef(ref);
-    } catch {
-      parsedRef = typeof ref === "object" && ref !== null ? ref : { actionId: String(ref) };
-    }
-    const actionStr = parsedRef.packageId
-      ? `${parsedRef.packageId}/${parsedRef.actionId}`
-      : parsedRef.actionId;
+    const parsedRef = parseActionRefLoose(ref);
+    const actionStr = formatActionRef(parsedRef);
 
     const logger = context.logger ?? this.logger;
     const sanitizedTarget = sanitizeServerUrl(target.serverUrl);
