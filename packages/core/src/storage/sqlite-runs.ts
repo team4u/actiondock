@@ -2,13 +2,14 @@ import type { JsonValue, Logger, RuntimeError, RunRecord } from "@actiondock/sdk
 import type { SqliteDriver, SqliteStatement, TerminalRunStatus, RunsRetentionPolicy, IdempotencyRecord, IdempotencyCheckResult, RunsQueryFilterOptions } from "./types";
 import { isTerminalRunStatus, DEFAULT_MAX_RUNS_PER_PACKAGE, DEFAULT_MIN_RETAIN_RUNS, DEFAULT_RUNS_RETENTION_MS } from "./types";
 import type { Clock } from "./clock";
+import { createStatementCache, type StatementCache } from "./statement-cache";
 import { safeParseStoredJson } from "./utils";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import { isRunHostDead, type ProcessLivenessProbe } from "./run-liveness";
 import { ActionDockError, STORAGE_CLOSED, STORED_ERROR_DECODE_FAILED } from "../errors";
 
 export class SqliteRunsStore {
-  private statementCache = new Map<string, SqliteStatement>();
+  private statementCache: StatementCache;
   private runInsertCount = 0;
   private lastRunsCleanupAt = 0;
   private static readonly RUNS_CLEANUP_INTERVAL_MS = 3600_000;
@@ -37,6 +38,7 @@ export class SqliteRunsStore {
     this.packageId = packageId;
     this.dbPath = dbPath;
     this.clock = clock;
+    this.statementCache = createStatementCache(driver);
     this.retentionPolicy = retentionPolicy;
     this.getConfigFn = getConfigFn;
     this.logger = logger;
@@ -54,12 +56,7 @@ export class SqliteRunsStore {
   }
 
   private getStatement(sql: string): SqliteStatement {
-    let stmt = this.statementCache.get(sql);
-    if (!stmt) {
-      stmt = this.driver.prepare(sql);
-      this.statementCache.set(sql, stmt);
-    }
-    return stmt;
+    return this.statementCache.get(sql);
   }
 
   /**

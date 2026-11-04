@@ -10,6 +10,7 @@ import {
   type SqliteDriver,
   type SqliteStatement,
 } from "./types";
+import { createStatementCache, type StatementCache } from "./statement-cache";
 import { safeParseStoredJson } from "./utils";
 
 /**
@@ -24,7 +25,7 @@ import { safeParseStoredJson } from "./utils";
  * 明文由正常写入直接升级为密文。
  */
 export class SqliteConfigStore {
-  private statementCache = new Map<string, SqliteStatement>();
+  private statementCache: StatementCache;
   private driver: SqliteDriver;
   private packageId: string;
   private dbPath: string;
@@ -43,15 +44,11 @@ export class SqliteConfigStore {
     this.dbPath = dbPath;
     this.clock = clock;
     this.keyProvider = keyProvider;
+    this.statementCache = createStatementCache(driver);
   }
 
   private getStatement(sql: string): SqliteStatement {
-    let stmt = this.statementCache.get(sql);
-    if (!stmt) {
-      stmt = this.driver.prepare(sql);
-      this.statementCache.set(sql, stmt);
-    }
-    return stmt;
+    return this.statementCache.get(sql);
   }
 
   // --- 加密基础设施 ---

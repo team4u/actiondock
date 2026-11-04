@@ -1,12 +1,13 @@
 import { decodeStateKey, encodeStateKey, type Logger } from "@actiondock/sdk";
 import type { SqliteDriver, SqliteStatement, StateEntry } from "./types";
 import type { Clock } from "./clock";
+import { createStatementCache, type StatementCache } from "./statement-cache";
 import { safeParseStoredJson } from "./utils";
 import { ActionDockError, AMBIGUOUS_STATE_KEY } from "../errors";
 import { IDEMPOTENCY_RETENTION_MS } from "./types";
 
 export class SqliteStateStore {
-  private statementCache = new Map<string, SqliteStatement>();
+  private statementCache: StatementCache;
   private driver: SqliteDriver;
   private packageId: string;
   private dbPath: string;
@@ -26,6 +27,7 @@ export class SqliteStateStore {
     this.packageId = packageId;
     this.dbPath = dbPath;
     this.clock = clock;
+    this.statementCache = createStatementCache(driver);
     this.logger = logger;
     this.logWarnFn = logWarnFn;
   }
@@ -41,12 +43,7 @@ export class SqliteStateStore {
   }
 
   private getStatement(sql: string): SqliteStatement {
-    let stmt = this.statementCache.get(sql);
-    if (!stmt) {
-      stmt = this.driver.prepare(sql);
-      this.statementCache.set(sql, stmt);
-    }
-    return stmt;
+    return this.statementCache.get(sql);
   }
 
   async getState<T = unknown>(namespace: string, key: string): Promise<T | undefined> {
