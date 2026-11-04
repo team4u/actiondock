@@ -3,8 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { getPackageSlug } from "@actiondock/core/project";
-import { createZipArchiveAsync } from "./archive";
-import { BuilderError } from "./errors";
+import { createZipArchiveAsync } from "./archive";import { BuilderError } from "./errors";
 import { collectRelativeFiles, getInternalDependencyVersion, replaceDirAtomic } from "./fs-utils";
 import { assertValidManifestActionIds, serializePlanManifest } from "./manifest";
 import { SelectionPlanner } from "./planner";
@@ -80,15 +79,15 @@ function detectLifecycleScripts(
 }
 
 /**
- * 计算目录内容规范化 SHA-256 摘要。
+ * 计算目录内容规范化 SHA-256 摘要（异步逐文件读取，不阻塞事件循环）。
  */
-function calculateDirectoryDigest(dir: string): string {
+async function calculateDirectoryDigest(dir: string): Promise<string> {
   const files = collectRelativeFiles(dir);
   const hasher = createHash("sha256");
   for (const file of files) {
     hasher.update(file);
     const fullPath = join(dir, file);
-    hasher.update(readFileSync(fullPath));
+    hasher.update(await fsPromises.readFile(fullPath));
   }
   return hasher.digest("hex");
 }
@@ -327,7 +326,7 @@ export async function buildProjectWithPlan(
     await createZipArchiveAsync(outputDir, archivePath);
   }
 
-  const sha256 = calculateDirectoryDigest(outputDir);
+  const sha256 = await calculateDirectoryDigest(outputDir);
   const finalEntrypoint = join(outputDir, "entry-supervisor.js");
   const finalMetadata = join(outputDir, "artifact.json");
 
