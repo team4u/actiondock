@@ -63,8 +63,12 @@ export function discoverProjectConfigs(dir: string, maxDepth: number = 3): Array
   for (const root of discoverProjects(dir, maxDepth)) {
     try {
       results.push({ root, config: loadProjectConfig(root) });
-    } catch {
-      // 跳过损坏项目：其 actiondock.json 缺失必要字段或非法，无法构成有效链接条目
+    } catch (err: any) {
+      // 跳过损坏项目但不无声：与 linkPackage 迁移路径同口径输出告警，
+      // 杜绝损坏子包在 ad list / serve 场景下无声消失
+      console.warn(
+        `[Registry] Skipping corrupted project during discovery: '${root}' (${err?.message || String(err)})`
+      );
     }
   }
   return results;
