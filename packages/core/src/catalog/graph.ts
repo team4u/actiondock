@@ -15,10 +15,12 @@ import { computeManifestDigest, parseJsonWithoutDuplicates } from "../project/di
 import { loadLockfile, loadLockfileAsync, type ActionDockLockfile } from "../project/lockfile";
 import { loadPlaybooks, loadPlaybooksAsync, loadProjectConfig, loadProjectConfigAsync } from "../project/loader";
 import { loadManifest, loadManifestAsync, MANIFEST_FILE_NAME } from "../project/manifest";
-import type { ActionDockManifest, PlaybookDefinition } from "../project/types";import { listLinkedPackages } from "../registry/registry";
+import type { ActionDockManifest, PlaybookDefinition } from "../project/types";
+import { getEffectiveLinkedPackages } from "../registry/linked-packages";
+import { loadRegistry, loadRegistryAsync } from "../registry/registry";
 import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
-import { parseSemVer, type SemVer } from "../utils";
+import { parseSemVer, pathExistsAsync, type SemVer } from "../utils";
 import { PackageDiscovery, type DiscoveredPackage, type PackageDiscoveryOptions } from "./discovery";
 
 // 维持既有对外导出面：SemVer 与 parseSemVer 的单一事实源已上移 utils，此处转引保持兼容。
@@ -495,7 +497,7 @@ async function collectDelegatedActionsAsync(
 ): Promise<ReadonlySet<string>> {
   const visiblePlaybooks = new Map<string, PlaybookDefinition>();
   const delegatedActions = new Set<string>();
-  if (rootNode && rootNode.root && (await pathExists(rootNode.root))) {
+  if (rootNode && rootNode.root && (await pathExistsAsync(rootNode.root))) {
     try {
       const rootPbs = await loadPlaybooksAsync(rootNode.root, undefined, rootNode.manifest);
       for (const [id, pb] of rootPbs.entries()) {
@@ -511,7 +513,7 @@ async function collectDelegatedActionsAsync(
     for (const depId of rootNode.directDependencies) {
       if (depId === rootNode.packageId) continue;
       const depNode = nodes.get(depId);
-      if (depNode && depNode.root && (await pathExists(depNode.root))) {
+      if (depNode && depNode.root && (await pathExistsAsync(depNode.root))) {
         try {
           const depPbs = await loadPlaybooksAsync(depNode.root, undefined, depNode.manifest);
           for (const [id, pb] of depPbs.entries()) {
@@ -537,16 +539,6 @@ async function collectDelegatedActionsAsync(
   }
 
   return delegatedActions;
-}
-
-/** 异步判定路径是否存在（基于 fs/promises stat，不阻塞事件循环）。 */
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await fsp.stat(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -847,6 +839,9 @@ interface PackageDirResolver {
 
 /**
  * 装配 devLink 合并映射：扫描全局链接包并执行根包冲突裁决（共享决策）。
+ *
+ * 除 PACKAGE_ID_CONFLICT 冲突必须透传外，其余扫描失败输出告警后跳过，
+ * 与 PackageDiscovery 的注册表加载失败告警语义对齐，杜绝 devLink 包无声消失。
  */
 function collectDevLinkMap(
   options: PackageGraphBuilderOptions,
@@ -861,7 +856,8 @@ function collectDevLinkMap(
     return devLinkMap;
   }
   try {
-    const linked = listLinkedPackages(options.customHome);
+    const registry = loadRegistry(options.customHome);
+    const linked = getEffectiveLinkedPackages(registry);
     for (const entry of linked) {
       if (existsSync(entry.path)) {
         if (entry.id === rootPackageId && !isSameRealPath(entry.path, absProjectRoot)) {
@@ -877,7 +873,51 @@ function collectDevLinkMap(
     if (err?.code === PACKAGE_ID_CONFLICT) {
       throw err;
     }
-    // 忽略扫描外部链接包非冲突异常
+    console.warn(
+      `[PackageGraph] Failed to scan linked packages (customHome: '${options.customHome ?? "default"}'): ${err?.message || String(err)}`
+    );
+  }
+  return devLinkMap;
+}
+
+/**
+ * 装配 devLink 合并映射（异步版）：注册表读取与路径探测全部走 fs/promises，
+ * 决策语义（扫描开关、冲突裁决、非冲突告警）与同步版完全一致，
+ * 供宿主初始化优先入口 buildAsync 的工程闭包路径使用。
+ */
+async function collectDevLinkMapAsync(
+  options: PackageGraphBuilderOptions,
+  rootPackageId: string,
+  absProjectRoot: string
+): Promise<Map<string, string>> {
+  const devLinkMap = new Map<string, string>();
+  const scanLinked = Boolean(
+    options.discoveryOptions?.scanLinkedPackages ?? options.allowDevLinks
+  );
+  if (!scanLinked) {
+    return devLinkMap;
+  }
+  try {
+    const registry = await loadRegistryAsync(options.customHome);
+    const linked = getEffectiveLinkedPackages(registry);
+    for (const entry of linked) {
+      if (await pathExistsAsync(entry.path)) {
+        if (entry.id === rootPackageId && !isSameRealPath(entry.path, absProjectRoot)) {
+          throw createPackageIdConflictError(
+            { id: rootPackageId, path: absProjectRoot, isCurrentProject: true },
+            { id: entry.id, path: entry.path, workspaceRoot: entry.workspaceRoot }
+          );
+        }
+        devLinkMap.set(entry.id, entry.path);
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === PACKAGE_ID_CONFLICT) {
+      throw err;
+    }
+    console.warn(
+      `[PackageGraph] Failed to scan linked packages (customHome: '${options.customHome ?? "default"}'): ${err?.message || String(err)}`
+    );
   }
   return devLinkMap;
 }
@@ -1160,7 +1200,7 @@ export class PackageGraphBuilder {
     while (true) {
       for (const candName of candidateNames) {
         const candPath = join(cur, "node_modules", candName);
-        if (await pathExists(join(candPath, MANIFEST_FILE_NAME))) {
+        if (await pathExistsAsync(join(candPath, MANIFEST_FILE_NAME))) {
           return candPath;
         }
       }
@@ -1182,12 +1222,13 @@ export class PackageGraphBuilder {
     absProjectRoot: string,
     generation: string
   ): Promise<PackageGraph> {
-    const rootManifest: ActionDockManifest = this.options.manifest || loadRootManifestOrDefault(absProjectRoot);
+    const rootManifest: ActionDockManifest =
+      this.options.manifest || (await loadRootManifestOrDefaultAsync(absProjectRoot));
     const { rootPackageId, rootIdentity, rootNode } = createRootNode(rootManifest, absProjectRoot, generation);
     nodes.set(rootPackageId, rootNode);
 
-    const lockfile = this.options.lockfile ?? loadLockfile(absProjectRoot);
-    const devLinkMap = collectDevLinkMap(this.options, rootPackageId, absProjectRoot);
+    const lockfile = this.options.lockfile ?? (await loadLockfileAsync(absProjectRoot));
+    const devLinkMap = await collectDevLinkMapAsync(this.options, rootPackageId, absProjectRoot);
     const scanLinked = Boolean(
       this.options.discoveryOptions?.scanLinkedPackages ?? this.options.allowDevLinks
     );
@@ -1213,12 +1254,12 @@ export class PackageGraphBuilder {
         pkgDir = await this.resolvePackageDirAsync(absProjectRoot, buildCandidateNames(locked?.npmPackage, item));
       }
 
-      if (!pkgDir || !(await pathExists(pkgDir))) {
+      if (!pkgDir || !(await pathExistsAsync(pkgDir))) {
         throw createPackageNotFoundError(item.pkgId, item.requester, item.rangeOrSpec, absProjectRoot);
       }
 
       const manifestPath = join(pkgDir, MANIFEST_FILE_NAME);
-      if (!(await pathExists(manifestPath))) {
+      if (!(await pathExistsAsync(manifestPath))) {
         throw createManifestNotFoundError(item.pkgId, pkgDir);
       }
 
@@ -1245,9 +1286,9 @@ export class PackageGraphBuilder {
 
     if (scanLinked) {
       for (const [devPkgId, devPkgDir] of devLinkMap.entries()) {
-        if (devPkgId !== rootPackageId && !nodes.has(devPkgId) && (await pathExists(devPkgDir))) {
+        if (devPkgId !== rootPackageId && !nodes.has(devPkgId) && (await pathExistsAsync(devPkgDir))) {
           const manifestPath = join(devPkgDir, MANIFEST_FILE_NAME);
-          if (!(await pathExists(manifestPath))) continue;
+          if (!(await pathExistsAsync(manifestPath))) continue;
           try {
             const manifestRaw = await fsp.readFile(manifestPath, "utf-8");
             this.adoptLinkedPackageNode(nodes, rootNode, devPkgId, devPkgDir, manifestRaw, generation);
@@ -1263,7 +1304,7 @@ export class PackageGraphBuilder {
     linkDirectDependencies(nodes);
     computeTransitiveDependencies(nodes);
 
-    const delegatedActions = collectDelegatedActions(rootNode, nodes);
+    const delegatedActions = await collectDelegatedActionsAsync(rootNode, nodes);
     return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
   }
 
