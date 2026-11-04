@@ -280,6 +280,8 @@ export class DefaultExecutionService implements ExecutionService {
       );
     }
 
+    // 并发槽预占与释放：预占后全部出口（幂等回放、失败票据、成功票据、异常）
+    // 统一经 finally 单点释放，杜绝任一出口遗漏释放泄漏并发槽
     this.reservedSlots++;
     let hasReservedSlot = true;
     const releaseSlot = () => {
@@ -318,7 +320,6 @@ export class DefaultExecutionService implements ExecutionService {
         effectiveClock
       );
       if (gateResult.ticket) {
-        releaseSlot();
         return gateResult.ticket as ExecutionTicket & ExecutionHandle;
       }
       const designatedRunId = gateResult.designatedRunId;
@@ -328,7 +329,6 @@ export class DefaultExecutionService implements ExecutionService {
         : await this.resolveExecutionTarget(parsedRef, targetPackageId, targetActionId);
 
       if (!target.action) {
-        releaseSlot();
         return this.failTicketForMissingAction({
           target,
           input,
@@ -350,39 +350,20 @@ export class DefaultExecutionService implements ExecutionService {
       const rootRunId = context.rootRunId || context.parentRunId || runId;
       const bridge = this.createEventBridge({ runId, context, effectiveClock });
 
-      // 输入参数 JSON 格式与合法性校验
-      const inputCheck = validateActionInputValue(input);
-      if (!inputCheck.valid) {
-        releaseSlot();
-        const error = buildInputValidationError(targetActionId, inputCheck);
-        return this.persistAndEmitFailedTicket({
-          runId,
-          rootRunId,
-          context,
-          targetPackageId,
-          targetActionId,
-          input,
-          effectiveClock,
-          bridge,
-          error,
-        });
-      }
-
-      // 输入 Schema 校验
-      const schemaError = this.checkActionInputSchema(currentAction, targetActionId, input);
-      if (schemaError) {
-        releaseSlot();
-        return this.persistAndEmitFailedTicket({
-          runId,
-          rootRunId,
-          context,
-          targetPackageId,
-          targetActionId,
-          input,
-          effectiveClock,
-          bridge,
-          error: schemaError,
-        });
+      // 输入双重校验阶段：JSON 形态 + Schema，失败时落库并返回失败票据
+      const invalidTicket = this.validateExecutionInput({
+        currentAction,
+        input,
+        runId,
+        rootRunId,
+        context,
+        targetPackageId,
+        targetActionId,
+        effectiveClock,
+        bridge,
+      });
+      if (invalidTicket) {
+        return invalidTicket;
       }
 
       // 持久化 running 初始记录
@@ -403,107 +384,198 @@ export class DefaultExecutionService implements ExecutionService {
       );
       const finalizer = createRunFinalizer(this.storage, runId);
 
-      // 调用栈快照跟踪
-      const callStack = context.callStack ? [...context.callStack] : [];
-      const callKey = createActionCallKey(targetActionId, targetPackageId, context.targetScope);
-      const lastStackItem = callStack[callStack.length - 1];
-      const isAlreadyAtTop =
-        lastStackItem === callKey ||
-        (targetActionId && lastStackItem === targetActionId) ||
-        (targetPackageId && lastStackItem === `${targetPackageId}/${targetActionId}`);
-      if (!isAlreadyAtTop) {
-        callStack.push(callKey);
-      }
-
-      // 单一 AbortController 控制器与超时定时器装配
-      const { controller, onAbort } = this.bindAbortAndTimeout(context, finalizer);
-
-      const effectiveOwner: ProcessOwner =
-        context.owner ||
-        createDefaultProcessOwner({
-          tenantId: context.tenantId,
-          principalId: context.principalId,
-          packageInstanceId: this.packageInstanceId,
-          generationId: this.generationId,
-        });
-
-      const effectiveProcess = context.process || this.process;
-
-      const actionCtx = createActionContext({
-        actionId: targetActionId,
-        storage: this.storage,
-        globalStorage: this.globalStorage,
-        overrides: { ...this.configOverrides, ...(context.config || {}) },
-        projectConfig: this.projectConfig,
+      // 装配阶段：调用栈防环、取消与超时控制器、进程与所有者、ActionContext 与竞速 Promise
+      const plan = this.assembleExecutionPlan({
+        currentAction,
+        input,
         runId,
         rootRunId,
-        parentRunId: context.parentRunId,
-        signal: controller.signal,
-        process: effectiveProcess,
-        owner: effectiveOwner,
-        progress: bridge.progressReporter,
-        logger: bridge.executionLogger,
-        onActionInvoke: (childAction, childInput, parentRunId, options) =>
-          this.invokeChildAction({
-            controller,
-            rootRunId,
-            childAction,
-            childInput,
-            parentRunId: parentRunId || runId,
-            currentActionId: targetActionId,
-            currentAction,
-            callStack,
-            context,
-            effectiveProcess,
-            effectiveOwner,
-            logger: bridge.executionLogger,
-            options,
-          }),
-      });
-
-      const executionPromise = this.raceExecution({
-        currentAction,
-        targetActionId,
-        input,
-        actionCtx,
-        controller,
-        finalizer,
-        runId,
         context,
+        targetPackageId,
+        targetActionId,
+        bridge,
+        finalizer,
       });
-
-      const cancelFn = (reason?: string): boolean => {
-        if (finalizer.finalized || controller.signal.aborted) {
-          return false;
-        }
-        if (context.signal && onAbort) {
-          context.signal.removeEventListener("abort", onAbort);
-          finalizer.onAbort = undefined;
-        }
-        controller.abort(new Error(reason || "Action execution was cancelled"));
-        return true;
-      };
 
       const ticket = this.registerActiveRun({
         runId,
         rootRunId,
-        controller,
-        onAbort,
+        controller: plan.controller,
+        onAbort: plan.onAbort,
         context,
         effectiveClock,
         bridge: bridge.emitEvent,
-        cancelFn,
-        executionPromise,
-        actionCtx,
+        cancelFn: plan.cancelFn,
+        executionPromise: plan.executionPromise,
+        actionCtx: plan.actionCtx,
       });
-      releaseSlot();
       this.ensureHeartbeatTimer();
 
       return ticket;
-    } catch (err) {
+    } finally {
       releaseSlot();
-      throw err;
     }
+  }
+
+  /**
+   * 阶段函数：输入双重校验（JSON 形态 + 输入 Schema）。
+   * 校验失败时落库失败记录、发射失败事件并返回失败票据；通过时返回 undefined。
+   */
+  private validateExecutionInput(args: {
+    currentAction: ActionDefinition;
+    input: unknown;
+    runId: string;
+    rootRunId: string;
+    context: InvocationContext;
+    targetPackageId: string;
+    targetActionId: string;
+    effectiveClock?: Clock;
+    bridge: ExecutionEventBridge;
+  }): (ExecutionTicket & ExecutionHandle) | undefined {
+    const { currentAction, input, runId, rootRunId, context, targetPackageId, targetActionId, effectiveClock, bridge } = args;
+
+    // 输入参数 JSON 格式与合法性校验
+    const inputCheck = validateActionInputValue(input);
+    if (!inputCheck.valid) {
+      const error = buildInputValidationError(targetActionId, inputCheck);
+      return this.persistAndEmitFailedTicket({
+        runId,
+        rootRunId,
+        context,
+        targetPackageId,
+        targetActionId,
+        input,
+        effectiveClock,
+        bridge,
+        error,
+      });
+    }
+
+    // 输入 Schema 校验
+    const schemaError = this.checkActionInputSchema(currentAction, targetActionId, input);
+    if (schemaError) {
+      return this.persistAndEmitFailedTicket({
+        runId,
+        rootRunId,
+        context,
+        targetPackageId,
+        targetActionId,
+        input,
+        effectiveClock,
+        bridge,
+        error: schemaError,
+      });
+    }
+
+    return undefined;
+  }
+
+  /**
+   * 阶段函数：执行装配（调用栈防环、取消与超时控制器、进程与所有者、
+   * ActionContext 构造、执行竞速 Promise 与取消闭包）。
+   * 登记阶段（registerActiveRun）与心跳启动由主链完成。
+   */
+  private assembleExecutionPlan(args: {
+    currentAction: ActionDefinition;
+    input: unknown;
+    runId: string;
+    rootRunId: string;
+    context: InvocationContext;
+    targetPackageId: string;
+    targetActionId: string;
+    bridge: ExecutionEventBridge;
+    finalizer: RunFinalizer;
+  }): {
+    controller: AbortController;
+    onAbort: (() => void) | undefined;
+    actionCtx: any;
+    executionPromise: Promise<ExecutionResult>;
+    cancelFn: (reason?: string) => boolean;
+  } {
+    const { currentAction, input, runId, rootRunId, context, targetPackageId, targetActionId, bridge, finalizer } = args;
+
+    // 调用栈快照跟踪
+    const callStack = context.callStack ? [...context.callStack] : [];
+    const callKey = createActionCallKey(targetActionId, targetPackageId, context.targetScope);
+    const lastStackItem = callStack[callStack.length - 1];
+    const isAlreadyAtTop =
+      lastStackItem === callKey ||
+      (targetActionId && lastStackItem === targetActionId) ||
+      (targetPackageId && lastStackItem === `${targetPackageId}/${targetActionId}`);
+    if (!isAlreadyAtTop) {
+      callStack.push(callKey);
+    }
+
+    // 单一 AbortController 控制器与超时定时器装配
+    const { controller, onAbort } = this.bindAbortAndTimeout(context, finalizer);
+
+    const effectiveOwner: ProcessOwner =
+      context.owner ||
+      createDefaultProcessOwner({
+        tenantId: context.tenantId,
+        principalId: context.principalId,
+        packageInstanceId: this.packageInstanceId,
+        generationId: this.generationId,
+      });
+
+    const effectiveProcess = context.process || this.process;
+
+    const actionCtx = createActionContext({
+      actionId: targetActionId,
+      storage: this.storage,
+      globalStorage: this.globalStorage,
+      overrides: { ...this.configOverrides, ...(context.config || {}) },
+      projectConfig: this.projectConfig,
+      runId,
+      rootRunId,
+      parentRunId: context.parentRunId,
+      signal: controller.signal,
+      process: effectiveProcess,
+      owner: effectiveOwner,
+      progress: bridge.progressReporter,
+      logger: bridge.executionLogger,
+      onActionInvoke: (childAction, childInput, parentRunId, options) =>
+        this.invokeChildAction({
+          controller,
+          rootRunId,
+          childAction,
+          childInput,
+          parentRunId: parentRunId || runId,
+          currentActionId: targetActionId,
+          currentAction,
+          callStack,
+          context,
+          effectiveProcess,
+          effectiveOwner,
+          logger: bridge.executionLogger,
+          options,
+        }),
+    });
+
+    const executionPromise = this.raceExecution({
+      currentAction,
+      targetActionId,
+      input,
+      actionCtx,
+      controller,
+      finalizer,
+      runId,
+      context,
+    });
+
+    const cancelFn = (reason?: string): boolean => {
+      if (finalizer.finalized || controller.signal.aborted) {
+        return false;
+      }
+      if (context.signal && onAbort) {
+        context.signal.removeEventListener("abort", onAbort);
+        finalizer.onAbort = undefined;
+      }
+      controller.abort(new Error(reason || "Action execution was cancelled"));
+      return true;
+    };
+
+    return { controller, onAbort, actionCtx, executionPromise, cancelFn };
   }
 
   /**
