@@ -8,6 +8,7 @@ import {
 import fsPromises from "node:fs/promises";
 import { join } from "node:path";
 import {
+  acquireFileLock,
   acquireFileLockSync,
   isLockHeld,
   safeReleaseFileLockSync,
@@ -127,6 +128,57 @@ export function acquireProjectLock(
     if (released) return;
     released = true;
     handle.release();
+  };
+}
+
+/**
+ * 获取工程修改排他锁的异步变体：争用路径上的锁元数据读写不阻塞事件循环，
+ * 重试与心跳由异步锁驱动提供。锁语义与同步版完全一致。
+ *
+ * @param projectRoot 项目根目录
+ * @param options 锁配置参数
+ */
+export async function acquireProjectLockAsync(
+  projectRoot: string,
+  options: { sessionToken?: string; acquireTimeoutMs?: number } = {}
+): Promise<() => Promise<void>> {
+  const metaDir = join(projectRoot, ".actiondock");
+  await fsPromises.mkdir(metaDir, { recursive: true });
+
+  const lockPath = join(metaDir, LOCK_DIR_NAME);
+  const sessionToken = options.sessionToken || randomUUID();
+  const lockToken = randomUUID();
+  const lockData = {
+    pid: process.pid,
+    sessionToken,
+    lockToken,
+    createdAt: Date.now(),
+  };
+
+  const handle = await acquireFileLock(lockPath, {
+    metadata: lockData,
+    createLockError() {
+      return new ActionDockError(
+        PROJECT_BUSY,
+        `PROJECT_BUSY: Project modification lock is held by another process. Another command is running in ${projectRoot}.`
+      );
+    },
+    assertHolderReclaimable(info) {
+      const holderPid = info.pid as number | undefined;
+      if (holderPid && isProcessAlive(holderPid)) {
+        throw new ActionDockError(
+          PROJECT_BUSY,
+          `PROJECT_BUSY: Project modification lock is held by PID ${holderPid}. Another command is running in ${projectRoot}.`
+        );
+      }
+    },
+  });
+
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    await handle.release();
   };
 }
 
@@ -266,6 +318,8 @@ export async function beginTransaction(
   projectRoot: string,
   description?: string
 ): Promise<ProjectTransaction> {
+  // 锁释放经由公共接口 ProjectTransaction.releaseLock(): void 暴露，
+  // 保持同步释放语义不变；获取路径维持同步锁（CLI 写路径，非宿主热路径）。
   const releaseLock = acquireProjectLock(projectRoot);
   try {
     if (hasPendingTransactions(projectRoot)) {
@@ -406,9 +460,9 @@ export async function recoverPendingTransactions(
     return [];
   }
 
-  let releaseLock: (() => void) | undefined;
+  let releaseLock: (() => Promise<void>) | undefined;
   try {
-    releaseLock = acquireProjectLock(projectRoot);
+    releaseLock = await acquireProjectLockAsync(projectRoot);
   } catch (err: any) {
     if (err?.code === "PROJECT_BUSY") {
       return [];
@@ -479,6 +533,6 @@ export async function recoverPendingTransactions(
 
     return recoveredIds;
   } finally {
-    releaseLock?.();
+    await releaseLock?.();
   }
 }

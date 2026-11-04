@@ -16,7 +16,7 @@ import { pathExistsAsync } from "../utils";
 import {
   runPackageManager,
 } from "./package-manager";
-import { acquireProjectLock, hasPendingTransactions } from "./transactions";
+import { acquireProjectLockAsync, hasPendingTransactions } from "./transactions";
 
 export interface EnsureProjectDependenciesOptions {
   /** 是否允许自动安装（默认依据 process.env.ACTIONDOCK_AUTO_INSTALL !== "false"） */
@@ -934,8 +934,8 @@ export async function ensureProjectDependencies(
   // 3. 检查悬空事务与提前取消（锁前与锁内复用同一断言单一事实源）
   assertInstallable({ installRoot, signal: options.signal });
 
-  // 4. 获取工程排他锁并在锁内复核状态
-  const releaseLock = acquireProjectLock(installRoot);
+  // 4. 获取工程排他锁（异步驱动：争用路径不阻塞事件循环）并在锁内复核状态
+  const releaseLock = await acquireProjectLockAsync(installRoot);
 
   try {
     assertInstallable({ installRoot, signal: options.signal });
@@ -992,6 +992,6 @@ export async function ensureProjectDependencies(
 
     return { installed: true, installRoot, packageManager: pm };
   } finally {
-    releaseLock();
+    await releaseLock();
   }
 }
