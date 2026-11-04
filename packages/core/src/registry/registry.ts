@@ -384,6 +384,46 @@ function syncRegistryPackagesIndexInLock(registry: GlobalRegistryData): void {
   registry.packages = newPackages;
 }
 
+/**
+ * 锁内单包链接读改写骨架（单一事实源）：
+ * 加载注册表 → 冲突核对 → 索引同步 → 清旧键 → 写入新条目 → 原子落盘。
+ * 各链接分支仅提供候选解析与清旧键谓词，不再各自拷贝全流程。
+ */
+async function linkSinglePackageUnderLock(
+  customHome: string | undefined,
+  config: ProjectConfig,
+  root: string,
+  shouldDropOldKey: (oldEntry: LinkedPackageEntry) => boolean
+): Promise<LinkResult> {
+  const registry = await loadRegistryAsync(customHome);
+  // 冲突核对必须在修改数据结构前执行，排查失败时注册表保持完全不变
+  const effective = getEffectiveLinkedPackages(registry);
+  assertNoLinkConflicts(effective, [{ id: config.id, path: root }]);
+
+  syncRegistryPackagesIndexInLock(registry);
+
+  // 清理指向同一物理来源的旧别名或旧登记键（避免重命名后残留旧别名索引）
+  for (const [id, oldEntry] of Object.entries(registry.packages)) {
+    if (oldEntry && oldEntry.path && shouldDropOldKey(oldEntry)) {
+      delete registry.packages[id];
+    }
+  }
+
+  const entry = buildLinkedPackageEntry(config, root, new Date().toISOString());
+  registry.packages[config.id] = entry;
+  await writeRegistryLocked(registry, customHome);
+
+  return {
+    id: config.id,
+    name: entry.name,
+    version: entry.version,
+    path: root,
+    linkedAt: entry.linkedAt,
+    isWorkspace: false,
+    entries: [entry],
+  };
+}
+
 export async function linkPackage(
   targetPath: string = process.cwd(),
   customHome?: string,
@@ -397,35 +437,11 @@ export async function linkPackage(
   // 如果当前目录直接包含 actiondock.json 且未强制递归，按单包链接
   if (directHasConfig && !options?.recursive) {
     const config = loadProjectConfig(absPath);
-    return await withRegistryLock(filePath, async () => {
-      const registry = await loadRegistryAsync(customHome);
-      // 冲突核对必须在修改数据结构前执行，排查失败时注册表保持完全不变
-      const effective = getEffectiveLinkedPackages(registry);
-      assertNoLinkConflicts(effective, [{ id: config.id, path: absPath }]);
-
-      syncRegistryPackagesIndexInLock(registry);
-
-      // 清理原先指向 absPath 的旧别名或旧登记键（避免重命名后残留旧别名索引）
-      for (const [id, oldEntry] of Object.entries(registry.packages)) {
-        if (oldEntry && oldEntry.path && isSameRealPath(oldEntry.path, absPath)) {
-          delete registry.packages[id];
-        }
-      }
-
-      const entry = buildLinkedPackageEntry(config, absPath, new Date().toISOString());
-      registry.packages[config.id] = entry;
-      await writeRegistryLocked(registry, customHome);
-
-      return {
-        id: config.id,
-        name: entry.name,
-        version: entry.version,
-        path: absPath,
-        linkedAt: entry.linkedAt,
-        isWorkspace: false,
-        entries: [entry],
-      };
-    });
+    return await withRegistryLock(filePath, () =>
+      linkSinglePackageUnderLock(customHome, config, absPath, (oldEntry) =>
+        isSameRealPath(oldEntry.path, absPath)
+      )
+    );
   }
 
   // 尝试扫描子目录发现多个 ActionDock 子项目（Workspace 模式）；
@@ -506,34 +522,11 @@ export async function linkPackage(
   const parentRoot = findProjectRoot(absPath);
   if (parentRoot) {
     const config = loadProjectConfig(parentRoot);
-    return await withRegistryLock(filePath, async () => {
-      const registry = await loadRegistryAsync(customHome);
-      const effective = getEffectiveLinkedPackages(registry);
-      assertNoLinkConflicts(effective, [{ id: config.id, path: parentRoot }]);
-
-      syncRegistryPackagesIndexInLock(registry);
-
-      for (const [id, oldEntry] of Object.entries(registry.packages)) {
-        if (oldEntry && oldEntry.path && isSameRealPath(oldEntry.path, parentRoot)) {
-          delete registry.packages[id];
-        }
-      }
-
-      const entry = buildLinkedPackageEntry(config, parentRoot, new Date().toISOString());
-
-      registry.packages[config.id] = entry;
-      await writeRegistryLocked(registry, customHome);
-
-      return {
-        id: config.id,
-        name: entry.name,
-        version: entry.version,
-        path: parentRoot,
-        linkedAt: entry.linkedAt,
-        isWorkspace: false,
-        entries: [entry],
-      };
-    });
+    return await withRegistryLock(filePath, () =>
+      linkSinglePackageUnderLock(customHome, config, parentRoot, (oldEntry) =>
+        isSameRealPath(oldEntry.path, parentRoot)
+      )
+    );
   }
 
   throw new ActionDockError(
