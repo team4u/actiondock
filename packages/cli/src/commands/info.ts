@@ -85,6 +85,165 @@ function renderProjectDetailOutput(
 }
 
 /**
+ * 渲染远端目标信息：机器态透传、树状图 / 包详情 / 聚合列表三路人类态渲染。
+ */
+async function renderRemoteInfo(
+  remoteInfo: any,
+  options: {
+    tree?: boolean;
+    json?: boolean;
+    isMachine: boolean;
+    context?: CliContext;
+  }
+): Promise<void> {
+  if (options.isMachine) {
+    renderResult(remoteInfo, { json: options.json, context: options.context });
+    return;
+  }
+
+  if (remoteInfo.type === "tree" || (options.tree && remoteInfo.workspaces)) {
+    renderResult(remoteInfo, {
+      humanFormatter: () => renderRegistryTree(remoteInfo),
+      context: options.context,
+    });
+    return;
+  }
+
+  if (remoteInfo.type === "package_detail" || (remoteInfo.id && !remoteInfo.packages)) {
+    const detail = remoteInfoToDetail(remoteInfo);
+    renderResult(detail, {
+      humanFormatter: () => renderProjectDetail(detail),
+      context: options.context,
+    });
+    return;
+  }
+
+  const packages = remoteInfo.packages || remoteInfo.linkedPackages || [];
+  renderResult(packages, {
+    humanFormatter: () => renderAggregatedPackages(packages),
+    context: options.context,
+  });
+}
+
+/**
+ * 渲染本地无意图场景：当前工程详情 / 空链接提示 / 聚合列表三路。
+ */
+async function renderLocalNoIntent(
+  currentRoot: string | undefined,
+  aggregated: AggregatedPackage[],
+  outOpts: { json?: boolean; context?: CliContext }
+): Promise<void> {
+  if (currentRoot) {
+    const detail = await getProjectDetailInfo(currentRoot);
+    renderProjectDetailOutput(detail, outOpts);
+    return;
+  }
+
+  if (aggregated.length === 0) {
+    renderResult(
+      { linkedPackages: [] },
+      {
+        ...outOpts,
+        humanFormatter: () =>
+          `${NO_PROJECT_NO_LINKED_MESSAGE}\nRun 'ad link' inside an Action package to register it.`,
+      }
+    );
+    return;
+  }
+
+  const infoHints = [
+    "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
+  ];
+  renderResult(
+    { linkedPackages: aggregated, hints: infoHints },
+    {
+      ...outOpts,
+      humanFormatter: () => renderAggregatedPackages(aggregated),
+    }
+  );
+}
+
+/**
+ * 渲染意图过滤结果：无匹配 / 回退 / 机器态列表 / 单匹配详情 / 多匹配列表五路。
+ */
+async function renderIntentFilterResult(
+  aggregated: AggregatedPackage[],
+  effectiveIntent: string,
+  filterRes: { items: AggregatedPackage[]; matchedCount: number; isFallback: boolean },
+  shouldFallback: boolean,
+  isMachine: boolean,
+  outOpts: { json?: boolean; context?: CliContext }
+): Promise<void> {
+  const infoHints = [
+    "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
+  ];
+
+  // 无匹配项
+  if (filterRes.matchedCount === 0) {
+    if (!filterRes.isFallback) {
+      if (isMachine) {
+        renderResult(
+          { linkedPackages: [], matchedCount: 0, isFallback: false, hints: infoHints },
+          outOpts
+        );
+        return;
+      }
+      throw new ExecutionError(`No packages matched intent '${effectiveIntent}'`);
+    }
+
+    // 回退模式：展示全部包并附带提示
+    if (isMachine) {
+      renderResult(
+        { linkedPackages: filterRes.items, isFallback: true, matchedCount: 0, hints: infoHints },
+        outOpts
+      );
+      return;
+    }
+
+    renderResult(
+      { linkedPackages: filterRes.items, isFallback: true, matchedCount: 0 },
+      {
+        ...outOpts,
+        humanFormatter: () =>
+          `(No linked packages matched intent '${effectiveIntent}', showing all packages)\n\n` +
+          renderAggregatedPackages(filterRes.items),
+      }
+    );
+    return;
+  }
+
+  // 机器模式下搜索：稳定返回列表结构，不因为 matchedCount === 1 突变为详情
+  if (isMachine) {
+    renderResult(
+      { linkedPackages: filterRes.items, matchedCount: filterRes.matchedCount, isFallback: false, hints: infoHints },
+      outOpts
+    );
+    return;
+  }
+
+  // 人类终端交互：精确匹配单个包展开详情
+  if (filterRes.matchedCount === 1) {
+    const matchedPkg = filterRes.items[0];
+    const detail = await getProjectDetailInfo(matchedPkg.path);
+    renderProjectDetailOutput(detail, outOpts);
+    return;
+  }
+
+  // 匹配多个包：输出摘要列表
+  renderResult(
+    { linkedPackages: filterRes.items },
+    {
+      ...outOpts,
+      humanFormatter: () =>
+        renderAggregatedPackages(filterRes.items, {
+          header: `ActionDock Linked Packages (${filterRes.matchedCount} matches for '${effectiveIntent}'):\n`,
+          showTip: true,
+        }),
+    }
+  );
+}
+
+/**
  * 注册 info 命令。
  *
  * @param program Commander 实例
@@ -125,32 +284,10 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
             insecure: target.insecure,
           }
         );
-
-        if (isMachine) {
-          renderResult(remoteInfo, outOpts);
-          return;
-        }
-
-        if (remoteInfo.type === "tree" || (options.tree && remoteInfo.workspaces)) {
-          renderResult(remoteInfo, {
-            humanFormatter: () => renderRegistryTree(remoteInfo),
-            context,
-          });
-          return;
-        }
-
-        if (remoteInfo.type === "package_detail" || (remoteInfo.id && !remoteInfo.packages)) {
-          const detail = remoteInfoToDetail(remoteInfo);
-          renderResult(detail, {
-            humanFormatter: () => renderProjectDetail(detail),
-            context,
-          });
-          return;
-        }
-
-        const packages = remoteInfo.packages || remoteInfo.linkedPackages || [];
-        renderResult(packages, {
-          humanFormatter: () => renderAggregatedPackages(packages),
+        await renderRemoteInfo(remoteInfo, {
+          tree: Boolean(options.tree),
+          json: options.json,
+          isMachine,
           context,
         });
         return;
@@ -181,37 +318,9 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
       // 扫描本地候选包（当前工程根目录 + 全局已链接包）
       const { currentRoot, aggregated } = scanLocalAggregatedPackages(context);
 
-      const infoHints = [
-        "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
-      ];
-
       // 无关键字过滤场景
       if (!effectiveIntent) {
-        if (currentRoot) {
-          const detail = await getProjectDetailInfo(currentRoot);
-          renderProjectDetailOutput(detail, outOpts);
-          return;
-        }
-
-        if (aggregated.length === 0) {
-          renderResult(
-            { linkedPackages: [] },
-            {
-              ...outOpts,
-              humanFormatter: () =>
-                `${NO_PROJECT_NO_LINKED_MESSAGE}\nRun 'ad link' inside an Action package to register it.`,
-            }
-          );
-          return;
-        }
-
-        renderResult(
-          { linkedPackages: aggregated, hints: infoHints },
-          {
-            ...outOpts,
-            humanFormatter: () => renderAggregatedPackages(aggregated),
-          }
-        );
+        await renderLocalNoIntent(currentRoot, aggregated, outOpts);
         return;
       }
 
@@ -227,6 +336,9 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
 
       if (aggregated.length === 0) {
         if (isMachine) {
+          const infoHints = [
+            "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
+          ];
           renderResult(
             { linkedPackages: [], matchedCount: 0, isFallback: false, hints: infoHints },
             outOpts
@@ -252,68 +364,6 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
         shouldFallback
       );
 
-      // 无匹配项
-      if (filterRes.matchedCount === 0) {
-        if (!filterRes.isFallback) {
-          if (isMachine) {
-            renderResult(
-              { linkedPackages: [], matchedCount: 0, isFallback: false, hints: infoHints },
-              outOpts
-            );
-            return;
-          }
-          throw new ExecutionError(`No packages matched intent '${effectiveIntent}'`);
-        }
-
-        // 回退模式：展示全部包并附带提示
-        if (isMachine) {
-          renderResult(
-            { linkedPackages: filterRes.items, isFallback: true, matchedCount: 0, hints: infoHints },
-            outOpts
-          );
-          return;
-        }
-
-        renderResult(
-          { linkedPackages: filterRes.items, isFallback: true, matchedCount: 0 },
-          {
-            ...outOpts,
-            humanFormatter: () =>
-              `(No linked packages matched intent '${effectiveIntent}', showing all packages)\n\n` +
-              renderAggregatedPackages(filterRes.items),
-          }
-        );
-        return;
-      }
-
-      // 机器模式下搜索：稳定返回列表结构，不因为 matchedCount === 1 突变为详情
-      if (isMachine) {
-        renderResult(
-          { linkedPackages: filterRes.items, matchedCount: filterRes.matchedCount, isFallback: false, hints: infoHints },
-          outOpts
-        );
-        return;
-      }
-
-      // 人类终端交互：精确匹配单个包展开详情
-      if (filterRes.matchedCount === 1) {
-        const matchedPkg = filterRes.items[0];
-        const detail = await getProjectDetailInfo(matchedPkg.path);
-        renderProjectDetailOutput(detail, outOpts);
-        return;
-      }
-
-      // 匹配多个包：输出摘要列表
-      renderResult(
-        { linkedPackages: filterRes.items },
-        {
-          ...outOpts,
-          humanFormatter: () =>
-            renderAggregatedPackages(filterRes.items, {
-              header: `ActionDock Linked Packages (${filterRes.matchedCount} matches for '${effectiveIntent}'):\n`,
-              showTip: true,
-            }),
-        }
-      );
+      await renderIntentFilterResult(aggregated, effectiveIntent, filterRes, shouldFallback, isMachine, outOpts);
     });
 }
