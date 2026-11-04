@@ -274,6 +274,62 @@ export class ProcessManager {
   }
 
   /**
+   * 幂等请求预占包裹器：start/write/control 共用的单一事实源。
+   *
+   * 统一完成预占编排序列：同步预占拦截并发同 requestId → 请求去重回放
+   * （同 requestId 不同负载抛 REQUEST_CONFLICT，命中缓存回放凭据）→
+   * 业务体 → catch 以原始错误结算预占（等待方收到真实失败原因）→
+   * finally 为既未 commit 也未 reject 的异常逃逸路径兜底释放并唤醒等待方。
+   * 新增幂等操作仅需提供 key、payloadHash 与业务体，禁止另拷贝预占序列。
+   */
+  private async withReservation<T>(args: {
+    key: ProcessRequestKey;
+    payloadHash: string;
+    operation: string;
+    /** 幂等去重检查通过后的业务体，返回值轻 commit 结算 */
+    body: () => Promise<T>;
+  }): Promise<T> {
+    const { key, payloadHash, operation, body } = args;
+
+    // 同步预占幂等请求，跨 await 窗口内拦截并发同 requestId 双重执行
+    const inFlight = this.reserveRequest(key, payloadHash, operation);
+    if (inFlight) {
+      return (await inFlight.promise) as T;
+    }
+
+    try {
+      // 请求去重校验
+      const existing = await this.metadataStore.getRequest(key);
+      if (existing) {
+        if (existing.payloadHash !== payloadHash) {
+          throw new ProcessError(REQUEST_CONFLICT, "Request conflict: identical requestId with different payload", {
+            requestId: key.requestId,
+          });
+        }
+        const cached = existing.receipt as unknown as T;
+        this.commitReservation(key, operation, cached);
+        return cached;
+      }
+
+      const result = await body();
+      this.commitReservation(key, operation, result);
+      return result;
+    } catch (err) {
+      // 失败路径：以原始错误结算预占，等待同 requestId 的并发调用方收到真实失败原因而非固定冲突错误
+      this.rejectReservation(key, operation, err);
+      throw err;
+    } finally {
+      // 成功路径已在 commit 中移除预占；失败路径已在 catch 中以原始错误结算；
+      // 此处仅为既未 commit 也未 reject 的异常逃逸路径释放预占并唤醒等待方
+      this.rejectReservation(key, operation, new ProcessError(
+        REQUEST_CONFLICT,
+        `Concurrent ${operation} request did not produce a result`,
+        { requestId: key.requestId }
+      ));
+    }
+  }
+
+  /**
    * 停止全部受管进程、清理全部定时器并置为关闭态，供宿主优雅退出使用。
    */
   async shutdown(): Promise<void> {
@@ -353,203 +409,190 @@ export class ProcessManager {
     };
     const payloadHash = hashRequestPayload({ spec: input.spec, limits: input.limits });
 
-    // 同步预占幂等请求，跨 await 窗口内拦截并发同 requestId 双重执行
-    const inFlight = this.reserveRequest(key, payloadHash, "start");
-    if (inFlight) {
-      return (await inFlight.promise) as ProcessStartResult;
+    return this.withReservation<ProcessStartResult>({
+      key,
+      payloadHash,
+      operation: "start",
+      body: () => this.spawnManagedProcess(owner, input, call, key, payloadHash, scope),
+    });
+  }
+
+  /**
+   * 阶段函数：幂等去重检查通过后的受管进程派生业务体。
+   * 覆盖配额检查、驱动能力校验、进程记录装配、派生竞速与
+   * 状态收敛，预占编排由 withReservation 统一持有。
+   */
+  private async spawnManagedProcess(
+    owner: ProcessOwner,
+    input: ProcessStartInput,
+    call: CallOptions | undefined,
+    key: ProcessRequestKey,
+    payloadHash: string,
+    scope: string
+  ): Promise<ProcessStartResult> {
+    // 宿主与作用域配额检查
+    this.quotaTracker.checkSpawnQuotas(scope, input.limits?.outputBufferBytes);
+
+    // 驱动能力校验
+    const caps = this.driver.getCapabilities();
+    if (input.spec.io.mode === "pty" && !caps.pty) {
+      throw new ProcessError(UNSUPPORTED_CAPABILITY, "Driver does not support PTY mode");
     }
 
+    const processId = `proc-${crypto.randomUUID()}`;
+    const effectiveLimits: Required<Limits> = {
+      idleMs: input.limits?.idleMs ?? this.defaultLimits.idleMs,
+      lifetimeMs: input.limits?.lifetimeMs ?? this.defaultLimits.lifetimeMs,
+      outputBufferBytes: input.limits?.outputBufferBytes ?? this.defaultLimits.outputBufferBytes,
+    };
+
+    const outputLog = new ProcessOutputLog(this.hostEpoch, processId, {
+      maxBufferBytes: effectiveLimits.outputBufferBytes,
+    });
+
+    const info: ProcessInfo = {
+      id: processId,
+      hostEpoch: this.hostEpoch,
+      state: "starting",
+      control: "free",
+      io: input.spec.io,
+      capabilities: caps,
+      createdAt: new Date().toISOString(),
+      outputClosed: false,
+      effectiveLimits,
+    };
+
+    const procRecord: ManagedProcessRecord = {
+      info,
+      owner: { ...owner },
+      scope,
+      outputLog,
+      cancelEpoch: 0,
+      inputQueue: [],
+      inputClosed: false,
+      isDispatching: false,
+      effectiveLimits,
+    };
+
+    this.processes.set(processId, procRecord);
+    await this.metadataStore.saveProcess(toStoredProcessRecord(owner, info, input.requestId));
+
+    // 调用驱动派生进程
+    let abortListener: (() => void) | undefined;
     try {
-      // 请求去重校验
-      const existing = await this.metadataStore.getRequest(key);
-      if (existing) {
-        if (existing.payloadHash !== payloadHash) {
-          throw new ProcessError(REQUEST_CONFLICT, "Request conflict: identical requestId with different payload", {
-            requestId: input.requestId,
-          });
-        }
-        const cached = existing.receipt as unknown as ProcessStartResult;
-        this.commitReservation(key, "start", cached);
-        return cached;
+      const observer: ProcessObserver = {
+        processId,
+        output: (stream, data) => {
+          procRecord.outputLog.append(stream, data);
+        },
+        exited: (exit) => {
+          this.handleProcessExit(procRecord, exit);
+        },
+        outputClosed: (reason) => {
+          this.handleOutputClosed(procRecord, reason);
+        },
+        fault: (err) => {
+          this.handleProcessError(procRecord, err);
+        },
+      };
+
+      if (call?.signal?.aborted) {
+        throw call.signal.reason instanceof ProcessError
+          ? call.signal.reason
+          : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled");
       }
 
-      // 宿主与作用域配额检查
-      this.quotaTracker.checkSpawnQuotas(scope, input.limits?.outputBufferBytes);
+      const spawnPromise = this.driver.spawn(input.spec, observer);
+      if (call?.signal) {
+        const abortPromise = new Promise<never>((_, reject) => {
+          abortListener = () => {
+            reject(
+              call.signal?.reason instanceof ProcessError
+                ? call.signal.reason
+                : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled")
+            );
+          };
+          call.signal?.addEventListener("abort", abortListener, { once: true });
+        });
 
-      // 驱动能力校验
-      const caps = this.driver.getCapabilities();
-      if (input.spec.io.mode === "pty" && !caps.pty) {
-        throw new ProcessError(UNSUPPORTED_CAPABILITY, "Driver does not support PTY mode");
+        try {
+          procRecord.handle = (await Promise.race([spawnPromise, abortPromise])) as any;
+        } catch (raceErr) {
+          void spawnPromise
+            .then((h) => {
+              if (h) {
+                void this.driver.terminate(h, 0);
+              }
+            })
+            .catch(() => {});
+          throw raceErr;
+        } finally {
+          if (abortListener) {
+            call.signal.removeEventListener("abort", abortListener);
+          }
+        }
+      } else {
+        procRecord.handle = (await spawnPromise) as any;
       }
 
-      const processId = `proc-${crypto.randomUUID()}`;
-      const effectiveLimits: Required<Limits> = {
-        idleMs: input.limits?.idleMs ?? this.defaultLimits.idleMs,
-        lifetimeMs: input.limits?.lifetimeMs ?? this.defaultLimits.lifetimeMs,
-        outputBufferBytes: input.limits?.outputBufferBytes ?? this.defaultLimits.outputBufferBytes,
-      };
-
-      const outputLog = new ProcessOutputLog(this.hostEpoch, processId, {
-        maxBufferBytes: effectiveLimits.outputBufferBytes,
-      });
-
-      const info: ProcessInfo = {
-        id: processId,
-        hostEpoch: this.hostEpoch,
-        state: "starting",
-        control: "free",
-        io: input.spec.io,
-        capabilities: caps,
-        createdAt: new Date().toISOString(),
-        outputClosed: false,
-        effectiveLimits,
-      };
-
-      const procRecord: ManagedProcessRecord = {
-        info,
-        owner: { ...owner },
-        scope,
-        outputLog,
-        cancelEpoch: 0,
-        inputQueue: [],
-        inputClosed: false,
-        isDispatching: false,
-        effectiveLimits,
-      };
-
-      this.processes.set(processId, procRecord);
-      await this.metadataStore.saveProcess(toStoredProcessRecord(owner, info, input.requestId));
-
-      // 调用驱动派生进程
-      let abortListener: (() => void) | undefined;
-      try {
-        const observer: ProcessObserver = {
-          processId,
-          output: (stream, data) => {
-            procRecord.outputLog.append(stream, data);
-          },
-          exited: (exit) => {
-            this.handleProcessExit(procRecord, exit);
-          },
-          outputClosed: (reason) => {
-            this.handleOutputClosed(procRecord, reason);
-          },
-          fault: (err) => {
-            this.handleProcessError(procRecord, err);
-          },
-        };
-
-        if (call?.signal?.aborted) {
-          throw call.signal.reason instanceof ProcessError
-            ? call.signal.reason
-            : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled");
+      if (call?.signal?.aborted) {
+        if (procRecord.handle) {
+          await this.driver.terminate(procRecord.handle, 0);
         }
+        throw call.signal.reason instanceof ProcessError
+          ? call.signal.reason
+          : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled");
+      }
 
-        const spawnPromise = this.driver.spawn(input.spec, observer);
-        if (call?.signal) {
-          const abortPromise = new Promise<never>((_, reject) => {
-            abortListener = () => {
-              reject(
-                call.signal?.reason instanceof ProcessError
-                  ? call.signal.reason
-                  : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled")
-              );
-            };
-            call.signal?.addEventListener("abort", abortListener, { once: true });
-          });
+      // 仅在进程仍处于 starting 初始阶段时转为 running 并挂接定时器；
+      // 若驱动在 spawn 完成前已触发 exited / failed / stopping，切勿回写为 running 且严禁启动空闲与寿命定时器
+      if (procRecord.info.state === "starting") {
+        procRecord.info.state = "running";
+        await this.metadataStore.updateProcessState(processId, { state: "running" });
 
-          try {
-            procRecord.handle = (await Promise.race([spawnPromise, abortPromise])) as any;
-          } catch (raceErr) {
-            void spawnPromise
-              .then((h) => {
-                if (h) {
-                  void this.driver.terminate(h, 0);
-                }
-              })
-              .catch(() => {});
-            throw raceErr;
-          } finally {
-            if (abortListener) {
-              call.signal.removeEventListener("abort", abortListener);
-            }
-          }
-        } else {
-          procRecord.handle = (await spawnPromise) as any;
-        }
-
-        if (call?.signal?.aborted) {
-          if (procRecord.handle) {
-            await this.driver.terminate(procRecord.handle, 0);
-          }
-          throw call.signal.reason instanceof ProcessError
-            ? call.signal.reason
-            : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled");
-        }
-
-        // 仅在进程仍处于 starting 初始阶段时转为 running 并挂接定时器；
-        // 若驱动在 spawn 完成前已触发 exited / failed / stopping，切勿回写为 running 且严禁启动空闲与寿命定时器
-        if (procRecord.info.state === "starting") {
-          procRecord.info.state = "running";
-          await this.metadataStore.updateProcessState(processId, { state: "running" });
-
-          this.startIdleTimer(procRecord);
-          this.startLifetimeTimer(procRecord);
-        }
-      } catch (err: any) {
-        if ((err instanceof ProcessError && err.code === PROCESS_CANCELLED) || call?.signal?.aborted) {
-          if (procRecord.info.state !== "exited" && procRecord.info.state !== "failed") {
-            procRecord.info.state = "exited";
-            procRecord.info.endReason = "requested";
-            procRecord.info.control = "closed";
-            procRecord.outputLog.closeOutput("natural");
-            await this.metadataStore.updateProcessState(processId, {
-              state: "exited",
-              endReason: "requested",
-              control: "closed",
-              controlState: "closed",
-            });
-          }
-          throw err instanceof ProcessError
-            ? err
-            : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled");
-        }
+        this.startIdleTimer(procRecord);
+        this.startLifetimeTimer(procRecord);
+      }
+    } catch (err: any) {
+      if ((err instanceof ProcessError && err.code === PROCESS_CANCELLED) || call?.signal?.aborted) {
         if (procRecord.info.state !== "exited" && procRecord.info.state !== "failed") {
-          procRecord.info.state = "failed";
-          procRecord.info.endReason = "spawn-failure";
+          procRecord.info.state = "exited";
+          procRecord.info.endReason = "requested";
           procRecord.info.control = "closed";
           procRecord.outputLog.closeOutput("natural");
           await this.metadataStore.updateProcessState(processId, {
-            state: "failed",
-            endReason: "spawn-failure",
+            state: "exited",
+            endReason: "requested",
             control: "closed",
             controlState: "closed",
           });
         }
-        throw new ProcessError(PROCESS_SPAWN_ERROR, `Failed to spawn process: ${err?.message || String(err)}`);
+        throw err instanceof ProcessError
+          ? err
+          : new ProcessError(PROCESS_CANCELLED, "Process start was cancelled");
       }
-
-      const startResult: ProcessStartResult = {
-        process: { ...procRecord.info },
-        initialCursor: outputLog.earliestCursor,
-      };
-
-      await this.metadataStore.recordRequest(key, startResult as any, payloadHash);
-      this.commitReservation(key, "start", startResult);
-      return startResult;
-    } catch (err) {
-      // 失败路径：以原始错误结算预占，等待同 requestId 的并发调用方收到真实失败原因而非固定冲突错误
-      this.rejectReservation(key, "start", err);
-      throw err;
-    } finally {
-      // 成功路径已在 commit 中移除预占；失败路径已在 catch 中以原始错误结算；
-      // 此处仅为既未 commit 也未 reject 的异常逃逸路径释放预占并唤醒等待方
-      this.rejectReservation(key, "start", new ProcessError(
-        REQUEST_CONFLICT,
-        "Concurrent start request did not produce a result",
-        { requestId: input.requestId }
-      ));
+      if (procRecord.info.state !== "exited" && procRecord.info.state !== "failed") {
+        procRecord.info.state = "failed";
+        procRecord.info.endReason = "spawn-failure";
+        procRecord.info.control = "closed";
+        procRecord.outputLog.closeOutput("natural");
+        await this.metadataStore.updateProcessState(processId, {
+          state: "failed",
+          endReason: "spawn-failure",
+          control: "closed",
+          controlState: "closed",
+        });
+      }
+      throw new ProcessError(PROCESS_SPAWN_ERROR, `Failed to spawn process: ${err?.message || String(err)}`);
     }
+
+    const startResult: ProcessStartResult = {
+      process: { ...procRecord.info },
+      initialCursor: outputLog.earliestCursor,
+    };
+
+    await this.metadataStore.recordRequest(key, startResult as any, payloadHash);
+    return startResult;
   }
 
   /**
@@ -610,50 +653,21 @@ export class ProcessManager {
     };
     const payloadHash = hashRequestPayload({ data: input.data });
 
-    // 同步预占幂等请求，跨 await 窗口内拦截并发同 requestId 双重入队
-    const inFlight = this.reserveRequest(key, payloadHash, "write");
-    if (inFlight) {
-      return (await inFlight.promise) as OperationReceipt;
-    }
-
-    try {
-      // 幂等去重检查
-      const existing = await this.metadataStore.getRequest(key);
-      if (existing) {
-        if (existing.payloadHash !== payloadHash) {
-          throw new ProcessError(REQUEST_CONFLICT, "Request conflict: identical requestId with different payload", {
-            requestId: input.requestId,
-          });
-        }
-        const cached = existing.receipt as unknown as OperationReceipt;
-        this.commitReservation(key, "write", cached);
-        return cached;
-      }
-
-      // 输入调度器同步阶段完成授权校验与队列容量预扣，异步阶段落盘入队
-      const rawBytes = decodeBytes(input.data);
-      const queued = await this.inputDispatcher.enqueueWrite(proc, {
-        requestId: input.requestId,
-        data: rawBytes,
-        key,
-        payloadHash,
-      });
-
-      this.commitReservation(key, "write", queued);
-      return queued;
-    } catch (err) {
-      // 失败路径：以原始错误结算预占，等待同 requestId 的并发调用方收到真实失败原因而非固定冲突错误
-      this.rejectReservation(key, "write", err);
-      throw err;
-    } finally {
-      // 成功路径已在 commit 中移除预占；失败路径已在 catch 中以原始错误结算；
-      // 此处仅为既未 commit 也未 reject 的异常逃逸路径释放预占并唤醒等待方
-      this.rejectReservation(key, "write", new ProcessError(
-        REQUEST_CONFLICT,
-        "Concurrent write request did not produce a result",
-        { requestId: input.requestId }
-      ));
-    }
+    return this.withReservation<OperationReceipt>({
+      key,
+      payloadHash,
+      operation: "write",
+      body: () => {
+        // 输入调度器同步阶段完成授权校验与队列容量预扣，异步阶段落盘入队
+        const rawBytes = decodeBytes(input.data);
+        return this.inputDispatcher.enqueueWrite(proc, {
+          requestId: input.requestId,
+          data: rawBytes,
+          key,
+          payloadHash,
+        });
+      },
+    });
   }
 
   /**
@@ -676,72 +690,43 @@ export class ProcessManager {
     };
     const payloadHash = hashRequestPayload({ action: input.action });
 
-    // 同步预占幂等请求，跨 await 窗口内拦截并发同 requestId 双重入队
-    const inFlight = this.reserveRequest(key, payloadHash, "control");
-    if (inFlight) {
-      return (await inFlight.promise) as OperationReceipt;
-    }
-
-    try {
-      // 幂等去重检查
-      const existing = await this.metadataStore.getRequest(key);
-      if (existing) {
-        if (existing.payloadHash !== payloadHash) {
-          throw new ProcessError(REQUEST_CONFLICT, "Request conflict: identical requestId with different payload", {
-            requestId: input.requestId,
-          });
+    return this.withReservation<OperationReceipt>({
+      key,
+      payloadHash,
+      operation: "control",
+      body: () => {
+        // 校验能力支持（能力归属管理器，在调度器入队前完成）
+        if (input.action.type === "input-eof" && !proc.info.capabilities.inputEOF) {
+          throw new ProcessError(UNSUPPORTED_CAPABILITY, "Driver does not support input-eof action");
         }
-        const cached = existing.receipt as unknown as OperationReceipt;
-        this.commitReservation(key, "control", cached);
-        return cached;
-      }
+        if (
+          input.action.type === "interrupt-foreground" &&
+          !proc.info.capabilities.interruptForeground
+        ) {
+          throw new ProcessError(
+            UNSUPPORTED_CAPABILITY,
+            "Driver does not support interrupt-foreground action"
+          );
+        }
+        if (
+          input.action.type === "resize" &&
+          (!proc.info.capabilities.resize || proc.info.io.mode !== "pty")
+        ) {
+          throw new ProcessError(
+            UNSUPPORTED_CAPABILITY,
+            "Driver does not support resize or IO mode is not pty"
+          );
+        }
 
-      // 校验能力支持（能力归属管理器，在调度器入队前完成）
-      if (input.action.type === "input-eof" && !proc.info.capabilities.inputEOF) {
-        throw new ProcessError(UNSUPPORTED_CAPABILITY, "Driver does not support input-eof action");
-      }
-      if (
-        input.action.type === "interrupt-foreground" &&
-        !proc.info.capabilities.interruptForeground
-      ) {
-        throw new ProcessError(
-          UNSUPPORTED_CAPABILITY,
-          "Driver does not support interrupt-foreground action"
-        );
-      }
-      if (
-        input.action.type === "resize" &&
-        (!proc.info.capabilities.resize || proc.info.io.mode !== "pty")
-      ) {
-        throw new ProcessError(
-          UNSUPPORTED_CAPABILITY,
-          "Driver does not support resize or IO mode is not pty"
-        );
-      }
-
-      // 输入调度器完成授权校验、落盘与入队
-      const queued = await this.inputDispatcher.enqueueControl(proc, {
-        requestId: input.requestId,
-        action: input.action,
-        key,
-        payloadHash,
-      });
-
-      this.commitReservation(key, "control", queued);
-      return queued;
-    } catch (err) {
-      // 失败路径：以原始错误结算预占，等待同 requestId 的并发调用方收到真实失败原因而非固定冲突错误
-      this.rejectReservation(key, "control", err);
-      throw err;
-    } finally {
-      // 成功路径已在 commit 中移除预占；失败路径已在 catch 中以原始错误结算；
-      // 此处仅为既未 commit 也未 reject 的异常逃逸路径释放预占并唤醒等待方
-      this.rejectReservation(key, "control", new ProcessError(
-        REQUEST_CONFLICT,
-        "Concurrent control request did not produce a result",
-        { requestId: input.requestId }
-      ));
-    }
+        // 输入调度器完成授权校验、落盘与入队
+        return this.inputDispatcher.enqueueControl(proc, {
+          requestId: input.requestId,
+          action: input.action,
+          key,
+          payloadHash,
+        });
+      },
+    });
   }
 
   /**
