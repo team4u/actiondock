@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type {
   ActionInvokeOptions,
@@ -33,9 +32,9 @@ import type {
   type LocalPackagePreparer,
   type RunOptions,
 } from "../invocation/types";
-import { findProjectRoot, loadProjectConfig } from "../project/loader";
+import { findProjectRoot, loadProjectConfigAsync } from "../project/loader";
 import { ensureNoPendingTransactions, hasPendingTransactions, isProjectLockHeld } from "../project/transactions";
-import { listLinkedPackages, loadRegistry } from "../registry/registry";
+import { loadRegistryAsync } from "../registry/registry";
 import { collectLinkedPackageEntries } from "../registry/linked-packages";
 import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
 import { InMemoryEventSink, type EventSink } from "../runtime/events";
@@ -61,6 +60,7 @@ import {
 import { InvocationPolicy } from "../invocation/policy";
 import {
   loadActionBindings,
+  loadActionBindingsAsync,
   resolveActionBinding,
   validateActionBindings,
   type ActionBindings,
@@ -119,6 +119,7 @@ import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
 import { isActionTimeoutReason } from "../utils/timeout-reason";
+import { pathExistsAsync } from "../utils";
 import { resolveConfigDeclaration } from "../project/config-declarations";
 
 function isPackageRuntime(item: unknown): item is PackageRuntime {
@@ -315,7 +316,7 @@ export class DefaultActionDockHost implements ActionDockHost {
       }
 
       // 阶段一：注册显式传入的 packages 列表（仅建立身份与路由，不打开资源）
-      this.registerExplicitPackages(this.options);
+      await this.registerExplicitPackages(this.options);
 
       // 阶段二：自动加载当前工程（若发现工程根目录且未显式禁用）
       if (this.options.autoLoadCurrentProject !== false) {
@@ -324,7 +325,7 @@ export class DefaultActionDockHost implements ActionDockHost {
 
       // 阶段三：扫描已软链接的外部包并注册至 Host（仅建立身份与路由）
       if (this.options.scanLinkedPackages) {
-        this.registerLinkedPackages(this.options);
+        await this.registerLinkedPackages(this.options);
       }
 
       this.rebuildGraphAndCatalog();
@@ -469,14 +470,15 @@ export class DefaultActionDockHost implements ActionDockHost {
 
   /**
    * 阶段函数：注册显式传入的 packages 列表（PackageRuntimeOptions 配置或包目录物理路径）。
+   * 初始化链路专用：绑定文件读取走 fs/promises，不阻塞事件循环。
    */
-  private registerExplicitPackages(options: ActionDockHostOptions): void {
+  private async registerExplicitPackages(options: ActionDockHostOptions): Promise<void> {
     if (!options.packages || !Array.isArray(options.packages)) {
       return;
     }
     for (const item of options.packages) {
       if (isPackageRuntime(item)) {
-        this.registerRuntimeInternal(item, true);
+        await this.registerRuntimeInternalAsync(item, true);
       } else {
         const packageOptions: PackageRuntimeOptions =
           typeof item === "string" ? { packageRoot: item } : item;
@@ -496,7 +498,7 @@ export class DefaultActionDockHost implements ActionDockHost {
             globalStorageProvider: () => this.getGlobalStorage(),
           },
         });
-        this.registerRuntimeInternal(runtime, true);
+        await this.registerRuntimeInternalAsync(runtime, true);
       }
     }
   }
@@ -537,7 +539,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
 
     try {
-      const config = loadProjectConfig(root);
+      const config = await loadProjectConfigAsync(root);
       const builder = new PackageGraphBuilder({
         projectRoot: root,
         manifest: config,
@@ -568,7 +570,7 @@ export class DefaultActionDockHost implements ActionDockHost {
             process: options.process,
             logger: options.logger,
           });
-          this.registerRuntimeInternal(runtime, isDirectOrRoot);
+          await this.registerRuntimeInternalAsync(runtime, isDirectOrRoot);
         }
       }
     } catch (err: any) {
@@ -593,10 +595,12 @@ export class DefaultActionDockHost implements ActionDockHost {
 
   /**
    * 阶段函数：扫描全局注册表中已软链接的外部包并注册至 Host。
+   * 初始化链路专用：注册表读取走 loadRegistryAsync，路径探测走 fs/promises，
+   * 全链路无同步磁盘 IO，不阻塞事件循环。
    * 加载失败的链接包记录至 failedLinkedPackages 诊断并在调阅时透传精准失败原因。
    */
-  private registerLinkedPackages(options: ActionDockHostOptions): void {
-    const reg = loadRegistry(options.customHome);
+  private async registerLinkedPackages(options: ActionDockHostOptions): Promise<void> {
+    const reg = await loadRegistryAsync(options.customHome);
     const { packages, corrupted } = collectLinkedPackageEntries(reg);
 
     for (const item of corrupted) {
@@ -609,7 +613,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
 
     for (const linked of packages) {
-      if (!existsSync(linked.path)) {
+      if (!(await pathExistsAsync(linked.path))) {
         const err = `Linked package '${linked.id}' path does not exist on disk: '${linked.path}'`;
         this.failedLinkedPackages.set(linked.id, { path: linked.path, error: err });
         options.logger?.warn?.(`[Host] ${err}`);
@@ -627,7 +631,7 @@ export class DefaultActionDockHost implements ActionDockHost {
         continue;
       }
       try {
-        const config = loadProjectConfig(linked.path);
+        const config = await loadProjectConfigAsync(linked.path);
         this.hostPublicPackageIds.add(linked.id);
         const runtime = this.createHostRuntime({
           packageRoot: linked.path,
@@ -640,7 +644,7 @@ export class DefaultActionDockHost implements ActionDockHost {
           process: options.process,
           logger: options.logger,
         });
-        this.registerRuntimeInternal(runtime, true);
+        await this.registerRuntimeInternalAsync(runtime, true);
       } catch (err: any) {
         if (err?.code === PACKAGE_ID_CONFLICT) {
           throw err;
@@ -1005,7 +1009,16 @@ export class DefaultActionDockHost implements ActionDockHost {
     return Array.from(this.runtimes.values());
   }
 
-  private registerRuntimeInternal(runtime: PackageRuntime, isPublic: boolean): void {
+  /**
+   * 注册共用装配主体：绑定加载后的登记、远程目标解析与路由重建。
+   * 同步注册（registerRuntime 公共端口）与异步初始化链路共用同一事实源，
+   * 差异仅在绑定文件的读取方式（同步 readFileSync 与 fs/promises）。
+   */
+  private registerRuntimeWithBindings(
+    runtime: PackageRuntime,
+    isPublic: boolean,
+    bindings: ActionBindings
+  ): void {
     if (this.runtimes.has(runtime.packageId)) {
       const existing = this.runtimes.get(runtime.packageId)!;
       if (existing === runtime) {
@@ -1016,10 +1029,6 @@ export class DefaultActionDockHost implements ActionDockHost {
         `Package ID conflict: package '${runtime.packageId}' is already registered in host`
       );
     }
-    const explicitBindings = this.options.actionBindings;
-    const bindings = explicitBindings && Object.hasOwn(explicitBindings, runtime.packageId)
-      ? validateActionBindings(explicitBindings[runtime.packageId])
-      : runtime.packageRoot ? loadActionBindings(runtime.packageRoot) : validateActionBindings({});
     for (const group of Object.values(bindings)) {
       for (const target of Object.values(group)) {
         if (target.type !== "remote" || this.remoteTargets.has(target.profile)) continue;
@@ -1044,6 +1053,24 @@ export class DefaultActionDockHost implements ActionDockHost {
     this.rebuildGraphAndCatalog();
     // 注册阶段只建立身份与路由；运行记录恢复收敛到包存储准备路径（持有者工厂预热时统一执行），
     // 旁观 Host 注册不触碰其他进程的在途记录
+  }
+
+  /** 同步注册：仅限同步公共端口 registerRuntime，绑定文件走同步读取。 */
+  private registerRuntimeInternal(runtime: PackageRuntime, isPublic: boolean): void {
+    const explicitBindings = this.options.actionBindings;
+    const bindings = explicitBindings && Object.hasOwn(explicitBindings, runtime.packageId)
+      ? validateActionBindings(explicitBindings[runtime.packageId])
+      : runtime.packageRoot ? loadActionBindings(runtime.packageRoot) : validateActionBindings({});
+    this.registerRuntimeWithBindings(runtime, isPublic, bindings);
+  }
+
+  /** 异步注册：初始化链路专用，绑定文件走 fs/promises 读取不阻塞事件循环。 */
+  private async registerRuntimeInternalAsync(runtime: PackageRuntime, isPublic: boolean): Promise<void> {
+    const explicitBindings = this.options.actionBindings;
+    const bindings = explicitBindings && Object.hasOwn(explicitBindings, runtime.packageId)
+      ? validateActionBindings(explicitBindings[runtime.packageId])
+      : runtime.packageRoot ? await loadActionBindingsAsync(runtime.packageRoot) : validateActionBindings({});
+    this.registerRuntimeWithBindings(runtime, isPublic, bindings);
   }
 
   registerRuntime(runtime: PackageRuntime): void {

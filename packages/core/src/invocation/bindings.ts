@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import fsp from "node:fs/promises";
 import { join } from "node:path";
 import {
   ActionDockError,
@@ -277,42 +278,13 @@ export function validateActionBindings(value: unknown): ActionBindings {
 }
 
 /**
- * 从调用方项目目录读取动作绑定配置。
- * 若文件不存在则返回空冻结映射，其余 IO 或 JSON 异常统一转换为 ActionDockError 透传。
+ * 校验绑定文件顶层结构与 schemaVersion，并返回 bindings 字段。
+ * 同步与异步读取分支共用的单一事实源。
  */
-export function loadActionBindings(projectRoot: string): ActionBindings {
-  if (typeof projectRoot !== "string" || projectRoot.length === 0) {
-    throw new ActionDockError(
-      INVALID_ARGUMENT,
-      "Invalid projectRoot: must be a non-empty string"
-    );
-  }
-
-  const filePath = join(projectRoot, BINDINGS_DIR_NAME, BINDINGS_FILE_NAME);
-
-  let raw: string;
-  try {
-    raw = readFileSync(filePath, "utf-8");
-  } catch (err: any) {
-    if (err?.code === "ENOENT") {
-      return EMPTY_ACTION_BINDINGS;
-    }
-    throw new ActionDockError(
-      INVALID_ARGUMENT,
-      `Failed to read action bindings at ${filePath}: ${err.message}`
-    );
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err: any) {
-    throw new ActionDockError(
-      INVALID_JSON,
-      `Failed to parse action bindings JSON at ${filePath}: ${err.message}`
-    );
-  }
-
+function parseActionBindingsFile(
+  parsed: unknown,
+  filePath: string
+): ActionBindings {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new ActionDockError(
       INVALID_ARGUMENT,
@@ -352,6 +324,78 @@ export function loadActionBindings(projectRoot: string): ActionBindings {
   }
 
   return validateActionBindings((parsed as { bindings?: unknown }).bindings);
+}
+
+/**
+ * 从调用方项目目录同步读取动作绑定配置。
+ * 若文件不存在则返回空冻结映射，其余 IO 或 JSON 异常统一转换为 ActionDockError 透传。
+ */
+export function loadActionBindings(projectRoot: string): ActionBindings {
+  if (typeof projectRoot !== "string" || projectRoot.length === 0) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      "Invalid projectRoot: must be a non-empty string"
+    );
+  }
+
+  const filePath = join(projectRoot, BINDINGS_DIR_NAME, BINDINGS_FILE_NAME);
+
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return EMPTY_ACTION_BINDINGS;
+    }
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Failed to read action bindings at ${filePath}: ${err.message}`
+    );
+  }
+
+  return parseActionBindingsFile(parseBindingsJson(raw, filePath), filePath);
+}
+
+/**
+ * 从调用方项目目录异步读取动作绑定配置（宿主初始化链路专用，不阻塞事件循环）。
+ * 若文件不存在则返回空冻结映射，其余 IO 或 JSON 异常统一转换为 ActionDockError 透传。
+ */
+export async function loadActionBindingsAsync(projectRoot: string): Promise<ActionBindings> {
+  if (typeof projectRoot !== "string" || projectRoot.length === 0) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      "Invalid projectRoot: must be a non-empty string"
+    );
+  }
+
+  const filePath = join(projectRoot, BINDINGS_DIR_NAME, BINDINGS_FILE_NAME);
+
+  let raw: string;
+  try {
+    raw = await fsp.readFile(filePath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return EMPTY_ACTION_BINDINGS;
+    }
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Failed to read action bindings at ${filePath}: ${err.message}`
+    );
+  }
+
+  return parseActionBindingsFile(parseBindingsJson(raw, filePath), filePath);
+}
+
+/** 解析绑定文件 JSON 文本（同步与异步分支共用的解析错误转译）。 */
+function parseBindingsJson(raw: string, filePath: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch (err: any) {
+    throw new ActionDockError(
+      INVALID_JSON,
+      `Failed to parse action bindings JSON at ${filePath}: ${err.message}`
+    );
+  }
 }
 
 /**

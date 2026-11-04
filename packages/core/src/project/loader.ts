@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import fsp from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ActionDefinition } from "@actiondock/sdk";
 import { NodeModuleLoader, type ModuleLoader, unwrapDefaultExport } from "../platform/module-loader";
@@ -78,6 +79,39 @@ export function loadProjectConfig(projectRoot: string): ProjectConfig {
     );
   }
   const content = readFileSync(configPath, "utf-8");
+  return parseProjectConfigContent(content, configPath, projectRoot);
+}
+
+/**
+ * 加载并校验指定目录下的 `actiondock.json` 配置文件（异步版）。
+ * 宿主初始化与异步建图链路专用，磁盘读取走 fs/promises 不阻塞事件循环。
+ * 校验语义与同步版完全一致（共用同一解析单一事实源）。
+ */
+export async function loadProjectConfigAsync(projectRoot: string): Promise<ProjectConfig> {
+  const configPath = join(projectRoot, "actiondock.json");
+  let content: string;
+  try {
+    content = await fsp.readFile(configPath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      throw new ActionDockError(
+        PROJECT_CONFIG_NOT_FOUND,
+        `actiondock.json not found in ${projectRoot}`
+      );
+    }
+    throw err;
+  }
+  return parseProjectConfigContent(content, configPath, projectRoot);
+}
+
+/**
+ * 解析并校验 actiondock.json 文本内容（同步与异步读取分支共用的单一事实源）。
+ */
+function parseProjectConfigContent(
+  content: string,
+  configPath: string,
+  projectRoot: string
+): ProjectConfig {
   try {
     const parsed = JSON.parse(content);
     const isScoped = /^@[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(parsed.id);
