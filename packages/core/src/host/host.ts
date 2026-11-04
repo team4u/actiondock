@@ -39,6 +39,7 @@ import { listLinkedPackages, loadRegistry } from "../registry/registry";
 import { collectLinkedPackageEntries } from "../registry/linked-packages";
 import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
 import { InMemoryEventSink, type EventSink } from "../runtime/events";
+import type { PackageIdentity } from "../runtime/identity";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import {
   ActionDockError,
@@ -429,6 +430,44 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   /**
+   * 统一装配宿主级参数创建包运行时（单一事实源：注册显式包/工程闭包/链接包三路共用）。
+   * 只接收各调用点的差异项，宿主级公共参数在此统一合并。
+   */
+  private createHostRuntime(args: {
+    packageRoot: string;
+    projectConfig?: any;
+    identity?: PackageIdentity;
+    platform?: unknown;
+    inMemory?: boolean;
+    customHome?: string;
+    dataDir?: string;
+    clock?: unknown;
+    process?: unknown;
+    logger?: any;
+    overrides?: Record<string, unknown>;
+  }): DefaultPackageRuntime {
+    return new DefaultPackageRuntime({
+      packageRoot: args.packageRoot,
+      projectConfig: args.projectConfig,
+      identity: args.identity,
+      hostSessionId: this.hostSessionId,
+      globalStorageProvider: () => this.getGlobalStorage(),
+      platform: args.platform as any,
+      inMemory: args.inMemory,
+      customHome: args.customHome,
+      dataDir: args.dataDir,
+      clock: args.clock as any,
+      process: args.process as any,
+      logger: args.logger,
+      eventSink: this.eventSink,
+      maxCallDepth: this.maxCallDepth,
+      maxSubRuns: this.maxSubRuns,
+      recoverOrphans: this.recoverOrphans,
+      ...(args.overrides || {}),
+    } as any);
+  }
+
+  /**
    * 阶段函数：注册显式传入的 packages 列表（PackageRuntimeOptions 配置或包目录物理路径）。
    */
   private registerExplicitPackages(options: ActionDockHostOptions): void {
@@ -441,11 +480,10 @@ export class DefaultActionDockHost implements ActionDockHost {
       } else {
         const packageOptions: PackageRuntimeOptions =
           typeof item === "string" ? { packageRoot: item } : item;
-        const runtime = new DefaultPackageRuntime({
-          ...packageOptions,
-          hostSessionId: this.hostSessionId,
-          globalStorage: (packageOptions as any).globalStorage,
-          globalStorageProvider: () => this.getGlobalStorage(),
+        const runtime = this.createHostRuntime({
+          packageRoot: packageOptions.packageRoot!,
+          projectConfig: (packageOptions as any).projectConfig,
+          identity: (packageOptions as any).identity,
           platform: packageOptions.platform ?? options.platform,
           inMemory: packageOptions.inMemory ?? options.inMemory,
           customHome: packageOptions.customHome ?? options.customHome,
@@ -453,10 +491,10 @@ export class DefaultActionDockHost implements ActionDockHost {
           clock: packageOptions.clock ?? options.clock,
           process: packageOptions.process ?? options.process,
           logger: packageOptions.logger ?? options.logger,
-          eventSink: (packageOptions as any).eventSink ?? this.eventSink,
-          maxCallDepth: packageOptions.maxCallDepth ?? this.maxCallDepth,
-          maxSubRuns: packageOptions.maxSubRuns ?? this.maxSubRuns,
-          recoverOrphans: this.recoverOrphans,
+          overrides: {
+            ...(packageOptions as any),
+            globalStorageProvider: () => this.getGlobalStorage(),
+          },
         });
         this.registerRuntimeInternal(runtime, true);
       }
@@ -518,12 +556,10 @@ export class DefaultActionDockHost implements ActionDockHost {
       for (const pkg of graph.packages.values()) {
         if (!this.runtimes.has(pkg.packageId)) {
           const isDirectOrRoot = this.hostPublicPackageIds.has(pkg.packageId);
-          const runtime = new DefaultPackageRuntime({
+          const runtime = this.createHostRuntime({
             packageRoot: pkg.root,
             projectConfig: pkg.manifest,
             identity: pkg.identity,
-            hostSessionId: this.hostSessionId,
-            globalStorageProvider: () => this.getGlobalStorage(),
             platform: options.platform,
             inMemory: options.inMemory,
             customHome: options.customHome,
@@ -531,10 +567,6 @@ export class DefaultActionDockHost implements ActionDockHost {
             clock: options.clock,
             process: options.process,
             logger: options.logger,
-            eventSink: this.eventSink,
-            maxCallDepth: this.maxCallDepth,
-            maxSubRuns: this.maxSubRuns,
-            recoverOrphans: this.recoverOrphans,
           });
           this.registerRuntimeInternal(runtime, isDirectOrRoot);
         }
@@ -597,11 +629,9 @@ export class DefaultActionDockHost implements ActionDockHost {
       try {
         const config = loadProjectConfig(linked.path);
         this.hostPublicPackageIds.add(linked.id);
-        const runtime = new DefaultPackageRuntime({
+        const runtime = this.createHostRuntime({
           packageRoot: linked.path,
           projectConfig: config,
-          hostSessionId: this.hostSessionId,
-          globalStorageProvider: () => this.getGlobalStorage(),
           platform: options.platform,
           inMemory: options.inMemory,
           customHome: options.customHome,
@@ -609,10 +639,6 @@ export class DefaultActionDockHost implements ActionDockHost {
           clock: options.clock,
           process: options.process,
           logger: options.logger,
-          eventSink: this.eventSink,
-          maxCallDepth: this.maxCallDepth,
-          maxSubRuns: this.maxSubRuns,
-          recoverOrphans: this.recoverOrphans,
         });
         this.registerRuntimeInternal(runtime, true);
       } catch (err: any) {
