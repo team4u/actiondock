@@ -30,7 +30,6 @@ import { ensureStorageSchema } from "./migrations/index";
 import { SqliteRunsStore } from "./sqlite-runs";
 import { SqliteStateStore } from "./sqlite-state";
 import { SqliteConfigStore } from "./sqlite-config";
-import { SqliteEventsStore } from "./sqlite-events";
 import { createConfigKeyProvider } from "../security/config-key";
 import type { ConfigKeyProvider } from "../security/config-cipher";
 import type { ConfigItemDefinition } from "../project/types";
@@ -79,7 +78,6 @@ export class SqliteRuntimeStorage implements RuntimeStorage {
   private runsStore!: SqliteRunsStore;
   private stateStore!: SqliteStateStore;
   private configStore!: SqliteConfigStore;
-  private eventsStore!: SqliteEventsStore;
 
   get isOpen(): boolean {
     return !this.isClosed;
@@ -179,7 +177,6 @@ export class SqliteRuntimeStorage implements RuntimeStorage {
       this.logger,
       (msg) => this.logWarn(msg)
     );
-    this.eventsStore = new SqliteEventsStore(this.driver, this.packageId, this.clock);
 
     // 数据目录持有者语义下的遗留运行收割（与迁移无关，依赖子存储就绪）
     if (this.recoverOrphans) {
@@ -327,16 +324,6 @@ export class SqliteRuntimeStorage implements RuntimeStorage {
     return this.runsStore.getRunWithRequestId(id, this.isClosed);
   }
 
-  // --- Events 审计事件仓储 ---
-  
-  appendEvent(eventType: string, payload: unknown): void {
-    this.eventsStore.appendEvent(eventType, payload);
-  }
-
-  queryEvents(eventType?: string): any[] {
-    return this.eventsStore.queryEvents(eventType);
-  }
-
   async close(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
@@ -344,7 +331,6 @@ export class SqliteRuntimeStorage implements RuntimeStorage {
     this.configStore.close();
     this.stateStore.close();
     this.runsStore.close();
-    this.eventsStore.close();
 
     try {
       this.driver.close();

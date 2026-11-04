@@ -392,10 +392,6 @@ export interface RuntimeStorage {
   /** 反查运行记录关联的幂等请求标识映射（仅限当前包范围，无关联时不含对应键） */
   getRunRequestIds?(runIds: string[]): Record<string, string>;
 
-  // --- Events 审计事件仓储 ---
-  appendEvent?(eventType: string, payload: unknown): void;
-  queryEvents?(eventType?: string): any[];
-
   /** 关闭底层 SQLite 数据库连接并释放句柄 */
   close(): void | Promise<void>;
 }
