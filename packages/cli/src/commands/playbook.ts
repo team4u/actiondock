@@ -53,6 +53,275 @@ import {
   resolveTargetFromOptions,
 } from "../utils";
 
+/** 机器态与人类态统一的渲染选项载体（list 子命令各分支共用）。 */
+interface ListRenderContext {
+  isMachine: boolean;
+  json?: boolean;
+  context?: CliContext;
+}
+
+/** 渲染意图过滤后的本地工程规程列表（机器态携带回退与命中计数字段）。 */
+function renderLocalFilteredList(
+  items: Array<{ id: string; description?: string }>,
+  config: { id: string },
+  targetRoot: string,
+  effectiveIntent: string | undefined,
+  filterRes: { isFallback: boolean; matchedCount?: number },
+  rc: ListRenderContext
+): void {
+  const hints = [
+    "Tip: Run 'ad playbook show <id>' to inspect procedure steps before execution.",
+  ];
+
+  if (rc.isMachine) {
+    if (filterRes.isFallback) {
+      renderResult(
+        { items, isFallback: true, matchedCount: 0, hints },
+        { json: rc.json, context: rc.context }
+      );
+      return;
+    }
+
+    renderResult(
+      {
+        items,
+        ...(filterRes.matchedCount !== undefined ? { matchedCount: filterRes.matchedCount } : {}),
+        hints,
+      },
+      { json: rc.json, context: rc.context }
+    );
+    return;
+  }
+
+  renderResult(items, {
+    json: rc.json,
+    humanFormatter: () =>
+      renderPlaybookList(
+        items,
+        `Playbooks in ${config.id} (${targetRoot})`,
+        filterRes.isFallback,
+        effectiveIntent
+      ),
+    context: rc.context,
+  });
+}
+
+/** 渲染链接包聚合列表（机器态携带回退字段，人类态逐包平铺）。 */
+function renderLinkedPlaybooksList(
+  filteredPackages: Array<{
+    packageId: string;
+    packageName: string;
+    path: string;
+    playbooks: Array<{ id: string; description?: string }>;
+  }>,
+  isFallback: boolean,
+  rc: ListRenderContext
+): void {
+  const hints = [
+    "Tip: Run 'ad playbook show <id>' to inspect procedure steps before execution.",
+  ];
+
+  if (rc.isMachine) {
+    if (isFallback) {
+      renderResult(
+        { packages: filteredPackages, isFallback: true, matchedCount: 0, hints },
+        { json: rc.json, context: rc.context }
+      );
+      return;
+    }
+
+    renderResult(
+      { packages: filteredPackages, hints },
+      { json: rc.json, context: rc.context }
+    );
+    return;
+  }
+
+  renderResult(filteredPackages, {
+    json: rc.json,
+    humanFormatter: () => {
+      const lines: string[] = ["Linked Playbooks:\n"];
+      for (const pkg of filteredPackages) {
+        lines.push(`- Package: ${pkg.packageId} (${pkg.path})`);
+        for (const pb of pkg.playbooks) {
+          lines.push(`    - ${pb.id.padEnd(26)} ${pb.description || ""}`);
+        }
+      }
+      lines.push("\nTip: Run 'ad playbook show <id>' to inspect procedure steps before execution.");
+      return lines.join("\n");
+    },
+    context: rc.context,
+  });
+}
+
+/**
+ * 列出远端服务上的规程。
+ */
+async function listRemotePlaybooks(
+  options: any,
+  target: { serverUrl?: string; token?: string; insecure?: boolean },
+  effectiveIntent: string | undefined,
+  rc: ListRenderContext
+): Promise<void> {
+  const remotePbs = await fetchRemotePlaybooks(target.serverUrl!, target.token, {
+    intent: effectiveIntent,
+    package: options.package,
+    allowInsecureHttp: Boolean(options.allowInsecureHttp),
+    insecure: target.insecure,
+  });
+
+  const hints = [
+    "Tip: Run 'ad playbook show <id>' to inspect procedure steps before execution.",
+  ];
+
+  if (rc.isMachine) {
+    renderResult(
+      { items: remotePbs, hints },
+      { json: rc.json, context: rc.context }
+    );
+    return;
+  }
+
+  renderResult(remotePbs, {
+    json: rc.json,
+    humanFormatter: () =>
+      renderPlaybookList(
+        remotePbs,
+        `Playbooks ${remoteTargetSuffix(target as any)}`,
+        false,
+        effectiveIntent
+      ),
+    context: rc.context,
+  });
+}
+
+/**
+ * 列出当前工程内的规程。
+ */
+function listLocalProjectPlaybooks(
+  targetRoot: string,
+  effectiveIntent: string | undefined,
+  shouldFallback: boolean,
+  rc: ListRenderContext
+): void {
+  const config = loadProjectConfig(targetRoot);
+  const playbooks = loadPlaybooks(targetRoot, config.playbooksDir);
+  const rawList = Array.from(playbooks.values()).map((pb) => ({
+    id: pb.id,
+    description: pb.description,
+    packageId: config.id,
+  }));
+
+  const filterRes = filterWithFallbackInfo(
+    rawList,
+    effectiveIntent,
+    [(p) => p.id, (p) => p.description],
+    shouldFallback
+  );
+
+  renderLocalFilteredList(filterRes.items, config, targetRoot, effectiveIntent, filterRes, rc);
+}
+
+/**
+ * 扫描全部已链接外部包并聚合其规程。
+ */
+function listLinkedPlaybooks(
+  context: CliContext | undefined,
+  effectiveIntent: string | undefined,
+  shouldFallback: boolean,
+  rc: ListRenderContext
+): void {
+  const linkedList = listLinkedPackages(context?.customHome);
+  if (linkedList.length === 0) {
+    if (rc.isMachine) {
+      renderResult(
+        { packages: [], hints: [
+          "Tip: Run 'ad playbook show <id>' to inspect procedure steps before execution.",
+        ] },
+        { json: rc.json, context: rc.context }
+      );
+      return;
+    }
+    renderResult(
+      [],
+      {
+        json: rc.json,
+        humanFormatter: () => NO_PROJECT_NO_LINKED_MESSAGE,
+        context: rc.context,
+      }
+    );
+    return;
+  }
+
+  const aggregated: Array<{
+    packageId: string;
+    packageName: string;
+    path: string;
+    playbooks: Array<{ id: string; description?: string }>;
+  }> = [];
+
+  for (const pkg of linkedList) {
+    if (!existsSync(pkg.path)) continue;
+    try {
+      const config = loadProjectConfig(pkg.path);
+      const pbs = loadPlaybooks(pkg.path, config.playbooksDir);
+      const list = Array.from(pbs.values()).map((p) => ({
+        id: p.id,
+        description: p.description,
+      }));
+      aggregated.push({
+        packageId: pkg.id,
+        packageName: pkg.name,
+        path: pkg.path,
+        playbooks: list,
+      });
+    } catch {
+      // 单个链接包清单损坏或 Playbook 加载失败时跳过，继续聚合其余包
+    }
+  }
+
+  let filteredPackages: typeof aggregated = [];
+  let isFallback = false;
+  if (!effectiveIntent) {
+    filteredPackages = aggregated;
+  } else {
+    for (const pkg of aggregated) {
+      const pkgMatches =
+        filterWithFallbackInfo(
+          [pkg],
+          effectiveIntent,
+          [(p) => p.packageId, (p) => p.packageName, (p) => p.path],
+          false
+        ).matchedCount > 0;
+
+      if (pkgMatches) {
+        filteredPackages.push(pkg);
+      } else {
+        const matchedPbs = filterWithFallbackInfo(
+          pkg.playbooks,
+          effectiveIntent,
+          [(p) => p.id, (p) => p.description],
+          false
+        ).items;
+
+        if (matchedPbs.length > 0) {
+          filteredPackages.push({
+            ...pkg,
+            playbooks: matchedPbs,
+          });
+        }
+      }
+    }
+
+    if (filteredPackages.length === 0 && shouldFallback) {
+      filteredPackages = aggregated;
+      isFallback = true;
+    }
+  }
+
+  renderLinkedPlaybooksList(filteredPackages, isFallback, rc);
+}
+
 /**
  * 注册 playbook list 子命令：列出当前工程与链接包内的规程。
  */
@@ -72,40 +341,13 @@ function registerPlaybookListCommand(pbCmd: Command, context?: CliContext): void
       const effectiveIntent = resolveIntent(options.intent, patterns);
       const { shouldFallback, isMachine } = resolveFallbackStrategy(options);
 
-      const hints = [
-        "Tip: Run 'ad playbook show <id>' to inspect procedure steps before execution.",
-      ];
+      const rc: ListRenderContext = { isMachine, json: options.json, context };
 
       // 1. 远端服务分支
       const target = resolveTargetFromOptions(options, context);
 
       if (target.type === "remote") {
-        const remotePbs = await fetchRemotePlaybooks(target.serverUrl!, target.token, {
-          intent: effectiveIntent,
-          package: options.package,
-          allowInsecureHttp: Boolean(options.allowInsecureHttp),
-          insecure: target.insecure,
-        });
-
-        if (isMachine) {
-          renderResult(
-            { items: remotePbs, hints },
-            { json: options.json, context }
-          );
-          return;
-        }
-
-        renderResult(remotePbs, {
-          json: options.json,
-          humanFormatter: () =>
-            renderPlaybookList(
-              remotePbs,
-              `Playbooks ${remoteTargetSuffix(target)}`,
-              false,
-              effectiveIntent
-            ),
-          context,
-        });
+        await listRemotePlaybooks(options, target, effectiveIntent, rc);
         return;
       }
 
@@ -115,173 +357,11 @@ function registerPlaybookListCommand(pbCmd: Command, context?: CliContext): void
         : resolveLocalPackageRoot();
 
       if (targetRoot) {
-        const config = loadProjectConfig(targetRoot);
-        const playbooks = loadPlaybooks(targetRoot, config.playbooksDir);
-        const rawList = Array.from(playbooks.values()).map((pb) => ({
-          id: pb.id,
-          description: pb.description,
-          packageId: config.id,
-        }));
-
-        const filterRes = filterWithFallbackInfo(
-          rawList,
-          effectiveIntent,
-          [(p) => p.id, (p) => p.description],
-          shouldFallback
-        );
-
-        if (isMachine) {
-          if (filterRes.isFallback) {
-            renderResult(
-              { items: filterRes.items, isFallback: true, matchedCount: 0, hints },
-              { json: options.json, context }
-            );
-            return;
-          }
-
-          renderResult(
-            {
-              items: filterRes.items,
-              ...(filterRes.matchedCount !== undefined ? { matchedCount: filterRes.matchedCount } : {}),
-              hints,
-            },
-            { json: options.json, context }
-          );
-          return;
-        }
-
-        renderResult(filterRes.items, {
-          json: options.json,
-          humanFormatter: () =>
-            renderPlaybookList(
-              filterRes.items,
-              `Playbooks in ${config.id} (${targetRoot})`,
-              filterRes.isFallback,
-              effectiveIntent
-            ),
-          context,
-        });
+        listLocalProjectPlaybooks(targetRoot, effectiveIntent, shouldFallback, rc);
         return;
       }
-
       // 3. 扫描所有已链接的外部包
-      const linkedList = listLinkedPackages(context?.customHome);
-      if (linkedList.length === 0) {
-        if (isMachine) {
-          renderResult(
-            { packages: [], hints },
-            { json: options.json, context }
-          );
-          return;
-        }
-        renderResult(
-          [],
-          {
-            json: options.json,
-            humanFormatter: () => NO_PROJECT_NO_LINKED_MESSAGE,
-            context,
-          }
-        );
-        return;
-      }
-
-      const aggregated: Array<{
-        packageId: string;
-        packageName: string;
-        path: string;
-        playbooks: Array<{ id: string; description?: string }>;
-      }> = [];
-
-      for (const pkg of linkedList) {
-        if (!existsSync(pkg.path)) continue;
-        try {
-          const config = loadProjectConfig(pkg.path);
-          const pbs = loadPlaybooks(pkg.path, config.playbooksDir);
-          const list = Array.from(pbs.values()).map((p) => ({
-            id: p.id,
-            description: p.description,
-          }));
-          aggregated.push({
-            packageId: pkg.id,
-            packageName: pkg.name,
-            path: pkg.path,
-            playbooks: list,
-          });
-        } catch {
-          // 单个链接包清单损坏或 Playbook 加载失败时跳过，继续聚合其余包
-        }
-      }
-
-      let filteredPackages: typeof aggregated = [];
-      let isFallback = false;
-      if (!effectiveIntent) {
-        filteredPackages = aggregated;
-      } else {
-        for (const pkg of aggregated) {
-          const pkgMatches =
-            filterWithFallbackInfo(
-              [pkg],
-              effectiveIntent,
-              [(p) => p.packageId, (p) => p.packageName, (p) => p.path],
-              false
-            ).matchedCount > 0;
-
-          if (pkgMatches) {
-            filteredPackages.push(pkg);
-          } else {
-            const matchedPbs = filterWithFallbackInfo(
-              pkg.playbooks,
-              effectiveIntent,
-              [(p) => p.id, (p) => p.description],
-              false
-            ).items;
-
-            if (matchedPbs.length > 0) {
-              filteredPackages.push({
-                ...pkg,
-                playbooks: matchedPbs,
-              });
-            }
-          }
-        }
-
-        if (filteredPackages.length === 0 && shouldFallback) {
-          filteredPackages = aggregated;
-          isFallback = true;
-        }
-      }
-
-      if (isMachine) {
-        if (isFallback) {
-          renderResult(
-            { packages: filteredPackages, isFallback: true, matchedCount: 0, hints },
-            { json: options.json, context }
-          );
-          return;
-        }
-
-        renderResult(
-          { packages: filteredPackages, hints },
-          { json: options.json, context }
-        );
-        return;
-      }
-
-      renderResult(filteredPackages, {
-        json: options.json,
-        humanFormatter: () => {
-          const lines: string[] = ["Linked Playbooks:\n"];
-          for (const pkg of filteredPackages) {
-            lines.push(`- Package: ${pkg.packageId} (${pkg.path})`);
-            for (const pb of pkg.playbooks) {
-              lines.push(`    - ${pb.id.padEnd(26)} ${pb.description || ""}`);
-            }
-          }
-          lines.push("\nTip: Run 'ad playbook show <id>' to inspect procedure steps before execution.");
-          return lines.join("\n");
-        },
-        context,
-      });
+      listLinkedPlaybooks(context, effectiveIntent, shouldFallback, rc);
     });
 
 }
