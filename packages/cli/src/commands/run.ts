@@ -20,6 +20,7 @@ import {
   findProjectRoot,
   renderExecutionFailure,
   resolveExecutionHint,
+  type ActionDockService,
   type LocalPackagePreparer,
 } from "@actiondock/core";
 import type { ExecutionResult, JsonValue } from "@actiondock/sdk";
@@ -250,13 +251,13 @@ async function resolveLocalExecutionScope(args: {
  * @param id 目标 Action 标识
  * @param options 执行选项（由 Command 统一构造）
  */
-export async function executeAction(
-  id: string,
-  options: any,
-  context?: CliContext,
-  flatArgs?: string[],
-  control?: InvocationControl
-): Promise<void> {
+/**
+ * 阶段函数：选项互斥校验。
+ *
+ * 单一职责：--text-field / --stdin-field 选项校验，不涉及输入解析、
+ * 目标拓扑与环境准备。
+ */
+function validateRunOptions(id: string, options: any): void {
   if (!id) {
     throw new ArgumentError("Action ID is required for run");
   }
@@ -280,6 +281,166 @@ export async function executeAction(
       throw new ArgumentError("The --stdin-field option requires a field name.");
     }
   }
+}
+
+/**
+ * 阶段函数：目标拓扑解析与目标引用拼装。
+ *
+ * 单一职责：解析目标拓扑（本地模式拒绝 --async）并按 --package
+ * 拼装目标引用，不涉及输入与环境准备。
+ */
+function resolveExecutionTargetRef(
+  id: string,
+  options: any,
+  context?: CliContext
+): { resolvedTopologyType: "local" | "remote"; targetRef: string } {
+  // 异步执行仅支持远端目标，本地模式直接拒绝
+  const resolvedTopology = resolveTarget(
+    {
+      profile: options.profile,
+      server: options.server,
+      token: options.token,
+      insecure: options.insecure,
+    },
+    context?.customHome
+  );
+  if (resolvedTopology.type === "local" && options.async) {
+    throw new ExecutionError(
+      "Async execution requires a long-running ActionDock server.\nUse --profile, --server, or start 'ad serve'."
+    );
+  }
+
+  let targetRef = id;
+  if (options.package && !id.includes("/")) {
+    targetRef = `${options.package}/${id}`;
+  }
+
+  return { resolvedTopologyType: resolvedTopology.type, targetRef };
+}
+
+/**
+ * 阶段函数：执行结果渲染（异步票据与同步结果的双格式输出）。
+ *
+ * 单一职责：--async 票据输出（machine/human 双格式）、同步执行的
+ * textField 探测回退、双格式结果渲染与失败退出码设置；
+ * sigint 归并与超时清理由主链统一包装。
+ */
+async function renderExecutionOutcome(args: {
+  service: ActionDockService;
+  targetRef: string;
+  input: JsonValue;
+  options: any;
+  context?: CliContext;
+  executionSignal: AbortSignal | undefined;
+  timeoutMs: number | undefined;
+  configOverrides: Record<string, JsonValue>;
+  isSigintCancellation: boolean;
+}): Promise<void> {
+  const {
+    service,
+    targetRef,
+    input,
+    options,
+    context,
+    executionSignal,
+    timeoutMs,
+    configOverrides,
+    isSigintCancellation,
+  } = args;
+  const isMachine = Boolean(options.json);
+
+  if (options.async) {
+    const ticket = await service.execution.start(targetRef, input, {
+      signal: executionSignal,
+      timeoutMs,
+      config: configOverrides,
+      requestId: options.requestId,
+    });
+
+    if (isMachine) {
+      const asyncOutput = {
+        ok: ticket.status !== "failed",
+        runId: ticket.runId,
+        status: ticket.status,
+      };
+      writeStdout(JSON.stringify(asyncOutput, null, 2), context);
+    } else {
+      writeStderr(`[${ticket.status}] runId: ${ticket.runId}`, context);
+      writeStdout(ticket.runId, context);
+    }
+
+    if (ticket.status === "failed") {
+      if (context) {
+        context.exitCode = 1;
+      }
+      return;
+    }
+    return;
+  }
+
+  let effectiveTextField: string | undefined = options.textField;
+
+  if (!isMachine && effectiveTextField === undefined) {
+    try {
+      const spec = await service.discovery.describeAction(targetRef);
+      effectiveTextField = resolveActionDefaultTextField(spec.annotations);
+    } catch (err: any) {
+      if (err?.code === ACTION_NOT_FOUND || err?.code === NOT_FOUND) {
+        // 若动作未找到，继续交由 execution.run 生成统一的执行与提示结果
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const result = await service.execution.run(targetRef, input, {
+    signal: executionSignal,
+    timeoutMs,
+    config: configOverrides,
+    requestId: options.requestId,
+  });
+
+  if (
+    isSigintCancellation &&
+    (executionSignal?.aborted || (!result.ok && result.error?.code === "ACTION_CANCELLED"))
+  ) {
+    throw new SigintError();
+  }
+
+  if (isMachine) {
+    if (!result.ok) {
+      const hint = resolveExecutionHint(targetRef, result.error);
+      const machineOutput = hint !== undefined ? { ...result, hint } : result;
+      writeStdout(JSON.stringify(machineOutput, null, 2), context);
+    } else {
+      writeStdout(JSON.stringify(result, null, 2), context);
+    }
+  } else {
+    renderRawExecutionResult(targetRef, result, context, { textField: effectiveTextField });
+  }
+
+  if (!result.ok) {
+    if (context) {
+      context.exitCode = 1;
+    }
+  }
+}
+
+/**
+ * 统一执行 Action 核心逻辑（使用 ActionDockService 服务端口）。
+ *
+ * @param id 目标 Action 标识
+ * @param options 执行选项（由 Command 统一构造）
+ */
+export async function executeAction(
+  id: string,
+  options: any,
+  context?: CliContext,
+  flatArgs?: string[],
+  control?: InvocationControl
+): Promise<void> {
+  // 阶段一：选项互斥校验（失败时未占用任何资源）
+  validateRunOptions(id, options);
 
   const effectiveControl = control ?? context?.control;
   const effectiveSignal = effectiveControl?.signal;
@@ -295,26 +456,8 @@ export async function executeAction(
   let timer: NodeJS.Timeout | undefined;
 
   try {
-    // 异步执行仅支持远端目标，本地模式直接拒绝
-    const resolvedTopology = resolveTarget(
-      {
-        profile: options.profile,
-        server: options.server,
-        token: options.token,
-        insecure: options.insecure,
-      },
-      context?.customHome
-    );
-    if (resolvedTopology.type === "local" && options.async) {
-      throw new ExecutionError(
-        "Async execution requires a long-running ActionDock server.\nUse --profile, --server, or start 'ad serve'."
-      );
-    }
-
-    let targetRef = id;
-    if (options.package && !id.includes("/")) {
-      targetRef = `${options.package}/${id}`;
-    }
+    // 阶段二：目标拓扑解析（本地模式拒绝 --async）与目标引用拼装
+    const { resolvedTopologyType, targetRef } = resolveExecutionTargetRef(id, options, context);
 
     const allowInstall =
       options.install !== false && process.env.ACTIONDOCK_AUTO_INSTALL !== "false";
@@ -324,7 +467,7 @@ export async function executeAction(
     let executionSignal: AbortSignal | undefined = effectiveSignal;
 
     // 仅在 local 本地分支执行当前工程依赖准备与包寻址（remote 分支不进行本机包查找与环境准备）
-    if (resolvedTopology.type === "local") {
+    if (resolvedTopologyType === "local") {
       const localScope = await resolveLocalExecutionScope({
         options,
         context,
@@ -339,88 +482,22 @@ export async function executeAction(
       executionSignal = localScope.executionSignal;
     }
 
-    // 通过 Service 统一执行
+    // 通过 Service 统一执行，结果渲染收敛至 renderExecutionOutcome
     await withService(
       options,
       context,
       async (service) => {
-        const isMachine = Boolean(options.json);
-
-        if (options.async) {
-          const ticket = await service.execution.start(targetRef, input as JsonValue, {
-            signal: executionSignal,
-            timeoutMs,
-            config: configOverrides,
-            requestId: options.requestId,
-          });
-
-          if (isMachine) {
-            const asyncOutput = {
-              ok: ticket.status !== "failed",
-              runId: ticket.runId,
-              status: ticket.status,
-            };
-            writeStdout(JSON.stringify(asyncOutput, null, 2), context);
-          } else {
-            writeStderr(`[${ticket.status}] runId: ${ticket.runId}`, context);
-            writeStdout(ticket.runId, context);
-          }
-
-          if (ticket.status === "failed") {
-            if (context) {
-              context.exitCode = 1;
-            }
-            return;
-          }
-        } else {
-          let effectiveTextField: string | undefined = options.textField;
-
-          if (!isMachine && effectiveTextField === undefined) {
-            try {
-              const spec = await service.discovery.describeAction(targetRef);
-              effectiveTextField = resolveActionDefaultTextField(spec.annotations);
-            } catch (err: any) {
-              if (err?.code === ACTION_NOT_FOUND || err?.code === NOT_FOUND) {
-                // 若动作未找到，继续交由 execution.run 生成统一的执行与提示结果
-              } else {
-                throw err;
-              }
-            }
-          }
-
-          const result = await service.execution.run(targetRef, input as JsonValue, {
-            signal: executionSignal,
-            timeoutMs,
-            config: configOverrides,
-            requestId: options.requestId,
-          });
-
-          if (
-            effectiveControl?.cancellationSource === "sigint" &&
-            (executionSignal?.aborted || (!result.ok && result.error?.code === "ACTION_CANCELLED"))
-          ) {
-            throw new SigintError();
-          }
-
-          if (isMachine) {
-            if (!result.ok) {
-              const hint = resolveExecutionHint(targetRef, result.error);
-              const machineOutput = hint !== undefined ? { ...result, hint } : result;
-              writeStdout(JSON.stringify(machineOutput, null, 2), context);
-            } else {
-              writeStdout(JSON.stringify(result, null, 2), context);
-            }
-          } else {
-            renderRawExecutionResult(targetRef, result, context, { textField: effectiveTextField });
-          }
-
-          if (!result.ok) {
-            if (context) {
-              context.exitCode = 1;
-            }
-            return;
-          }
-        }
+        await renderExecutionOutcome({
+          service,
+          targetRef,
+          input: input as JsonValue,
+          options,
+          context,
+          executionSignal,
+          timeoutMs,
+          configOverrides,
+          isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+        });
       },
       { localRoot: targetPackageRoot || undefined, scanLinkedPackages: true, ownDataDir: true, allowInstall, prepareLocalPackage }
     );
