@@ -54,7 +54,7 @@ import { isRemoteStateKeyNotFound, wrapRemoteError } from "./remote-errors";
 import { formatTerminalRunResult, pollRunCompletion } from "./remote-polling";
 import { streamRemoteEvents } from "./sse-stream";
 import { type Clock, SystemClock } from "../storage/clock";
-import { isTerminalRunStatus, type StateEntry } from "../storage/types";
+import { isTerminalRunStatus, type StateEntry, type TerminalRunStatus } from "../storage/types";
 import {
   ACTIONDOCK_PROTOCOL_VERSION,
   PROTOCOL_UNSUPPORTED,
@@ -75,6 +75,31 @@ import type {
   RunsPort,
   StatePort,
 } from "./types";
+
+/**
+ * 从远端 RUN_ALREADY_FINISHED 错误中提取真实终态状态。
+ *
+ * 提取链：响应体 errorData.status → details.status → 错误消息内
+ * "with status '...'" 字面量。仅接受真实存在于响应中的终态字面量
+ * （isTerminalRunStatus 收敛判定），严禁在状态不可知时仍报任何终态。
+ */
+function resolveTerminalStatusFromError(err: any): TerminalRunStatus | undefined {
+  const candidates = [
+    (err as any)?.errorData?.status,
+    (err as any)?.details?.status,
+  ];
+  const message = typeof err?.message === "string" ? err.message : "";
+  const messageMatch = message.match(/with status '([^']+)'/);
+  if (messageMatch) {
+    candidates.push(messageMatch[1]);
+  }
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && isTerminalRunStatus(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
 
 /**
  * 远程 ActionDockService 端口实现。
@@ -480,16 +505,21 @@ export class RemoteActionDockService implements ActionDockService {
         } catch (err: any) {
           const code = String(err?.code || "");
           if (code === "RUN_ALREADY_FINISHED") {
-            let status = (err as any)?.errorData?.status || (err as any)?.details?.status;
-            if (!status) {
-              try {
-                const run = await self.runs.get(runId);
-                if (run?.status) {
-                  status = run.status;
-                }
-              } catch {}
+            const status = resolveTerminalStatusFromError(err);
+            if (status) {
+              return { outcome: "already_terminal", runId, status };
             }
-            return { outcome: "already_terminal", runId, status: (status as any) || "failed" };
+            // 无真实终态可提取（响应体缺 status 且反查失败）：严禁仍报 failed 终态。
+            // 反查真实状态失败时透传携带真实消息的 RUN_ALREADY_FINISHED 错误，
+            // 上游（如 cancelRunWithBoundedTimeout）会将其归类为 resultUnknown，
+            // 与「requested 仅表示已请求，resultUnknown 要诚实」原则对齐。
+            try {
+              const run = await self.runs.get(runId);
+              if (run?.status && isTerminalRunStatus(run.status)) {
+                return { outcome: "already_terminal", runId, status: run.status };
+              }
+            } catch {}
+            throw err;
           }
           if (code === "RUN_NOT_FOUND" || code === "NOT_FOUND" || err?.status === 404) {
             return { outcome: "not_found", runId };
