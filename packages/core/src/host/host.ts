@@ -582,18 +582,17 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   /**
-   * 异步安全回滚初始化失败时所占用的资源。
+   * 资源善后单一事实源：关闭全部 Runtime、调用目标、远程执行器、
+   * 全局存储与数据目录锁，并清理身份路由表。close 与 rollbackInitialization 共用。
    */
-  public async rollbackInitialization(): Promise<void> {
-    this.isInitialized = false;
-    this.initPromise = undefined;
+  private async teardownResources(options?: { timeoutMs?: number; graceMs?: number }): Promise<void> {
     const allRuntimes = Array.from(this.runtimes.values());
     await Promise.all(
       allRuntimes.map(async (runtime) => {
         try {
-          await runtime.close();
+          await runtime.close(options);
         } catch {
-          // 忽略 Runtime 关闭异常
+          // 忽略 Runtime 关闭异常，确保全部安全释放
         }
       })
     );
@@ -613,11 +612,20 @@ export class DefaultActionDockHost implements ActionDockHost {
     try {
       this.dataDirLock?.release();
     } catch {
-      // 忽略排他锁释放异常
+      // 忽略目录排他锁释放异常
     }
     this.dataDirLock = undefined;
-    this.isClosed = true;
     if (invocationCloseErrors.length) throw new AggregateError(invocationCloseErrors, "Invocation target cleanup failed");
+  }
+
+  /**
+   * 异步安全回滚初始化失败时所占用的资源。
+   */
+  public async rollbackInitialization(): Promise<void> {
+    this.isInitialized = false;
+    this.initPromise = undefined;
+    await this.teardownResources();
+    this.isClosed = true;
   }
 
   /**
@@ -2086,36 +2094,7 @@ export class DefaultActionDockHost implements ActionDockHost {
         await Promise.allSettled(Array.from(this.activePreparations));
       }
 
-      const allRuntimes = Array.from(this.runtimes.values());
-      await Promise.all(
-        allRuntimes.map(async (runtime) => {
-          try {
-            await runtime.close(options);
-          } catch {
-            // 忽略 Runtime 关闭异常，确保全部安全释放
-          }
-        })
-      );
-      const invocationCloseErrors = await this.closeInvocationTargets();
-      this.runtimes.clear();
-      this.actionBindings.clear();
-      this.remoteTargets.clear();
-      await this.remoteInvoker.close();
-
-      try {
-        this.globalStorage?.close();
-      } catch {
-        // 忽略全局存储关闭异常
-      }
-      this.globalStorage = undefined;
-
-      try {
-        this.dataDirLock?.release();
-      } catch {
-        // 忽略目录排他锁释放异常
-      }
-      this.dataDirLock = undefined;
-      if (invocationCloseErrors.length) throw new AggregateError(invocationCloseErrors, "Invocation target cleanup failed");
+      await this.teardownResources(options);
     })();
 
     return this.closePromise;
