@@ -5,6 +5,7 @@ import {
   createLocalPackagePreparer,
   loadManifest,
   ensureNoPendingTransactions,
+  isAutoInstallAllowed,
 } from "@actiondock/core/project";
 import {
   resolveTarget,
@@ -459,8 +460,7 @@ export async function executeAction(
     // 阶段二：目标拓扑解析（本地模式拒绝 --async）与目标引用拼装
     const { resolvedTopologyType, targetRef } = resolveExecutionTargetRef(id, options, context);
 
-    const allowInstall =
-      options.install !== false && process.env.ACTIONDOCK_AUTO_INSTALL !== "false";
+    const allowInstall = isAutoInstallAllowed(options);
 
     let targetPackageRoot: string | undefined;
     let prepareLocalPackage: LocalPackagePreparer | undefined;

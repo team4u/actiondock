@@ -13,6 +13,7 @@ import {
   safeReleaseFileLockSync,
 } from "../storage/file-lock";
 import { isProcessAlive } from "../utils";
+import { isAutoInstallAllowed } from "./dependencies";
 import { ActionDockError, PROJECT_BUSY, PROJECT_RECOVERY_REQUIRED } from "../errors";
 import { LOCKFILE_NAME } from "./lockfile";
 import { MANIFEST_FILE_NAME } from "./manifest";
@@ -139,7 +140,7 @@ export async function runFrozenInstall(
   const signal = options instanceof AbortSignal ? options : options?.signal;
   signal?.throwIfAborted();
 
-  if (process.env.ACTIONDOCK_AUTO_INSTALL === "false") {
+  if (!isAutoInstallAllowed()) {
     return;
   }
 
@@ -378,7 +379,7 @@ export async function ensureNoPendingTransactions(
   if (!hasPendingTransactions(projectRoot)) {
     return;
   }
-  if (options?.allowInstall === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false") {
+  if (!isAutoInstallAllowed(options)) {
     throw new ActionDockError(
       PROJECT_RECOVERY_REQUIRED,
       `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
@@ -435,10 +436,7 @@ export async function recoverPendingTransactions(
       if (meta.status === "pending") {
         options?.signal?.throwIfAborted();
 
-        if (
-          options?.frozenInstall !== false &&
-          (options?.allowInstall === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false")
-        ) {
+        if (options?.frozenInstall !== false && !isAutoInstallAllowed(options)) {
           throw new ActionDockError(
             PROJECT_RECOVERY_REQUIRED,
             `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`

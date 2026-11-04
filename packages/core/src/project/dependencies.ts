@@ -67,6 +67,18 @@ function readWorkspacePatterns(pkg: Record<string, any>, path: string): string[]
 }
 
 /**
+ * 自动安装策略单一判定源：显式关闭优先，其次 ACTIONDOCK_AUTO_INSTALL 环境变量。
+ * 接受 install 与 allowInstall 两种历史字段名（语义等价：均为显式禁用开关）。
+ * core 与 cli 各调用点统一引用本函数，策略口径变化只改一处。
+ */
+export function isAutoInstallAllowed(
+  options?: { install?: boolean; allowInstall?: boolean }
+): boolean {
+  if (options?.install === false || options?.allowInstall === false) return false;
+  return process.env.ACTIONDOCK_AUTO_INSTALL !== "false";
+}
+
+/**
  * 校验指定相对路径是否匹配 npm workspaces 通配符规则。
  *
  * 契约：
@@ -888,8 +900,7 @@ export async function ensureProjectDependencies(
     rootResolution.isWorkspace,
     rootResolution.workspacePatterns
   );
-  const allowInstall =
-    options.install !== false && process.env.ACTIONDOCK_AUTO_INSTALL !== "false";
+  const allowInstall = isAutoInstallAllowed(options);
 
   if (existingNm) {
     throw new ActionDockError(
