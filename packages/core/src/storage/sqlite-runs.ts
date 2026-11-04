@@ -713,7 +713,13 @@ export class SqliteRunsStore {
         configDays = this.getConfigFn<number>("runs.retentionDays");
         configMaxRuns = this.getConfigFn<number>("runs.maxRuns");
         configMinRetain = this.getConfigFn<number>("runs.minRetainRuns");
-      } catch {}
+      } catch (err) {
+        // 配置读取异常不得静默吞没：显式告警保证保留策略降级可观测，
+        // 再回退环境变量与默认策略（键不存在由 getConfigFn 返回 undefined 表达，不走此分支）
+        this.logWarn(
+          `[actiondock] runs retention config read failed, falling back to env/defaults: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
 
     const envDays = process.env.ACTIONDOCK_RUNS_RETENTION_DAYS
