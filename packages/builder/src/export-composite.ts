@@ -1,11 +1,5 @@
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   loadProjectConfig,
@@ -72,7 +66,7 @@ export async function exportCompositeImpl(
   const defaultSkillDir = join(process.cwd(), "dist", `${bundleSlug}-skill`);
   const targetSkillDir = resolve(options.outDir || defaultSkillDir);
   const parentDir = dirname(targetSkillDir);
-  mkdirSync(parentDir, { recursive: true });
+  await fsPromises.mkdir(parentDir, { recursive: true });
 
   const stagingDir = skillMdOnly
     ? null
@@ -81,11 +75,11 @@ export async function exportCompositeImpl(
         `.tmp-composite-${bundleSlug}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       );
   if (stagingDir) {
-    mkdirSync(stagingDir, { recursive: true });
+    await fsPromises.mkdir(stagingDir, { recursive: true });
   }
   const packagesDestDir = stagingDir ? join(stagingDir, "packages") : null;
   if (packagesDestDir) {
-    mkdirSync(packagesDestDir, { recursive: true });
+    await fsPromises.mkdir(packagesDestDir, { recursive: true });
   }
 
   const packageInfos: CompositeSkillPackageInfo[] = [];
@@ -194,7 +188,7 @@ export async function exportCompositeImpl(
         options.outDir && options.outDir.toLowerCase().endsWith(".md")
           ? resolve(options.outDir)
           : resolve(options.outDir ? join(options.outDir, "SKILL.md") : join(process.cwd(), "SKILL.md"));
-      mkdirSync(dirname(targetFile), { recursive: true });
+      await fsPromises.mkdir(dirname(targetFile), { recursive: true });
       // 目标文件即将被覆盖时输出警告，避免无提示覆盖用户已有内容
       if (existsSync(targetFile)) {
         console.warn(`[WARN] Existing SKILL.md will be overwritten: ${targetFile}`);
@@ -209,7 +203,7 @@ export async function exportCompositeImpl(
           invocationStyle: "global-ad",
         });
       }
-      writeFileSync(targetFile, compositeSkillMd, "utf-8");
+      await fsPromises.writeFile(targetFile, compositeSkillMd, "utf-8");
 
       return {
         bundleName: options.bundleName,
@@ -226,10 +220,10 @@ export async function exportCompositeImpl(
     if (existingSkillPath) {
       const destSkillMdPath = join(stagingDir!, "SKILL.md");
       if (resolve(existingSkillPath) !== resolve(destSkillMdPath)) {
-        copyFileSync(existingSkillPath, destSkillMdPath);
+        await fsPromises.copyFile(existingSkillPath, destSkillMdPath);
       }
     } else {
-      writeFileSync(join(stagingDir!, "SKILL.md"), compositeSkillMd, "utf-8");
+      await fsPromises.writeFile(join(stagingDir!, "SKILL.md"), compositeSkillMd, "utf-8");
       // 仅在使用自动模板时生成复合运行参考文件（含复合链接语义说明）
       writeRuntimeReferenceFile(stagingDir!, {
         dependencyStepLabel: "安装复合技能聚合依赖",
@@ -240,13 +234,13 @@ export async function exportCompositeImpl(
     }
 
     // 聚合所有子包依赖生成复合根目录 package.json
-    writeCompositePkgJson(stagingDir!, packagesDestDir!, packageInfos, bundleSlug, options);
+    await writeCompositePkgJson(stagingDir!, packagesDestDir!, packageInfos, bundleSlug, options);
 
     // 原子替换目标复合技能目录
     await replaceDirAtomic(stagingDir!, targetSkillDir);
   } finally {
     if (stagingDir && existsSync(stagingDir)) {
-      rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await fsPromises.rm(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 
@@ -273,13 +267,13 @@ export async function exportCompositeImpl(
  * 复合套件聚合各子包依赖并生成复合根目录 package.json。
  * 依赖清洗统一复用 manifest 的 sanitizeExportDependencies 单一入口，与单包导出口径一致。
  */
-function writeCompositePkgJson(
+async function writeCompositePkgJson(
   stagingDir: string,
   packagesDestDir: string,
   packageInfos: CompositeSkillPackageInfo[],
   bundleSlug: string,
   options: CompositeSkillExportOptions
-): void {
+): Promise<void> {
   const aggregatedDeps: Record<string, string> = {
     "@actiondock/sdk": getInternalDependencyVersion(),
   };
@@ -287,7 +281,7 @@ function writeCompositePkgJson(
     const pkgJsonPath = join(packagesDestDir, info.packageDir, "package.json");
     if (existsSync(pkgJsonPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf-8"));
+        const parsed = JSON.parse(await fsPromises.readFile(pkgJsonPath, "utf-8"));
         Object.assign(
           aggregatedDeps,
           sanitizeExportDependencies(
@@ -317,7 +311,7 @@ function writeCompositePkgJson(
     workspaces: ["packages/*"],
     dependencies: aggregatedDeps,
   };
-  writeFileSync(
+  await fsPromises.writeFile(
     join(stagingDir, "package.json"),
     JSON.stringify(compositePkg, null, 2) + "\n",
     "utf-8"
