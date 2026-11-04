@@ -1,5 +1,5 @@
-import { getInsecureDispatcher } from "./dispatcher";
 import {
+  applyTransportOptions,
   assertSecureTransport,
   buildHeaders,
   fetchRemoteRoute,
@@ -73,12 +73,7 @@ export async function checkRemoteHealth(
       headers: buildHeaders(token),
       signal: controller.signal,
     };
-    if (options?.dispatcher) {
-      fetchInit.dispatcher = options.dispatcher;
-    } else if (options?.insecure) {
-      fetchInit.dispatcher = getInsecureDispatcher();
-      (fetchInit as any).tls = { rejectUnauthorized: false };
-    }
+    applyTransportOptions(fetchInit, options);
 
     const res = await fetchRemoteRoute(normalizeServerUrl(serverUrl), "/api/v2/health", fetchInit);
 

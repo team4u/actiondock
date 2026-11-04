@@ -158,6 +158,25 @@ export interface RemoteFetchInit {
 }
 
 /**
+ * 统一组装传输层安全选项：优先注入自定义 dispatcher，其次 insecure 时
+ * 挂全局共享 insecure dispatcher 并附 tls 豁免。单一事实源，避免各调用点
+ * 手写组装出现行为分叉（如 tls 豁免缺失）。
+ */
+export function applyTransportOptions(
+  fetchInit: RequestInit & { dispatcher?: any },
+  options?: { dispatcher?: unknown; insecure?: boolean }
+): void {
+  if (options?.dispatcher) {
+    fetchInit.dispatcher = options.dispatcher;
+  } else if (options?.insecure) {
+    fetchInit.dispatcher = getInsecureDispatcher();
+    (fetchInit as RequestInit & { dispatcher?: any; tls?: { rejectUnauthorized: boolean } }).tls = {
+      rejectUnauthorized: false,
+    };
+  }
+}
+
+/**
  * 构建绑定传输上下文（Token、安全选项与调度器）的远端请求函数。
  */
 export function createRemoteFetch(
@@ -190,12 +209,7 @@ export function createRemoteFetch(
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
       signal: init.signal,
     };
-    if (options?.dispatcher) {
-      fetchInit.dispatcher = options.dispatcher;
-    } else if (options?.insecure) {
-      fetchInit.dispatcher = getInsecureDispatcher();
-      (fetchInit as any).tls = { rejectUnauthorized: false };
-    }
+    applyTransportOptions(fetchInit, options);
 
     return fetchRemoteRoute(base, path, fetchInit);
   };
