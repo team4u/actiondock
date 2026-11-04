@@ -34,7 +34,7 @@ import type {
   type RunOptions,
 } from "../invocation/types";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
-import { hasPendingTransactions, isProjectLockHeld, recoverPendingTransactions } from "../project/transactions";
+import { ensureNoPendingTransactions, hasPendingTransactions, isProjectLockHeld } from "../project/transactions";
 import { listLinkedPackages, loadRegistry } from "../registry/registry";
 import { collectLinkedPackageEntries } from "../registry/linked-packages";
 import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
@@ -499,13 +499,8 @@ export class DefaultActionDockHost implements ActionDockHost {
           `PROJECT_RECOVERY_REQUIRED: Project at '${root}' has pending transactions requiring recovery. Run an owner command (e.g. 'ad add' or 'ad run') to complete recovery before querying.`
         );
       }
-      if (this.allowInstall === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false") {
-        throw new ActionDockError(
-          PROJECT_RECOVERY_REQUIRED,
-          `PROJECT_RECOVERY_REQUIRED: Project at '${root}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
-        );
-      }
-      await recoverPendingTransactions(root, { frozenInstall: true, allowInstall: this.allowInstall });
+      // 待定事务检查与恢复统一入口：禁装时抛 PROJECT_RECOVERY_REQUIRED，否则执行恢复
+      await ensureNoPendingTransactions(root, { frozenInstall: true, allowInstall: this.allowInstall });
     }
 
     try {

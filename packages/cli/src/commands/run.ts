@@ -4,8 +4,7 @@ import {
   ensureProjectDependencies,
   createLocalPackagePreparer,
   loadManifest,
-  hasPendingTransactions,
-  recoverPendingTransactions,
+  ensureNoPendingTransactions,
 } from "@actiondock/core/project";
 import {
   resolveTarget,
@@ -16,7 +15,6 @@ import {
 import {
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
-  PROJECT_RECOVERY_REQUIRED,
   ActionDockError,
   NOT_FOUND,
   findProjectRoot,
@@ -238,22 +236,12 @@ export async function executeAction(
 
         const currentRoot = targetPackageRoot || findProjectRoot() || undefined;
         if (currentRoot) {
-          const isInstallDisabled =
-            options.install === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false";
-          if (isInstallDisabled && hasPendingTransactions(currentRoot)) {
-            throw new ActionDockError(
-              PROJECT_RECOVERY_REQUIRED,
-              `PROJECT_RECOVERY_REQUIRED: Project at '${currentRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
-            );
-          }
-
-          if (hasPendingTransactions(currentRoot)) {
-            await recoverPendingTransactions(currentRoot, {
-              frozenInstall: true,
-              allowInstall,
-              signal: executionSignal,
-            });
-          }
+          // 待定事务检查与恢复统一入口：禁装时抛 PROJECT_RECOVERY_REQUIRED，否则执行恢复
+          await ensureNoPendingTransactions(currentRoot, {
+            allowInstall,
+            frozenInstall: true,
+            signal: executionSignal,
+          });
 
           const manifest = loadManifest(currentRoot);
           const hasActionDependencies = Object.keys(manifest?.dependencies ?? {}).length > 0;

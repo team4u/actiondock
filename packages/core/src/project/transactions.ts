@@ -341,6 +341,34 @@ export async function beginTransaction(
 }
 
 /**
+ * 待定事务检查与恢复的统一入口（禁装策略单一事实源）。
+ *
+ * 无待定事务时直接返回；存在且禁装（allowInstall === false 或
+ * ACTIONDOCK_AUTO_INSTALL=false）时抛 PROJECT_RECOVERY_REQUIRED；
+ * 否则执行恢复（含冻结安装）。供 CLI 执行链、宿主初始化链与
+ * 依赖安装链共同消费，消除三处各写的分支策略与错误消息模板。
+ */
+export async function ensureNoPendingTransactions(
+  projectRoot: string,
+  options?: { allowInstall?: boolean; signal?: AbortSignal; frozenInstall?: boolean }
+): Promise<void> {
+  if (!hasPendingTransactions(projectRoot)) {
+    return;
+  }
+  if (options?.allowInstall === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false") {
+    throw new ActionDockError(
+      PROJECT_RECOVERY_REQUIRED,
+      `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
+    );
+  }
+  await recoverPendingTransactions(projectRoot, {
+    frozenInstall: options?.frozenInstall,
+    allowInstall: options?.allowInstall,
+    signal: options?.signal,
+  });
+}
+
+/**
  * 依据事务日志恢复所有待恢复的悬空事务快照，并在成功后执行冻结安装。
  */
 export async function recoverPendingTransactions(
@@ -416,8 +444,12 @@ export async function recoverPendingTransactions(
         meta.status = "rolled_back";
         try {
           writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8");
-        } catch {
-          // 忽略写入异常
+        } catch (err: any) {
+          // 状态落盘失败不得继续删除事务证据：保留目录并向上抛出，避免目标文件已恢复但元数据丢失导致无法审计
+          throw new ActionDockError(
+            PROJECT_RECOVERY_REQUIRED,
+            `PROJECT_RECOVERY_REQUIRED: Failed to mark transaction '${meta.id}' as rolled_back at '${metaPath}': ${err?.message || String(err)}. Transaction directory is preserved for manual inspection.`
+          );
         }
         rmSync(txDir, { recursive: true, force: true });
         recoveredIds.push(meta.id);
