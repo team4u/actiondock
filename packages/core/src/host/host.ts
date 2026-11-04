@@ -66,7 +66,6 @@ import {
 } from "../invocation/bindings";
 import { RemoteInvocationExecutor } from "../invocation/remote";
 import { resolveTarget } from "../profile/manager";
-import { createAbortError } from "../ipc/service";
 import { DataDirLock } from "../storage/data-dir-lock";
 import {
   DefaultActionCatalog,
@@ -99,6 +98,8 @@ import {
   createRunsPort,
   type HostPortTarget,
 } from "./ports";
+import * as configState from "./config-state";
+import * as runQuery from "./run-query";
 import type {
   RemoteServiceOptions,
   ConfigPort,
@@ -112,18 +113,12 @@ import type {
   StateScopeOptions,
 } from "../service/types";
 import { CAPABILITY_UNAVAILABLE } from "../errors";
-import { createGlobalStorage, redactConfigValueAtPaths, redactConfigValueForDeclarations, readConfigWithProtection, redactConfigValueWithProtection } from "../storage";
+import { createGlobalStorage, redactConfigValueAtPaths, redactConfigValueForDeclarations } from "../storage";
 import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
-import { applyRunFilters, compareRunsByStartedAtDesc, fetchRunsBatch } from "../utils/run-filter";
 import { isActionTimeoutReason } from "../utils/timeout-reason";
-import {
-  assertConcreteConfigKey,
-  isConfigTemplate,
-  resolveConfigDeclaration,
-  validateConfigValue,
-} from "../project/config-declarations";
+import { resolveConfigDeclaration } from "../project/config-declarations";
 
 function isPackageRuntime(item: unknown): item is PackageRuntime {
   return (
@@ -1442,218 +1437,15 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   async getRun(runId: string, signal?: AbortSignal): Promise<RunRecord | undefined> {
-    await this.ensureInitialized();
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
-    }
-    for (const runtime of this.listRuntimes()) {
-      if (signal?.aborted) {
-        throw createAbortError(signal.reason);
-      }
-      const record = await runtime.getRun(runId);
-      if (signal?.aborted) {
-        throw createAbortError(signal.reason);
-      }
-      if (record) return record;
-    }
-    return undefined;
+    return runQuery.getRun(this.runQueryTarget(), runId, signal);
   }
 
   async listRuns(query?: ListRunsOptions, signal?: AbortSignal): Promise<RunRecord[]> {
-    await this.ensureInitialized();
-    const effectiveSignal = signal ?? query?.signal;
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
-    const runtimes = query?.packageId
-      ? ([this.getRuntime(query.packageId)].filter(Boolean) as PackageRuntime[])
-      : query?.packageAllowlist && query.packageAllowlist.length > 0
-        ? (query.packageAllowlist.map((id) => this.getRuntime(id)).filter(Boolean) as PackageRuntime[])
-        : this.listRuntimes();
-
-    // 当存在 intent 过滤时：分批读取并在内存中累积命中记录，先过滤后分页
-    if (query?.intent) {
-      const intentStr = query.intent;
-      const matchedRecords: RunRecord[] = [];
-      const BATCH_SIZE = 100;
-      const targetLimit = query.limit;
-      const targetOffset = query.offset ?? 0;
-      const neededCount = targetLimit !== undefined ? targetOffset + targetLimit : Infinity;
-
-      const singleRuntime = runtimes.length === 1;
-      for (const runtime of runtimes) {
-        let batchOffset = 0;
-        let reachedNeeded = false;
-        while (true) {
-          if (effectiveSignal?.aborted) {
-            throw createAbortError(effectiveSignal.reason);
-          }
-          const { records: filtered, rawCount, done } = await fetchRunsBatch(
-            runtime,
-            query,
-            batchOffset,
-            BATCH_SIZE,
-            effectiveSignal
-          );
-          if (effectiveSignal?.aborted) {
-            throw createAbortError(effectiveSignal.reason);
-          }
-          if (rawCount === 0) break;
-          batchOffset += rawCount;
-
-          const intentMatched = filterByIntent(
-            filtered,
-            intentStr,
-            [(r) => r.id, (r) => r.actionId, (r) => r.status, (r) => r.packageId],
-            false
-          );
-          matchedRecords.push(...intentMatched);
-
-          if (matchedRecords.length >= neededCount) {
-            reachedNeeded = true;
-            break;
-          }
-          if (done) {
-            break;
-          }
-        }
-        if (reachedNeeded && singleRuntime) break;
-      }
-      matchedRecords.sort(compareRunsByStartedAtDesc);
-
-      const end = targetLimit !== undefined ? targetOffset + targetLimit : undefined;
-      return matchedRecords.slice(targetOffset, end);
-    }
-
-    // 当不存在 intent 过滤时：
-    if (runtimes.length === 1) {
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      const runtime = runtimes[0];
-      const recs = await runtime.listRuns(query ? { ...query, signal: effectiveSignal } : { signal: effectiveSignal });
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      return recs.map((r) => ({
-        ...r,
-        packageId: (r as any).packageId || runtime.packageId,
-      }));
-    }
-
-    // 跨包联合查询：下推 limit/offset 或合并排序
-    const records: RunRecord[] = [];
-    const fetchLimit = query?.limit !== undefined
-      ? (query.offset ?? 0) + query.limit
-      : undefined;
-    for (const runtime of runtimes) {
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      const recs = await runtime.listRuns({
-        ...query,
-        offset: 0,
-        limit: fetchLimit,
-        signal: effectiveSignal,
-      });
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      for (const r of recs) {
-        records.push({
-          ...r,
-          packageId: (r as any).packageId || runtime.packageId,
-        });
-      }
-    }
-    records.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
-    const start = query?.offset ?? 0;
-    const end = query?.limit !== undefined ? start + query.limit : undefined;
-    return records.slice(start, end);
+    return runQuery.listRuns(this.runQueryTarget(), query, signal);
   }
 
   async countRuns(query?: ListRunsOptions, signal?: AbortSignal): Promise<number> {
-    await this.ensureInitialized();
-    const effectiveSignal = signal ?? query?.signal;
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
-    const runtimes = query?.packageId
-      ? ([this.getRuntime(query.packageId)].filter(Boolean) as PackageRuntime[])
-      : query?.packageAllowlist && query.packageAllowlist.length > 0
-        ? (query.packageAllowlist.map((id) => this.getRuntime(id)).filter(Boolean) as PackageRuntime[])
-        : this.listRuntimes();
-
-    if (query?.intent) {
-      const intentStr = query.intent;
-      let count = 0;
-      const BATCH_SIZE = 100;
-      for (const runtime of runtimes) {
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        let batchOffset = 0;
-        while (true) {
-          if (effectiveSignal?.aborted) {
-            throw createAbortError(effectiveSignal.reason);
-          }
-          const { records: filtered, rawCount, done } = await fetchRunsBatch(
-            runtime,
-            query,
-            batchOffset,
-            BATCH_SIZE,
-            effectiveSignal
-          );
-          if (effectiveSignal?.aborted) {
-            throw createAbortError(effectiveSignal.reason);
-          }
-          if (rawCount === 0) break;
-          batchOffset += rawCount;
-
-          const intentMatched = filterByIntent(
-            filtered,
-            intentStr,
-            [(r) => r.id, (r) => r.actionId, (r) => r.status, (r) => r.packageId],
-            false
-          );
-          count += intentMatched.length;
-
-          if (done) {
-            break;
-          }
-        }
-      }
-      return count;
-    }
-
-    let total = 0;
-    for (const runtime of runtimes) {
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      if (typeof runtime.countRuns === "function") {
-        total += await runtime.countRuns(query ? { ...query, signal: effectiveSignal } : { signal: effectiveSignal });
-      } else {
-        const all = await runtime.listRuns({
-          actionId: query?.actionId,
-          status: query?.status,
-          channel: query?.channel,
-          view: query?.view,
-          since: query?.since,
-          until: query?.until,
-          rootRunId: query?.rootRunId,
-          parentRunId: query?.parentRunId,
-          requestIds: query?.requestIds,
-          limit: 100_000,
-          signal: effectiveSignal,
-        });
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        total += applyRunFilters(all, query ?? {}).length;
-      }
-    }
-    return total;
+    return runQuery.countRuns(this.runQueryTarget(), query, signal);
   }
 
   async clearRuns(options?: {
@@ -1663,39 +1455,24 @@ export class DefaultActionDockHost implements ActionDockHost {
     olderThanMs?: number;
     keep?: number;
   }): Promise<number> {
-    await this.ensureInitialized();
-    const runtimes = options?.packageId
-      ? [this.getRuntime(options.packageId)].filter(Boolean) as PackageRuntime[]
-      : this.listRuntimes();
-    let total = 0;
-    for (const runtime of runtimes) {
-      const res = await runtime.clearRuns(options);
-      total += res;
-    }
-    return total;
+    return runQuery.clearRuns(this.runQueryTarget(), options);
   }
 
   async cleanExpiredRuns(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
-    await this.ensureInitialized();
-    let total = 0;
-    for (const runtime of this.listRuntimes()) {
-      if (typeof runtime.cleanExpiredRuns === "function") {
-        const res = await runtime.cleanExpiredRuns(policy);
-        total += res;
-      }
-    }
-    return total;
+    return runQuery.cleanExpiredRuns(this.runQueryTarget(), policy);
   }
 
   async cancelRun(runId: string, reason?: string): Promise<CancelResult> {
-    await this.ensureInitialized();
-    for (const runtime of this.listRuntimes()) {
-      const res = await runtime.cancelRun(runId, reason);
-      if (res.outcome !== "not_found") {
-        return res;
-      }
-    }
-    return { outcome: "not_found", runId };
+    return runQuery.cancelRun(this.runQueryTarget(), runId, reason);
+  }
+
+  /** 构造运行记录聚合查询服务的宿主视图（桥接私有方法到服务函数） */
+  private runQueryTarget(): runQuery.HostRunQueryTarget {
+    return {
+      ensureInitialized: () => this.ensureInitialized(),
+      getRuntime: (packageId) => this.getRuntime(packageId),
+      listRuntimes: () => this.listRuntimes(),
+    };
   }
 
   private subscribeEvents(
@@ -1793,95 +1570,19 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   async getConfig(packageId: string, key: string): Promise<ConfigValueView> {
-    await this.ensureInitialized();
-    assertConcreteConfigKey(key);
-    if (packageId === "global") {
-      const globalStorage = this.getGlobalStorage();
-      // 原子快照配对读取值与历史保护声明，消除并发删除造成的值与规则错配
-      const snapshot = readConfigWithProtection(globalStorage, key);
-      const configured = snapshot !== undefined;
-      const items = this.findAllDeclaredConfigItems(key);
-      const redacted = redactConfigValueWithProtection(
-        snapshot?.value,
-        items,
-        snapshot?.protection
-      );
-      return {
-        key,
-        configured,
-        secret: redacted.secret,
-        source: configured ? "global" : null,
-        value: redacted.value,
-        redactedPaths: redacted.redactedPaths,
-      };
-    }
-    return this.protectGlobalConfigView(await this.requireRuntime(packageId).getConfig(key));
+    return configState.getConfig(this.configStateTarget(), packageId, key);
   }
 
   async setConfig(packageId: string, key: string, value: JsonValue): Promise<void> {
-    await this.ensureInitialized();
-    assertConcreteConfigKey(key);
-    if (packageId === "global") {
-      const items = this.findAllDeclaredConfigItems(key);
-      for (const item of items) {
-        validateConfigValue(key, value, item);
-      }
-      // 传递全部已加载包各自解析出的有效声明并集（各包内具体键优先于模板），
-      // 由存储统一判定整键加密并合并历史保护
-      await this.getGlobalStorage().setConfig(
-        key,
-        value,
-        items.length > 0 ? { declarations: items } : undefined
-      );
-      return;
-    }
-    await this.requireRuntime(packageId).setConfig(key, value);
+    return configState.setConfig(this.configStateTarget(), packageId, key, value);
   }
 
   async deleteConfig(packageId: string, key: string): Promise<boolean> {
-    await this.ensureInitialized();
-    assertConcreteConfigKey(key);
-    if (packageId === "global") {
-      return await this.getGlobalStorage().deleteConfig(key);
-    }
-    return await this.requireRuntime(packageId).deleteConfig(key);
+    return configState.deleteConfig(this.configStateTarget(), packageId, key);
   }
 
   async listConfig(packageId: string): Promise<ConfigValueView[]> {
-    await this.ensureInitialized();
-    if (packageId === "global") {
-      const globalStorage = this.getGlobalStorage();
-      const all = globalStorage.listConfig();
-      const views: ConfigValueView[] = [];
-      for (const key of Object.keys(all)) {
-        if (isConfigTemplate(key)) {
-          continue;
-        }
-        // 同源原子重读：值与历史保护声明取自同一次读取；
-        // 行在列键之后又被并发删除时跳过该项，不回退旧值
-        const snapshot = readConfigWithProtection(globalStorage, key);
-        if (snapshot === undefined) {
-          continue;
-        }
-        const items = this.findAllDeclaredConfigItems(key);
-        const redacted = redactConfigValueWithProtection(
-          snapshot.value,
-          items,
-          snapshot.protection
-        );
-        views.push({
-          key,
-          configured: true,
-          secret: redacted.secret,
-          source: "global",
-          value: redacted.value,
-          redactedPaths: redacted.redactedPaths,
-        });
-      }
-      return views;
-    }
-    const views = await this.requireRuntime(packageId).listConfig();
-    return views.map((view) => this.protectGlobalConfigView(view));
+    return configState.listConfig(this.configStateTarget(), packageId);
   }
 
   async getState<T extends JsonValue = JsonValue>(
@@ -1890,8 +1591,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     key: string,
     options?: StateScopeOptions
   ): Promise<T | undefined> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).getState<T>(actionId, key, options);
+    return configState.getState<T>(this.configStateTarget(), packageId, actionId, key, options);
   }
 
   async setState<T extends JsonValue = JsonValue>(
@@ -1901,13 +1601,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     value: T,
     options?: StateScopeOptions
   ): Promise<void> {
-    await this.ensureInitialized();
-    const runtime = this.requireRuntime(packageId);
-    if (actionId !== undefined) {
-      await runtime.setActionState<T>(actionId, key, value, options);
-    } else {
-      await runtime.setState<T>(key, value, options);
-    }
+    return configState.setState<T>(this.configStateTarget(), packageId, actionId, key, value, options);
   }
 
   async deleteState(
@@ -1916,8 +1610,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     key: string,
     options?: StateScopeOptions
   ): Promise<boolean> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).deleteState(actionId, key, options);
+    return configState.deleteState(this.configStateTarget(), packageId, actionId, key, options);
   }
 
   async listStateKeys(
@@ -1925,8 +1618,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     actionId?: string,
     options?: StateScopeOptions
   ): Promise<string[]> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).listStateKeys(actionId, options);
+    return configState.listStateKeys(this.configStateTarget(), packageId, actionId, options);
   }
 
   async clearState(
@@ -1934,26 +1626,26 @@ export class DefaultActionDockHost implements ActionDockHost {
     actionId?: string,
     options?: StateScopeOptions
   ): Promise<number> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).clearState(actionId, options);
+    return configState.clearState(this.configStateTarget(), packageId, actionId, options);
   }
 
   async listStateEntries(
     packageId: string,
     options?: any
   ): Promise<StateEntry[]> {
-    await this.ensureInitialized();
-    const runtime = this.resolveRuntime(packageId);
-    if (!runtime) {
-      throw new ActionDockError(
-        CAPABILITY_UNAVAILABLE,
-        `CAPABILITY_UNAVAILABLE: Package '${packageId}' not found in host`
-      );
-    }
-    if (!runtime.listStateEntries) {
-      return [];
-    }
-    return runtime.listStateEntries(options);
+    return configState.listStateEntries(this.configStateTarget(), packageId, options);
+  }
+
+  /** 构造配置与状态服务的宿主视图（桥接私有方法到服务函数） */
+  private configStateTarget(): configState.HostConfigStateTarget {
+    return {
+      ensureInitialized: () => this.ensureInitialized(),
+      getGlobalStorage: () => this.getGlobalStorage(),
+      findAllDeclaredConfigItems: (key) => this.findAllDeclaredConfigItems(key),
+      protectGlobalConfigView: (view) => this.protectGlobalConfigView(view),
+      requireRuntime: (packageId) => this.requireRuntime(packageId),
+      resolveRuntime: (packageId) => this.resolveRuntime(packageId),
+    };
   }
 
   /**
