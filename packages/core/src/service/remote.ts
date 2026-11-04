@@ -90,6 +90,12 @@ export class RemoteActionDockService implements ActionDockService {
   public readonly insecure?: boolean;
   public readonly dispatcher?: unknown;
   public readonly clock: Clock;
+  /** 统一传输选项单一事实源：全部远端调用共享同一组传输参数展开 */
+  public transportOptions!: () => {
+    allowInsecureHttp?: boolean;
+    insecure?: boolean;
+    dispatcher?: unknown;
+  };
   private isClosed = false;
 
   public readonly discovery: DiscoveryPort;
@@ -116,15 +122,20 @@ export class RemoteActionDockService implements ActionDockService {
 
     const self = this;
 
+    // 统一传输选项单一事实源：全部远端调用共享同一组传输参数展开
+    self.transportOptions = () => ({
+      allowInsecureHttp: this.allowInsecureHttp,
+      insecure: this.insecure,
+      dispatcher: this.dispatcher,
+    });
+
     this.discovery = {
       async listPackages(): Promise<PackageInfo[]> {
         self.assertNotClosed();
         let raw: any;
         try {
           raw = await fetchRemoteInfo(self.serverUrl, self.token, {
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
           });
         } catch (err: any) {
           wrapRemoteError(err);
@@ -159,9 +170,7 @@ export class RemoteActionDockService implements ActionDockService {
       async listActions(opts?: ListActionsOptions): Promise<ActionSummary[]> {
         self.assertNotClosed();
         const rawList = await fetchRemoteActions(self.serverUrl, self.token, opts?.query, {
-          allowInsecureHttp: self.allowInsecureHttp,
-          insecure: self.insecure,
-          dispatcher: self.dispatcher,
+          ...self.transportOptions(),
         });
         let summaries: ActionSummary[] = rawList.map((item: any) => ({
           id: item.id,
@@ -196,9 +205,7 @@ export class RemoteActionDockService implements ActionDockService {
           ? `${parsed.packageId}/${parsed.actionId}`
           : parsed.actionId;
         const raw = await fetchRemoteActionShow(self.serverUrl, actionId, self.token, {
-          allowInsecureHttp: self.allowInsecureHttp,
-          insecure: self.insecure,
-          dispatcher: self.dispatcher,
+          ...self.transportOptions(),
         });
 
         return {
@@ -219,9 +226,7 @@ export class RemoteActionDockService implements ActionDockService {
         self.assertNotClosed();
         const rawList = await fetchRemotePlaybooks(self.serverUrl, self.token, {
           ...opts,
-          allowInsecureHttp: self.allowInsecureHttp,
-          insecure: self.insecure,
-          dispatcher: self.dispatcher,
+          ...self.transportOptions(),
         });
         return rawList.map((item: any) => ({
           id: item.id,
@@ -235,9 +240,7 @@ export class RemoteActionDockService implements ActionDockService {
       async describePlaybook(id: string): Promise<PlaybookSpec> {
         self.assertNotClosed();
         const raw = await fetchRemotePlaybookShow(self.serverUrl, id, self.token, {
-          allowInsecureHttp: self.allowInsecureHttp,
-          insecure: self.insecure,
-          dispatcher: self.dispatcher,
+          ...self.transportOptions(),
         });
         const parsedPkgId = id.includes("/") ? id.slice(0, id.lastIndexOf("/")) : undefined;
         return {
@@ -280,9 +283,7 @@ export class RemoteActionDockService implements ActionDockService {
             signal: opts?.signal,
             requestId: opts?.requestId,
             async: false,
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
           }
         );
       },
@@ -315,9 +316,7 @@ export class RemoteActionDockService implements ActionDockService {
             signal: opts?.signal,
             requestId: opts?.requestId,
             async: true,
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
           }
         );
 
@@ -395,9 +394,7 @@ export class RemoteActionDockService implements ActionDockService {
               limit: batchLimit,
               offset,
               requestIds: query?.requestIds,
-              allowInsecureHttp: self.allowInsecureHttp,
-              insecure: self.insecure,
-              dispatcher: self.dispatcher,
+              ...self.transportOptions(),
               signal: effectiveSignal,
             });
 
@@ -461,9 +458,7 @@ export class RemoteActionDockService implements ActionDockService {
             limit: 1,
             offset: 0,
             requestIds: query?.requestIds,
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
             signal: effectiveSignal,
           });
           if (typeof res.total === "number") {
@@ -486,9 +481,7 @@ export class RemoteActionDockService implements ActionDockService {
         self.assertNotClosed();
         try {
           return await fetchRemoteRun(self.serverUrl, runId, self.token, {
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
             signal: options?.signal,
           });
         } catch (err: any) {
@@ -507,9 +500,7 @@ export class RemoteActionDockService implements ActionDockService {
         self.assertNotClosed();
         try {
           const res = await cancelRemoteRun(self.serverUrl, runId, self.token, reason, {
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
           });
           return { outcome: "requested", runId: res.runId };
         } catch (err: any) {
@@ -538,9 +529,7 @@ export class RemoteActionDockService implements ActionDockService {
         try {
           const res = await clearRemoteRuns(self.serverUrl, self.token, {
             ...opts,
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
           });
           return res.clearedCount ?? 0;
         } catch (err: any) {
@@ -553,9 +542,7 @@ export class RemoteActionDockService implements ActionDockService {
         try {
           const res = await cleanExpiredRemoteRuns(self.serverUrl, self.token, {
             ...policy,
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
           });
           return res.cleanedCount ?? 0;
         } catch (err: any) {
@@ -574,9 +561,7 @@ export class RemoteActionDockService implements ActionDockService {
           self.assertNotClosed();
           for await (const event of streamRemoteEvents(self.serverUrl, runId, self.token, {
             ...opts,
-            allowInsecureHttp: self.allowInsecureHttp,
-            insecure: self.insecure,
-            dispatcher: self.dispatcher,
+            ...self.transportOptions(),
           })) {
             self.assertNotClosed();
             yield event;
@@ -594,9 +579,7 @@ export class RemoteActionDockService implements ActionDockService {
             assertConcreteConfigKey(key);
             try {
               const response = await fetchRemoteConfigItem(self.serverUrl, key, self.token, packageId || undefined, {
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
               // 严格单项读取已保证恰一项且键匹配，直接消费，不伪造未命中视图掩盖契约错误。
               return response.items[0];
@@ -610,9 +593,7 @@ export class RemoteActionDockService implements ActionDockService {
             assertConcreteConfigKey(key);
             try {
               await setRemoteConfig(self.serverUrl, key, value, self.token, packageId || undefined, {
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
             } catch (err: any) {
               wrapRemoteError(err);
@@ -624,9 +605,7 @@ export class RemoteActionDockService implements ActionDockService {
             assertConcreteConfigKey(key);
             try {
               const res = await deleteRemoteConfig(self.serverUrl, key, self.token, packageId || undefined, {
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
               return Boolean(res?.deleted ?? true);
             } catch (err: any) {
@@ -638,9 +617,7 @@ export class RemoteActionDockService implements ActionDockService {
             self.assertNotClosed();
             try {
               const res = await fetchRemoteConfig(self.serverUrl, self.token, packageId || undefined, {
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
               // 归一化边界已强校验完整视图，直接消费，不再叠加兜底。
               return res.items;
@@ -663,9 +640,7 @@ export class RemoteActionDockService implements ActionDockService {
                 package: packageId || undefined,
                 action: actionId ?? undefined,
                 namespace: opts?.namespace,
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
               if (res === undefined) return undefined;
               if (opts?.detail) {
@@ -694,9 +669,7 @@ export class RemoteActionDockService implements ActionDockService {
                 action: actionId ?? undefined,
                 namespace: opts?.namespace,
                 ttl: opts?.ttl,
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
             } catch (err: any) {
               wrapRemoteError(err);
@@ -715,9 +688,7 @@ export class RemoteActionDockService implements ActionDockService {
                 package: packageId || undefined,
                 action: actionId ?? undefined,
                 namespace: opts?.namespace,
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
               return Boolean(res?.deleted ?? true);
             } catch (err: any) {
@@ -740,9 +711,7 @@ export class RemoteActionDockService implements ActionDockService {
                 action: actionId ?? undefined,
                 namespace: opts?.namespace,
                 prefix: opts?.prefix,
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
               return res.keys || [];
             } catch (err: any) {
@@ -763,9 +732,7 @@ export class RemoteActionDockService implements ActionDockService {
                 namespace: opts?.namespace,
                 prefix: opts?.prefix,
                 all: opts?.all,
-                allowInsecureHttp: self.allowInsecureHttp,
-                insecure: self.insecure,
-                dispatcher: self.dispatcher,
+                ...self.transportOptions(),
               });
               return res.clearedCount ?? 0;
             } catch (err: any) {
