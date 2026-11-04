@@ -95,8 +95,158 @@ export function renderRawExecutionResult(
 }
 
 /**
+ * 阶段函数：装配执行输入与临时配置覆盖。
+ *
+ * 单一职责：解析输入（含扁平参数与 stdin 绑定）、校验 JSON 合法性、
+ * 解析超时时长与 `-c` 配置覆盖赋值，不涉及目标拓扑与本地环境准备。
+ */
+async function prepareRunInput(
+  id: string,
+  options: any,
+  context: CliContext | undefined,
+  flatArgs: string[] | undefined,
+  effectiveSignal: AbortSignal | undefined
+): Promise<{ input: JsonValue; timeoutMs: number | undefined; configOverrides: Record<string, JsonValue> }> {
+  const effectiveFlatArgs = flatArgs ?? options.flatArgs;
+  const input = await resolveInput({
+    input: options.input,
+    inputFile: options.inputFile,
+    flatArgs: effectiveFlatArgs && effectiveFlatArgs.length > 0 ? effectiveFlatArgs : undefined,
+    stdinField: options.stdinField,
+    stdin: context?.stdin,
+    signal: effectiveSignal,
+  });
+
+  const check = validateActionInputValue(input);
+  if (!check.valid) {
+    throw mapInputValidationFailure("cli-pre-target", check);
+  }
+
+  const timeoutMs = resolveTimeoutMs(options.timeout);
+
+  const configOverrides: Record<string, JsonValue> = {};
+  if (options.config) {
+    const list = Array.isArray(options.config) ? options.config : [options.config];
+    for (const item of list) {
+      const { key, value } = parseConfigOverrideAssignment(item);
+      Object.defineProperty(configOverrides, key, { value: value as JsonValue, enumerable: true, writable: true, configurable: true });
+    }
+  }
+
+  return { input: input as JsonValue, timeoutMs, configOverrides };
+}
+
+/**
+ * 阶段函数：本地执行分支的目标包寻址、依赖准备与事务恢复。
+ *
+ * 单一职责：解析本地包根、待定事务恢复、依赖就绪检查与本地包准备器构造；
+ * 超时定时器与外部取消信号的合并装配也收敛于此（仅本地分支需要本地超时守护）。
+ */
+async function resolveLocalExecutionScope(args: {
+  options: any;
+  context: CliContext | undefined;
+  effectiveSignal: AbortSignal | undefined;
+  effectiveControl: InvocationControl | undefined;
+  timeoutMs: number | undefined;
+  allowInstall: boolean;
+}): Promise<{
+  targetPackageRoot: string | undefined;
+  prepareLocalPackage: LocalPackagePreparer | undefined;
+  timer: NodeJS.Timeout | undefined;
+  executionSignal: AbortSignal | undefined;
+}> {
+  const { options, context, effectiveSignal, effectiveControl, timeoutMs, allowInstall } = args;
+
+  let timer: NodeJS.Timeout | undefined;
+  let timeoutController: AbortController | undefined;
+
+  if (timeoutMs !== undefined) {
+    timeoutController = new AbortController();
+    const timeoutReason = new ActionDockError(
+      ACTION_TIMEOUT,
+      `Action execution timed out after ${timeoutMs}ms.`
+    );
+    timer = setTimeout(() => {
+      timeoutController?.abort(timeoutReason);
+    }, timeoutMs);
+    timer.unref?.();
+  }
+
+  const signals: AbortSignal[] = [];
+  if (effectiveSignal) signals.push(effectiveSignal);
+  if (timeoutController) signals.push(timeoutController.signal);
+  const executionSignal = signals.length > 1
+    ? AbortSignal.any(signals)
+    : signals.length === 1
+      ? signals[0]
+      : undefined;
+
+  let targetPackageRoot: string | undefined;
+  let prepareLocalPackage: LocalPackagePreparer | undefined;
+
+  try {
+    const resolvedRoot = resolveLocalPackageRoot(options.package);
+    if (options.package && !resolvedRoot) {
+      throw packageNotFoundError(options.package);
+    }
+    targetPackageRoot = resolvedRoot || undefined;
+
+    const currentRoot = targetPackageRoot || findProjectRoot() || undefined;
+    if (currentRoot) {
+      // 待定事务检查与恢复统一入口：禁装时抛 PROJECT_RECOVERY_REQUIRED，否则执行恢复
+      await ensureNoPendingTransactions(currentRoot, {
+        allowInstall,
+        frozenInstall: true,
+        signal: executionSignal,
+      });
+
+      const manifest = loadManifest(currentRoot);
+      const hasActionDependencies = Object.keys(manifest?.dependencies ?? {}).length > 0;
+      if (hasActionDependencies) {
+        await ensureProjectDependencies(currentRoot, {
+          install: allowInstall,
+          signal: executionSignal,
+          onProgress: (msg) => writeStderr(msg, context),
+        });
+      }
+    }
+
+    prepareLocalPackage = createLocalPackagePreparer({
+      install: allowInstall,
+      onProgress: (msg) => writeStderr(msg, context),
+    });
+
+    if (timeoutController?.signal.aborted) {
+      throw timeoutController.signal.reason;
+    }
+  } catch (err: any) {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    const isSigint =
+      effectiveControl?.cancellationSource === "sigint" ||
+      err?.code === "SIGINT_INTERRUPTED" ||
+      err instanceof SigintError;
+    if (isSigint) {
+      throw new SigintError();
+    }
+    const signalReason = executionSignal?.reason;
+    if (
+      (signalReason as any)?.code === ACTION_TIMEOUT ||
+      (signalReason as any)?.details?.code === ACTION_TIMEOUT
+    ) {
+      throw signalReason;
+    }
+    throw err;
+  }
+
+  return { targetPackageRoot, prepareLocalPackage, timer, executionSignal };
+}
+
+/**
  * 统一执行 Action 核心逻辑（使用 ActionDockService 服务端口）。
- * 
+ *
  * @param id 目标 Action 标识
  * @param options 执行选项（由 Command 统一构造）
  */
@@ -134,35 +284,15 @@ export async function executeAction(
   const effectiveControl = control ?? context?.control;
   const effectiveSignal = effectiveControl?.signal;
 
-  const effectiveFlatArgs = flatArgs ?? options.flatArgs;
-  const input = await resolveInput({
-    input: options.input,
-    inputFile: options.inputFile,
-    flatArgs: effectiveFlatArgs && effectiveFlatArgs.length > 0 ? effectiveFlatArgs : undefined,
-    stdinField: options.stdinField,
-    stdin: context?.stdin,
-    signal: effectiveSignal,
-  });
-
-  const check = validateActionInputValue(input);
-  if (!check.valid) {
-    throw mapInputValidationFailure("cli-pre-target", check);
-  }
-
-  const timeoutMs = resolveTimeoutMs(options.timeout);
-
-  const configOverrides: Record<string, JsonValue> = {};
-  if (options.config) {
-    const list = Array.isArray(options.config) ? options.config : [options.config];
-    for (const item of list) {
-      const { key, value } = parseConfigOverrideAssignment(item);
-      Object.defineProperty(configOverrides, key, { value: value as JsonValue, enumerable: true, writable: true, configurable: true });
-    }
-  }
+  const { input, timeoutMs, configOverrides } = await prepareRunInput(
+    id,
+    options,
+    context,
+    flatArgs,
+    effectiveSignal
+  );
 
   let timer: NodeJS.Timeout | undefined;
-  let timeoutController: AbortController | undefined;
-  let executionSignal: AbortSignal | undefined = effectiveSignal;
 
   try {
     // 异步执行仅支持远端目标，本地模式直接拒绝
@@ -191,82 +321,22 @@ export async function executeAction(
 
     let targetPackageRoot: string | undefined;
     let prepareLocalPackage: LocalPackagePreparer | undefined;
+    let executionSignal: AbortSignal | undefined = effectiveSignal;
 
     // 仅在 local 本地分支执行当前工程依赖准备与包寻址（remote 分支不进行本机包查找与环境准备）
     if (resolvedTopology.type === "local") {
-      if (timeoutMs !== undefined) {
-        timeoutController = new AbortController();
-        const timeoutReason = new ActionDockError(
-          ACTION_TIMEOUT,
-          `Action execution timed out after ${timeoutMs}ms.`
-        );
-        timer = setTimeout(() => {
-          timeoutController?.abort(timeoutReason);
-        }, timeoutMs);
-        timer.unref?.();
-      }
-
-      const signals: AbortSignal[] = [];
-      if (effectiveSignal) signals.push(effectiveSignal);
-      if (timeoutController) signals.push(timeoutController.signal);
-      executionSignal = signals.length > 1
-        ? AbortSignal.any(signals)
-        : signals.length === 1
-          ? signals[0]
-          : undefined;
-
-      try {
-        const resolvedRoot = resolveLocalPackageRoot(options.package);
-        if (options.package && !resolvedRoot) {
-          throw packageNotFoundError(options.package);
-        }
-        targetPackageRoot = resolvedRoot || undefined;
-
-        const currentRoot = targetPackageRoot || findProjectRoot() || undefined;
-        if (currentRoot) {
-          // 待定事务检查与恢复统一入口：禁装时抛 PROJECT_RECOVERY_REQUIRED，否则执行恢复
-          await ensureNoPendingTransactions(currentRoot, {
-            allowInstall,
-            frozenInstall: true,
-            signal: executionSignal,
-          });
-
-          const manifest = loadManifest(currentRoot);
-          const hasActionDependencies = Object.keys(manifest?.dependencies ?? {}).length > 0;
-          if (hasActionDependencies) {
-            await ensureProjectDependencies(currentRoot, {
-              install: allowInstall,
-              signal: executionSignal,
-              onProgress: (msg) => writeStderr(msg, context),
-            });
-          }
-        }
-
-        prepareLocalPackage = createLocalPackagePreparer({
-          install: allowInstall,
-          onProgress: (msg) => writeStderr(msg, context),
-        });
-
-        if (timeoutController?.signal.aborted) {
-          throw timeoutController.signal.reason;
-        }
-      } catch (err: any) {
-        const isSigint =
-          effectiveControl?.cancellationSource === "sigint" ||
-          err?.code === "SIGINT_INTERRUPTED" ||
-          err instanceof SigintError;
-        if (isSigint) {
-          throw new SigintError();
-        }
-        const signalReason = executionSignal?.reason;
-        if (
-          (signalReason as any)?.code === ACTION_TIMEOUT ||
-          (signalReason as any)?.details?.code === ACTION_TIMEOUT
-        ) {
-          throw signalReason;
-        }
-        throw err;
-      }
+      const localScope = await resolveLocalExecutionScope({
+        options,
+        context,
+        effectiveSignal,
+        effectiveControl,
+        timeoutMs,
+        allowInstall,
+      });
+      targetPackageRoot = localScope.targetPackageRoot;
+      prepareLocalPackage = localScope.prepareLocalPackage;
+      timer = localScope.timer;
+      executionSignal = localScope.executionSignal;
     }
 
     // 通过 Service 统一执行
