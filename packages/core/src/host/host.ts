@@ -639,7 +639,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     const bindings = explicitBindings && Object.hasOwn(explicitBindings, runtime.packageId)
       ? validateActionBindings(explicitBindings[runtime.packageId])
       : runtime.packageRoot ? await loadActionBindingsAsync(runtime.packageRoot) : validateActionBindings({});
-    this.registry.registerWithBindings(runtime, isPublic, bindings);
+    await this.registry.registerWithBindingsAsync(runtime, isPublic, bindings);
   }
 
   registerRuntime(runtime: PackageRuntime): void {

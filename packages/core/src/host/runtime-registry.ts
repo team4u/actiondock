@@ -124,10 +124,29 @@ export class HostRuntimeRegistry {
   }
 
   /**
+   * 注册共用装配主体：绑定校验后的登记、远程目标解析与路由重建（异步链路专用，
+   * 图重建走异步 IO 不阻塞事件循环）。
+   */
+  async registerWithBindingsAsync(runtime: PackageRuntime, isPublic: boolean, bindings: ActionBindings): Promise<void> {
+    this.adoptRegistration(runtime, isPublic, bindings);
+    await this.rebuildGraphAndCatalogAsync();
+    // 注册阶段只建立身份与路由；运行记录恢复收敛到包存储准备路径（持有者工厂预热时统一执行），
+    // 旁观 Host 注册不触碰其他进程的在途记录
+  }
+
+  /**
    * 注册共用装配主体：绑定校验后的登记、远程目标解析与路由重建。
    * 同步注册（registerRuntime 公共端口）与异步初始化链路共用同一事实源。
    */
   registerWithBindings(runtime: PackageRuntime, isPublic: boolean, bindings: ActionBindings): void {
+    this.adoptRegistration(runtime, isPublic, bindings);
+    this.rebuildGraphAndCatalog();
+    // 注册阶段只建立身份与路由；运行记录恢复收敛到包存储准备路径（持有者工厂预热时统一执行），
+    // 旁观 Host 注册不触碰其他进程的在途记录
+  }
+
+  /** 绑定校验、登记与远程目标解析（同步与异步注册共用，不含图重建）。 */
+  private adoptRegistration(runtime: PackageRuntime, isPublic: boolean, bindings: ActionBindings): void {
     if (this.runtimes.has(runtime.packageId)) {
       const existing = this.runtimes.get(runtime.packageId)!;
       if (existing === runtime) {
@@ -159,9 +178,6 @@ export class HostRuntimeRegistry {
       this.hostPublicPackageIds.add(runtime.packageId);
     }
     this.bindRuntime(runtime);
-    this.rebuildGraphAndCatalog();
-    // 注册阶段只建立身份与路由；运行记录恢复收敛到包存储准备路径（持有者工厂预热时统一执行），
-    // 旁观 Host 注册不触碰其他进程的在途记录
   }
 
   /** 同步注册：仅限同步公共端口 registerRuntime，绑定文件走同步读取。 */
@@ -191,8 +207,32 @@ export class HostRuntimeRegistry {
     }
   }
 
-  /** 以当前登记的运行时集合重建包依赖图与动作目录，并同步可见性上下文。 */
+  /** 以当前登记的运行时集合重建包依赖图与动作目录（异步优先：委托收集走 fs/promises 不阻塞事件循环）。 */
+  async rebuildGraphAndCatalogAsync(): Promise<void> {
+    const graph = await this.buildGraphWithBuilder();
+    this.applyGraphAndCatalog(graph);
+  }
+
+  /** 以当前登记的运行时集合重建包依赖图与动作目录（同步版：仅限同步公共端口与 CLI 诊断路径）。 */
   rebuildGraphAndCatalog(): void {
+    const graph = this.buildGraphWithBuilderSync();
+    this.applyGraphAndCatalog(graph);
+  }
+
+  /** 构建包依赖图（异步：模式 A 委托收集走异步 IO）。 */
+  private async buildGraphWithBuilder(): Promise<PackageGraph> {
+    const builder = this.createGraphBuilder();
+    return builder.buildAsync();
+  }
+
+  /** 构建包依赖图（同步）。 */
+  private buildGraphWithBuilderSync(): PackageGraph {
+    const builder = this.createGraphBuilder();
+    return builder.buildSync();
+  }
+
+  /** 以当前登记的运行时集合创建包图构建器。 */
+  private createGraphBuilder(): PackageGraphBuilder {
     const discovered: DiscoveredPackage[] = Array.from(this.runtimes.values()).map((runtime) => ({
       id: runtime.packageId,
       root: runtime.packageRoot || "",
@@ -205,11 +245,15 @@ export class HostRuntimeRegistry {
       this.hostPublicPackageIds.has(runtime.packageId)
     );
 
-    const builder = new PackageGraphBuilder({
+    return new PackageGraphBuilder({
       packages: discovered,
       root: rootRuntime?.packageRoot || rootRuntime?.packageId,
     });
-    this.graph = builder.buildSync();
+  }
+
+  /** 应用图与目录并同步可见性上下文。 */
+  private applyGraphAndCatalog(graph: PackageGraph): void {
+    this.graph = graph;
     this.catalog = new DefaultActionCatalog(this.graph, (pkgId) => {
       const runtime = this.getRuntime(pkgId);
       if (!runtime) return undefined;
