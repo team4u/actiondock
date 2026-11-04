@@ -194,6 +194,7 @@ export {
   describeActionLoadFailure,
   createErrorEnvelope,
   resolveExecutionHint,
+  renderExecutionFailure,
 } from "./errors";
 
 // 一次性工程命令执行工具

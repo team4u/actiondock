@@ -2,7 +2,7 @@ import { decodeStateKeyLoose, type JsonValue } from "@actiondock/sdk";
 import type { ActionSpec } from "../package/types";
 import { filterWithFallbackInfo } from "../utils/intent";
 import type { ActionDockService } from "../service/types";
-import { ActionDockError, INVALID_ARGUMENT, resolveExecutionHint } from "../errors";
+import { ActionDockError, INVALID_ARGUMENT, renderExecutionFailure, resolveExecutionHint } from "../errors";
 import {
   resolveInput,
   resolveValueInput,
@@ -309,19 +309,7 @@ export async function handleRun(
 
       ctx.writeOut(rawText);
     } else {
-      const errorObj = (result as any).error;
-      ctx.writeErr(`Error [${errorObj.code}]: ${errorObj.message}`);
-      if (errorObj.details) {
-        ctx.writeErr(
-          typeof errorObj.details === "string"
-            ? errorObj.details
-            : JSON.stringify(errorObj.details, null, 2)
-        );
-      }
-      const hint = resolveExecutionHint(id, errorObj);
-      if (hint) {
-        ctx.writeErr(hint);
-      }
+      renderExecutionFailure(id, result, ctx.writeErr);
     }
   }
   return result.ok ? ExitCode.SUCCESS : ExitCode.FAILURE;

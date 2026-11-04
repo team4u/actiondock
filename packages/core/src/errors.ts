@@ -608,6 +608,36 @@ export function resolveExecutionHint(
 }
 
 /**
+ * 渲染执行失败终态结果至指定输出通道（CLI 与独立分发器的单一事实源）。
+ *
+ * 输出契约：`Error [code]: message`、details 二态输出（字符串原样 / 对象 JSON）
+ * 与 resolveExecutionHint 自愈提示，三段顺序固定，禁止任一消费方另行拷贝。
+ *
+ * @param targetRef 目标 Action 引用标识
+ * @param result 失败终态结果
+ * @param write 输出通道回调（调用方注入 stderr 或带上下文的写出函数）
+ */
+export function renderExecutionFailure(
+  targetRef: string,
+  result: { ok: false; error?: { code?: string; message?: string; details?: unknown } },
+  write: (message: string) => void
+): void {
+  const errorObj = (result as any).error;
+  write(`Error [${errorObj.code}]: ${errorObj.message}`);
+  if (errorObj.details) {
+    write(
+      typeof errorObj.details === "string"
+        ? errorObj.details
+        : JSON.stringify(errorObj.details, null, 2)
+    );
+  }
+  const hint = resolveExecutionHint(targetRef, errorObj);
+  if (hint) {
+    write(hint);
+  }
+}
+
+/**
  * 集中定义的标准结构化错误码联合类型。
  */
 export type ErrorCode =

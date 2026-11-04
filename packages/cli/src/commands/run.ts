@@ -18,6 +18,7 @@ import {
   ActionDockError,
   NOT_FOUND,
   findProjectRoot,
+  renderExecutionFailure,
   resolveExecutionHint,
   type LocalPackagePreparer,
 } from "@actiondock/core";
@@ -29,8 +30,7 @@ import {
   resolveActionDefaultTextField,
   writeStderr,
   writeStdout,
-} from "../renderer";
-import type { CliContext } from "../types";
+} from "../renderer";import type { CliContext } from "../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
@@ -84,19 +84,7 @@ export function renderRawExecutionResult(
 
     writeStdout(rawText, context);
   } else {
-    writeStderr(`Error [${result.error.code}]: ${result.error.message}`, context);
-    if (result.error.details) {
-      writeStderr(
-        typeof result.error.details === "string"
-          ? result.error.details
-          : JSON.stringify(result.error.details, null, 2),
-        context
-      );
-    }
-    const hint = resolveExecutionHint(targetRef, result.error);
-    if (hint) {
-      writeStderr(hint, context);
-    }
+    renderExecutionFailure(targetRef, result, (msg) => writeStderr(msg, context));
     if (context) {
       context.exitCode = 1;
     }
