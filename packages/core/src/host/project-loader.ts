@@ -14,7 +14,7 @@ import type {
   PackageRuntimeOptions,
 } from "../package/types";
 import { findProjectRoot, loadProjectConfigAsync } from "../project/loader";
-import { ensureNoPendingTransactions, hasPendingTransactions, isProjectLockHeld } from "../project/transactions";
+import { ensureNoPendingTransactions, hasPendingTransactionsAsync, isProjectLockHeld } from "../project/transactions";
 import { loadRegistryAsync } from "../registry/registry";
 import { collectLinkedPackageEntries } from "../registry/linked-packages";
 import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
@@ -139,7 +139,7 @@ export class HostProjectLoader {
         "PROJECT_BUSY: Project directory is locked by another active process holding project.lock"
       );
     }
-    if (hasPendingTransactions(root)) {
+    if (await hasPendingTransactionsAsync(root)) {
       // 旁观路径（recoverOrphans: false）不自动恢复待恢复事务：
       // 不触发依赖安装或清单回滚，直接报告恢复需求，由持有者入口完成恢复
       if (!this.options.recoverOrphans) {

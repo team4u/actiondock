@@ -13,7 +13,7 @@ import {
   isLockHeld,
   safeReleaseFileLockSync,
 } from "../storage/file-lock";
-import { isProcessAlive } from "../utils";
+import { isProcessAlive, pathExistsAsync } from "../utils";
 import {
   detectLockfilesAsync,
   isAutoInstallAllowed,
@@ -217,7 +217,7 @@ export async function runFrozenInstall(
   }
 
   const pkgJsonPath = join(projectRoot, "package.json");
-  if (!existsSync(pkgJsonPath)) {
+  if (!(await pathExistsAsync(pkgJsonPath))) {
     return;
   }
 
@@ -261,7 +261,22 @@ export async function runFrozenInstall(
 }
 
 /**
- * 检查项目是否存在未完成提交的悬空事务。
+ * 判定事务元数据的悬空状态：pending 返回 true，损坏元数据按无事务处理。
+ */
+function isPendingTransactionMeta(raw: string): boolean {
+  let meta: any;
+  try {
+    meta = JSON.parse(raw);
+  } catch {
+    // 损坏的元数据按无事务处理：无法判定状态的事务不触发恢复链路
+    return false;
+  }
+  return meta?.status === "pending";
+}
+
+/**
+ * 检查项目是否存在未完成提交的悬空事务（同步入口，仅供同步诊断路径）。
+ * 决策语义与异步版一致（共用 isPendingTransactionMeta 判定单一事实源）。
  *
  * 边界安全：事务目录不存在（ENOENT）视为无悬空事务；单条 transaction.json
  * 解析失败按无事务处理（与恢复链路的客错语义一致）；其余读取异常（如目录
@@ -303,14 +318,55 @@ export function hasPendingTransactions(projectRoot: string): boolean {
       sawUnreadableEntry = true;
       continue;
     }
-    let meta: any;
-    try {
-      meta = JSON.parse(raw);
-    } catch {
-      // 损坏的元数据按无事务处理：无法判定状态的事务不触发恢复链路
+    if (isPendingTransactionMeta(raw)) {
+      return true;
+    }
+  }
+
+  return sawUnreadableEntry;
+}
+
+/**
+ * 检查项目是否存在未完成提交的悬空事务（异步入口，异步链路专用）。
+ * 决策语义与同步版一致（共用 isPendingTransactionMeta 判定单一事实源）；
+ * 目录扫描与元数据读取走 fs/promises，不阻塞事件循环。
+ */
+export async function hasPendingTransactionsAsync(projectRoot: string): Promise<boolean> {
+  if (isProjectLockHeld(projectRoot)) {
+    return false;
+  }
+
+  const txBaseDir = join(projectRoot, ".actiondock", "transactions");
+  let entries: string[];
+  try {
+    entries = await fsPromises.readdir(txBaseDir);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return false;
+    }
+    console.warn(
+      `[Transactions] Failed to inspect pending transactions at '${txBaseDir}': ${err?.message || String(err)}`
+    );
+    return true;
+  }
+
+  let sawUnreadableEntry = false;
+  for (const entry of entries) {
+    const metaPath = join(txBaseDir, entry, "transaction.json");
+    if (!(await pathExistsAsync(metaPath))) {
       continue;
     }
-    if (meta?.status === "pending") {
+    let raw: string;
+    try {
+      raw = await fsPromises.readFile(metaPath, "utf-8");
+    } catch (err: any) {
+      console.warn(
+        `[Transactions] Failed to read transaction metadata at '${metaPath}': ${err?.message || String(err)}`
+      );
+      sawUnreadableEntry = true;
+      continue;
+    }
+    if (isPendingTransactionMeta(raw)) {
       return true;
     }
   }
@@ -438,7 +494,7 @@ export async function ensureNoPendingTransactions(
   projectRoot: string,
   options?: { allowInstall?: boolean; signal?: AbortSignal; frozenInstall?: boolean }
 ): Promise<void> {
-  if (!hasPendingTransactions(projectRoot)) {
+  if (!(await hasPendingTransactionsAsync(projectRoot))) {
     return;
   }
   if (!isAutoInstallAllowed(options)) {
