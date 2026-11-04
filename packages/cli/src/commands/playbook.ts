@@ -53,17 +53,9 @@ import {
 } from "../utils";
 
 /**
- * 注册 Playbook 命令集合（list, show, validate, create）。
- * 
- * @param program Commander 根程序对象
- * @param context 命令行上下文
+ * 注册 playbook list 子命令：列出当前工程与链接包内的规程。
  */
-export function registerPlaybookCommands(program: Command, context?: CliContext): void {
-  const pbCmd = program
-    .command("playbook")
-    .description("Manage task Playbooks (Task SOPs for AI Agents)");
-
-  // playbook list
+function registerPlaybookListCommand(pbCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     pbCmd
       .command("list [patterns...]")
@@ -291,7 +283,12 @@ export function registerPlaybookCommands(program: Command, context?: CliContext)
       });
     });
 
-  // playbook show <id>
+}
+
+/**
+ * 注册 playbook show 子命令：查看规程正文与元数据。
+ */
+function registerPlaybookShowCommand(pbCmd: Command, context?: CliContext): void {
   applyTargetOptions(
     pbCmd
       .command("show <id>")
@@ -373,7 +370,12 @@ export function registerPlaybookCommands(program: Command, context?: CliContext)
       });
     });
 
-  // playbook validate
+}
+
+/**
+ * 注册 playbook validate 子命令：校验规程格式与动作引用。
+ */
+function registerPlaybookValidateCommand(pbCmd: Command, context?: CliContext): void {
   pbCmd
     .command("validate [id]")
     .description("Validate playbook format and action references (in current project or linked packages)")
@@ -523,7 +525,12 @@ export function registerPlaybookCommands(program: Command, context?: CliContext)
       }
     });
 
-  // playbook create
+}
+
+/**
+ * 注册 playbook create 子命令：脚手架生成新的规程 Markdown 文件。
+ */
+function registerPlaybookCreateCommand(pbCmd: Command, context?: CliContext): void {
   pbCmd
     .command("create <id>")
     .description("Scaffold a new Playbook markdown file")
@@ -533,6 +540,24 @@ export function registerPlaybookCommands(program: Command, context?: CliContext)
     .action((id, options) => {
       handlePlaybookCreate(id, options, context);
     });
+}
+
+/**
+ * 注册 Playbook 命令集合（list, show, validate, create）。
+ * 仅做子命令挂载编排，各子命令逻辑在独立注册函数内。
+ * 
+ * @param program Commander 根程序对象
+ * @param context 命令行上下文
+ */
+export function registerPlaybookCommands(program: Command, context?: CliContext): void {
+  const pbCmd = program
+    .command("playbook")
+    .description("Manage task Playbooks (Task SOPs for AI Agents)");
+
+  registerPlaybookListCommand(pbCmd, context);
+  registerPlaybookShowCommand(pbCmd, context);
+  registerPlaybookValidateCommand(pbCmd, context);
+  registerPlaybookCreateCommand(pbCmd, context);
 }
 
 export function handlePlaybookCreate(
