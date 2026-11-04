@@ -1,4 +1,5 @@
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isOwnAction } from "./types";
 import type {
@@ -34,6 +35,13 @@ function copyPlanFile(stagingDir: string, srcPath: string, relPath: string): voi
   const destPath = join(stagingDir, relPath);
   mkdirSync(dirname(destPath), { recursive: true });
   copyFileSync(srcPath, destPath);
+}
+
+/** 拷贝单个文件到目标相对路径，自动创建父目录（异步 IO 版本） */
+async function copyPlanFileAsync(stagingDir: string, srcPath: string, relPath: string): Promise<void> {
+  const destPath = join(stagingDir, relPath);
+  await fsPromises.mkdir(dirname(destPath), { recursive: true });
+  await fsPromises.copyFile(srcPath, destPath);
 }
 
 /**
@@ -82,6 +90,58 @@ export function copyPlanEntries(
       (!options.copyModule || options.copyModule(dep))
     ) {
       copyPlanFile(stagingDir, dep.resolvedPath, dep.path);
+    }
+  }
+
+  return relativeActionImports;
+}
+
+/**
+ * 异步版共享拷贝内核：语义与同步版完全一致，目录与文件拷贝走 fs/promises，
+ * 保证构建主链路事件循环非阻塞。返回已拷贝 Action 入口的相对导入说明符清单。
+ */
+export async function copyPlanEntriesAsync(
+  stagingDir: string,
+  plan: SelectionPlan,
+  options: CopyPlanEntriesOptions = {}
+): Promise<string[]> {
+  // 拷贝 Action 源码文件，保留相对路径（仅拷贝包自有 Action，跨包外部依赖不物化进本包目录）
+  const relativeActionImports: string[] = [];
+  for (const act of plan.actions) {
+    if (!isOwnAction(act)) {
+      continue;
+    }
+    if (options.copyAction && !options.copyAction(act)) {
+      continue;
+    }
+    if (existsSync(act.resolvedPath)) {
+      await copyPlanFileAsync(stagingDir, act.resolvedPath, act.entry);
+      relativeActionImports.push(`./${act.entry.replace(/\\/g, "/")}`);
+    }
+  }
+
+  // 拷贝 Playbook 规程文件
+  if (plan.playbooks.length > 0) {
+    const defaultPlaybooksDir = plan.playbooksDir || "playbooks";
+    for (const pb of plan.playbooks) {
+      if (!existsSync(pb.filePath)) {
+        continue;
+      }
+      const relPath = options.playbookRelPath
+        ? options.playbookRelPath(pb)
+        : join(defaultPlaybooksDir, basename(pb.filePath));
+      await copyPlanFileAsync(stagingDir, pb.filePath, relPath);
+    }
+  }
+
+  // 拷贝声明的代码文件与静态资产
+  for (const dep of plan.dependencies.modulesAndAssets) {
+    if (
+      (dep.type === "asset" || dep.type === "module" || dep.type === "file") &&
+      existsSync(dep.resolvedPath) &&
+      (!options.copyModule || options.copyModule(dep))
+    ) {
+      await copyPlanFileAsync(stagingDir, dep.resolvedPath, dep.path);
     }
   }
 
