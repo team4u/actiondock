@@ -286,6 +286,18 @@ function registerPlaybookListCommand(pbCmd: Command, context?: CliContext): void
 }
 
 /**
+ * 构建本地包图（show / validate 共用）：
+ * 同一命令执行内图只扫描一次，调用方显式传入复用，避免重复扫描注册表与磁盘。
+ */
+function buildLocalPlaybookGraph(context?: CliContext): PackageGraph {
+  return new PackageGraphBuilder({
+    root: resolveLocalPackageRoot() || undefined,
+    customHome: context?.customHome,
+    allowDevLinks: true,
+  }).buildSync();
+}
+
+/**
  * 注册 playbook show 子命令：查看规程正文与元数据。
  */
 function registerPlaybookShowCommand(pbCmd: Command, context?: CliContext): void {
@@ -335,11 +347,7 @@ function registerPlaybookShowCommand(pbCmd: Command, context?: CliContext): void
 
       let resolved;
       try {
-        const graph = new PackageGraphBuilder({
-          root: resolveLocalPackageRoot() || undefined,
-          customHome: context?.customHome,
-          allowDevLinks: true,
-        }).buildSync();
+        const graph = buildLocalPlaybookGraph(context);
         resolved = resolvePlaybook(showTarget, { graph });
       } catch (err: any) {
         if (err?.code === PACKAGE_ID_CONFLICT) {
@@ -405,11 +413,7 @@ function registerPlaybookValidateCommand(pbCmd: Command, context?: CliContext): 
       } else if (id) {
         let resolved;
         try {
-          const graph = new PackageGraphBuilder({
-            root: resolveLocalPackageRoot() || undefined,
-            customHome: context?.customHome,
-            allowDevLinks: true,
-          }).buildSync();
+          const graph = buildLocalPlaybookGraph(context);
           resolved = resolvePlaybook(id, { graph });
         } catch (err: any) {
           if (err?.code === PACKAGE_ID_CONFLICT) {
@@ -444,11 +448,7 @@ function registerPlaybookValidateCommand(pbCmd: Command, context?: CliContext): 
       }
 
       const results: Array<{ id: string; packageId: string; valid: boolean; warnings: string[]; errors: string[] }> = [];
-      const graph = new PackageGraphBuilder({
-        root: resolveLocalPackageRoot() || undefined,
-        customHome: context?.customHome,
-        allowDevLinks: true,
-      }).buildSync();
+      const graph = buildLocalPlaybookGraph(context);
       const catalog = new DefaultActionCatalog(graph);
 
       for (const target of targets) {
