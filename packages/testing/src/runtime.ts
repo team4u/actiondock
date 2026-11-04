@@ -30,6 +30,7 @@ import { MemoryStorage } from "./storage";
 import { createTestPlatform } from "./platform";
 import { parseActionRef } from "@actiondock/core/graph";
 import { assertConcreteConfigKey, assertValidConfigDeclarations, isConfigTemplate, resolveConfigDeclaration, validateConfigValue } from "@actiondock/core/project";
+import { ActionRegistry, normalizeActionCollection } from "@actiondock/core";
 import { MockActionInvoker } from "./actions";
 
 export { ActionRuntimeError };
@@ -356,30 +357,14 @@ export interface TestRuntime {
 /**
  * 归一化三形态的 actions 输入（Map、数组、对象）为统一映射，
  * 并为短名键补写全限定双写键（`pkg/id` 形态）。
+ * 三形态归一化委托 core 的 normalizeActionCollection 单一事实源，
+ * 本函数仅叠加测试专用短名双写语义。
  */
 export function normalizeActionsInput(
   actions: TestRuntimeOptions["actions"],
   packageId: string
 ): Map<string, ActionDefinition> {
-  const actionsMap = new Map<string, ActionDefinition>();
-  if (!actions) {
-    return actionsMap;
-  }
-  if (actions instanceof Map) {
-    for (const [k, v] of actions) {
-      actionsMap.set(k, v);
-    }
-  } else if (Array.isArray(actions)) {
-    for (const item of actions) {
-      const id = (item as any).id;
-      const act = (item as any).action ?? item;
-      if (id) actionsMap.set(id, act);
-    }
-  } else if (typeof actions === "object") {
-    for (const [k, v] of Object.entries(actions)) {
-      actionsMap.set(k, v as ActionDefinition);
-    }
-  }
+  const actionsMap = normalizeActionCollection(actions as Parameters<typeof normalizeActionCollection>[0]).actionsMap;
   for (const [id, act] of [...actionsMap]) {
     if (!id.includes("/")) {
       actionsMap.set(`${packageId}/${id}`, act);
@@ -390,17 +375,19 @@ export function normalizeActionsInput(
 
 /**
  * 测试动作注册表：登记、获取、列举与修订号跟踪，供懒加载服务与
- * 修订号同步检测其享。
+ * 修订号同步检测共享。
+ * 登记与检索委托 core 的 ActionRegistry 单一事实源，本类仅叠加
+ * 测试专用的修订号跟踪与短名/全限定名双写语义。
  */
 export class TestActionRegistry {
-  private readonly actionsMap = new Map<string, ActionDefinition>();
+  private readonly core = new ActionRegistry();
   /** 每次成功写入递增，供服务懒加载检测注册表变更 */
   public revision = 0;
 
   constructor(entries?: Map<string, ActionDefinition>) {
     if (entries) {
       for (const [k, v] of entries) {
-        this.actionsMap.set(k, v);
+        this.core.registerAction(k, v);
       }
     }
   }
@@ -410,36 +397,37 @@ export class TestActionRegistry {
     const parsed = parseActionRef(id);
     const canonical = `${parsed.packageId ?? packageId}/${parsed.actionId}`;
     const local = !parsed.packageId || parsed.packageId === packageId;
-    if (this.actionsMap.get(canonical) === act && (!local || this.actionsMap.get(parsed.actionId) === act)) return;
-    this.actionsMap.set(canonical, act);
-    if (local) this.actionsMap.set(parsed.actionId, act);
+    const map = this.core.map;
+    if (map.get(canonical) === act && (!local || map.get(parsed.actionId) === act)) return;
+    this.core.registerAction(canonical, act);
+    if (local) this.core.registerAction(parsed.actionId, act);
     this.revision++;
   }
 
   get(id: string): ActionDefinition | undefined {
-    return this.actionsMap.get(id);
+    return this.core.getAction(id);
   }
 
   get size(): number {
-    return this.actionsMap.size;
+    return this.core.map.size;
   }
 
   entries(): IterableIterator<[string, ActionDefinition]> {
-    return this.actionsMap.entries();
+    return this.core.map.entries();
   }
 
   values(): IterableIterator<ActionDefinition> {
-    return this.actionsMap.values();
+    return this.core.map.values();
   }
 
   /** 按短名或全限定名查找动作定义。 */
   find(id: string, packageId: string): ActionDefinition | undefined {
-    return this.actionsMap.get(id) || this.actionsMap.get(`${packageId}/${id}`);
+    return this.core.getAction(id) || this.core.getAction(`${packageId}/${id}`);
   }
 
   /** 内部映射的 live 引用（注册表唯一事实源，供懒加载装配直接迭代）。 */
   getAll(): Map<string, ActionDefinition> {
-    return this.actionsMap;
+    return this.core.map;
   }
 }
 
