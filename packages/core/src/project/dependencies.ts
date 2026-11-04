@@ -1,4 +1,5 @@
 import { existsSync, globSync, readFileSync, realpathSync } from "node:fs";
+import fsp from "node:fs/promises";
 import { findPackageJSON } from "node:module";
 import { dirname, join, matchesGlob, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -389,6 +390,283 @@ export function checkDependenciesMaterialized(packageRoot: string): {
   };
 }
 
+/** 异步解析包目录真实路径（语义与同步版一致：解析失败转译为 DEPENDENCIES_NOT_READY）。 */
+async function resolvePackageDirectoryAsync(packageRoot: string): Promise<string> {
+  const path = resolve(packageRoot);
+  try {
+    return await fsp.realpath(path);
+  } catch (error: any) {
+    throw new ActionDockError(
+      DEPENDENCIES_NOT_READY,
+      `Cannot resolve project directory '${path}': ${error?.message || String(error)}`,
+      { path, cause: error }
+    );
+  }
+}
+
+/**
+ * 异步读取并解析 JSON 文件（语义与同步读取分支一致：读取与解析异常统一转译）。
+ */
+async function readJsonFileAsync(path: string): Promise<any> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(path, "utf-8");
+  } catch (err: any) {
+    throw new ActionDockError(
+      DEPENDENCIES_NOT_READY,
+      `Failed to read or parse package.json at '${path}': ${err?.message || String(err)}`,
+      { path, cause: err }
+    );
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err: any) {
+    throw new ActionDockError(
+      DEPENDENCIES_NOT_READY,
+      `Failed to read or parse package.json at '${path}': ${err?.message || String(err)}`,
+      { path, cause: err }
+    );
+  }
+}
+
+/** 异步判定路径存在（基于 fs/promises stat，不阻塞事件循环）。 */
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await fsp.stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 检查目标工程链、安装根及声明工作区成员中是否存在已有的 node_modules 目录（异步版）。
+ * 决策语义与同步版完全一致；工作区成员扫描走 fs/promises glob 迭代器，
+ * 避免执行分发链路同步 glob 扫描阻塞事件循环。
+ */
+async function findExistingNodeModulesAsync(
+  installRoot: string,
+  packageRoot: string,
+  isWorkspace: boolean,
+  patterns: string[] = []
+): Promise<string | null> {
+  const rootNm = join(installRoot, "node_modules");
+  if (await pathExists(rootNm)) {
+    return rootNm;
+  }
+
+  const rootAbs = resolve(installRoot);
+  let curr = resolve(packageRoot);
+  while (curr.startsWith(rootAbs)) {
+    const nm = join(curr, "node_modules");
+    if (await pathExists(nm)) {
+      return nm;
+    }
+    if (curr === rootAbs) break;
+    const parent = dirname(curr);
+    if (parent === curr) break;
+    curr = parent;
+  }
+
+  if (isWorkspace && patterns.length > 0) {
+    for (const raw of patterns) {
+      if (typeof raw !== "string") continue;
+      let p = raw.replace(/\\/g, "/").trim();
+      if (p.startsWith("./")) p = p.slice(2);
+      if (p.endsWith("/")) p = p.slice(0, -1);
+      if (p.startsWith("!")) continue;
+
+      try {
+        const globPattern = `${p}/node_modules`;
+        for await (const match of fsp.glob(globPattern, { cwd: installRoot })) {
+          const matchPath = join(installRoot, match);
+          const memberRel = dirname(match).replace(/\\/g, "/");
+          if (matchesWorkspacePatterns(patterns, memberRel) && (await pathExists(matchPath))) {
+            return matchPath;
+          }
+        }
+      } catch (error: any) {
+        throw new ActionDockError(
+          DEPENDENCIES_NOT_READY,
+          `Cannot inspect workspace dependency directories in '${installRoot}': ${error?.message || String(error)}`,
+          { installRoot, pattern: p, cause: error }
+        );
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 解析并确定目标工程的实际安装根目录（异步版）。
+ * 决策语义与同步版完全一致（共用 matchesWorkspacePatterns 与 readWorkspacePatterns
+ * 单一事实源）；磁盘读取与目录探测走 fs/promises，供执行分发链路使用。
+ */
+export async function resolveInstallRootAsync(packageRoot: string): Promise<{
+  installRoot?: string;
+  isWorkspace: boolean;
+  skip: boolean;
+  reason?: string;
+  workspacePatterns?: string[];
+}> {
+  const requestedRoot = resolve(packageRoot);
+  const absRoot = await resolvePackageDirectoryAsync(requestedRoot);
+
+  const isInsideNodeModules = (p: string) => {
+    const parts = p.replace(/\\/g, "/").split("/");
+    return parts.includes("node_modules");
+  };
+
+  if (isInsideNodeModules(requestedRoot) || isInsideNodeModules(absRoot)) {
+    return { isWorkspace: false, skip: true, reason: "Inside node_modules" };
+  }
+
+  const pkgJsonPath = join(absRoot, "package.json");
+  if (!(await pathExists(pkgJsonPath))) {
+    return { isWorkspace: false, skip: true, reason: "No package.json" };
+  }
+
+  const pkgJson = await readValidatedPackageJsonAsync(pkgJsonPath);
+
+  const ownPatterns = readWorkspacePatterns(pkgJson, pkgJsonPath);
+  let current = dirname(absRoot);
+  while (true) {
+    const candidatePkgJson = join(current, "package.json");
+    if (await pathExists(candidatePkgJson)) {
+      const candidateParsed = await readValidatedPackageJsonAsync(candidatePkgJson);
+
+      const patterns = readWorkspacePatterns(candidateParsed, candidatePkgJson);
+      if (patterns.length > 0 && matchesWorkspacePatterns(patterns, relative(current, absRoot))) {
+        return {
+          installRoot: current,
+          isWorkspace: true,
+          skip: false,
+          workspacePatterns: patterns,
+        };
+      }
+    }
+
+    const parent = dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+
+  return { installRoot: absRoot, isWorkspace: ownPatterns.length > 0, skip: false, workspacePatterns: ownPatterns };
+}
+
+/** 异步读取并断言 package.json 为对象结构（与同步分支共用错误语义）。 */
+async function readValidatedPackageJsonAsync(pkgJsonPath: string): Promise<Record<string, any>> {
+  const parsed = await readJsonFileAsync(pkgJsonPath);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ActionDockError(
+      DEPENDENCIES_NOT_READY,
+      `Invalid package.json at '${pkgJsonPath}': root must be a JSON object.`,
+      { path: pkgJsonPath }
+    );
+  }
+  return parsed;
+}
+
+/**
+ * 检查当前包声明的必需直接生产依赖是否已在 node_modules 中物化（异步版）。
+ * 决策契约与同步版完全一致；package.json 读取走 fs/promises，
+ * 依赖探测仍委托 node:module.findPackageJSON（解析器单一事实源，无异步变体）。
+ */
+export async function checkDependenciesMaterializedAsync(packageRoot: string): Promise<{
+  ready: boolean;
+  missing: string[];
+  requiredCount: number;
+}> {
+  const absRoot = await resolvePackageDirectoryAsync(packageRoot);
+  const pkgJsonPath = join(absRoot, "package.json");
+  if (!(await pathExists(pkgJsonPath))) {
+    return { ready: true, missing: [], requiredCount: 0 };
+  }
+
+  const pkgJson = await readValidatedPackageJsonAsync(pkgJsonPath);
+
+  if (pkgJson.dependencies !== undefined) {
+    if (
+      typeof pkgJson.dependencies !== "object" ||
+      pkgJson.dependencies === null ||
+      Array.isArray(pkgJson.dependencies)
+    ) {
+      throw new ActionDockError(
+        DEPENDENCIES_NOT_READY,
+        `Invalid 'dependencies' field in '${pkgJsonPath}': expected an object record.`,
+        { path: pkgJsonPath }
+      );
+    }
+  }
+
+  if (pkgJson.optionalDependencies !== undefined) {
+    if (
+      typeof pkgJson.optionalDependencies !== "object" ||
+      pkgJson.optionalDependencies === null ||
+      Array.isArray(pkgJson.optionalDependencies)
+    ) {
+      throw new ActionDockError(
+        DEPENDENCIES_NOT_READY,
+        `Invalid 'optionalDependencies' field in '${pkgJsonPath}': expected an object record.`,
+        { path: pkgJsonPath }
+      );
+    }
+  }
+
+  const dependencies: Record<string, string> = pkgJson.dependencies ?? {};
+  const optionalDependencies: Record<string, string> = pkgJson.optionalDependencies ?? {};
+  for (const [field, entries] of [["dependencies", dependencies], ["optionalDependencies", optionalDependencies]] as const) {
+    for (const [name, specifier] of Object.entries(entries)) {
+      if (typeof specifier !== "string" || specifier.length === 0) {
+        throw new ActionDockError(
+          DEPENDENCIES_NOT_READY,
+          `Invalid '${field}.${name}' in '${pkgJsonPath}': dependency specifier must be a non-empty string.`,
+          { path: pkgJsonPath, field, dependency: name }
+        );
+      }
+    }
+  }
+
+  const requiredDeps = Object.keys(dependencies).filter(
+    (dep) => !Object.hasOwn(optionalDependencies, dep)
+  );
+
+  if (requiredDeps.length === 0) {
+    return { ready: true, missing: [], requiredCount: 0 };
+  }
+
+  const missing: string[] = [];
+  const baseHref = pathToFileURL(pkgJsonPath).href;
+
+  for (const dep of requiredDeps) {
+    try {
+      const found = findPackageJSON(dep, baseHref);
+      if (!found) {
+        missing.push(dep);
+      }
+    } catch (err: any) {
+      if (err?.code === "ERR_MODULE_NOT_FOUND" || err?.code === "MODULE_NOT_FOUND") {
+        missing.push(dep);
+      } else {
+        throw new ActionDockError(
+          DEPENDENCIES_NOT_READY,
+          `Failed to resolve dependency '${dep}' from '${pkgJsonPath}': ${err?.message || String(err)}`,
+          { dependency: dep, path: pkgJsonPath, cause: err }
+        );
+      }
+    }
+  }
+
+  return {
+    ready: missing.length === 0,
+    missing,
+    requiredCount: requiredDeps.length,
+  };
+}
+
 export interface PackageManagerPlan {
   /** 决策选定的包管理器 */
   manager: "npm" | "bun";
@@ -668,12 +946,12 @@ async function executeInstall(args: {
 /**
  * 阶段函数：安装后检验，必需直接生产依赖元数据已物化。
  */
-function verifyPostInstall(args: {
+async function verifyPostInstall(args: {
   installRoot: string;
   packageRoot: string;
-}): void {
+}): Promise<void> {
   const { installRoot, packageRoot } = args;
-  const postStatus = checkDependenciesMaterialized(packageRoot);
+  const postStatus = await checkDependenciesMaterializedAsync(packageRoot);
   if (!postStatus.ready) {
     throw new ActionDockError(
       DEPENDENCY_INSTALL_FAILED,
@@ -706,22 +984,24 @@ export async function ensureProjectDependencies(
   requestedPackageRoot: string,
   options: EnsureProjectDependenciesOptions = {}
 ): Promise<EnsureProjectDependenciesResult> {
-  const rootResolution = resolveInstallRoot(requestedPackageRoot);
+  // 执行分发链路专用：安装根解析、物化检查与已有依赖目录探测全部走
+  // fs/promises 异步实现（决策语义与同步版完全一致），消除首次分发的同步扫描阻塞。
+  const rootResolution = await resolveInstallRootAsync(requestedPackageRoot);
   if (rootResolution.skip || !rootResolution.installRoot) {
     return { installed: false };
   }
 
-  const packageRoot = resolvePackageDirectory(requestedPackageRoot);
+  const packageRoot = await resolvePackageDirectoryAsync(requestedPackageRoot);
   const installRoot = rootResolution.installRoot;
 
   // 1. 快速检查：若必需生产依赖已物化，直接返回无需持锁
-  const initialStatus = checkDependenciesMaterialized(packageRoot);
+  const initialStatus = await checkDependenciesMaterializedAsync(packageRoot);
   if (initialStatus.ready) {
     return { installed: false, installRoot };
   }
 
   // 2. 依赖未就绪场景判定
-  const existingNm = findExistingNodeModules(
+  const existingNm = await findExistingNodeModulesAsync(
     installRoot,
     packageRoot,
     rootResolution.isWorkspace,
@@ -768,12 +1048,12 @@ export async function ensureProjectDependencies(
   try {
     assertInstallable({ installRoot, signal: options.signal });
 
-    const lockedStatus = checkDependenciesMaterialized(packageRoot);
+    const lockedStatus = await checkDependenciesMaterializedAsync(packageRoot);
     if (lockedStatus.ready) {
       return { installed: false, installRoot };
     }
 
-    const lockedExistingNm = findExistingNodeModules(
+    const lockedExistingNm = await findExistingNodeModulesAsync(
       installRoot,
       packageRoot,
       rootResolution.isWorkspace,
@@ -816,7 +1096,7 @@ export async function ensureProjectDependencies(
 
     // 执行安装（含错误码映射）与安装后检验均委托阶段函数
     await executeInstall({ installRoot, plan, options, reportProgress });
-    verifyPostInstall({ installRoot, packageRoot });
+    await verifyPostInstall({ installRoot, packageRoot });
 
     return { installed: true, installRoot, packageManager: pm };
   } finally {
