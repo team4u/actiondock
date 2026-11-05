@@ -105,9 +105,13 @@ async function resolveServeTls(
  * 解析 serve 命令的目标工程（配置加载失败时降级为全局注册表模式）。
  *
  * @param options 命令行生效选项
+ * @param context 命令行上下文（降级告警输出通道）
  * @returns 工程根目录、工程配置与展示名（无工程时配置为 undefined、展示名为全局模式）
  */
-function resolveServeProject(options: any): {
+function resolveServeProject(
+  options: any,
+  context?: CliContext
+): {
   projectRoot: string | undefined;
   projectConfig: ActionDockManifest | undefined;
   projectName: string;
@@ -125,8 +129,13 @@ function resolveServeProject(options: any): {
       projectConfig,
       projectName: `${projectConfig.name} (${projectConfig.id})`,
     };
-  } catch {
-    // 降级处理
+  } catch (err: unknown) {
+    // 降级保留但必须可见：清单解析失败会导致清单内 server.views 视图配置一并失效
+    const reason = err instanceof Error ? err.message : String(err);
+    writeStderr(
+      `Warning: Failed to load project manifest at '${projectRoot}' (${reason}); falling back to Global Registry Mode and ignoring manifest server.views config.`,
+      context
+    );
     return { projectRoot, projectConfig: undefined, projectName: "Global Registry Mode" };
   }
 }
@@ -248,8 +257,13 @@ function resolveServeAllowlists(
           packageAllowlist!.push(config.id);
         }
       }
-    } catch {
-      // 降级使用原始标识符
+    } catch (err: unknown) {
+      // 降级使用原始标识符但必须可见：清单损坏时无法解析出规范包 ID
+      const reason = err instanceof Error ? err.message : String(err);
+      writeStderr(
+        `Warning: Failed to load manifest for package '${pkgId}' (${reason}); using the raw identifier for allowlist resolution.`,
+        context
+      );
     }
     if (!packageAllowlist!.includes(pkgId)) {
       packageAllowlist!.push(pkgId);
@@ -551,7 +565,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       const tls = await resolveServeTls(options, host);
       const maxBodyBytes = resolveMaxBodyBytes(options.maxBody);
 
-      const { projectRoot, projectConfig, projectName } = resolveServeProject(options);
+      const { projectRoot, projectConfig, projectName } = resolveServeProject(options, context);
       const viewsConfig = resolveServeViews(options, projectConfig);
       const allowlists = resolveServeAllowlists(options, projectRoot, viewsConfig, context);
 
