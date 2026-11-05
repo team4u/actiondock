@@ -595,11 +595,9 @@ export class PackageGraphBuilder {
     if (absProjectRoot) {
       let rootManifest: ActionDockManifest | undefined = this.options.manifest;
       if (!rootManifest && existsSync(absProjectRoot)) {
-        try {
-          rootManifest = loadManifest(absProjectRoot) || loadProjectConfig(absProjectRoot);
-        } catch {
-          // 忽略清单加载异常
-        }
+        // 与 package/runtime 对齐的防幽灵包语义：文件存在但解析失败（损坏 JSON、
+        // 校验失败）时直接向上抛出；仅当确实不存在清单文件时才允许回退默认清单。
+        rootManifest = loadManifest(absProjectRoot) || loadProjectConfig(absProjectRoot);
       }
       if (!rootManifest) {
         rootManifest = {
