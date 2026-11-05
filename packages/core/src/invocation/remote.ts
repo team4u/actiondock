@@ -13,6 +13,12 @@ import {
   type ErrorCode,
 } from "../errors";
 import { parseActionRef } from "../catalog/resolve-action";
+import {
+  REDACTED_PLACEHOLDER,
+  sanitizeStringWithToken,
+  sanitizeUrlForLog,
+  INVALID_URL_PLACEHOLDER,
+} from "../security/sanitize";
 import { RemoteActionDockService } from "../service/remote";
 import type { ActionSpec } from "../package/types";
 import type { RemoteServiceOptions, RunOptions } from "../service/types";
@@ -39,34 +45,20 @@ const DEFAULT_DISCOVERY_TIMEOUT_MS = 10000;
 
 /**
  * 过滤 URL 中携带的用户、密码凭据与敏感查询参数，防止泄漏至日志或异常元数据。
+ * 实现委托 security/sanitize 单一事实源，此处仅绑定默认查询参数脱敏策略。
  */
 function sanitizeServerUrl(urlStr: string): string {
-  try {
-    const parsed = new URL(urlStr);
-    parsed.username = "";
-    parsed.password = "";
-    if (parsed.searchParams.has("token")) {
-      parsed.searchParams.set("token", "[REDACTED]");
-    }
-    return parsed.origin;
-  } catch {
-    return "[invalid-url]";
-  }
+  const fallback = sanitizeUrlForLog(urlStr);
+  // 不可解析的 URL 统一输出占位符，不泄漏原始输入
+  return fallback === urlStr ? INVALID_URL_PLACEHOLDER : fallback;
 }
 
 /**
  * 脱敏字符串中的敏感 Token 与 URL 凭据。
+ * 实现委托 security/sanitize 单一事实源。
  */
 function sanitizeString(str: string, token?: string): string {
-  let result = str;
-  if (token && token.length > 0) {
-    result = result.replaceAll(token, "[REDACTED]");
-  }
-  // 脱敏 URL 用户密码凭据 (http://user:pass@host)
-  result = result.replace(/(https?:\/\/)([^/@\s]+)@/g, "$1[REDACTED]@");
-  // 脱敏查询参数中的 token / key / secret / password
-  result = result.replace(/([?&](?:token|key|secret|password)=)[^&\s]+/gi, "$1[REDACTED]");
-  return result;
+  return sanitizeStringWithToken(str, token);
 }
 
 /**
@@ -103,7 +95,7 @@ function sanitizeDetails<T>(val: T, token?: string): T {
         k.toLowerCase().includes("secret") ||
         k.toLowerCase().includes("password")
       ) {
-        sanitizedObj[k] = "[REDACTED]";
+        sanitizedObj[k] = REDACTED_PLACEHOLDER;
       } else {
         sanitizedObj[k] = sanitizeDetails(v, token);
       }

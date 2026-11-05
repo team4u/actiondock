@@ -1,5 +1,6 @@
 import { isLoopbackHost } from "../utils";
 import { getInsecureDispatcher } from "./dispatcher";
+import { sanitizeUrlForLog } from "../security/sanitize";
 import { ActionDockError, INSECURE_TRANSPORT, INVALID_ARGUMENT, NOT_FOUND, REMOTE_REQUEST_FAILED, UNAUTHORIZED } from "../errors";
 
 /**
@@ -53,19 +54,10 @@ export function normalizeServerUrl(url: string): string {
 
 /**
  * 脱敏 URL：移除 userinfo 凭据与查询串后再返回；仅保留协议、主机与路径。
+ * 实现委托 security/sanitize 单一事实源，查询串整体丢弃由选项参数表达。
  */
 function redactUrl(url: string): string {
-  let candidate = url;
-  try {
-    const u = new URL(candidate);
-    u.username = "";
-    u.password = "";
-    u.search = "";
-    return u.toString();
-  } catch {
-    candidate = candidate.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\/@]+@/, "$1");
-    return candidate.length > 128 ? `${candidate.slice(0, 128)}...` : candidate;
-  }
+  return sanitizeUrlForLog(url, { queryStrategy: "drop-search" });
 }
 
 /**
