@@ -1,8 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 import type { ActionDefinition } from "@actiondock/sdk";
-import { loadPlaybooks } from "../project/loader";
-import { MANIFEST_FILE_NAME } from "../project/manifest";
+import { resolve } from "node:path";
+import { aggregatePackagePlaybooks } from "../project/playbook-aggregate";
 import type { ProjectConfig } from "../project/types";
 import type { ActionSpec, PlaybookSpec } from "./types";
 
@@ -152,73 +150,28 @@ export function buildStaticActionMap(input: StaticActionIndexInput): Map<string,
 /**
  * 静态读取并聚合指定包的 Playbook 规范索引。
  *
- * 聚合来源：磁盘规程目录扫描（以 actiondock.json 声明为事实源）与
- * 项目配置中声明的 playbooks；同键时配置声明覆盖磁盘扫描结果。
+ * 聚合逻辑（磁盘规程扫描 + 清单声明合并 + 内容回退读盘）委托
+ * project/playbook-aggregate 单一事实源；本函数仅做静态索引视图的
+ * 可见性包装（补充 packageId 归属字段）。
  */
 export function buildStaticPlaybookMap(input: StaticIndexInput): Map<string, PlaybookSpec> {
   const { packageRoot, packageId, projectConfig } = input;
+  const aggregated = aggregatePackagePlaybooks({
+    projectRoot: packageRoot,
+    manifest: projectConfig,
+    warnLabel: packageId,
+  });
+
   const map = new Map<string, PlaybookSpec>();
-
-  // 扫描磁盘规程文件
-  if (packageRoot) {
-    const playbooksDir = projectConfig?.playbooksDir || "playbooks";
-    const dirPath = join(packageRoot, playbooksDir);
-    const manifestPath = join(packageRoot, MANIFEST_FILE_NAME);
-    if (existsSync(manifestPath) || existsSync(dirPath)) {
-      try {
-        const loaded = loadPlaybooks(packageRoot, playbooksDir);
-        for (const [id, def] of loaded) {
-          map.set(id, {
-            id: def.id,
-            packageId,
-            description: def.description,
-            actions: def.actions,
-            content: def.content,
-            filePath: def.filePath,
-          });
-        }
-      } catch (err: any) {
-        // 规程加载失败（清单声明非法、规程文件损坏等）输出告警并跳过磁盘部分，保持返回可用列表
-        console.warn(
-          `[App] Failed to load playbooks for package '${packageId}' from '${dirPath}': ${err?.message || String(err)}`
-        );
-      }
-    }
+  for (const [id, def] of aggregated) {
+    map.set(id, {
+      id: def.id,
+      packageId,
+      description: def.description,
+      actions: def.actions,
+      content: def.content,
+      filePath: def.filePath,
+    });
   }
-
-  // 读取项目配置文件中的 playbooks
-  if (projectConfig && projectConfig.playbooks) {
-    const rawPlaybooks = projectConfig.playbooks;
-    if (typeof rawPlaybooks === "object" && rawPlaybooks !== null) {
-      for (const [id, item] of Object.entries(rawPlaybooks as Record<string, any>)) {
-        const existing = map.get(id);
-        let content = item.content ?? existing?.content ?? "";
-        let filePath = item.entry && packageRoot
-          ? resolve(packageRoot, item.entry)
-          : existing?.filePath;
-
-        if (!content && filePath && existsSync(filePath)) {
-          try {
-            content = readFileSync(filePath, "utf-8");
-          } catch (err: any) {
-            // 读取失败（权限、IO 错误等）输出告警并保持空正文，不再无声吞没
-            console.warn(
-              `[App] Failed to read playbook '${id}' content from '${filePath}' in package '${packageId}': ${err?.message || String(err)}`
-            );
-          }
-        }
-
-        map.set(id, {
-          id,
-          packageId,
-          description: item.description ?? existing?.description,
-          actions: item.actions ?? existing?.actions,
-          content,
-          filePath,
-        });
-      }
-    }
-  }
-
   return map;
 }

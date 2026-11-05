@@ -1,45 +1,14 @@
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { loadPlaybooks } from "../project/loader";
 import type { PlaybookDefinition } from "../project/types";
+import { aggregatePackagePlaybooks } from "../project/playbook-aggregate";
 import { getPackageSlug } from "../utils";
 import { ActionDockError, INVALID_ACTION_REF, NOT_FOUND, PACKAGE_NOT_FOUND } from "../errors";
 import type { PackageGraph, PackageNode } from "./graph";
 
 function getNodePlaybooks(node: PackageNode): Map<string, PlaybookDefinition> {
-  const map = new Map<string, PlaybookDefinition>();
-  if (node.root && existsSync(node.root)) {
-    try {
-      const diskPlaybooks = loadPlaybooks(node.root, node.manifest?.playbooksDir);
-      for (const [k, v] of diskPlaybooks) {
-        map.set(k, v);
-      }
-    } catch {
-      // 忽略磁盘规程目录扫描异常
-    }
-  }
-  if (node.manifest?.playbooks && typeof node.manifest.playbooks === "object") {
-    for (const [id, item] of Object.entries(node.manifest.playbooks as Record<string, any>)) {
-      const existing = map.get(id);
-      let content = item.content ?? existing?.content ?? "";
-      let filePath = item.entry && node.root
-        ? resolve(node.root, item.entry)
-        : existing?.filePath;
-      if (!content && filePath && existsSync(filePath)) {
-        try {
-          content = readFileSync(filePath, "utf-8");
-        } catch {}
-      }
-      map.set(id, {
-        id,
-        description: item.description ?? existing?.description,
-        actions: item.actions ?? existing?.actions ?? [],
-        content,
-        filePath: filePath || "",
-      });
-    }
-  }
-  return map;
+  return aggregatePackagePlaybooks({
+    projectRoot: node.root,
+    manifest: node.manifest,
+  });
 }
 
 /**
