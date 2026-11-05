@@ -373,48 +373,89 @@ function syncRegistryPackagesIndexInLock(registry: GlobalRegistryData): void {
   registry.packages = newPackages;
 }
 
+/**
+ * 注册表链接变更统一封套：锁 → 加载 → 冲突断言 → 索引同步 → 条目变更 → 写盘。
+ *
+ * 冲突断言在条目变更前执行（断言失败时注册表保持完全不变）；
+ * 候选解析与条目变更均在锁内、基于同一份注册表快照执行；
+ * resolveCandidates 返回排他性候选与分支专有上下文，
+ * linkPackage 各分支只提供各自的候选解析与条目变更回调。
+ */
+async function withRegistryMutation<C, T>(
+  customHome: string | undefined,
+  resolveCandidates: (
+    registry: GlobalRegistryData
+  ) => { candidates: PackageLocationInfo[]; context: C } | Promise<{ candidates: PackageLocationInfo[]; context: C }>,
+  mutate: (registry: GlobalRegistryData, context: C) => T | Promise<T>
+): Promise<T> {
+  const filePath = getRegistryFilePath(customHome);
+  ensureRegistryDir(filePath);
+  return await withRegistryLock(filePath, async () => {
+    const registry = await loadRegistryAsync(customHome);
+    const { candidates, context } = await resolveCandidates(registry);
+    assertNoLinkConflicts(getEffectiveLinkedPackages(registry), candidates);
+    syncRegistryPackagesIndexInLock(registry);
+    const result = await mutate(registry, context);
+    await writeRegistryLocked(registry, customHome);
+    return result;
+  });
+}
+
+/** 构造单包链接分支的候选载荷（config 预解析，随上下文透传） */
+function resolveSinglePackageCandidates(
+  config: ProjectConfig,
+  path: string
+): { candidates: PackageLocationInfo[]; context: ProjectConfig } {
+  return { candidates: [{ id: config.id, path }], context: config };
+}
+
+/** 单包链接分支的条目变更与结果映射（直接单包与父级回退共享） */
+function applySinglePackageLink(
+  registry: GlobalRegistryData,
+  config: ProjectConfig,
+  path: string
+): LinkResult {
+  removeEntriesAtRealPath(registry, path);
+
+  const entry = buildLinkedPackageEntry(config, path, new Date().toISOString());
+  registry.packages[config.id] = entry;
+
+  return {
+    id: config.id,
+    name: entry.name,
+    version: entry.version,
+    path,
+    linkedAt: entry.linkedAt,
+    isWorkspace: false,
+    entries: [entry],
+  };
+}
+
+/** 清理注册表中已指向指定物理路径的旧别名或旧登记键（重命名后避免残留旧身份） */
+function removeEntriesAtRealPath(registry: GlobalRegistryData, targetPath: string): void {
+  for (const [id, oldEntry] of Object.entries(registry.packages)) {
+    if (oldEntry && oldEntry.path && isSameRealPath(oldEntry.path, targetPath)) {
+      delete registry.packages[id];
+    }
+  }
+}
+
 export async function linkPackage(
   targetPath: string = process.cwd(),
   customHome?: string,
   options?: { recursive?: boolean }
 ): Promise<LinkResult> {
-  const filePath = getRegistryFilePath(customHome);
-  ensureRegistryDir(filePath);
   const absPath = resolve(targetPath);
   const directHasConfig = existsSync(join(absPath, "actiondock.json"));
 
   // 如果当前目录直接包含 actiondock.json 且未强制递归，按单包链接
   if (directHasConfig && !options?.recursive) {
     const config = loadProjectConfig(absPath);
-    return await withRegistryLock(filePath, async () => {
-      const registry = await loadRegistryAsync(customHome);
-      // 冲突核对必须在修改数据结构前执行，排查失败时注册表保持完全不变
-      const effective = getEffectiveLinkedPackages(registry);
-      assertNoLinkConflicts(effective, [{ id: config.id, path: absPath }]);
-
-      syncRegistryPackagesIndexInLock(registry);
-
-      // 清理原先指向 absPath 的旧别名或旧登记键（避免重命名后残留旧别名索引）
-      for (const [id, oldEntry] of Object.entries(registry.packages)) {
-        if (oldEntry && oldEntry.path && isSameRealPath(oldEntry.path, absPath)) {
-          delete registry.packages[id];
-        }
-      }
-
-      const entry = buildLinkedPackageEntry(config, absPath, new Date().toISOString());
-      registry.packages[config.id] = entry;
-      await writeRegistryLocked(registry, customHome);
-
-      return {
-        id: config.id,
-        name: entry.name,
-        version: entry.version,
-        path: absPath,
-        linkedAt: entry.linkedAt,
-        isWorkspace: false,
-        entries: [entry],
-      };
-    });
+    return await withRegistryMutation(
+      customHome,
+      () => resolveSinglePackageCandidates(config, absPath),
+      (registry, cfg) => applySinglePackageLink(registry, cfg, absPath)
+    );
   }
 
   // 尝试扫描子目录发现多个 ActionDock 子项目（Workspace 模式）；
@@ -423,106 +464,81 @@ export async function linkPackage(
   const discoveredRoots = discoverProjects(absPath);
 
   if (discoveredRoots.length > 0) {
-    return await withRegistryLock(filePath, async () => {
-      const registry = await loadRegistryAsync(customHome);
-      const candidates: Array<{ config: ProjectConfig; root: string }> = [];
-      for (const root of discoveredRoots) {
-        try {
-          const config = loadProjectConfig(root);
-          candidates.push({ config, root });
-        } catch (err: any) {
-          // 子项目配置损坏：跳过该子项目条目不影响 workspace 注册本身，但必须输出告警含包路径，杜绝链接无声消失
-          console.warn(
-            `[Registry] Skipping corrupted workspace child package during link: '${root}' (${err?.message || String(err)})`
-          );
+    return await withRegistryMutation(
+      customHome,
+      () => {
+        // 在锁内解析候选：子项目配置损坏时跳过该条目不影响 workspace 注册本身，
+        // 但必须输出告警含包路径，杜绝链接无声消失
+        const candidates: Array<{ config: ProjectConfig; root: string }> = [];
+        for (const root of discoveredRoots) {
+          try {
+            const config = loadProjectConfig(root);
+            candidates.push({ config, root });
+          } catch (err: any) {
+            console.warn(
+              `[Registry] Skipping corrupted workspace child package during link: '${root}' (${err?.message || String(err)})`
+            );
+          }
         }
-      }
+        // 候选与已有链接包排他性由封套统一核对（含工作区内部重复 ID 拒绝）
+        return {
+          candidates: candidates.map((c) => ({ id: c.config.id, path: c.root, workspaceRoot: absPath })),
+          context: candidates,
+        };
+      },
+      (registry, candidates) => {
+        // 全部检查通过后才写入变更
+        const now = new Date().toISOString();
+        const wsEntry: LinkedWorkspaceEntry = {
+          path: absPath,
+          linkedAt: now,
+        };
 
-      // 在锁内、写入前统一核对候选与已有链接包排他性（O(1) 查重，包含工作区内部重复 ID 拒绝）
-      const effective = getEffectiveLinkedPackages(registry);
-      assertNoLinkConflicts(
-        effective,
-        candidates.map((c) => ({ id: c.config.id, path: c.root, workspaceRoot: absPath }))
-      );
+        registry.workspaces = registry.workspaces || {};
+        registry.workspaces[absPath] = wsEntry;
 
-      syncRegistryPackagesIndexInLock(registry);
-
-      // 全部检查通过后才写入变更
-      const now = new Date().toISOString();
-      const wsEntry: LinkedWorkspaceEntry = {
-        path: absPath,
-        linkedAt: now,
-      };
-
-      registry.workspaces = registry.workspaces || {};
-      registry.workspaces[absPath] = wsEntry;
-
-      // 清理 absPath 下旧的子包键
-      for (const [id, oldEntry] of Object.entries(registry.packages)) {
-        if (
-          oldEntry &&
-          oldEntry.path &&
-          (isPathWithin(oldEntry.path, absPath) || (oldEntry.workspaceRoot && isSameRealPath(oldEntry.workspaceRoot, absPath)))
-        ) {
-          delete registry.packages[id];
+        // 清理 absPath 下旧的子包键
+        for (const [id, oldEntry] of Object.entries(registry.packages)) {
+          if (
+            oldEntry &&
+            oldEntry.path &&
+            (isPathWithin(oldEntry.path, absPath) || (oldEntry.workspaceRoot && isSameRealPath(oldEntry.workspaceRoot, absPath)))
+          ) {
+            delete registry.packages[id];
+          }
         }
+
+        const linkedEntries: LinkedPackageEntry[] = [];
+        for (const { config, root } of candidates) {
+          const entry = buildLinkedPackageEntry(config, root, now, absPath);
+          registry.packages[config.id] = entry;
+          linkedEntries.push(entry);
+        }
+
+        const wsName = basename(absPath);
+        return {
+          id: wsName,
+          name: wsName,
+          version: "2.0.0",
+          path: absPath,
+          linkedAt: now,
+          isWorkspace: true,
+          entries: linkedEntries,
+          workspace: wsEntry,
+        };
       }
-
-      const linkedEntries: LinkedPackageEntry[] = [];
-      for (const { config, root } of candidates) {
-        const entry = buildLinkedPackageEntry(config, root, now, absPath);
-        registry.packages[config.id] = entry;
-        linkedEntries.push(entry);
-      }
-
-      await writeRegistryLocked(registry, customHome);
-
-      const wsName = basename(absPath);
-      return {
-        id: wsName,
-        name: wsName,
-        version: "2.0.0",
-        path: absPath,
-        linkedAt: now,
-        isWorkspace: true,
-        entries: linkedEntries,
-        workspace: wsEntry,
-      };
-    });
+    );
   }
 
   // 回退检查：如果在子目录执行（例如在 package 的 actions/ 目录下），查找父级项目根目录
   const parentRoot = findProjectRoot(absPath);
   if (parentRoot) {
     const config = loadProjectConfig(parentRoot);
-    return await withRegistryLock(filePath, async () => {
-      const registry = await loadRegistryAsync(customHome);
-      const effective = getEffectiveLinkedPackages(registry);
-      assertNoLinkConflicts(effective, [{ id: config.id, path: parentRoot }]);
-
-      syncRegistryPackagesIndexInLock(registry);
-
-      for (const [id, oldEntry] of Object.entries(registry.packages)) {
-        if (oldEntry && oldEntry.path && isSameRealPath(oldEntry.path, parentRoot)) {
-          delete registry.packages[id];
-        }
-      }
-
-      const entry = buildLinkedPackageEntry(config, parentRoot, new Date().toISOString());
-
-      registry.packages[config.id] = entry;
-      await writeRegistryLocked(registry, customHome);
-
-      return {
-        id: config.id,
-        name: entry.name,
-        version: entry.version,
-        path: parentRoot,
-        linkedAt: entry.linkedAt,
-        isWorkspace: false,
-        entries: [entry],
-      };
-    });
+    return await withRegistryMutation(
+      customHome,
+      () => resolveSinglePackageCandidates(config, parentRoot),
+      (registry, cfg) => applySinglePackageLink(registry, cfg, parentRoot)
+    );
   }
 
   throw new ActionDockError(
