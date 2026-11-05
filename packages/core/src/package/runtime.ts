@@ -27,7 +27,7 @@ import {
   resolveConfigDeclaration,
   validateConfigValue,
 } from "../project/config-declarations";
-import { decodeStateKey, SqliteRuntimeStorage } from "../storage/sqlite";
+import { decodeStateKey } from "../storage/sqlite";
 import type { RuntimeStorage } from "../storage/types";
 import { applyRunRecordFilters } from "../storage/run-filter";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
@@ -416,11 +416,9 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       return storage;
     }
     if (this.options.inMemory) {
-      // 独立内存包的全局库：包自建自关（同步创建，无 IO）
-      const storage = new SqliteRuntimeStorage({
-        dbPath: ":memory:",
-        packageId: "__global__",
-      });
+      // 独立内存包的全局库：包自建自关，交由平台存储工厂决定内存库具体实现，
+      // 核心域不直接耦合 SqliteRuntimeStorage（测试平台可注入 MemoryStorage）
+      const storage = this.platform.storage.createGlobalStorage({ inMemory: true });
       this.globalStorageRes = { kind: "own", storage };
       return storage;
     }
