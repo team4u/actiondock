@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type {
   ActionInvokeOptions,
@@ -34,11 +33,15 @@ import {
   type LocalPackagePreparer,
   type RunOptions,
 } from "../invocation/types";
-import { findProjectRoot, loadProjectConfig } from "../project/loader";
-import { hasPendingTransactions, isProjectLockHeld, recoverPendingTransactions } from "../project/transactions";
-import { listLinkedPackages, loadRegistry } from "../registry/registry";
-import { collectLinkedPackageEntries } from "../registry/linked-packages";
-import { createPackageIdConflictError, isSameRealPath } from "../registry/package-conflict";
+import { findProjectRoot, loadProjectConfigAsync } from "../project/loader";
+import {
+  hasPendingTransactionsAsync,
+  isProjectLockHeldAsync,
+  recoverPendingTransactions,
+} from "../project/transactions";
+import { loadRegistryAsync } from "../registry/registry";
+import { collectLinkedPackageEntriesAsync } from "../registry/linked-packages";
+import { createPackageIdConflictError, isSameRealPathAsync } from "../registry/package-conflict";
 import { InMemoryEventSink, type EventSink } from "../runtime/events";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import {
@@ -117,6 +120,7 @@ import { applyRunRecordFilters } from "../storage/run-filter";
 import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
+import { pathExistsAsync } from "../utils";
 
 function isPackageRuntime(item: unknown): item is PackageRuntime {
   return (
@@ -306,7 +310,7 @@ export class DefaultActionDockHost implements ActionDockHost {
 
       // 阶段三：扫描已软链接的外部包并注册至 Host（仅建立身份与路由）
       if (this.options.scanLinkedPackages) {
-        this.registerLinkedPackages(this.options);
+        await this.registerLinkedPackages(this.options);
       }
 
       this.rebuildGraphAndCatalog();
@@ -454,13 +458,13 @@ export class DefaultActionDockHost implements ActionDockHost {
       return;
     }
 
-    if (isProjectLockHeld(root)) {
+    if (await isProjectLockHeldAsync(root)) {
       throw new ActionDockError(
         PROJECT_BUSY,
         "PROJECT_BUSY: Project directory is locked by another active process holding project.lock"
       );
     }
-    if (hasPendingTransactions(root)) {
+    if (await hasPendingTransactionsAsync(root)) {
       // 旁观路径（recoverOrphans: false）不自动恢复待恢复事务：
       // 不触发依赖安装或清单回滚，直接报告恢复需求，由持有者入口完成恢复
       if (!this.recoverOrphans) {
@@ -479,7 +483,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
 
     try {
-      const config = loadProjectConfig(root);
+      const config = await loadProjectConfigAsync(root);
       const builder = new PackageGraphBuilder({
         projectRoot: root,
         manifest: config,
@@ -542,10 +546,11 @@ export class DefaultActionDockHost implements ActionDockHost {
   /**
    * 阶段函数：扫描全局注册表中已软链接的外部包并注册至 Host。
    * 加载失败的链接包记录至 failedLinkedPackages 诊断并在调阅时透传精准失败原因。
+   * 注册表读取、链接包收集与逐包清单加载均走异步实现，不阻塞事件循环。
    */
-  private registerLinkedPackages(options: ActionDockHostOptions): void {
-    const reg = loadRegistry(options.customHome);
-    const { packages, corrupted } = collectLinkedPackageEntries(reg);
+  private async registerLinkedPackages(options: ActionDockHostOptions): Promise<void> {
+    const reg = await loadRegistryAsync(options.customHome);
+    const { packages, corrupted } = await collectLinkedPackageEntriesAsync(reg);
 
     for (const item of corrupted) {
       const errDetail = item.error instanceof Error ? item.error.message : String(item.error);
@@ -557,7 +562,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
 
     for (const linked of packages) {
-      if (!existsSync(linked.path)) {
+      if (!(await pathExistsAsync(linked.path))) {
         const err = `Linked package '${linked.id}' path does not exist on disk: '${linked.path}'`;
         this.failedLinkedPackages.set(linked.id, { path: linked.path, error: err });
         options.logger?.warn?.(`[Host] ${err}`);
@@ -566,7 +571,7 @@ export class DefaultActionDockHost implements ActionDockHost {
       if (this.runtimes.has(linked.id)) {
         const existing = this.runtimes.get(linked.id)!;
         const existingPath = existing.packageRoot;
-        if (!existingPath || !isSameRealPath(existingPath, linked.path)) {
+        if (!existingPath || !(await isSameRealPathAsync(existingPath, linked.path))) {
           throw createPackageIdConflictError(
             { id: linked.id, path: existingPath || linked.id, isCurrentProject: true },
             { id: linked.id, path: linked.path, workspaceRoot: linked.workspaceRoot }
@@ -575,7 +580,7 @@ export class DefaultActionDockHost implements ActionDockHost {
         continue;
       }
       try {
-        const config = loadProjectConfig(linked.path);
+        const config = await loadProjectConfigAsync(linked.path);
         this.hostPublicPackageIds.add(linked.id);
         const runtime = new DefaultPackageRuntime({
           packageRoot: linked.path,

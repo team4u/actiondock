@@ -14,6 +14,7 @@ import { join } from "node:path";
 import {
   acquireFileLockSync,
   isLockHeld,
+  isLockHeldAsync,
   safeReleaseFileLockSync,
 } from "../storage/file-lock";
 import { isProcessAlive, pathExistsAsync } from "../utils";
@@ -78,6 +79,17 @@ export function safeReleaseProjectLock(
 export function isProjectLockHeld(projectRoot: string, excludeSelf = true): boolean {
   const lockPath = join(projectRoot, ".actiondock", LOCK_DIR_NAME);
   return isLockHeld(lockPath, excludeSelf);
+}
+
+/**
+ * 检查项目修改锁是否被其他活跃进程持有（异步入口，异步链路专用）。
+ *
+ * 决策语义与同步版完全一致，锁元数据读取与状态探测走 fs/promises，
+ * 不阻塞事件循环，供宿主初始化等长驻异步链路消费。
+ */
+export async function isProjectLockHeldAsync(projectRoot: string, excludeSelf = true): Promise<boolean> {
+  const lockPath = join(projectRoot, ".actiondock", LOCK_DIR_NAME);
+  return isLockHeldAsync(lockPath, excludeSelf);
 }
 
 /**
@@ -246,7 +258,7 @@ export function hasPendingTransactions(projectRoot: string): boolean {
  * 不阻塞事件循环，供执行分发链路（依赖首装检查）消费。
  */
 export async function hasPendingTransactionsAsync(projectRoot: string): Promise<boolean> {
-  if (isProjectLockHeld(projectRoot)) {
+  if (await isProjectLockHeldAsync(projectRoot)) {
     return false;
   }
 

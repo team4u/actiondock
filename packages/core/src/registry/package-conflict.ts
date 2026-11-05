@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { ActionDockError, PACKAGE_ID_CONFLICT } from "../errors";
 
@@ -44,12 +45,34 @@ export function safeRealPath(p: string): string {
 }
 
 /**
+ * 安全解析真实物理路径（异步版，容错语义与同步版完全一致）。
+ */
+export async function safeRealPathAsync(p: string): Promise<string> {
+  try {
+    return await realpath(p);
+  } catch (err: any) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return resolve(p);
+    }
+    throw err;
+  }
+}
+
+/**
  * 比较两物理路径是否指向同一底层目录（支持符号链接、Windows junction 别名去重）。
  * 相同字符串路径直接短路返回 true。
  */
 export function isSameRealPath(pathA: string, pathB: string): boolean {
   if (pathA === pathB) return true;
   return safeRealPath(pathA) === safeRealPath(pathB);
+}
+
+/**
+ * 比较两物理路径是否指向同一底层目录（异步版，判定语义与同步版完全一致）。
+ */
+export async function isSameRealPathAsync(pathA: string, pathB: string): Promise<boolean> {
+  if (pathA === pathB) return true;
+  return (await safeRealPathAsync(pathA)) === (await safeRealPathAsync(pathB));
 }
 
 /**

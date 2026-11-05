@@ -13,7 +13,7 @@ import {
   safeRealPath,
   type PackageLocationInfo,
 } from "./package-conflict";
-import { getEffectiveLinkedPackages } from "./linked-packages";
+import { getEffectiveLinkedPackages, getEffectiveLinkedPackagesAsync } from "./linked-packages";
 import {
   resolveDirectProjectPath,
   resolvePackageRootWithCandidates,
@@ -731,11 +731,11 @@ export function listLinkedPackages(customHome?: string): LinkedPackageEntry[] {
 }
 
 /**
- * 异步列举已链接包（注册表读取走 fs/promises，不阻塞事件循环）。
+ * 异步列举已链接包（注册表读取与链接包收集均不阻塞事件循环）。
  */
 export async function listLinkedPackagesAsync(customHome?: string): Promise<LinkedPackageEntry[]> {
   const registry = await loadRegistryAsync(customHome);
-  return getEffectiveLinkedPackages(registry);
+  return getEffectiveLinkedPackagesAsync(registry);
 }
 
 export function listLinkedWorkspaces(customHome?: string): LinkedWorkspaceEntry[] {

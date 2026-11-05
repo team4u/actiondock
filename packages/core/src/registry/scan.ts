@@ -1,4 +1,5 @@
 import { readdirSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadProjectConfig } from "../project/loader";
 import type { LinkedPackageEntry } from "./types";
@@ -47,6 +48,39 @@ export function discoverProjects(dir: string, maxDepth: number = 3): string[] {
   }
 
   walk(resolvedDir, 1);
+  return results;
+}
+
+/**
+ * 递归扫描包含 actiondock.json 的子项目根目录（异步版，扫描语义与同步版一致）。
+ * 目录枚举走 fs/promises，不阻塞事件循环。
+ */
+export async function discoverProjectsAsync(dir: string, maxDepth: number = 3): Promise<string[]> {
+  const results: string[] = [];
+  const resolvedDir = resolve(dir);
+
+  async function walk(currentDir: string, currentDepth: number): Promise<void> {
+    if (currentDepth > maxDepth) return;
+    try {
+      const entries = await readdir(currentDir, { withFileTypes: true });
+      const hasActiondock = entries.some((e) => e.isFile() && e.name === "actiondock.json");
+
+      if (hasActiondock && currentDir !== resolvedDir) {
+        results.push(currentDir);
+        return; // 不再向项目内部子目录递归
+      }
+
+      for (const entry of entries) {
+        if (entry.isDirectory() && !IGNORED_SCAN_DIRS.has(entry.name)) {
+          await walk(join(currentDir, entry.name), currentDepth + 1);
+        }
+      }
+    } catch {
+      // 忽略无法读取的目录：扫描是尽力而为的探测，单目录不可读不应中断整体发现
+    }
+  }
+
+  await walk(resolvedDir, 1);
   return results;
 }
 

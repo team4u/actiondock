@@ -23,6 +23,7 @@ export {
   type TransactionMetadata,
   type ProjectTransaction,
   isProjectLockHeld,
+  isProjectLockHeldAsync,
   acquireProjectLock,
   runFrozenInstall,
   hasPendingTransactions,

@@ -105,7 +105,12 @@ export const asyncLockDriver: LockDriver<Promise<any>> = {
   setInterval: (fn, ms) => setInterval(fn, ms),
 };
 
-export function runSync<T>(driver: LockDriver<any>, machine: Generator<any, T, any>): T {
+/**
+ * 状态机运行器（同步）：注入任意 fs 操作驱动，逐个执行机器产出的探测/操作回调。
+ * 驱动类型不作约束，供 file-lock 及其余模块（链接包收集、包图构建等）
+ * 以同一份状态机产出同步与异步两个变体。
+ */
+export function runSync<T>(driver: unknown, machine: Generator<any, T, any>): T {
   let result = machine.next();
   while (!result.done) {
     try {
@@ -118,7 +123,10 @@ export function runSync<T>(driver: LockDriver<any>, machine: Generator<any, T, a
   return result.value;
 }
 
-export async function runAsync<T>(driver: LockDriver<Promise<any>>, machine: Generator<any, T, any>): Promise<T> {
+/**
+ * 状态机运行器（异步）：注入异步 fs 操作驱动，逐个 await 机器产出的探测/操作回调。
+ */
+export async function runAsync<T>(driver: unknown, machine: Generator<any, T, any>): Promise<T> {
   let result = machine.next();
   while (!result.done) {
     try {
@@ -228,6 +236,31 @@ export function isLockHeld(lockPath: string, excludeSelf = true, clock?: Clock):
     }
     const stat = statSync(lockPath);
     return effectiveClock.now().getTime() - stat.mtimeMs < DEFAULT_FILE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 判定锁是否被其他活跃进程持有（异步版，决策语义与同步版完全一致）。
+ * 元数据读取与状态探测走驱动异步实现，不阻塞事件循环。
+ */
+export async function isLockHeldAsync(
+  lockPath: string,
+  excludeSelf = true,
+  clock?: Clock
+): Promise<boolean> {
+  const effectiveClock = clock ?? defaultClock;
+  try {
+    const meta = await readLockMetadata(lockPath);
+    if (meta && typeof meta.pid === "number") {
+      if (excludeSelf && meta.pid === process.pid) {
+        return false;
+      }
+      return isProcessAlive(meta.pid);
+    }
+    const s = await stat(lockPath);
+    return effectiveClock.now().getTime() - s.mtimeMs < DEFAULT_FILE_LOCK_STALE_MS;
   } catch {
     return false;
   }
