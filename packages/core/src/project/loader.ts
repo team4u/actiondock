@@ -80,6 +80,36 @@ export function loadProjectConfig(projectRoot: string): ProjectConfig {
     );
   }
   const content = readFileSync(configPath, "utf-8");
+  return parseProjectConfigContent(content, projectRoot);
+}
+
+/**
+ * 异步加载并校验指定目录下的 `actiondock.json` 配置文件。
+ *
+ * 解析与错误语义与同步版完全一致，文件读取走 fs/promises 不阻塞事件循环，
+ * 供宿主初始化、包图构建等长驻异步链路消费。
+ */
+export async function loadProjectConfigAsync(projectRoot: string): Promise<ProjectConfig> {
+  const configPath = join(projectRoot, "actiondock.json");
+  let content: string;
+  try {
+    content = await readFile(configPath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      throw new ActionDockError(
+        PROJECT_CONFIG_NOT_FOUND,
+        `actiondock.json not found in ${projectRoot}`
+      );
+    }
+    throw err;
+  }
+  return parseProjectConfigContent(content, projectRoot);
+}
+
+/**
+ * 解析并校验 actiondock.json 文本内容（同步与异步加载的单一事实源）。
+ */
+function parseProjectConfigContent(content: string, projectRoot: string): ProjectConfig {
   try {
     const parsed = JSON.parse(content);
     const isScoped = /^@[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(parsed.id);

@@ -13,7 +13,7 @@ import {
 } from "../errors";
 import { computeManifestDigest, parseJsonWithoutDuplicates } from "../project/digest";
 import { loadLockfile, loadLockfileAsync, type ActionDockLockfile } from "../project/lockfile";
-import { loadPlaybooks, loadPlaybooksAsync, loadProjectConfig } from "../project/loader";
+import { loadPlaybooks, loadPlaybooksAsync, loadProjectConfig, loadProjectConfigAsync } from "../project/loader";
 import { loadManifest, loadManifestAsync, MANIFEST_FILE_NAME } from "../project/manifest";
 import type { ActionDockManifest, PlaybookDefinition } from "../project/types";
 import { listLinkedPackages, listLinkedPackagesAsync } from "../registry/registry";
@@ -1325,7 +1325,7 @@ export class PackageGraphBuilder {
       let rootManifest: ActionDockManifest | undefined = this.options.manifest;
       if (!rootManifest && (await pathExistsAsync(absProjectRoot))) {
         // 防幽灵包语义与同步版一致：解析失败直接向上抛出，仅缺失时回退默认清单
-        rootManifest = (await loadManifestAsync(absProjectRoot)) || loadProjectConfig(absProjectRoot);
+        rootManifest = (await loadManifestAsync(absProjectRoot)) || (await loadProjectConfigAsync(absProjectRoot));
       }
       if (!rootManifest) {
         rootManifest = buildFallbackRootManifest(basename(absProjectRoot));
