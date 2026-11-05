@@ -714,6 +714,14 @@ export function listLinkedPackages(customHome?: string): LinkedPackageEntry[] {
   return getEffectiveLinkedPackages(registry);
 }
 
+/**
+ * 异步列举已链接包（注册表读取走 fs/promises，不阻塞事件循环）。
+ */
+export async function listLinkedPackagesAsync(customHome?: string): Promise<LinkedPackageEntry[]> {
+  const registry = await loadRegistryAsync(customHome);
+  return getEffectiveLinkedPackages(registry);
+}
+
 export function listLinkedWorkspaces(customHome?: string): LinkedWorkspaceEntry[] {
   const registry = loadRegistry(customHome);
   return Object.values(registry.workspaces || {});

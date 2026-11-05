@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ActionDefinition } from "@actiondock/sdk";
 import { NodeModuleLoader, type ModuleLoader, unwrapDefaultExport } from "../platform/module-loader";
@@ -14,7 +15,7 @@ import {
   PLAYBOOK_NOT_FOUND,
   PROJECT_CONFIG_NOT_FOUND,
 } from "../errors";
-import { loadManifest, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } from "./manifest";
+import { loadManifest, loadManifestAsync, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } from "./manifest";
 import { assertValidConfigDeclarations } from "./config-declarations";
 import { ALLOWED_INSTALLERS, detectLockfileInstaller } from "./installer-detection";
 import { runPackageManager } from "./package-manager";
@@ -429,6 +430,68 @@ export function loadPlaybooks(
         );
       }
       const content = readFileSync(fullPath, "utf-8");
+      const def = parsePlaybookContent(content, fullPath, {
+        id: playbookId,
+        name: (pbEntry as any)?.name,
+        description: pbEntry.description,
+        actions: pbEntry.actions,
+      });
+      playbooks.set(playbookId, def);
+    }
+  }
+
+  return playbooks;
+}
+
+/**
+ * 异步加载项目声明的 Playbook SOP 规程文档。
+ * 语义与同步版完全一致（以 actiondock.json 声明为唯一事实源），
+ * 文件存在性与内容读取走 fs/promises 不阻塞事件循环。
+ */
+export async function loadPlaybooksAsync(
+  projectRoot: string,
+  customManifest?: ActionDockManifest | null
+): Promise<Map<string, PlaybookDefinition>> {
+  const playbooks = new Map<string, PlaybookDefinition>();
+
+  let manifest: ActionDockManifest | null = null;
+  if (customManifest !== undefined) {
+    manifest = customManifest;
+  } else {
+    try {
+      manifest = await loadManifestAsync(projectRoot);
+    } catch (err: any) {
+      // 容错语义与同步版一致：损坏清单告警后按空规程集处理，不静默丢失可观测性
+      const reason = err instanceof Error ? err.message : String(err ?? "Unknown error");
+      process.stderr.write(
+        `[actiondock] Warning: Failed to load manifest in ${projectRoot}: ${reason}\n`
+      );
+      return playbooks;
+    }
+  }
+
+  if (manifest?.playbooks && Object.keys(manifest.playbooks).length > 0) {
+    for (const [playbookId, pbEntry] of Object.entries(manifest.playbooks)) {
+      if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
+        throw new ActionDockError(
+          INVALID_PLAYBOOK_ID,
+          `Invalid playbook ID '${playbookId}' in actiondock.json. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`
+        );
+      }
+      const fullPath = resolve(projectRoot, pbEntry.entry);
+      assertPathWithinRoot(projectRoot, fullPath, `playbook entry '${pbEntry.entry}'`);
+      let content: string;
+      try {
+        content = await readFile(fullPath, "utf-8");
+      } catch (err: any) {
+        if (err?.code === "ENOENT") {
+          throw new ActionDockError(
+            PLAYBOOK_NOT_FOUND,
+            `Playbook file '${pbEntry.entry}' for '${playbookId}' not found in ${projectRoot}`
+          );
+        }
+        throw err;
+      }
       const def = parsePlaybookContent(content, fullPath, {
         id: playbookId,
         name: (pbEntry as any)?.name,

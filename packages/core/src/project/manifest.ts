@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { ActionDockManifest } from "./types";
 import { writeJsonAtomicSync } from "../storage/atomic-json";
@@ -18,24 +19,9 @@ export const ACTION_ID_REGEX = /^[a-z0-9][a-z0-9._-]*$/;
 export const PLAYBOOK_ID_REGEX = /^[a-z0-9][a-z0-9._-]*$/;
 
 /**
- * 读取并解析项目的声明式清单文件（actiondock.json 为唯一事实源）。
- * 若文件不存在则返回 null。
+ * 解析清单文本内容（同步与异步加载的单一事实源）。
  */
-export function loadManifest(projectRoot: string): ActionDockManifest | null {
-  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
-  if (!existsSync(filePath)) {
-    return null;
-  }
-  let raw: string;
-  try {
-    raw = readFileSync(filePath, "utf-8");
-  } catch (err: any) {
-    throw new ActionDockError(
-      MANIFEST_READ_FAILED,
-      `Failed to read manifest at ${filePath}: ${err.message}`
-    );
-  }
-
+function parseManifestContent(raw: string, filePath: string, projectRoot: string): ActionDockManifest {
   let parsed: any;
   try {
     parsed = JSON.parse(raw);
@@ -72,6 +58,50 @@ export function loadManifest(projectRoot: string): ActionDockManifest | null {
   }
 
   return parsed as ActionDockManifest;
+}
+
+/**
+ * 读取并解析项目的声明式清单文件（actiondock.json 为唯一事实源）。
+ * 若文件不存在则返回 null。
+ */
+export function loadManifest(projectRoot: string): ActionDockManifest | null {
+  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
+  if (!existsSync(filePath)) {
+    return null;
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf-8");
+  } catch (err: any) {
+    throw new ActionDockError(
+      MANIFEST_READ_FAILED,
+      `Failed to read manifest at ${filePath}: ${err.message}`
+    );
+  }
+
+  return parseManifestContent(raw, filePath, projectRoot);
+}
+
+/**
+ * 异步读取并解析项目的声明式清单文件。
+ * 解析与错误语义与同步版完全一致，文件读取走 fs/promises 不阻塞事件循环。
+ */
+export async function loadManifestAsync(projectRoot: string): Promise<ActionDockManifest | null> {
+  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return null;
+    }
+    throw new ActionDockError(
+      MANIFEST_READ_FAILED,
+      `Failed to read manifest at ${filePath}: ${err.message}`
+    );
+  }
+
+  return parseManifestContent(raw, filePath, projectRoot);
 }
 
 /**

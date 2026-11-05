@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { computeManifestDigest, parseJsonWithoutDuplicates } from "./digest";
 import { MANIFEST_FILE_NAME } from "./manifest";
@@ -69,6 +70,36 @@ export function loadLockfile(projectRoot: string): ActionDockLockfile | null {
     );
   }
 
+  return parseLockfileContent(raw, filePath);
+}
+
+/**
+ * 异步读取并解析 actiondock.lock.json 锁文件。
+ * 解析与错误语义与同步版完全一致，文件读取走 fs/promises 不阻塞事件循环。
+ */
+export async function loadLockfileAsync(projectRoot: string): Promise<ActionDockLockfile | null> {
+  const filePath = join(projectRoot, LOCKFILE_NAME);
+
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return null;
+    }
+    throw new ActionDockError(
+      LOCKFILE_READ_FAILED,
+      `Failed to read lockfile at ${filePath}: ${err.message}`
+    );
+  }
+
+  return parseLockfileContent(raw, filePath);
+}
+
+/**
+ * 解析锁文件文本内容（同步与异步加载的单一事实源）。
+ */
+function parseLockfileContent(raw: string, filePath: string): ActionDockLockfile {
   let parsed: any;
   try {
     parsed = parseJsonWithoutDuplicates(raw);
