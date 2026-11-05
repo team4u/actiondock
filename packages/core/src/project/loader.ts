@@ -16,6 +16,7 @@ import {
 } from "../errors";
 import { loadManifest, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } from "./manifest";
 import { assertValidConfigDeclarations } from "./config-declarations";
+import { ALLOWED_INSTALLERS, detectLockfileInstaller } from "./installer-detection";
 import { runPackageManager } from "./package-manager";
 import type {
   ActionDockManifest,
@@ -113,7 +114,10 @@ export function loadProjectConfig(projectRoot: string): ProjectConfig {
   }
 }
 
-export const ALLOWED_INSTALLERS = new Set(["npm", "bun"]);
+/**
+ * 自动安装支持的包管理器白名单（再导出共享单一事实源，兼容既有导入路径）。
+ */
+export { ALLOWED_INSTALLERS };
 
 /**
  * 异步探测包管理器可用性（通过执行 --version 并检查退出码）。
@@ -136,6 +140,10 @@ async function probePackageManager(command: "npm" | "bun"): Promise<boolean> {
 
 /**
  * 探测宿主系统中可用的包管理工具。
+ *
+ * 本函数是依赖规划器（resolvePackageManagerPlan）的宽松交互视图：交互式安装
+ * 场景容错优先，非法取值告警忽略后回退，多锁冲突不阻断交互流程；
+ * 白名单与锁文件归属统一委托 installer-detection 共享单一事实源。
  * 优先级：
  * - 环境变量 ACTIONDOCK_INSTALLER 显式指定（严格白名单校验：npm, bun）；
  * - 依据项目根目录下现存的锁文件进行精确匹配（bun.lock/bun.lockb -> bun, package-lock.json/npm-shrinkwrap.json -> npm）；
@@ -152,18 +160,9 @@ export async function getInstallCommand(projectRoot?: string): Promise<string[]>
     );
   }
 
-  if (projectRoot) {
-    const lockfileMap: [string, string][] = [
-      ["bun.lockb", "bun"],
-      ["bun.lock", "bun"],
-      ["package-lock.json", "npm"],
-      ["npm-shrinkwrap.json", "npm"],
-    ];
-    for (const [lockFile, pm] of lockfileMap) {
-      if (existsSync(join(projectRoot, lockFile))) {
-        return [pm, "install"];
-      }
-    }
+  const lockfileManager = detectLockfileInstaller(projectRoot);
+  if (lockfileManager) {
+    return [lockfileManager, "install"];
   }
 
   const candidates: ["npm" | "bun", string][] = [

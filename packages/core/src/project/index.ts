@@ -12,6 +12,7 @@ export * from "./digest";
 export * from "./dependencies";
 export * from "./preparation";
 export * from "./package-manager";
+export * from "./installer-detection";
 export * from "./init";
 export * from "./loader";
 export * from "./lockfile";

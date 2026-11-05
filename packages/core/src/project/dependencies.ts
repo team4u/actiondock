@@ -14,6 +14,7 @@ import type { CommandExecutionResult } from "../process/command-executor";
 import {
   runPackageManager,
 } from "./package-manager";
+import { hasInstallerLockfile } from "./installer-detection";
 import { acquireProjectLock, hasPendingTransactionsAsync } from "./transactions";
 
 export interface EnsureProjectDependenciesOptions {
@@ -416,11 +417,8 @@ export function resolvePackageManagerPlan(
 ): PackageManagerPlan {
   const hasPnpmLock = existsSync(join(installRoot, "pnpm-lock.yaml"));
   const hasYarnLock = existsSync(join(installRoot, "yarn.lock"));
-  const hasNpmLock =
-    existsSync(join(installRoot, "package-lock.json")) ||
-    existsSync(join(installRoot, "npm-shrinkwrap.json"));
-  const hasBunLock =
-    existsSync(join(installRoot, "bun.lock")) || existsSync(join(installRoot, "bun.lockb"));
+  const hasNpmLock = hasInstallerLockfile(installRoot, "npm");
+  const hasBunLock = hasInstallerLockfile(installRoot, "bun");
 
   const lockTypes: string[] = [];
   if (hasNpmLock) lockTypes.push("npm");
