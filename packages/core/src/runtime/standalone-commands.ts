@@ -2,7 +2,7 @@ import { decodeStateKey, type JsonValue } from "@actiondock/sdk";
 import type { ActionSpec } from "../package/types";
 import { filterWithFallbackInfo } from "../utils/intent";
 import type { ActionDockService } from "../service/types";
-import { ActionDockError, INVALID_ARGUMENT, resolveExecutionHint } from "../errors";
+import { ActionDockError, ACTION_NOT_FOUND, INVALID_ARGUMENT, NOT_FOUND, PACKAGE_NOT_FOUND, resolveExecutionHint } from "../errors";
 import {
   resolveInput,
   resolveValueInput,
@@ -92,16 +92,30 @@ export async function handleDescribe(ctx: CommandContext, subArgs: string[]): Pr
   let action: ActionSpec | undefined;
   try {
     action = await ctx.service.discovery.describeAction(id);
-  } catch {
-    const hint = "Tip: Run 'ad list' to discover available actions.";
+  } catch (err: any) {
+    // 仅未命中类错误维持「动作不存在」输出；网络、鉴权等真实失败透传原始 code/message
+    const code = err?.code;
+    if (code === ACTION_NOT_FOUND || code === NOT_FOUND || code === PACKAGE_NOT_FOUND) {
+      const hint = "Tip: Run 'ad list' to discover available actions.";
+      return ctx.emitError(
+        isJson,
+        "INVALID_ARGUMENT",
+        `Action '${id}' not found`,
+        ExitCode.INVALID_ARGUMENT,
+        {
+          textMessage: `Error: Action '${id}' not found\n${hint}`,
+          hint,
+        }
+      );
+    }
     return ctx.emitError(
       isJson,
-      "INVALID_ARGUMENT",
-      `Action '${id}' not found`,
-      ExitCode.INVALID_ARGUMENT,
+      err instanceof ActionDockError ? err.code : err?.code || "EXECUTION_FAILED",
+      err?.message || String(err),
+      ExitCode.FAILURE,
       {
-        textMessage: `Error: Action '${id}' not found\n${hint}`,
-        hint,
+        details: err?.details,
+        hint: resolveExecutionHint(id, err),
       }
     );
   }
