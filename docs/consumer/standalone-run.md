@@ -50,6 +50,9 @@ node ./entry.mjs --version
 node ./entry.mjs --help
 ```
 
+`describe` 指定的动作不存在时，终端输出动作不存在提示并以退出码 2 退出；
+远端目标不可达等真实失败透传原始错误码与消息并以退出码 1 退出。
+
 ---
 
 ## 命令行调用 Action
