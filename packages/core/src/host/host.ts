@@ -92,6 +92,7 @@ import {
   resolveProjectRoot,
 } from "./routing";
 import type { ActionDockHost, ActionDockHostOptions, HostEventsPort } from "./types";
+import { createHostPortAdapters } from "./ports";
 import {
   collectIntentMatchedRunsAcrossRuntimes,
   findRunOwnerRuntime,
@@ -106,7 +107,6 @@ import type {
   DiscoveryPort,
   ExecutionPort,
   ListRunsOptions,
-  RunEventSubscriptionOptions,
   RunsPort,
   StatePort,
   StateScopeOptions,
@@ -234,215 +234,16 @@ export class DefaultActionDockHost implements ActionDockHost {
     this.graph = new DefaultPackageGraph(new Map());
     this.catalog = new DefaultActionCatalog(this.graph);
 
-    const self = this;
-
-    this.discovery = {
-      async listPackages(): Promise<PackageInfo[]> {
-        await self.ensureInitialized();
-        return self.info();
-      },
-
-      async listActions(opts?: ListActionsOptions): Promise<ActionSummary[]> {
-        await self.ensureInitialized();
-        return self.listActions(opts);
-      },
-
-      async describeAction(ref: ActionRef | string): Promise<ActionSpec> {
-        await self.ensureInitialized();
-        return self.describeAction(ref);
-      },
-
-      async listPlaybooks(opts?: { intent?: string; package?: string }): Promise<PlaybookSummary[]> {
-        await self.ensureInitialized();
-        return self.listPlaybooks(opts);
-      },
-
-      async describePlaybook(id: string): Promise<PlaybookSpec> {
-        await self.ensureInitialized();
-        return self.describePlaybook(id);
-      },
-    };
-
-    this.execution = {
-      async run(
-        ref: ActionRef | string,
-        input?: unknown,
-        opts?: RunOptions
-      ): Promise<ExecutionResult> {
-        const origin = snapshotRunOrigin(opts?.origin);
-        await self.ensureInitialized();
-        const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
-        const cleanOpts: RunOptions = {
-          signal: opts?.signal,
-          timeoutMs: opts?.timeoutMs,
-          config: opts?.config,
-          requestId: opts?.requestId,
-          origin,
-        };
-        return self.runAction(actionRef, (input ?? {}) as JsonValue, cleanOpts);
-      },
-
-      async start(
-        ref: ActionRef | string,
-        input?: unknown,
-        opts?: RunOptions
-      ): Promise<ExecutionTicket> {
-        const origin = snapshotRunOrigin(opts?.origin);
-        await self.ensureInitialized();
-        const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
-        const cleanOpts: RunOptions = {
-          signal: opts?.signal,
-          timeoutMs: opts?.timeoutMs,
-          config: opts?.config,
-          requestId: opts?.requestId,
-          origin,
-        };
-        return self.startAction(actionRef, (input ?? {}) as JsonValue, cleanOpts);
-      },
-    };
-
-    this.runs = {
-      async list(query?: ListRunsOptions, options?: import("../service/types").RunReadOptions): Promise<RunRecord[]> {
-        await self.ensureInitialized();
-        const effectiveSignal = options?.signal ?? query?.signal;
-        return withAbortSignal(() => self.listRuns(query, effectiveSignal), effectiveSignal);
-      },
-
-      async count(query?: ListRunsOptions, options?: import("../service/types").RunReadOptions): Promise<number> {
-        await self.ensureInitialized();
-        const effectiveSignal = options?.signal ?? query?.signal;
-        return withAbortSignal(() => self.countRuns(query, effectiveSignal), effectiveSignal);
-      },
-
-      async get(runId: string, options?: import("../service/types").RunReadOptions): Promise<RunRecord | undefined> {
-        await self.ensureInitialized();
-        const effectiveSignal = options?.signal;
-        return withAbortSignal(() => self.getRun(runId, effectiveSignal), effectiveSignal);
-      },
-
-      async cancel(runId: string, reason?: string): Promise<CancelResult> {
-        await self.ensureInitialized();
-        return self.cancelRun(runId, reason);
-      },
-
-      async clear(opts?: { packageId?: string; actionId?: string; status?: string; olderThanMs?: number; keep?: number }): Promise<number> {
-        await self.ensureInitialized();
-        return self.clearRuns(opts);
-      },
-
-      async cleanExpired(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
-        await self.ensureInitialized();
-        return self.cleanExpiredRuns(policy);
-      },
-    };
-
-    const eventsFn = ((
-      runId: string,
-      opts?: { after?: number | string; signal?: AbortSignal; maxQueueSize?: number }
-    ): AsyncIterable<ExecutionEvent> => {
-      return (async function* () {
-        await self.ensureInitialized();
-        yield* self.subscribeEvents(runId, opts);
-      })();
-    }) as HostEventsPort;
-
-    eventsFn.events = (
-      runId: string,
-      opts?: RunEventSubscriptionOptions
-    ): AsyncIterable<ExecutionEvent> => {
-      return (async function* () {
-        await self.ensureInitialized();
-        yield* self.subscribeEvents(runId, opts);
-      })();
-    };
-
-    this.events = eventsFn;
-
+    // 端口适配器统一由 host/ports.ts 工厂装配（生命周期就绪断言 + 同名领域方法薄转发），
+    // management 端口按 enableManagement 选项条件构造
+    const adapters = createHostPortAdapters(this);
+    this.discovery = adapters.discovery;
+    this.execution = adapters.execution;
+    this.runs = adapters.runs;
+    this.events = adapters.events;
     if (options.enableManagement !== false) {
-      this.management = {
-        config: {
-          async get(packageId: string, key: string): Promise<ConfigValueView> {
-            await self.ensureInitialized();
-            return self.getConfig(packageId, key);
-          },
-
-          async set(packageId: string, key: string, value: JsonValue): Promise<void> {
-            await self.ensureInitialized();
-            return self.setConfig(packageId, key, value);
-          },
-
-          async delete(packageId: string, key: string): Promise<boolean> {
-            await self.ensureInitialized();
-            return self.deleteConfig(packageId, key);
-          },
-
-          async list(packageId: string): Promise<ConfigValueView[]> {
-            await self.ensureInitialized();
-            return self.listConfig(packageId);
-          },
-        },
-
-        state: {
-          async get<T extends JsonValue = JsonValue>(
-            packageId: string,
-            actionId: string,
-            key: string,
-            opts?: StateScopeOptions
-          ): Promise<T | undefined> {
-            await self.ensureInitialized();
-            return self.getState<T>(packageId, actionId, key, opts);
-          },
-
-          async set<T extends JsonValue = JsonValue>(
-            packageId: string,
-            actionId: string,
-            key: string,
-            value: T,
-            opts?: StateScopeOptions
-          ): Promise<void> {
-            await self.ensureInitialized();
-            return self.setState<T>(packageId, actionId, key, value, opts);
-          },
-
-          async delete(
-            packageId: string,
-            actionId: string,
-            key: string,
-            opts?: StateScopeOptions
-          ): Promise<boolean> {
-            await self.ensureInitialized();
-            return self.deleteState(packageId, actionId, key, opts);
-          },
-
-          async list(
-            packageId: string,
-            actionId?: string,
-            opts?: StateScopeOptions
-          ): Promise<string[]> {
-            await self.ensureInitialized();
-            return self.listStateKeys(packageId, actionId, opts);
-          },
-
-          async clear(
-            packageId: string,
-            actionId?: string,
-            opts?: StateScopeOptions
-          ): Promise<number> {
-            await self.ensureInitialized();
-            return self.clearState(packageId, actionId, opts);
-          },
-
-          async listEntries(
-            packageId: string,
-            opts?: any
-          ): Promise<StateEntry[]> {
-            await self.ensureInitialized();
-            return self.listStateEntries(packageId, opts);
-          },
-        },
-      };
+      this.management = adapters.management;
     }
-
   }
 
   /**
@@ -473,7 +274,7 @@ export class DefaultActionDockHost implements ActionDockHost {
    * 当通过 ActionDockHost.create() / createActionDockHost() 创建时在工厂阶段预先就绪；
    * 当直接通过 new DefaultActionDockHost() 构造时，在首次异步调用时惰性触发加载。
    */
-  private async ensureInitialized(): Promise<void> {
+  async ensureInitialized(): Promise<void> {
     if (this.isInitialized) {
       return;
     }
@@ -1787,7 +1588,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     return { outcome: "not_found", runId };
   }
 
-  private subscribeEvents(
+  subscribeEvents(
     runId: string,
     options?: { after?: number | string; signal?: AbortSignal; maxQueueSize?: number }
   ): AsyncIterable<ExecutionEvent> {
