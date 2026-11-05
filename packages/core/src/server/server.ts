@@ -43,6 +43,46 @@ export function formatHostForUrl(host: string): string {
 }
 
 /**
+ * MCP 委托归一化（单一事实源）。
+ *
+ * handler 支持两种形态：
+ * - 二元请求处理函数（形参元数大于等于 2）：按请求处理器包装并绑定视图策略；
+ * - 工厂函数：先以视图策略求值，工厂产出函数时直接采纳为委托；
+ *   其余产出回退按请求处理器包装，并吞掉工厂返回的.thenable 拒绝，杜绝未处理拒绝。
+ * 视图级 mcpHandler 与全局 mcpHandler 两个来源共用本函数，仅传入 handler 不同。
+ */
+function normalizeMcpDelegate(
+  handler: NonNullable<ServerOptions["mcpHandler"]>,
+  policy: EffectiveServerPolicy
+): McpDelegateHandler {
+  if (handler.length >= 2) {
+    const requestHandler = handler as (
+      req: Request,
+      view?: EffectiveServerPolicy
+    ) => Promise<Response | null | undefined> | Response | null | undefined;
+    return (req: Request) => requestHandler(req, policy);
+  }
+
+  let factoryResult: unknown;
+  try {
+    factoryResult = (handler as (view: EffectiveServerPolicy) => unknown)(policy);
+  } catch {
+    factoryResult = null;
+  }
+  if (typeof factoryResult === "function") {
+    return factoryResult as McpDelegateHandler;
+  }
+  if (factoryResult && typeof (factoryResult as Promise<unknown>).catch === "function") {
+    (factoryResult as Promise<unknown>).catch(() => {});
+  }
+  const requestHandler = handler as (
+    req: Request,
+    view?: EffectiveServerPolicy
+  ) => Promise<Response | null | undefined> | Response | null | undefined;
+  return (req: Request) => requestHandler(req, policy);
+}
+
+/**
  * 根据当前运行时环境启动标准 Web Request/Response 兼容的 HTTP 服务。
  */
 export async function launchHttpServer(
@@ -157,42 +197,11 @@ export async function startActionDockServer(
       if (v.enableMcp !== false) {
         let delegate: McpDelegateHandler | undefined;
         if (v.rawOptions.mcpHandler) {
-          if (v.rawOptions.mcpHandler.length >= 2) {
-            delegate = (req: Request) => (v.rawOptions.mcpHandler as (req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined)(req, v.policy);
-          } else {
-            let factoryResult: unknown;
-            try {
-              factoryResult = (v.rawOptions.mcpHandler as (view: EffectiveServerPolicy) => unknown)(v.policy);
-            } catch {
-              factoryResult = null;
-            }
-            if (typeof factoryResult === "function") {
-              delegate = factoryResult as McpDelegateHandler;
-            } else {
-              delegate = (req: Request) => (v.rawOptions.mcpHandler as (req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined)(req, v.policy);
-            }
-          }
+          delegate = normalizeMcpDelegate(v.rawOptions.mcpHandler, v.policy);
         } else if (options.mcpHandlerFactory) {
           delegate = options.mcpHandlerFactory(v.policy);
         } else if (options.mcpHandler) {
-          if (options.mcpHandler.length >= 2) {
-            delegate = (req: Request) => (options.mcpHandler as (req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined)(req, v.policy);
-          } else {
-            let factoryResult: unknown;
-            try {
-              factoryResult = (options.mcpHandler as (view: EffectiveServerPolicy) => unknown)(v.policy);
-            } catch {
-              factoryResult = null;
-            }
-            if (typeof factoryResult === "function") {
-              delegate = factoryResult as McpDelegateHandler;
-            } else {
-              if (factoryResult && typeof (factoryResult as Promise<unknown>).catch === "function") {
-                (factoryResult as Promise<unknown>).catch(() => {});
-              }
-              delegate = (req: Request) => (options.mcpHandler as (req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined)(req, v.policy);
-            }
-          }
+          delegate = normalizeMcpDelegate(options.mcpHandler, v.policy);
         }
 
         if (delegate) {
