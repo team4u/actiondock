@@ -29,6 +29,7 @@ import {
 } from "../project/config-declarations";
 import { decodeStateKey, SqliteRuntimeStorage } from "../storage/sqlite";
 import type { RuntimeStorage } from "../storage/types";
+import { applyRunRecordFilters } from "../storage/run-filter";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import {
   ACTION_NOT_FOUND,
@@ -1221,24 +1222,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       if (options.status) {
         records = records.filter((r) => r.status === options.status);
       }
-      if (options.channel) {
-        records = records.filter((r) => r.origin?.channel === options.channel);
-      }
-      if (options.view) {
-        records = records.filter((r) => r.origin?.viewName === options.view);
-      }
-      if (options.since) {
-        records = records.filter((r) => r.startedAt >= options.since!);
-      }
-      if (options.until) {
-        records = records.filter((r) => r.startedAt <= options.until!);
-      }
-      if (options.rootRunId) {
-        records = records.filter((r) => r.rootRunId === options.rootRunId);
-      }
-      if (options.parentRunId) {
-        records = records.filter((r) => r.parentRunId === options.parentRunId);
-      }
+      records = applyRunRecordFilters(records, options);
       records.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
       if (typeof options.offset === "number" && options.offset > 0) {
         records = records.slice(options.offset);
@@ -1304,24 +1288,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         if (options.status) {
           records = records.filter((r) => r.status === options.status);
         }
-        if (options.channel) {
-          records = records.filter((r) => r.origin?.channel === options.channel);
-        }
-        if (options.view) {
-          records = records.filter((r) => r.origin?.viewName === options.view);
-        }
-        if (options.since) {
-          records = records.filter((r) => r.startedAt >= options.since!);
-        }
-        if (options.until) {
-          records = records.filter((r) => r.startedAt <= options.until!);
-        }
-        if (options.rootRunId) {
-          records = records.filter((r) => r.rootRunId === options.rootRunId);
-        }
-        if (options.parentRunId) {
-          records = records.filter((r) => r.parentRunId === options.parentRunId);
-        }
+        records = applyRunRecordFilters(records, options);
         return records.length;
       }
       return 0;
@@ -1340,12 +1307,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     let filtered = records;
     if (options?.actionId) filtered = filtered.filter((r) => r.actionId === options.actionId);
     if (options?.status) filtered = filtered.filter((r) => r.status === options.status);
-    if (options?.channel) filtered = filtered.filter((r) => r.origin?.channel === options.channel);
-    if (options?.view) filtered = filtered.filter((r) => r.origin?.viewName === options.view);
-    if (options?.since) filtered = filtered.filter((r) => r.startedAt >= options.since!);
-    if (options?.until) filtered = filtered.filter((r) => r.startedAt <= options.until!);
-    if (options?.rootRunId) filtered = filtered.filter((r) => r.rootRunId === options.rootRunId);
-    if (options?.parentRunId) filtered = filtered.filter((r) => r.parentRunId === options.parentRunId);
+    filtered = applyRunRecordFilters(filtered, options);
     return filtered.length;
   }
 
