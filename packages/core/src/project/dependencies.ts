@@ -14,7 +14,7 @@ import type { CommandExecutionResult } from "../process/command-executor";
 import {
   runPackageManager,
 } from "./package-manager";
-import { acquireProjectLock, hasPendingTransactions } from "./transactions";
+import { acquireProjectLock, hasPendingTransactionsAsync } from "./transactions";
 
 export interface EnsureProjectDependenciesOptions {
   /** 是否允许自动安装（默认依据 process.env.ACTIONDOCK_AUTO_INSTALL !== "false"） */
@@ -556,6 +556,28 @@ export function resolvePackageManagerPlan(
 }
 
 /**
+ * 阶段断言：悬空事务检查与提前取消检测的单一事实源。
+ *
+ * 锁前预检与锁内复椒均调用本函数；悬空事务扫描走 fs/promises 异步实现，
+ * 不阻塞事件循环，与执行分发链路的非阻塞语义保持一致。
+ */
+async function assertInstallable(args: { installRoot: string; signal?: AbortSignal }): Promise<void> {
+  const { installRoot, signal } = args;
+  if (signal?.aborted) {
+    throw new ActionDockError(
+      ACTION_CANCELLED,
+      "Dependency installation was cancelled before starting."
+    );
+  }
+  if (await hasPendingTransactionsAsync(installRoot)) {
+    throw new ActionDockError(
+      PROJECT_RECOVERY_REQUIRED,
+      `PROJECT_RECOVERY_REQUIRED: Project at '${installRoot}' has pending transactions requiring recovery before installing dependencies.`
+    );
+  }
+}
+
+/**
  * 确保项目所需生产依赖处于就绪状态。
  *
  * 核心设计原则：
@@ -626,38 +648,14 @@ export async function ensureProjectDependencies(
     );
   }
 
-  // 3. 检查悬空事务与提前取消
-  if (options.signal?.aborted) {
-    throw new ActionDockError(
-      ACTION_CANCELLED,
-      "Dependency installation was cancelled before starting."
-    );
-  }
-
-  if (hasPendingTransactions(installRoot)) {
-    throw new ActionDockError(
-      PROJECT_RECOVERY_REQUIRED,
-      `PROJECT_RECOVERY_REQUIRED: Project at '${installRoot}' has pending transactions requiring recovery before installing dependencies.`
-    );
-  }
+  // 3. 检查悬空事务与提前取消（锁前与锁内复用同一断言单一事实源）
+  await assertInstallable({ installRoot, signal: options.signal });
 
   // 4. 获取工程排他锁并在锁内复核状态
   const releaseLock = acquireProjectLock(installRoot);
 
   try {
-    if (options.signal?.aborted) {
-      throw new ActionDockError(
-        ACTION_CANCELLED,
-        "Dependency installation was cancelled before starting."
-      );
-    }
-
-    if (hasPendingTransactions(installRoot)) {
-      throw new ActionDockError(
-        PROJECT_RECOVERY_REQUIRED,
-        `PROJECT_RECOVERY_REQUIRED: Project at '${installRoot}' has pending transactions requiring recovery before installing dependencies.`
-      );
-    }
+    await assertInstallable({ installRoot, signal: options.signal });
 
     const lockedStatus = checkDependenciesMaterialized(packageRoot);
     if (lockedStatus.ready) {

@@ -25,6 +25,7 @@ export {
   acquireProjectLock,
   runFrozenInstall,
   hasPendingTransactions,
+  hasPendingTransactionsAsync,
   beginTransaction,
   recoverPendingTransactions,
 } from "./transactions";

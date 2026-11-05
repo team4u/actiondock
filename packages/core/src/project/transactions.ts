@@ -9,13 +9,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { join } from "node:path";
 import {
   acquireFileLockSync,
   isLockHeld,
   safeReleaseFileLockSync,
 } from "../storage/file-lock";
-import { isProcessAlive } from "../utils";
+import { isProcessAlive, pathExistsAsync } from "../utils";
 import { ActionDockError, PROJECT_BUSY, PROJECT_RECOVERY_REQUIRED } from "../errors";
 import { LOCKFILE_NAME } from "./lockfile";
 import { MANIFEST_FILE_NAME } from "./manifest";
@@ -203,7 +204,11 @@ export async function runFrozenInstall(
 }
 
 /**
- * 检查项目是否存在未完成提交的悬空事务。
+ * 检查项目是否存在未完成提交的悬空事务（同步入口，仅供同步诊断路径）。
+ *
+ * 目录扫描与元数据读取为同步实现：调用方为 beginTransaction 等 CLI 同步
+ * 写路径。异步链路（依赖分发等）必须改用 hasPendingTransactionsAsync，
+ * 避免同步扫描阻塞事件循环。
  */
 export function hasPendingTransactions(projectRoot: string): boolean {
   if (isProjectLockHeld(projectRoot)) {
@@ -221,6 +226,41 @@ export function hasPendingTransactions(projectRoot: string): boolean {
       const metaPath = join(txBaseDir, entry, "transaction.json");
       if (existsSync(metaPath)) {
         const raw = readFileSync(metaPath, "utf-8");
+        const meta = JSON.parse(raw);
+        if (meta.status === "pending") {
+          return true;
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * 检查项目是否存在未完成提交的悬空事务（异步入口，异步链路专用）。
+ *
+ * 决策语义与同步版完全一致；目录扫描与元数据读取走 fs/promises，
+ * 不阻塞事件循环，供执行分发链路（依赖首装检查）消费。
+ */
+export async function hasPendingTransactionsAsync(projectRoot: string): Promise<boolean> {
+  if (isProjectLockHeld(projectRoot)) {
+    return false;
+  }
+
+  const txBaseDir = join(projectRoot, ".actiondock", "transactions");
+  if (!(await pathExistsAsync(txBaseDir))) {
+    return false;
+  }
+
+  try {
+    const entries = await fsPromises.readdir(txBaseDir);
+    for (const entry of entries) {
+      const metaPath = join(txBaseDir, entry, "transaction.json");
+      if (await pathExistsAsync(metaPath)) {
+        const raw = await fsPromises.readFile(metaPath, "utf-8");
         const meta = JSON.parse(raw);
         if (meta.status === "pending") {
           return true;

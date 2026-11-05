@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ActionDockError, INVALID_ARGUMENT, INVALID_PACKAGE_ID, PATH_TRAVERSAL } from "../errors";
@@ -365,6 +366,19 @@ export function assertWithinProjectRoot(
     throw new ActionDockError(INVALID_ARGUMENT, `'${fieldName}' cannot be an absolute path: ${subDir}`);
   }
   assertPathWithinRoot(projectRoot, subDir, fieldName);
+}
+
+/**
+ * 异步判定路径是否存在（基于 fs/promises stat，不阻塞事件循环）。
+ * 各异步链路（宿主链接包扫描、包图构建、悬空事务检查等）共用的单一事实源。
+ */
+export async function pathExistsAsync(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 
