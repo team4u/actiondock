@@ -1,9 +1,6 @@
 import {
-  createActionDock,
   ActionDockError,
-  ACTION_FAILED,
   INVALID_ARGUMENT,
-  type ActionDockService,
   type RunOptions,
   type ProjectConfig,
 } from "@actiondock/core";
@@ -23,7 +20,7 @@ import type {
   Logger,
   StateStore,
 } from "@actiondock/sdk";
-import { ActionRuntimeError, defineAction } from "@actiondock/sdk";
+import { ActionRuntimeError } from "@actiondock/sdk";
 import { FakeClock } from "./clock";
 import { MockProcessExecutor } from "./process";
 import { MemoryStorage } from "./storage";
@@ -31,6 +28,7 @@ import { createTestPlatform } from "./platform";
 import { parseActionRef } from "@actiondock/core/graph";
 import { assertConcreteConfigKey, assertValidConfigDeclarations, isConfigTemplate, resolveConfigDeclaration, validateConfigValue } from "@actiondock/core/project";
 import { MockActionInvoker } from "./actions";
+import { createSharedTestServiceFactory } from "./test-packages";
 
 export { ActionRuntimeError };
 
@@ -425,8 +423,6 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
 
   const actionsMock = options.actionsMock ?? new MockActionInvoker(packageId, clock);
   let actionsRevision = 0;
-  let lastActionsRevision = -1;
-  let lastMockRevision = -1;
 
   const testConfig = new TestConfigStore(
     storage,
@@ -510,9 +506,19 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
   let anonCounter = 0;
   const anonymousActions = new WeakMap<object, string>();
 
-  let sharedServicePromise: Promise<ActionDockService> | undefined;
-
-  let lastActionsSize = -1;
+  const ensureSharedService = createSharedTestServiceFactory({
+    packageId,
+    projectConfig: options.projectConfig,
+    configOverrides: options.configOverrides,
+    actionsMap,
+    actionsRevision: () => actionsRevision,
+    actionsMock,
+    sharedStorage: safeStorage,
+    platform: testPlatform,
+    logger: memoryLogger,
+    eventSink: events,
+    getContractFallback,
+  });
 
   const execute = async <I = unknown, O = unknown>(
     action: ActionDefinition<I, O> | string,
@@ -545,165 +551,7 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
 
     const targetRef = actionRef.includes("/") ? actionRef : `${packageId}/${actionRef}`;
 
-    if (
-      sharedServicePromise &&
-      (lastActionsSize !== actionsMap.size ||
-        lastActionsRevision !== actionsRevision ||
-        lastMockRevision !== actionsMock.revision)
-    ) {
-      const oldService = await sharedServicePromise;
-      await oldService.close();
-      sharedServicePromise = undefined;
-    }
-
-    if (!sharedServicePromise) {
-      lastActionsSize = actionsMap.size;
-      lastActionsRevision = actionsRevision;
-      lastMockRevision = actionsMock.revision;
-      const packageActionsMap = new Map<string, Record<string, ActionDefinition>>();
-      packageActionsMap.set(packageId, {});
-
-      for (const [k, v] of actionsMap) {
-        if (k.includes("/")) {
-          const parsed = parseActionRef(k);
-          const pkg = parsed.packageId!;
-          const actId = parsed.actionId;
-          if (pkg === packageId) {
-            packageActionsMap.get(packageId)![actId] = v;
-          } else {
-            if (!packageActionsMap.has(pkg)) {
-              packageActionsMap.set(pkg, {});
-            }
-            packageActionsMap.get(pkg)![actId] = v;
-          }
-        } else {
-          packageActionsMap.get(packageId)![k] = v;
-        }
-      }
-
-      // 将 actionsMock 中已登记的元数据与默认规则替身纳入包结构，
-      // 使未绑定 default 模拟优先复用真实注册的替身 Action，且短引用走既有 resolveAction 消歧
-      for (const [canonicalRef, spec] of actionsMock.getActionSpecs()) {
-        const pkg = spec.packageId;
-        const actId = spec.actionId;
-        if (!packageActionsMap.has(pkg)) {
-          packageActionsMap.set(pkg, {});
-        }
-        const pkgMap = packageActionsMap.get(pkg)!;
-        const hasDefaultRule = actionsMock.hasRule(canonicalRef, "default");
-        const existingAct = pkgMap[actId];
-
-        if (hasDefaultRule) {
-          const existingContract = existingAct
-            ? {
-                inputSchema: (existingAct as any).inputSchema ?? (existingAct as any).contract?.inputSchema,
-                outputSchema: (existingAct as any).outputSchema ?? (existingAct as any).contract?.outputSchema,
-              }
-            : undefined;
-          const explicit = actionsMock.getContract(canonicalRef, "default");
-          const contract = {
-            inputSchema: explicit?.inputSchema ?? existingContract?.inputSchema,
-            outputSchema: explicit?.outputSchema ?? existingContract?.outputSchema,
-            uses: explicit?.uses ?? existingAct?.uses,
-          };
-          pkgMap[actId] = defineAction({
-            id: actId,
-            inputSchema: contract?.inputSchema,
-            outputSchema: contract?.outputSchema,
-            uses: contract?.uses,
-            run: async (inVal, ctx) => {
-              return actionsMock.handleInvocation(canonicalRef, "default", inVal, ctx);
-            },
-          });
-        } else if (!existingAct) {
-          // 仅注册了具名 Mock（如 primary/fallback），生成契约占位替身 Action，
-          // 使该包纳入 graph 与 catalog；若直接以 default 调用则明确失败
-          const contract = spec.contract;
-          pkgMap[actId] = defineAction({
-            id: actId,
-            inputSchema: contract?.inputSchema,
-            outputSchema: contract?.outputSchema,
-            run: async () => {
-              throw new ActionDockError(
-                ACTION_FAILED,
-                `Action '${canonicalRef}' only has named mock bindings registered, default binding is not available`
-              );
-            },
-          });
-        }
-      }
-
-      const depPackages = Array.from(packageActionsMap.keys()).filter((p) => p !== packageId);
-      const rootDeps: Record<string, string> = {};
-      for (const dep of depPackages) {
-        rootDeps[dep] = "*";
-      }
-
-      const packageActionSpecs: Record<string, { entry: string; uses?: string[] }> = {
-        ...(options.projectConfig?.actions as any),
-      };
-      for (const [actId, actDef] of Object.entries(packageActionsMap.get(packageId) || {})) {
-        const existing = packageActionSpecs[actId] || { entry: actId };
-        const explicitUses = (actDef as any)?.uses || (actDef as any)?.contract?.uses || [];
-        const uses = existing.uses ? [...existing.uses] : [...explicitUses];
-        packageActionSpecs[actId] = {
-          ...existing,
-          uses,
-        };
-      }
-
-      const packagesList: any[] = [
-        {
-          projectConfig: {
-            id: packageId,
-            name: options.projectConfig?.name || packageId,
-            version: options.projectConfig?.version || "1.0.0",
-            description: options.projectConfig?.description || "",
-            actions: packageActionSpecs,
-            config: options.projectConfig?.config,
-            dependencies: {
-              ...options.projectConfig?.dependencies,
-              ...rootDeps,
-            },
-          },
-          actions: packageActionsMap.get(packageId) || {},
-          storage: safeStorage,
-          inMemory: true,
-          configOverrides: options.configOverrides,
-          logger: memoryLogger,
-        },
-      ];
-
-      for (const depPkg of depPackages) {
-        packagesList.push({
-          projectConfig: {
-            id: depPkg,
-            name: depPkg,
-            version: "1.0.0",
-          },
-          actions: packageActionsMap.get(depPkg) || {},
-          storage: safeStorage,
-          inMemory: true,
-          logger: memoryLogger,
-        });
-      }
-
-      const invocationTargets = actionsMock.createInvocationTargetResolver({
-        clock, storage: safeStorage, logger: memoryLogger,
-        eventSink: testPlatform.eventSink ?? events, getContractFallback,
-      });
-      sharedServicePromise = createActionDock({
-        packages: packagesList,
-        platform: { ...testPlatform, invocationTargets },
-        inMemory: true,
-        // 按调用方包显式隔离磁盘配置；空外层字典不代表覆盖每个包。
-        actionBindings: Object.fromEntries(Array.from(packageActionsMap.keys(), (id) => [id, {}])),
-        autoLoadCurrentProject: false,
-        scanLinkedPackages: false,
-      });
-    }
-
-    const service = await sharedServicePromise;
+    const service = await ensureSharedService();
 
     const ticket = await service.execution.start(targetRef, input as JsonValue, execOptions);
     if (!ticket.result) {
