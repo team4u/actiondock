@@ -93,6 +93,7 @@ import {
 } from "./routing";
 import type { ActionDockHost, ActionDockHostOptions, HostEventsPort } from "./types";
 import { createHostPortAdapters } from "./ports";
+import * as hostConfigState from "./config-state";
 import {
   collectIntentMatchedRunsAcrossRuntimes,
   findRunOwnerRuntime,
@@ -111,18 +112,11 @@ import type {
   StatePort,
   StateScopeOptions,
 } from "../service/types";
-import { CAPABILITY_UNAVAILABLE } from "../errors";
-import { createGlobalStorage, redactConfigValueAtPaths, redactConfigValueForDeclarations, readConfigWithProtection, redactConfigValueWithProtection } from "../storage";
+import { createGlobalStorage } from "../storage";
 import { applyRunRecordFilters } from "../storage/run-filter";
 import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
-import {
-  assertConcreteConfigKey,
-  isConfigTemplate,
-  resolveConfigDeclaration,
-  validateConfigValue,
-} from "../project/config-declarations";
 
 function isPackageRuntime(item: unknown): item is PackageRuntime {
   return (
@@ -1607,7 +1601,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     })();
   }
 
-  private getGlobalStorage(): RuntimeStorage {
+  getGlobalStorage(): RuntimeStorage {
     if (!this.globalStorage) {
       const hasInMemoryPackage =
         this.options.packages?.some((item) => {
@@ -1642,136 +1636,20 @@ export class DefaultActionDockHost implements ActionDockHost {
     return this.globalStorage;
   }
 
-  private findAllDeclaredConfigItems(key: string): ConfigItemDefinition[] {
-    const items: ConfigItemDefinition[] = [];
-    for (const runtime of this.listRuntimes()) {
-      const decl = resolveConfigDeclaration(runtime.projectConfig?.config, key);
-      if (decl?.item) {
-        items.push(decl.item);
-      }
-    }
-    return items;
-  }
-
-  private protectGlobalConfigView(view: ConfigValueView): ConfigValueView {
-    if (view.source !== "global") return view;
-    const items = this.findAllDeclaredConfigItems(view.key);
-    if (items.length === 0) return view;
-    // 外部注入的运行时可能持有独立全局库；只能加强它返回的安全值，不能换读 Host 的库。
-    const merged = redactConfigValueForDeclarations(view.value, items);
-    const safe = redactConfigValueAtPaths(merged.value, [...view.redactedPaths, ...merged.redactedPaths]);
-    return { ...view, ...safe, secret: view.secret || merged.secret };
-  }
-
-  private resolveRuntime(packageId?: string): PackageRuntime | undefined {
-    if (packageId) {
-      return this.getRuntime(packageId);
-    }
-    const runtimes = this.listRuntimes();
-    return runtimes.length === 1 ? runtimes[0] : undefined;
-  }
-
-  /**
-   * 解析目标包运行时：未命中时抛出统一的包未找到错误。
-   */
-  private requireRuntime(packageId: string): PackageRuntime {
-    const runtime = this.resolveRuntime(packageId);
-    if (!runtime) {
-      throw new ActionDockError(PACKAGE_NOT_FOUND, `Package '${packageId}' not found in host`);
-    }
-    return runtime;
-  }
-
   async getConfig(packageId: string, key: string): Promise<ConfigValueView> {
-    await this.ensureInitialized();
-    assertConcreteConfigKey(key);
-    if (packageId === "global") {
-      const globalStorage = this.getGlobalStorage();
-      // 原子快照配对读取值与历史保护声明，消除并发删除造成的值与规则错配
-      const snapshot = readConfigWithProtection(globalStorage, key);
-      const configured = snapshot !== undefined;
-      const items = this.findAllDeclaredConfigItems(key);
-      const redacted = redactConfigValueWithProtection(
-        snapshot?.value,
-        items,
-        snapshot?.protection
-      );
-      return {
-        key,
-        configured,
-        secret: redacted.secret,
-        source: configured ? "global" : null,
-        value: redacted.value,
-        redactedPaths: redacted.redactedPaths,
-      };
-    }
-    return this.protectGlobalConfigView(await this.requireRuntime(packageId).getConfig(key));
+    return hostConfigState.getConfig(this, packageId, key);
   }
 
   async setConfig(packageId: string, key: string, value: JsonValue): Promise<void> {
-    await this.ensureInitialized();
-    assertConcreteConfigKey(key);
-    if (packageId === "global") {
-      const items = this.findAllDeclaredConfigItems(key);
-      for (const item of items) {
-        validateConfigValue(key, value, item);
-      }
-      // 传递全部已加载包各自解析出的有效声明并集（各包内具体键优先于模板），
-      // 由存储统一判定整键加密并合并历史保护
-      await this.getGlobalStorage().setConfig(
-        key,
-        value,
-        items.length > 0 ? { declarations: items } : undefined
-      );
-      return;
-    }
-    await this.requireRuntime(packageId).setConfig(key, value);
+    return hostConfigState.setConfig(this, packageId, key, value);
   }
 
   async deleteConfig(packageId: string, key: string): Promise<boolean> {
-    await this.ensureInitialized();
-    assertConcreteConfigKey(key);
-    if (packageId === "global") {
-      return await this.getGlobalStorage().deleteConfig(key);
-    }
-    return await this.requireRuntime(packageId).deleteConfig(key);
+    return hostConfigState.deleteConfig(this, packageId, key);
   }
 
   async listConfig(packageId: string): Promise<ConfigValueView[]> {
-    await this.ensureInitialized();
-    if (packageId === "global") {
-      const globalStorage = this.getGlobalStorage();
-      const all = globalStorage.listConfig();
-      const views: ConfigValueView[] = [];
-      for (const key of Object.keys(all)) {
-        if (isConfigTemplate(key)) {
-          continue;
-        }
-        // 同源原子重读：值与历史保护声明取自同一次读取；
-        // 行在列键之后又被并发删除时跳过该项，不回退旧值
-        const snapshot = readConfigWithProtection(globalStorage, key);
-        if (snapshot === undefined) {
-          continue;
-        }
-        const items = this.findAllDeclaredConfigItems(key);
-        const redacted = redactConfigValueWithProtection(
-          snapshot.value,
-          items,
-          snapshot.protection
-        );
-        views.push({
-          key,
-          configured: true,
-          secret: redacted.secret,
-          source: "global",
-          value: redacted.value,
-          redactedPaths: redacted.redactedPaths,
-        });
-      }
-      return views;
-    }
-    const views = await this.requireRuntime(packageId).listConfig();
-    return views.map((view) => this.protectGlobalConfigView(view));
+    return hostConfigState.listConfig(this, packageId);
   }
 
   async getState<T extends JsonValue = JsonValue>(
@@ -1780,8 +1658,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     key: string,
     options?: StateScopeOptions
   ): Promise<T | undefined> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).getState<T>(actionId, key, options);
+    return hostConfigState.getState<T>(this, packageId, actionId, key, options);
   }
 
   async setState<T extends JsonValue = JsonValue>(
@@ -1791,13 +1668,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     value: T,
     options?: StateScopeOptions
   ): Promise<void> {
-    await this.ensureInitialized();
-    const runtime = this.requireRuntime(packageId);
-    if (actionId !== undefined) {
-      await runtime.setActionState<T>(actionId, key, value, options);
-    } else {
-      await runtime.setState<T>(key, value, options);
-    }
+    return hostConfigState.setState<T>(this, packageId, actionId, key, value, options);
   }
 
   async deleteState(
@@ -1806,8 +1677,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     key: string,
     options?: StateScopeOptions
   ): Promise<boolean> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).deleteState(actionId, key, options);
+    return hostConfigState.deleteState(this, packageId, actionId, key, options);
   }
 
   async listStateKeys(
@@ -1815,8 +1685,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     actionId?: string,
     options?: StateScopeOptions
   ): Promise<string[]> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).listStateKeys(actionId, options);
+    return hostConfigState.listStateKeys(this, packageId, actionId, options);
   }
 
   async clearState(
@@ -1824,26 +1693,14 @@ export class DefaultActionDockHost implements ActionDockHost {
     actionId?: string,
     options?: StateScopeOptions
   ): Promise<number> {
-    await this.ensureInitialized();
-    return this.requireRuntime(packageId).clearState(actionId, options);
+    return hostConfigState.clearState(this, packageId, actionId, options);
   }
 
   async listStateEntries(
     packageId: string,
     options?: any
   ): Promise<StateEntry[]> {
-    await this.ensureInitialized();
-    const runtime = this.resolveRuntime(packageId);
-    if (!runtime) {
-      throw new ActionDockError(
-        CAPABILITY_UNAVAILABLE,
-        `CAPABILITY_UNAVAILABLE: Package '${packageId}' not found in host`
-      );
-    }
-    if (!runtime.listStateEntries) {
-      return [];
-    }
-    return runtime.listStateEntries(options);
+    return hostConfigState.listStateEntries(this, packageId, options);
   }
 
   /**
