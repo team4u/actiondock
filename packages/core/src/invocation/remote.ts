@@ -16,8 +16,7 @@ import { parseActionRef } from "../catalog/resolve-action";
 import {
   REDACTED_PLACEHOLDER,
   sanitizeStringWithToken,
-  sanitizeUrlForLog,
-  INVALID_URL_PLACEHOLDER,
+  sanitizeServerUrlForLog,
 } from "../security/sanitize";
 import { RemoteActionDockService } from "../service/remote";
 import type { ActionSpec } from "../package/types";
@@ -45,21 +44,8 @@ const DEFAULT_DISCOVERY_TIMEOUT_MS = 10000;
 
 /**
  * 过滤 URL 中携带的用户、密码凭据与敏感查询参数，防止泄漏至日志或异常元数据。
- * 实现委托 security/sanitize 单一事实源，此处仅绑定默认查询参数脱敏策略。
+ * 脱敏实现收敛于 security/sanitize 单一事实源，此处仅消费。
  */
-function sanitizeServerUrl(urlStr: string): string {
-  const fallback = sanitizeUrlForLog(urlStr);
-  // 不可解析的 URL 统一输出占位符，不泄漏原始输入
-  return fallback === urlStr ? INVALID_URL_PLACEHOLDER : fallback;
-}
-
-/**
- * 脱敏字符串中的敏感 Token 与 URL 凭据。
- * 实现委托 security/sanitize 单一事实源。
- */
-function sanitizeString(str: string, token?: string): string {
-  return sanitizeStringWithToken(str, token);
-}
 
 /**
  * 格式化脱敏错误信息。
@@ -68,7 +54,7 @@ function sanitizeErrorMessage(msg?: unknown, token?: string): string {
   if (typeof msg !== "string") {
     return "";
   }
-  return sanitizeString(msg, token);
+  return sanitizeStringWithToken(msg, token);
 }
 
 /**
@@ -79,10 +65,10 @@ function sanitizeDetails<T>(val: T, token?: string): T {
     return val;
   }
   if (typeof val === "string") {
-    return sanitizeString(val, token) as unknown as T;
+    return sanitizeStringWithToken(val, token) as unknown as T;
   }
   if (val instanceof Error) {
-    return sanitizeString(val.message, token) as unknown as T;
+    return sanitizeStringWithToken(val.message, token) as unknown as T;
   }
   if (Array.isArray(val)) {
     return val.map((item) => sanitizeDetails(item, token)) as unknown as T;
@@ -299,7 +285,7 @@ export class RemoteInvocationExecutor {
       : parsedRef.actionId;
 
     const logger = context.logger ?? this.logger;
-    const sanitizedTarget = sanitizeServerUrl(target.serverUrl);
+    const sanitizedTarget = sanitizeServerUrlForLog(target.serverUrl);
 
     const makeDetails = (resultUnknown: boolean, remoteRunId?: string, extra?: Record<string, unknown>) =>
       buildErrorDetails(actionStr, metadata, childRequestId, resultUnknown, remoteRunId, extra);

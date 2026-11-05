@@ -55,6 +55,18 @@ export function sanitizeUrlForLog(urlStr: string, options?: SanitizeUrlOptions):
 }
 
 /**
+ * 脱敏服务端 URL 供日志输出。
+ *
+ * 绑定默认查询参数脱敏策略，并对无法确认已脱敏的原始输入统一输出占位符，
+ * 防止不可解析 URL 原文泄漏至日志或异常元数据。
+ */
+export function sanitizeServerUrlForLog(urlStr: string): string {
+  const fallback = sanitizeUrlForLog(urlStr);
+  // 不可解析的 URL 统一输出占位符，不泄漏原始输入
+  return fallback === urlStr ? INVALID_URL_PLACEHOLDER : fallback;
+}
+
+/**
  * 脱敏字符串中的敏感 Token 与 URL 凭据。
  *
  * 依次处理：字面 Token 整体替换、URL userinfo 凭据（http://user:pass@host）
