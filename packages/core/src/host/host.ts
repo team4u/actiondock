@@ -128,6 +128,21 @@ function isPackageRuntime(item: unknown): item is PackageRuntime {
   );
 }
 
+/** 子调用目标解析结果（createActionInvoker 委托链的中间模型） */
+interface ResolvedInvocationTarget {
+  targetPackageId: string;
+  targetActionId: string;
+  /** 本地分发目标 runtime；远端绑定时为 undefined */
+  targetRuntime: PackageRuntime | undefined;
+  targetScope: string | undefined;
+  isRemote: boolean;
+  remoteProfile: string | undefined;
+  /** 目标要求显式 uses 声明（远端绑定或 invocationTargets 覆盖） */
+  requiresExplicitUses: boolean;
+  isLogicalSamePackage: boolean;
+  isPhysicalSameRuntime: boolean;
+}
+
 /** 并发解析运行记录归属包（公共端口查询，不新建执行服务） */
 async function findRunOwnerRuntime(
   runtimes: readonly PackageRuntime[],
@@ -971,113 +986,16 @@ export class DefaultActionDockHost implements ActionDockHost {
     ): Promise<unknown> => {
       if (this.isClosed) throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed");
       if (context.signal.aborted) throw new ActionDockError(ACTION_CANCELLED, "Caller invocation is cancelled");
-      const parsed = parseActionRef(childAction);
-      // 裸引用仍由既有解析器消歧；远端专属依赖须使用完全限定引用。
-      const localResolved = parsed.packageId ? undefined : resolveAction(childAction, {
-        caller: callerRuntime.packageId,
-        graph: this.graph,
-        catalog: this.catalog,
-      });
-      const targetPackageId = parsed.packageId ?? localResolved!.package.id;
-      const targetActionId = parsed.actionId;
-      const canonicalRef = `${targetPackageId}/${targetActionId}`;
-      const canonicalActionRef = { packageId: targetPackageId, actionId: targetActionId };
-      const callerBindings = this.actionBindings.get(callerRuntime.packageId) ?? {};
-      const isNamedTarget = Boolean(options?.binding && options.binding !== "default");
 
-      // 目标装配是同步解析，不在此引入另一条执行或网络调用链。
-      const targetOverride = this.options.platform?.invocationTargets?.resolve(
-        canonicalActionRef,
-        options,
-        {
-          packageId: callerRuntime.packageId,
-          actionId: context.caller?.actionId,
-        }
-      );
-
-      let targetRuntime: PackageRuntime | undefined;
-      let targetScope: string | undefined;
-      let isRemote = false;
-      let remoteProfile: string | undefined;
-
-      if (targetOverride) {
-        if (targetOverride.runtime.packageId !== targetPackageId) {
-          throw new ActionDockError(
-            INVALID_ACTION_REF,
-            `Invocation target packageId mismatch: expected '${targetPackageId}', got '${targetOverride.runtime.packageId}'`
-          );
-        }
-        targetRuntime = targetOverride.runtime;
-        this.extraRuntimes.add(targetRuntime);
-        this.bindRuntime(targetRuntime);
-        targetScope = targetOverride.scope ?? (isNamedTarget ? `binding:${options?.binding}` : undefined);
-        if (targetScope) this.extraRuntimeScopes.set(targetRuntime, targetScope);
-      } else {
-        // 没有绑定的旧调用不引入额外的清单命名约束，保持编程式 Runtime 兼容。
-        const binding = options?.binding !== undefined || Object.hasOwn(callerBindings, canonicalRef)
-          ? resolveActionBinding(callerBindings, canonicalRef, options?.binding)
-          : undefined;
-        if (binding?.type === "remote") {
-          isRemote = true;
-          remoteProfile = binding.profile;
-          targetScope = `profile:${binding.profile}`;
-        } else {
-          isRemote = false;
-          if (!localResolved) {
-            resolveAction(childAction, { caller: callerRuntime.packageId, graph: this.graph, catalog: this.catalog });
-          }
-          const isLogicalSamePackage = targetPackageId === callerRuntime.packageId;
-          targetRuntime = isLogicalSamePackage ? callerRuntime : this.getRuntime(targetPackageId);
-          if (targetRuntime) targetScope = this.extraRuntimeScopes.get(targetRuntime);
-          if (!targetRuntime) {
-            throw new ActionDockError(PACKAGE_NOT_FOUND, packageNotFoundMessage(targetPackageId, this.failedLinkedPackages));
-          }
-        }
-      }
-
-      const isLogicalSamePackage = targetPackageId === callerRuntime.packageId;
-      const isPhysicalSameRuntime = Boolean(targetRuntime && targetRuntime === callerRuntime);
-      const requiresExplicitUses = Boolean(
-        isRemote ||
-        targetOverride?.requiresExplicitUses ||
-        (isNamedTarget && targetOverride !== undefined)
-      );
+      const target = this.resolveInvocationTarget(callerRuntime, childAction, context, options);
 
       // 跨包 uses 依赖声明校验（统一委托 InvocationPolicy 单一事实源）
-      if (!isLogicalSamePackage || requiresExplicitUses) {
-        let declaredUses = context.caller?.declaredUses;
-        if (!declaredUses) {
-          try {
-            const callerSpec = await callerRuntime.describeAction(context.caller?.actionId || "");
-            declaredUses = callerSpec.uses;
-          } catch {
-            // 忽略规范提取异常
-          }
-        }
-        const authErr = this.policy.checkUsesAuthorization(
-          {
-            packageId: callerRuntime.packageId,
-            actionId: context.caller?.actionId || "",
-            declaredUses,
-          },
-          {
-            packageId: targetPackageId,
-            actionId: targetActionId,
-            requiresExplicitUses,
-          },
-          this.graph
-        );
-        if (authErr) {
-          const hint = (authErr.details as any)?.hint;
-          const msg = hint ? `${authErr.message}\n${hint}` : authErr.message;
-          throw new ActionDockError(authErr.code, msg, authErr.details, undefined, hint);
-        }
-      }
+      await this.authorizeSubInvocationUses(callerRuntime, target, context);
 
       // 调用嵌套深度限制校验
       const depthErr = this.policy.checkCallDepth(
         context.callStack,
-        targetActionId,
+        target.targetActionId,
         context.maxCallDepth
       );
       if (depthErr) {
@@ -1087,10 +1005,10 @@ export class DefaultActionDockHost implements ActionDockHost {
       // 调用链环路死锁检测
       const cycle = this.policy.checkCycle(
         context.callStack,
-        targetActionId,
-        targetPackageId,
+        target.targetActionId,
+        target.targetPackageId,
         callerRuntime.packageId,
-        targetScope
+        target.targetScope
       );
       if (cycle.error) {
         throw new ActionDockError(cycle.error.code, cycle.error.message, cycle.error.details);
@@ -1112,56 +1030,28 @@ export class DefaultActionDockHost implements ActionDockHost {
 
       try {
         const nextCallStack = [...context.callStack, cycle.callKey];
-        if (isRemote) {
-          const candidate = this.catalog.find({ packageId: targetPackageId, actionId: targetActionId })[0];
+        if (target.isRemote) {
+          const candidate = this.catalog.find({ packageId: target.targetPackageId, actionId: target.targetActionId })[0];
           return await this.remoteInvoker.invoke(
-            this.remoteTargets.get(remoteProfile!)!,
-            { packageId: targetPackageId, actionId: targetActionId },
+            this.remoteTargets.get(target.remoteProfile!)!,
+            { packageId: target.targetPackageId, actionId: target.targetActionId },
             childInput,
             { ...context, callStack: nextCallStack },
-            { binding: options?.binding ?? "default", profile: remoteProfile! },
+            { binding: options?.binding ?? "default", profile: target.remoteProfile! },
             candidate?.contract
           );
         }
-        const targetOwner = context.owner
-          ? {
-              tenantId: context.owner.tenantId,
-              principalId: context.owner.principalId,
-              packageInstanceId: isPhysicalSameRuntime
-                ? (context.owner.packageInstanceId || callerRuntime.identity.instanceId)
-                : targetRuntime!.identity.instanceId,
-              generationId: isPhysicalSameRuntime
-                ? (context.owner.generationId || callerRuntime.identity.generation)
-                : targetRuntime!.identity.generation,
-            }
-          : undefined;
 
-        const subInvocationContext: InvocationContext = {
-          runId: context.runId,
-          rootRunId: context.rootRunId,
-          parentRunId: context.parentRunId,
-          caller: context.caller,
-          callStack: nextCallStack,
-          targetScope,
-          package: targetRuntime!.identity,
-          signal: context.signal,
-          timeoutMs: context.timeoutMs,
-          config: context.config,
-          requestId: context.requestId,
-          tenantId: context.tenantId,
-          principalId: context.principalId,
-          hostSessionId: context.hostSessionId || this.hostSessionId,
-          maxCallDepth: context.maxCallDepth ?? this.maxCallDepth,
-          logger: context.logger,
-          progress: context.progress,
-          process: context.process,
-          owner: targetOwner,
-          origin: context.origin,
-        };
+        const subInvocationContext = this.buildSubInvocationContext({
+          callerRuntime,
+          target,
+          context,
+          nextCallStack,
+        });
 
         const ticket = await this.dispatchLocalInvocation(
-          targetRuntime!,
-          targetActionId,
+          target.targetRuntime!,
+          target.targetActionId,
           childInput,
           subInvocationContext
         );
@@ -1176,6 +1066,191 @@ export class DefaultActionDockHost implements ActionDockHost {
       } finally {
         this.policy.releaseSubRun(rootRunId);
       }
+    };
+  }
+
+  /**
+   * 解析子调用目标：引用解析 → invocationTargets 覆盖 → 绑定解析（remote/local）。
+   *
+   * 同步纯解析阶段：不引入执行或网络调用链；override 命中时注册额外 runtime
+   * 并回填作用域标记，远端绑定仅记录 profile 与作用域，不含 runtime。
+   */
+  private resolveInvocationTarget(
+    callerRuntime: PackageRuntime,
+    childAction: ActionRef | string,
+    context: InvocationContext,
+    options?: ActionInvokeOptions
+  ): ResolvedInvocationTarget {
+    const parsed = parseActionRef(childAction);
+    // 裸引用仍由既有解析器消歧；远端专属依赖须使用完全限定引用。
+    const localResolved = parsed.packageId ? undefined : resolveAction(childAction, {
+      caller: callerRuntime.packageId,
+      graph: this.graph,
+      catalog: this.catalog,
+    });
+    const targetPackageId = parsed.packageId ?? localResolved!.package.id;
+    const targetActionId = parsed.actionId;
+    const canonicalRef = `${targetPackageId}/${targetActionId}`;
+    const canonicalActionRef = { packageId: targetPackageId, actionId: targetActionId };
+    const callerBindings = this.actionBindings.get(callerRuntime.packageId) ?? {};
+    const isNamedTarget = Boolean(options?.binding && options.binding !== "default");
+
+    // 目标装配是同步解析，不在此引入另一条执行或网络调用链。
+    const targetOverride = this.options.platform?.invocationTargets?.resolve(
+      canonicalActionRef,
+      options,
+      {
+        packageId: callerRuntime.packageId,
+        actionId: context.caller?.actionId,
+      }
+    );
+
+    let targetRuntime: PackageRuntime | undefined;
+    let targetScope: string | undefined;
+    let isRemote = false;
+    let remoteProfile: string | undefined;
+
+    if (targetOverride) {
+      if (targetOverride.runtime.packageId !== targetPackageId) {
+        throw new ActionDockError(
+          INVALID_ACTION_REF,
+          `Invocation target packageId mismatch: expected '${targetPackageId}', got '${targetOverride.runtime.packageId}'`
+        );
+      }
+      targetRuntime = targetOverride.runtime;
+      this.extraRuntimes.add(targetRuntime);
+      this.bindRuntime(targetRuntime);
+      targetScope = targetOverride.scope ?? (isNamedTarget ? `binding:${options?.binding}` : undefined);
+      if (targetScope) this.extraRuntimeScopes.set(targetRuntime, targetScope);
+    } else {
+      // 没有绑定的旧调用不引入额外的清单命名约束，保持编程式 Runtime 兼容。
+      const binding = options?.binding !== undefined || Object.hasOwn(callerBindings, canonicalRef)
+        ? resolveActionBinding(callerBindings, canonicalRef, options?.binding)
+        : undefined;
+      if (binding?.type === "remote") {
+        isRemote = true;
+        remoteProfile = binding.profile;
+        targetScope = `profile:${binding.profile}`;
+      } else {
+        isRemote = false;
+        if (!localResolved) {
+          resolveAction(childAction, { caller: callerRuntime.packageId, graph: this.graph, catalog: this.catalog });
+        }
+        const isLogicalSamePackage = targetPackageId === callerRuntime.packageId;
+        targetRuntime = isLogicalSamePackage ? callerRuntime : this.getRuntime(targetPackageId);
+        if (targetRuntime) targetScope = this.extraRuntimeScopes.get(targetRuntime);
+        if (!targetRuntime) {
+          throw new ActionDockError(PACKAGE_NOT_FOUND, packageNotFoundMessage(targetPackageId, this.failedLinkedPackages));
+        }
+      }
+    }
+
+    const isLogicalSamePackage = targetPackageId === callerRuntime.packageId;
+    const isPhysicalSameRuntime = Boolean(targetRuntime && targetRuntime === callerRuntime);
+    const requiresExplicitUses = Boolean(
+      isRemote ||
+      targetOverride?.requiresExplicitUses ||
+      (isNamedTarget && targetOverride !== undefined)
+    );
+
+    return {
+      targetPackageId,
+      targetActionId,
+      targetRuntime,
+      targetScope,
+      isRemote,
+      remoteProfile,
+      requiresExplicitUses,
+      isLogicalSamePackage,
+      isPhysicalSameRuntime,
+    };
+  }
+
+  /**
+   * 跨包 uses 依赖声明校验：声明缺失时回退拉取调用方动作规范。
+   * 同包且无显式覆盖时跳过；授权失败透传策略错误（含 hint 拼接）。
+   */
+  private async authorizeSubInvocationUses(
+    callerRuntime: PackageRuntime,
+    target: ResolvedInvocationTarget,
+    context: InvocationContext
+  ): Promise<void> {
+    if (!target.isLogicalSamePackage || target.requiresExplicitUses) {
+      let declaredUses = context.caller?.declaredUses;
+      if (!declaredUses) {
+        try {
+          const callerSpec = await callerRuntime.describeAction(context.caller?.actionId || "");
+          declaredUses = callerSpec.uses;
+        } catch {
+          // 忽略规范提取异常
+        }
+      }
+      const authErr = this.policy.checkUsesAuthorization(
+        {
+          packageId: callerRuntime.packageId,
+          actionId: context.caller?.actionId || "",
+          declaredUses,
+        },
+        {
+          packageId: target.targetPackageId,
+          actionId: target.targetActionId,
+          requiresExplicitUses: target.requiresExplicitUses,
+        },
+        this.graph
+      );
+      if (authErr) {
+        const hint = (authErr.details as any)?.hint;
+        const msg = hint ? `${authErr.message}\n${hint}` : authErr.message;
+        throw new ActionDockError(authErr.code, msg, authErr.details, undefined, hint);
+      }
+    }
+  }
+
+  /**
+   * 组装本地子调用上下文：owner 三元（物理同运行时回退调用方实例标识）
+   * 与十五字段子运行上下文展开。
+   */
+  private buildSubInvocationContext(args: {
+    callerRuntime: PackageRuntime;
+    target: ResolvedInvocationTarget;
+    context: InvocationContext;
+    nextCallStack: string[];
+  }): InvocationContext {
+    const { callerRuntime, target, context, nextCallStack } = args;
+    const targetOwner = context.owner
+      ? {
+          tenantId: context.owner.tenantId,
+          principalId: context.owner.principalId,
+          packageInstanceId: target.isPhysicalSameRuntime
+            ? (context.owner.packageInstanceId || callerRuntime.identity.instanceId)
+            : target.targetRuntime!.identity.instanceId,
+          generationId: target.isPhysicalSameRuntime
+            ? (context.owner.generationId || callerRuntime.identity.generation)
+            : target.targetRuntime!.identity.generation,
+        }
+      : undefined;
+
+    return {
+      runId: context.runId,
+      rootRunId: context.rootRunId,
+      parentRunId: context.parentRunId,
+      caller: context.caller,
+      callStack: nextCallStack,
+      targetScope: target.targetScope,
+      package: target.targetRuntime!.identity,
+      signal: context.signal,
+      timeoutMs: context.timeoutMs,
+      config: context.config,
+      requestId: context.requestId,
+      tenantId: context.tenantId,
+      principalId: context.principalId,
+      hostSessionId: context.hostSessionId || this.hostSessionId,
+      maxCallDepth: context.maxCallDepth ?? this.maxCallDepth,
+      logger: context.logger,
+      progress: context.progress,
+      process: context.process,
+      owner: targetOwner,
+      origin: context.origin,
     };
   }
 
