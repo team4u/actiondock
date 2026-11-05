@@ -26,6 +26,7 @@ import {
 import {
   listLinkedPackages,
 } from "@actiondock/core/registry";
+import { collectLinkedPackageSummaries } from "../services/linked-packages";
 import { Command } from "commander";
 import {
   ArgumentError,
@@ -192,32 +193,14 @@ export function registerPlaybookCommands(program: Command, context?: CliContext)
         return;
       }
 
-      const aggregated: Array<{
-        packageId: string;
-        packageName: string;
-        path: string;
-        playbooks: Array<{ id: string; description?: string }>;
-      }> = [];
-
-      for (const pkg of linkedList) {
-        if (!existsSync(pkg.path)) continue;
-        try {
-          const config = loadProjectConfig(pkg.path);
-          const pbs = loadPlaybooks(pkg.path, config.playbooksDir);
-          const list = Array.from(pbs.values()).map((p) => ({
-            id: p.id,
-            description: p.description,
-          }));
-          aggregated.push({
-            packageId: pkg.id,
-            packageName: pkg.name,
-            path: pkg.path,
-            playbooks: list,
-          });
-        } catch {
-          // 单个链接包清单损坏或 Playbook 加载失败时跳过，继续聚合其余包
-        }
-      }
+      const aggregated = await collectLinkedPackageSummaries(context, ({ entry, config }) => ({
+        packageId: entry.id,
+        packageName: entry.name,
+        path: entry.path,
+        playbooks: Array.from(loadPlaybooks(entry.path, config.playbooksDir).values()).map(
+          (p) => ({ id: p.id, description: p.description })
+        ),
+      }));
 
       let filteredPackages: typeof aggregated = [];
       let isFallback = false;
@@ -425,20 +408,13 @@ export function registerPlaybookCommands(program: Command, context?: CliContext)
         if (linkedList.length === 0) {
           throw new ArgumentError(`${NO_PROJECT_NO_LINKED_MESSAGE} Please run 'ad link' inside a package first.`);
         }
-        for (const pkg of linkedList) {
-          if (!existsSync(pkg.path)) continue;
-          try {
-            const config = loadProjectConfig(pkg.path);
-            const playbooks = loadPlaybooks(pkg.path, config.playbooksDir);
-            targets.push({
-              root: pkg.path,
-              packageId: pkg.id,
-              playbooks: Array.from(playbooks.values()),
-            });
-          } catch {
-            // 单个链接包清单损坏或 Playbook 加载失败时跳过，不阻断整体校验
-          }
-        }
+        targets.push(
+          ...(await collectLinkedPackageSummaries(context, ({ entry, config }) => ({
+            root: entry.path,
+            packageId: entry.id,
+            playbooks: Array.from(loadPlaybooks(entry.path, config.playbooksDir).values()),
+          })))
+        );
       }
 
       const results: Array<{ id: string; packageId: string; valid: boolean; warnings: string[]; errors: string[] }> = [];

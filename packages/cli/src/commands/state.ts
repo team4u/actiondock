@@ -12,13 +12,13 @@ import {
   listLinkedPackages,
 } from "@actiondock/core/registry";
 import type { ResolvedTarget } from "@actiondock/core/profile";
-import { existsSync } from "node:fs";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, NO_PROJECT_NO_LINKED_MESSAGE } from "../errors";
 import { renderResult, renderStateList, writeStderr, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
 import { addStoredValueOptions, splitStoredValueArgs } from "../utils/value-input";
 import { resolveStoredValue } from "../services/value-input";
+import { collectLinkedPackageSummaries } from "../services/linked-packages";
 import {
   applyTargetOptions,
   getEffectiveOptions,
@@ -220,8 +220,8 @@ async function renderProjectScopedStateList(
 async function renderLinkedPackagesStateList(args: StateListRenderArgs): Promise<void> {
   const { service, actionId, prefix, options, effectiveIntent, shouldFallback, context } = args;
 
-  // 扫描所有链接的包状态
-  const linked = listLinkedPackages();
+  // 扫描所有链接的包状态（与 playbook 命令同口径透传 customHome 寻址注册表）
+  const linked = listLinkedPackages(context?.customHome);
   if (linked.length === 0) {
     renderResult(
       [],
@@ -234,11 +234,8 @@ async function renderLinkedPackagesStateList(args: StateListRenderArgs): Promise
     return;
   }
 
-  const aggregatedKeys: string[] = [];
-  for (const pkg of linked) {
-    if (!existsSync(pkg.path)) continue;
-    try {
-      const config = loadProjectConfig(pkg.path);
+  const aggregatedKeys = (
+    await collectLinkedPackageSummaries(context, async ({ config }) => {
       const keys = (await service.management?.state.list(
         config.id,
         actionId,
@@ -247,13 +244,9 @@ async function renderLinkedPackagesStateList(args: StateListRenderArgs): Promise
           prefix,
         }
       )) ?? [];
-      for (const k of keys) {
-        aggregatedKeys.push(`${config.id}/${k}`);
-      }
-    } catch {
-      // 单个链接包清单损坏或状态读取失败时跳过，继续聚合其余包
-    }
-  }
+      return keys.map((k) => `${config.id}/${k}`);
+    })
+  ).flat();
 
   const filterRes = filterWithFallbackInfo(
     aggregatedKeys,
