@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DATA_DIR_IN_USE, DATA_DIR_RECOVERY_REQUIRED } from "../errors";
 import { isProcessAlive } from "../utils";
+import { writeJsonAtomicSync } from "./atomic-json";
 import {
   acquireFileLockSync,
   safeReleaseFileLockSync,
@@ -114,20 +115,9 @@ export class DataDirLock {
       }
 
       const content = JSON.stringify(this.info, null, 2);
-      if (isDir) {
-        const metaPath = join(this.lockDirPath, "metadata.json");
-        const tmpPath = join(
-          this.lockDirPath,
-          `metadata.json.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
-        );
-        writeFileSync(tmpPath, content, { mode: 0o600 });
-        renameSync(tmpPath, metaPath);
-      } else {
-        // 兼容单文件模式
-        const tmpPath = `${this.lockDirPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
-        writeFileSync(tmpPath, content, { mode: 0o600 });
-        renameSync(tmpPath, this.lockDirPath);
-      }
+      // 目录模式写入 metadata.json，兼容单文件模式直接写锁文件本身
+      const targetPath = isDir ? join(this.lockDirPath, "metadata.json") : this.lockDirPath;
+      writeJsonAtomicSync(targetPath, content, { mode: 0o600 });
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       console.warn(

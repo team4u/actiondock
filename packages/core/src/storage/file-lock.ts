@@ -22,6 +22,15 @@ export const DEFAULT_FILE_LOCK_RETRY_DELAY_MS = 25;
 export const DEFAULT_FILE_LOCK_HEARTBEAT_MS = 3000;
 export const LOCK_METADATA_FILE = "metadata.json";
 
+/**
+ * 锁元数据临时文件路径：文件名含进程号与随机片段，
+ * 确保同进程内多次写入及跨进程并发写入互不冲突。
+ * 临时文件固定生成在锁目录内，与目标文件同文件系统，保证 rename 原子性。
+ */
+function lockTempPathFor(metaPath: string): string {
+  return join(dirname(metaPath), `meta.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
+}
+
 export interface FileLockMetadata {
   pid: number;
   token: string;
@@ -414,7 +423,7 @@ function* acquireLockMachine(
               };
 
               const metaPath = join(lockPath, LOCK_METADATA_FILE);
-              const tmpPath = join(lockPath, `meta.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
+              const tmpPath = lockTempPathFor(metaPath);
               yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
               yield (d: LockDriver<any>) => d.rename(tmpPath, metaPath);
 
@@ -469,7 +478,7 @@ function* acquireLockMachine(
     };
 
     const metaPath = join(lockPath, LOCK_METADATA_FILE);
-    const tmpPath = join(lockPath, `meta.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
+    const tmpPath = lockTempPathFor(metaPath);
 
     try {
       yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });

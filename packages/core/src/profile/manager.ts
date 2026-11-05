@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { toSnakeUpperCase } from "../runtime/env";
 import { getActionDockHome } from "../utils";
+import { writeJsonAtomicSync } from "../storage/atomic-json";
 import { ActionDockError, INVALID_ARGUMENT, PROFILE_NOT_FOUND } from "../errors";
 import type {
   ProfileEntry,
@@ -117,10 +118,7 @@ export function saveProfiles(data: ProfilesConfig, customHome?: string): void {
     // Ignore
   }
 
-  writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", {
-    encoding: "utf-8",
-    mode: 0o600,
-  });
+  writeJsonAtomicSync(filePath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
 
   try {
     chmodSync(filePath, 0o600);

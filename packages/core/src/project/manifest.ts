@@ -1,6 +1,7 @@
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { ActionDockManifest } from "./types";
+import { writeJsonAtomicSync } from "../storage/atomic-json";
 import { assertValidConfigDeclarations, validateConfigDeclarations } from "./config-declarations";
 import { isPathOutsideBoundary, PACKAGE_ID_REGEX } from "../utils";
 import {
@@ -78,7 +79,7 @@ export function loadManifest(projectRoot: string): ActionDockManifest | null {
  */
 export function saveManifest(projectRoot: string, manifest: ActionDockManifest): void {
   const filePath = join(projectRoot, MANIFEST_FILE_NAME);
-  writeFileSync(filePath, JSON.stringify(manifest, null, 2) + "\n", "utf-8");
+  writeJsonAtomicSync(filePath, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o644 });
 }
 
 /**

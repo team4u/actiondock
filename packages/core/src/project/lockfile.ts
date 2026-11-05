@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { computeManifestDigest, parseJsonWithoutDuplicates } from "./digest";
 import { MANIFEST_FILE_NAME } from "./manifest";
+import { writeJsonAtomicSync } from "../storage/atomic-json";
 import {
   ActionDockError,
   LOCKFILE_CORRUPTED,
@@ -158,7 +159,7 @@ export function saveLockfile(projectRoot: string, lockfile: ActionDockLockfile):
     packages: sortedPackages,
   };
 
-  writeFileSync(filePath, JSON.stringify(payload, null, 2) + "\n", "utf-8");
+  writeJsonAtomicSync(filePath, JSON.stringify(payload, null, 2) + "\n", { mode: 0o644 });
 }
 
 /**
