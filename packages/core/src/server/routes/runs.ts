@@ -5,7 +5,9 @@ import {
   EVENT_CURSOR_EXPIRED,
   EXECUTION_FAILED,
   INVALID_ARGUMENT,
+  INVALID_JSON,
   PACKAGE_FORBIDDEN,
+  REQUEST_TOO_LARGE,
   RUN_ALREADY_FINISHED,
   RUN_INTERRUPTED,
   RUN_NOT_FOUND,
@@ -16,7 +18,7 @@ import { isTerminalRunStatus } from "../../storage/types";
 import type { ExecutionEvent, RunRecord } from "@actiondock/sdk";
 import { createAbortError } from "../../ipc/service";
 import { parseDuration } from "../../utils";
-import { readJsonBody } from "../body";
+import { InvalidJsonError, readJsonBody, RequestTooLargeError } from "../body";
 import { parseActionRef } from "../../catalog/resolve-action";
 import { getSubPath, isActionAllowedByPolicy, isFullAccessGranted, isPackageAllowedByPolicy, isPackageVisibleByPolicy, jsonResponse, type RouteContext } from "./common";
 import type { EffectiveServerPolicy } from "../types";
@@ -353,6 +355,59 @@ async function listRunsUnderPolicy(
 }
 
 /**
+ * 读取 JSON 请求体；损坏（非法 JSON / 超限）返回结构化 400/413，
+ * 与 actions 路由对齐，调用方可区分「未传 body」与「body 损坏」。
+ */
+async function readRunsJsonBody(
+  req: Request,
+  corsHeaders: Record<string, string>,
+  maxBytes: number | undefined
+): Promise<{ ok: true; body: any } | { ok: false; response: Response }> {
+  try {
+    const body = await readJsonBody(req, { maxBytes });
+    return { ok: true, body };
+  } catch (err: any) {
+    if (err instanceof RequestTooLargeError) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          {
+            ok: false,
+            error: { code: REQUEST_TOO_LARGE, message: err.message },
+          },
+          413,
+          corsHeaders
+        ),
+      };
+    }
+    if (err instanceof InvalidJsonError) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          {
+            ok: false,
+            error: { code: INVALID_JSON, message: err.message },
+          },
+          400,
+          corsHeaders
+        ),
+      };
+    }
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          ok: false,
+          error: { code: INVALID_JSON, message: `Failed to parse request body: ${err.message}` },
+        },
+        400,
+        corsHeaders
+      ),
+    };
+  }
+}
+
+/**
  * POST /runs/clear 与 DELETE /runs：按包、Action、状态、保留策略清空运行记录。
  */
 async function handleRunsClear(ctx: RouteContext): Promise<Response> {
@@ -361,7 +416,11 @@ async function handleRunsClear(ctx: RouteContext): Promise<Response> {
   try {
     let body: any = {};
     if (req.method === "POST" || req.headers.get("content-type")?.includes("json")) {
-      body = await readJsonBody(req, { maxBytes: options.maxBodyBytes }).catch(() => ({}));
+      const parsed = await readRunsJsonBody(req, corsHeaders, options.maxBodyBytes);
+      if (!parsed.ok) {
+        return parsed.response;
+      }
+      body = parsed.body;
     }
     const packageId = url.searchParams.get("packageId") || body.packageId || undefined;
     const actionId = url.searchParams.get("actionId") || body.actionId || undefined;
@@ -452,7 +511,11 @@ async function handleRunsCleanExpired(ctx: RouteContext): Promise<Response> {
   try {
     let body: any = {};
     if (req.headers.get("content-type")?.includes("json")) {
-      body = await readJsonBody(req, { maxBytes: options.maxBodyBytes }).catch(() => ({}));
+      const parsed = await readRunsJsonBody(req, corsHeaders, options.maxBodyBytes);
+      if (!parsed.ok) {
+        return parsed.response;
+      }
+      body = parsed.body;
     }
     let cleanedCount = 0;
     if (service.runs.cleanExpired) {
