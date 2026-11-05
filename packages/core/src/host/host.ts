@@ -235,6 +235,57 @@ async function* iterateIntentMatchedRuns(
   }
 }
 
+/**
+ * 跨运行时累积意图命中记录（listRuns 与 countRuns 意图分支的单一事实源）。
+ *
+ * 单 runtime 时按 neededCount 早停（limit + offset 即所需数量）；多 runtime 时
+ * 全量拉取后按启动时间降序合并，保证跨包分页切片的全序稳定。
+ */
+async function collectIntentMatchedRunsAcrossRuntimes(
+  runtimes: readonly PackageRuntime[],
+  query: ListRunsOptions,
+  intentStr: string,
+  signal?: AbortSignal,
+  neededCount?: number
+): Promise<RunRecord[]> {
+  const matchedRecords: RunRecord[] = [];
+  const needed = neededCount ?? Infinity;
+
+  if (runtimes.length === 1) {
+    for await (const record of iterateIntentMatchedRuns(runtimes[0], query, intentStr, signal)) {
+      matchedRecords.push(record);
+      if (matchedRecords.length >= needed) {
+        break;
+      }
+    }
+    return matchedRecords;
+  }
+
+  for (const runtime of runtimes) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    for await (const record of iterateIntentMatchedRuns(runtime, query, intentStr, signal)) {
+      matchedRecords.push(record);
+    }
+  }
+  matchedRecords.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+  return matchedRecords;
+}
+
+/** 运行记录降序合并（意图分支与跨包联合查询共用） */
+function sortRunRecordsByStartedAtDesc(records: RunRecord[]): RunRecord[] {
+  records.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+  return records;
+}
+
+/** 运行记录分页切片（limit/offset 纯函数，意图分支与跨包联合查询共用） */
+function sliceRunRecords(records: readonly RunRecord[], limit?: number, offset?: number): RunRecord[] {
+  const start = offset ?? 0;
+  const end = limit !== undefined ? start + limit : undefined;
+  return records.slice(start, end);
+}
+
 function isActionTimeoutReason(reason: unknown): boolean {
   if (!reason) return false;
   const code = (reason as any)?.code;
@@ -1645,48 +1696,36 @@ export class DefaultActionDockHost implements ActionDockHost {
     return undefined;
   }
 
+  /** 依据查询条件解析目标 runtime 集合：单包指定 → 包白名单 → 全量 */
+  private resolveQueryRuntimes(query?: ListRunsOptions): PackageRuntime[] {
+    if (query?.packageId) {
+      return [this.getRuntime(query.packageId)].filter(Boolean) as PackageRuntime[];
+    }
+    if (query?.packageAllowlist && query.packageAllowlist.length > 0) {
+      return query.packageAllowlist.map((id) => this.getRuntime(id)).filter(Boolean) as PackageRuntime[];
+    }
+    return this.listRuntimes();
+  }
+
   async listRuns(query?: ListRunsOptions, signal?: AbortSignal): Promise<RunRecord[]> {
     await this.ensureInitialized();
     const effectiveSignal = signal ?? query?.signal;
     if (effectiveSignal?.aborted) {
       throw createAbortError(effectiveSignal.reason);
     }
-    const runtimes = query?.packageId
-      ? ([this.getRuntime(query.packageId)].filter(Boolean) as PackageRuntime[])
-      : query?.packageAllowlist && query.packageAllowlist.length > 0
-        ? (query.packageAllowlist.map((id) => this.getRuntime(id)).filter(Boolean) as PackageRuntime[])
-        : this.listRuntimes();
+    const runtimes = this.resolveQueryRuntimes(query);
 
     // 当存在 intent 过滤时：分批读取并在内存中累积命中记录，先过滤后分页
     if (query?.intent) {
-      const intentStr = query.intent;
-      const matchedRecords: RunRecord[] = [];
-      const targetLimit = query.limit;
-      const targetOffset = query.offset ?? 0;
-      const neededCount = targetLimit !== undefined ? targetOffset + targetLimit : Infinity;
-
-      if (runtimes.length === 1) {
-        const runtime = runtimes[0];
-        for await (const record of iterateIntentMatchedRuns(runtime, query, intentStr, effectiveSignal)) {
-          matchedRecords.push(record);
-          if (matchedRecords.length >= neededCount) {
-            break;
-          }
-        }
-      } else {
-        for (const runtime of runtimes) {
-          if (effectiveSignal?.aborted) {
-            throw createAbortError(effectiveSignal.reason);
-          }
-          for await (const record of iterateIntentMatchedRuns(runtime, query, intentStr, effectiveSignal)) {
-            matchedRecords.push(record);
-          }
-        }
-        matchedRecords.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
-      }
-
-      const end = targetLimit !== undefined ? targetOffset + targetLimit : undefined;
-      return matchedRecords.slice(targetOffset, end);
+      const neededCount = query.limit !== undefined ? (query.offset ?? 0) + query.limit : undefined;
+      const matchedRecords = await collectIntentMatchedRunsAcrossRuntimes(
+        runtimes,
+        query,
+        query.intent,
+        effectiveSignal,
+        neededCount
+      );
+      return sliceRunRecords(matchedRecords, query.limit, query.offset);
     }
 
     // 当不存在 intent 过滤时：
@@ -1730,10 +1769,8 @@ export class DefaultActionDockHost implements ActionDockHost {
         });
       }
     }
-    records.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
-    const start = query?.offset ?? 0;
-    const end = query?.limit !== undefined ? start + query.limit : undefined;
-    return records.slice(start, end);
+    sortRunRecordsByStartedAtDesc(records);
+    return sliceRunRecords(records, query?.limit, query?.offset);
   }
 
   async countRuns(query?: ListRunsOptions, signal?: AbortSignal): Promise<number> {
@@ -1742,24 +1779,16 @@ export class DefaultActionDockHost implements ActionDockHost {
     if (effectiveSignal?.aborted) {
       throw createAbortError(effectiveSignal.reason);
     }
-    const runtimes = query?.packageId
-      ? ([this.getRuntime(query.packageId)].filter(Boolean) as PackageRuntime[])
-      : query?.packageAllowlist && query.packageAllowlist.length > 0
-        ? (query.packageAllowlist.map((id) => this.getRuntime(id)).filter(Boolean) as PackageRuntime[])
-        : this.listRuntimes();
+    const runtimes = this.resolveQueryRuntimes(query);
 
     if (query?.intent) {
-      const intentStr = query.intent;
-      let count = 0;
-      for (const runtime of runtimes) {
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        for await (const _record of iterateIntentMatchedRuns(runtime, query, intentStr, effectiveSignal)) {
-          count += 1;
-        }
-      }
-      return count;
+      const matchedRecords = await collectIntentMatchedRunsAcrossRuntimes(
+        runtimes,
+        query,
+        query.intent,
+        effectiveSignal
+      );
+      return matchedRecords.length;
     }
 
     let total = 0;
