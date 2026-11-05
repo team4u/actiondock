@@ -30,12 +30,9 @@ import {
   EXECUTION_CONCURRENCY_LIMIT,
   EXECUTION_FAILED,
   IDEMPOTENCY_CONFLICT,
-  INPUT_NOT_JSON,
-  INPUT_VALIDATION_FAILED,
   INVALID_ARGUMENT,
   INVOCATION_UNSUPPORTED,
   OUTPUT_NOT_JSON,
-  OUTPUT_VALIDATION_FAILED,
   RUN_REPOSITORY_UNAVAILABLE,
   SERVICE_CLOSED,
   UNHANDLED_EXECUTION_ERROR,
@@ -73,29 +70,17 @@ import {
 } from "../runtime/run-persistence";
 import { createActionContext } from "../runtime/context";
 import type { ProcessOwner } from "../process";
-import { validateActionInputValue, validateJsonValue } from "../value-validator";
-import { validateSchemaOnly } from "../schema/validator";
+import {
+  buildInputValidationError,
+  checkActionInputSchema,
+  checkActionOutputSchema,
+  validateActionInputValue,
+  validateJsonValue,
+} from "./input-validation";
+import { ActiveRunRegistry, type ActiveRun } from "./active-run-registry";
 
 export type { ExecutionServiceOptions };
-
-/**
- * 在途运行心跳刷新间隔（毫秒）。
- *
- * 必须显著小于存活判定的宽限期（见 run-liveness 的 RUN_LIVENESS_GRACE_MS），
- * 保证心跳正常的宿主绝不被误判过期；间隔内崩溃由进程探测兜底，
- * 心跳只服务无进程标识的遗留记录收敛判定。
- */
-export const RUN_HEARTBEAT_INTERVAL_MS = 30_000;
-
-interface ActiveRun {
-  runId: string;
-  controller: AbortController;
-  status: RunStatus;
-  startedAt: string;
-  signal?: AbortSignal;
-  onAbort?: () => void;
-  ticket: ExecutionTicket & ExecutionHandle;
-}
+export { RUN_HEARTBEAT_INTERVAL_MS } from "./active-run-registry";
 
 /**
  * 执行事件桥：单次执行的事件发射、进度报告器与双写日志适配器集合。
@@ -111,26 +96,6 @@ interface ExecutionEventBridge {
   progressReporter: ProgressReporter;
   /** 双写日志适配器（同时写入外部 logger 与事件流） */
   executionLogger: Logger;
-}
-
-/**
- * 将输入值校验结果映射为标准运行时错误（单一事实源）。
- */
-function buildInputValidationError(
-  targetActionId: string,
-  check: Exclude<ReturnType<typeof validateActionInputValue>, { valid: true }>
-): RuntimeError {
-  if (check.kind === "json-value") {
-    return {
-      code: INPUT_NOT_JSON,
-      message: `Input validation failed for action '${targetActionId}': ${check.reason}`,
-    };
-  }
-  return {
-    code: INPUT_VALIDATION_FAILED,
-    message: `Input validation failed for action '${targetActionId}': ${check.reason}`,
-    details: [check.reason],
-  };
 }
 
 /**
@@ -161,11 +126,9 @@ export class DefaultExecutionService implements ExecutionService {
   private process?: ProcessAPI;
   private actionInvoker?: ActionInvoker;
   private registry: ActionRegistry;
-  private activeRuns = new Map<string, ActiveRun>();
-  /** 在途运行心跳定时器：周期性刷新心跳时间戳，支撑无进程标识判定路径的兜底收敛 */
-  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  /** 在途运行登记表：在途表、并发预留票据与心跳定时器的统一生命周期管理者 */
+  private activeRunRegistry: ActiveRunRegistry;
   private isClosing = false;
-  private reservedSlots = 0;
 
   constructor(options: ExecutionServiceOptions) {
     if (!options.identity) {
@@ -195,6 +158,10 @@ export class DefaultExecutionService implements ExecutionService {
     this.clock = options.clock ?? new SystemClock();
     this.process = options.process;
     this.registry = new ActionRegistry(options.actions);
+    this.activeRunRegistry = new ActiveRunRegistry({
+      storage: this.storage,
+      logger: this.logger,
+    });
   }
 
   /** 获取运行底层存储实例 */
@@ -208,7 +175,7 @@ export class DefaultExecutionService implements ExecutionService {
   }
 
   public get activeRunsCount(): number {
-    return this.activeRuns.size + this.reservedSlots;
+    return this.activeRunRegistry.size;
   }
 
   public setActionInvoker(invoker?: ActionInvoker): void {
@@ -239,7 +206,7 @@ export class DefaultExecutionService implements ExecutionService {
   }
 
   public getActiveHandle(runId: string): ExecutionHandle | undefined {
-    return this.activeRuns.get(runId)?.ticket;
+    return this.activeRunRegistry.get(runId)?.ticket;
   }
 
   public async execute(
@@ -271,7 +238,7 @@ export class DefaultExecutionService implements ExecutionService {
       throw new ActionDockError(SERVICE_CLOSED, "ExecutionService is closing: new tasks rejected");
     }
 
-    const currentTotal = this.activeRuns.size + this.reservedSlots;
+    const currentTotal = this.activeRunRegistry.size;
     if (currentTotal >= this.maxActiveRuns) {
       throw new ActionDockError(
         EXECUTION_CONCURRENCY_LIMIT,
@@ -279,14 +246,7 @@ export class DefaultExecutionService implements ExecutionService {
       );
     }
 
-    this.reservedSlots++;
-    let hasReservedSlot = true;
-    const releaseSlot = () => {
-      if (hasReservedSlot) {
-        this.reservedSlots--;
-        hasReservedSlot = false;
-      }
-    };
+    const releaseSlot = this.activeRunRegistry.reserveSlot();
 
     try {
       let parsedRef: ActionRef;
@@ -385,7 +345,7 @@ export class DefaultExecutionService implements ExecutionService {
       }
 
       // 输入 Schema 校验
-      const schemaError = this.checkActionInputSchema(currentAction, targetActionId, input);
+      const schemaError = checkActionInputSchema(currentAction, targetActionId, input, this.projectConfig);
       if (schemaError) {
         releaseSlot();
         tryCreateRun(
@@ -560,9 +520,8 @@ export class DefaultExecutionService implements ExecutionService {
         ticket,
       };
 
-      this.activeRuns.set(runId, activeItem);
+      this.activeRunRegistry.register(activeItem);
       releaseSlot();
-      this.ensureHeartbeatTimer();
       bridge.emitEvent({ type: "status", status: "running" });
 
       executionPromise
@@ -595,7 +554,7 @@ export class DefaultExecutionService implements ExecutionService {
             activeItem.signal.removeEventListener("abort", activeItem.onAbort);
             activeItem.onAbort = undefined;
           }
-          this.activeRuns.delete(runId);
+          this.activeRunRegistry.remove(runId);
           if (
             actionCtx &&
             (actionCtx as any).process?.runScoped === true &&
@@ -686,7 +645,7 @@ export class DefaultExecutionService implements ExecutionService {
         return { ok: false, runId, error };
       }
 
-      const outputSchemaError = this.checkActionOutputSchema(currentAction, targetActionId, rawOutput);
+      const outputSchemaError = checkActionOutputSchema(currentAction, targetActionId, rawOutput, this.projectConfig);
       if (outputSchemaError) {
         finalizer.finalize("failed", undefined, outputSchemaError);
         return { ok: false, runId, error: outputSchemaError };
@@ -890,7 +849,7 @@ export class DefaultExecutionService implements ExecutionService {
 
     if (idemp.outcome === "duplicate") {
       const existingRunId = idemp.runId;
-      const active = this.activeRuns.get(existingRunId);
+      const active = this.activeRunRegistry.get(existingRunId);
       if (active) {
         return {
           ticket: active.ticket,
@@ -1139,50 +1098,6 @@ export class DefaultExecutionService implements ExecutionService {
     };
   }
 
-  private checkActionInputSchema(
-    action: ActionDefinition | undefined,
-    targetActionId: string,
-    input: unknown
-  ): RuntimeError | undefined {
-    const targetInputSchema =
-      (action as any)?.inputSchema !== undefined
-        ? (action as any).inputSchema
-        : this.projectConfig?.actions?.[targetActionId]?.inputSchema;
-    if (targetInputSchema !== undefined) {
-      const val = validateSchemaOnly(targetInputSchema, input);
-      if (!val.valid) {
-        return {
-          code: INPUT_VALIDATION_FAILED,
-          message: `Input schema validation failed for action '${targetActionId}'`,
-          details: val.errors,
-        };
-      }
-    }
-    return undefined;
-  }
-
-  private checkActionOutputSchema(
-    action: ActionDefinition | undefined,
-    targetActionId: string,
-    rawOutput: unknown
-  ): RuntimeError | undefined {
-    const targetOutputSchema =
-      (action as any)?.outputSchema !== undefined
-        ? (action as any).outputSchema
-        : this.projectConfig?.actions?.[targetActionId]?.outputSchema;
-    if (targetOutputSchema !== undefined) {
-      const outVal = validateSchemaOnly(targetOutputSchema, rawOutput);
-      if (!outVal.valid) {
-        return {
-          code: OUTPUT_VALIDATION_FAILED,
-          message: `Output schema validation failed for action '${targetActionId}'`,
-          details: outVal.errors,
-        };
-      }
-    }
-    return undefined;
-  }
-
   private createEventBridge(args: {
     runId: string;
     context: InvocationContext;
@@ -1247,7 +1162,7 @@ export class DefaultExecutionService implements ExecutionService {
   }
 
   public async cancel(runId: string, reason?: string): Promise<CancelResult> {
-    const active = this.activeRuns.get(runId);
+    const active = this.activeRunRegistry.get(runId);
     if (!active) {
       const record = await this.get(runId);
       if (record) {
@@ -1271,58 +1186,14 @@ export class DefaultExecutionService implements ExecutionService {
     return this.eventSink.subscribe(runId, options);
   }
 
-  /**
-   * 确保在途运行心跳定时器存在。
-   *
-   * 存活判定的第一依据是进程探测（运行记录已落库宿主进程标识），
-   * 心跳是对遗留记录（无进程标识）与其他协作场景的兜底信号：
-   * 持有进程周期性刷新在途记录的心跳时间戳，收割方仅对心跳过期的
-   * 遗留记录做宽限期判定，正常运行中的记录绝不会被误判过期。
-   * 定时器不阻塞进程退出（unref），无在途运行时不产生任何调度。
-   */
-  private ensureHeartbeatTimer(): void {
-    if (this.heartbeatTimer) return;
-    const touch = () => {
-      if (this.isClosing || this.activeRuns.size === 0) return;
-      if (typeof this.storage.touchRunHeartbeat !== "function") return;
-      try {
-        this.storage.touchRunHeartbeat(Array.from(this.activeRuns.keys()));
-      } catch (err: any) {
-        // 心跳失败不影响执行主链路，存活判定仍可依赖进程探测，但必须通过 logger.warn 记录告警
-        const errDetail = err instanceof Error ? `${err.message}${err.stack ? `\n${err.stack}` : ""}` : String(err);
-        const warnMsg = `[ExecutionService] Failed to touch run heartbeat: ${errDetail}`;
-        if (this.logger) {
-          this.logger.warn(warnMsg, {
-            error: err instanceof Error ? err.message : String(err),
-            stack: err instanceof Error ? err.stack : undefined,
-          });
-        } else {
-          console.warn(warnMsg);
-        }
-      }
-    };
-    this.heartbeatTimer = setInterval(touch, RUN_HEARTBEAT_INTERVAL_MS);
-    if (this.heartbeatTimer.unref) {
-      this.heartbeatTimer.unref();
-    }
-  }
-
   public async close(options: { graceMs?: number } = {}): Promise<void> {
     this.isClosing = true;
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = undefined;
-    }
-    this.reservedSlots = 0;
+    const activeSnapshot = this.activeRunRegistry.beginClose();
     const graceMs = options.graceMs ?? 5000;
 
-    for (const [_, active] of this.activeRuns) {
-      active.controller.abort(new Error("Service shutting down"));
-    }
-
-    if (this.activeRuns.size > 0) {
+    if (activeSnapshot.length > 0) {
       const waitPromise = Promise.all(
-        Array.from(this.activeRuns.values()).map((a) => a.ticket.result?.catch(() => {}))
+        activeSnapshot.map((a) => a.ticket.result?.catch(() => {}))
       );
       // 此处优雅关闭竞速保留原生 setTimeout 与 clearTimeout 的取舍说明：
       // Clock 接口仅提供 sleep 异步等待能力，未提供注销或取消计划中休眠的句柄；
@@ -1342,7 +1213,7 @@ export class DefaultExecutionService implements ExecutionService {
       }
     }
 
-    this.activeRuns.clear();
+    this.activeRunRegistry.clear();
   }
 
   public async dispose(): Promise<void> {
