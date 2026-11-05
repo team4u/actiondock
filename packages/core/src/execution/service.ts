@@ -313,65 +313,30 @@ export class DefaultExecutionService implements ExecutionService {
       const rootRunId = context.rootRunId || context.parentRunId || runId;
       const bridge = this.createEventBridge({ runId, context, effectiveClock });
 
+      const persistenceInput = () =>
+        this.buildPersistenceInput({
+          runId,
+          rootRunId,
+          context,
+          targetPackageId,
+          targetActionId,
+          input,
+          effectiveClock,
+        });
+
       // 输入参数 JSON 格式与合法性校验
       const inputCheck = validateActionInputValue(input);
       if (!inputCheck.valid) {
         releaseSlot();
         const error = buildInputValidationError(targetActionId, inputCheck);
-        tryCreateRun(
-          this.storage,
-          buildInitialRunRecord(
-            this.buildPersistenceInput({
-              runId,
-              rootRunId,
-              context,
-              targetPackageId,
-              targetActionId,
-              input,
-              effectiveClock,
-            }),
-            "failed",
-            error
-          )
-        );
-        bridge.emitEvent({ type: "status", status: "failed" });
-        bridge.emitEvent({ type: "finish", result: { ok: false, runId, error } });
-        return {
-          runId,
-          status: "failed",
-          result: Promise.resolve({ ok: false, runId, error }),
-          cancel: () => false,
-        };
+        return this.failFastTicket({ error, persistenceInput, bridge, runId });
       }
 
       // 输入 Schema 校验
       const schemaError = checkActionInputSchema(currentAction, targetActionId, input, this.projectConfig);
       if (schemaError) {
         releaseSlot();
-        tryCreateRun(
-          this.storage,
-          buildInitialRunRecord(
-            this.buildPersistenceInput({
-              runId,
-              rootRunId,
-              context,
-              targetPackageId,
-              targetActionId,
-              input,
-              effectiveClock,
-            }),
-            "failed",
-            schemaError
-          )
-        );
-        bridge.emitEvent({ type: "status", status: "failed" });
-        bridge.emitEvent({ type: "finish", result: { ok: false, runId, error: schemaError } });
-        return {
-          runId,
-          status: "failed",
-          result: Promise.resolve({ ok: false, runId, error: schemaError }),
-          cancel: () => false,
-        };
+        return this.failFastTicket({ error: schemaError, persistenceInput, bridge, runId });
       }
 
       // 持久化 running 初始记录
@@ -404,38 +369,8 @@ export class DefaultExecutionService implements ExecutionService {
         callStack.push(callKey);
       }
 
-      // 单一 AbortController 控制器
-      const controller = new AbortController();
-      let onAbort: (() => void) | undefined;
-      if (context.signal) {
-        if (context.signal.aborted) {
-          controller.abort(context.signal.reason);
-        } else {
-          onAbort = () => controller.abort(context.signal?.reason);
-          context.signal.addEventListener("abort", onAbort, { once: true });
-          finalizer.signal = context.signal;
-          finalizer.onAbort = onAbort;
-        }
-      }
-
-      if (typeof context.timeoutMs === "number" && context.timeoutMs > 0) {
-        if (context.deadline !== undefined) {
-          const remainingMs = Math.max(0, context.deadline - Date.now());
-          if (remainingMs <= 0) {
-            controller.abort(
-              new ActionDockError(
-                ACTION_TIMEOUT,
-                `Action exceeded timeout of ${context.initialTimeoutMs ?? context.timeoutMs}ms`,
-                { timeoutMs: context.initialTimeoutMs ?? context.timeoutMs }
-              )
-            );
-          } else {
-            finalizer.startTimeout(controller, remainingMs, context.initialTimeoutMs ?? context.timeoutMs);
-          }
-        } else {
-          finalizer.startTimeout(controller, context.timeoutMs, context.initialTimeoutMs);
-        }
-      }
+      // 单一 AbortController 控制器：信号桥接与超时启动统一装配
+      const { controller, onAbort } = this.assembleExecutionController(context, finalizer);
 
       const effectiveOwner: ProcessOwner =
         context.owner ||
@@ -571,6 +506,76 @@ export class DefaultExecutionService implements ExecutionService {
       releaseSlot();
       throw err;
     }
+  }
+
+  /**
+   * 校验失败快速票据：落库失败记录、发射 status/finish 事件并返回失败票据。
+   *
+   * 输入 JSON 校验与输入 Schema 校验两条失败路径的统一模板，行为保持一致。
+   */
+  private failFastTicket(args: {
+    error: RuntimeError;
+    persistenceInput: () => InitialRunRecordInput;
+    bridge: ExecutionEventBridge;
+    runId: string;
+  }): ExecutionTicket & ExecutionHandle {
+    const { error, persistenceInput, bridge, runId } = args;
+    tryCreateRun(
+      this.storage,
+      buildInitialRunRecord(persistenceInput(), "failed", error)
+    );
+    bridge.emitEvent({ type: "status", status: "failed" });
+    bridge.emitEvent({ type: "finish", result: { ok: false, runId, error } });
+    return {
+      runId,
+      status: "failed",
+      result: Promise.resolve({ ok: false, runId, error }),
+      cancel: () => false,
+    };
+  }
+
+  /**
+   * 装配单一 AbortController：外部信号桥接与超时启动。
+   *
+   * 返回控制器与外部信号的中止监听器（供票据取消函数与活跃登记注销）。
+   */
+  private assembleExecutionController(
+    context: InvocationContext,
+    finalizer: RunFinalizer
+  ): { controller: AbortController; onAbort: (() => void) | undefined } {
+    const controller = new AbortController();
+    let onAbort: (() => void) | undefined;
+    if (context.signal) {
+      if (context.signal.aborted) {
+        controller.abort(context.signal.reason);
+      } else {
+        onAbort = () => controller.abort(context.signal?.reason);
+        context.signal.addEventListener("abort", onAbort, { once: true });
+        finalizer.signal = context.signal;
+        finalizer.onAbort = onAbort;
+      }
+    }
+
+    if (typeof context.timeoutMs === "number" && context.timeoutMs > 0) {
+      if (context.deadline !== undefined) {
+        const remainingMs = Math.max(0, context.deadline - Date.now());
+        if (remainingMs <= 0) {
+          controller.abort(
+            new ActionDockError(
+              ACTION_TIMEOUT,
+              `Action exceeded timeout of ${context.initialTimeoutMs ?? context.timeoutMs}ms`,
+              { timeoutMs: context.initialTimeoutMs ?? context.timeoutMs }
+            )
+          );
+        } else {
+          finalizer.startTimeout(controller, remainingMs, context.initialTimeoutMs ?? context.timeoutMs);
+        }
+      } else {
+        finalizer.startTimeout(controller, context.timeoutMs, context.initialTimeoutMs);
+      }
+    }
+
+    return { controller, onAbort };
   }
 
   private normalizeContext(
