@@ -20,6 +20,13 @@ export const DEFAULT_FILE_LOCK_STALE_MS = 10000;
 export const DEFAULT_FILE_LOCK_ACQUIRE_TIMEOUT_MS = 15000;
 export const DEFAULT_FILE_LOCK_RETRY_DELAY_MS = 25;
 export const DEFAULT_FILE_LOCK_HEARTBEAT_MS = 3000;
+
+/**
+ * 心跳连续失败释放阈值：达到该次数后持有者主动停止续期并释放锁，
+ * 避免能被感知的故障退化为不可诊断的静默破锁。
+ */
+const HEARTBEAT_FAILURE_RELEASE_THRESHOLD = 3;
+
 export const LOCK_METADATA_FILE = "metadata.json";
 
 /**
@@ -502,22 +509,8 @@ function* acquireLockMachine(
     }
   }
 
-  let timer: NodeJS.Timeout | undefined;
-  if (isAsync && heartbeatMs > 0) {
-    timer = yield (d: LockDriver<any>) => {
-      if (d.setInterval) {
-        return d.setInterval(() => {
-          const now = clock.now();
-          utimes(lockPath, now, now).catch(() => {});
-        }, heartbeatMs);
-      }
-    };
-    if (timer?.unref) {
-      timer.unref();
-    }
-  }
-
   let released = false;
+  let timer: NodeJS.Timeout | undefined;
   const release = () => {
     if (released) return;
     released = true;
@@ -526,6 +519,45 @@ function* acquireLockMachine(
     }
     activeLockPaths.delete(resolvedPath);
   };
+
+  if (isAsync && heartbeatMs > 0) {
+    timer = yield (d: LockDriver<any>) => {
+      if (d.setInterval) {
+        let consecutiveFailures = 0;
+        let failureReported = false;
+        return d.setInterval(() => {
+          const now = clock.now();
+          utimes(lockPath, now, now)
+            .then(() => {
+              consecutiveFailures = 0;
+            })
+            .catch((err: any) => {
+              consecutiveFailures++;
+              const reason = err instanceof Error ? err.message : String(err);
+              // 心跳失败去重告警：仅首次失败输出诊断原因，避免持续失败刷屏；
+              // 磁盘满、权限变化等故障不再零诊断输出
+              if (!failureReported) {
+                failureReported = true;
+                console.warn(
+                  `[actiondock] file lock heartbeat failed on '${lockPath}' (holder will release the lock after ${HEARTBEAT_FAILURE_RELEASE_THRESHOLD} consecutive failures): ${reason}`
+                );
+              }
+              // 连续失败超过阈值时主动释放锁：持有者停止续期并可感知故障，
+              // 而非静默等待 mtime 停更后被其他进程按陈旧锁回收后并发进入临界区
+              if (consecutiveFailures >= HEARTBEAT_FAILURE_RELEASE_THRESHOLD) {
+                console.warn(
+                  `[actiondock] file lock heartbeat on '${lockPath}' failed ${consecutiveFailures} consecutive times; holder has stopped renewing and released the lock`
+                );
+                release();
+              }
+            });
+        }, heartbeatMs);
+      }
+    };
+    if (timer?.unref) {
+      timer.unref();
+    }
+  }
 
   return {
     lockPath,
