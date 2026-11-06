@@ -42,3 +42,4 @@
   - [Runtime 执行引擎与分层架构](/architecture/runtime.md)
   - [安全加固与防御模型](/architecture/security.md)
   - [版本发布与分发规范](/release.md)
+  - [变更登记说明](/release-notes.md)
