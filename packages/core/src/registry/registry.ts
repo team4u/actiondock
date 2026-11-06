@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
 import type { ProjectConfig } from "../project/types";
 import { getActionDockHome, getPackageSlug } from "../utils";
+import { writeJsonAtomic } from "../storage/atomic-json";
 import { ActionDockError, MANIFEST_NOT_FOUND, REGISTRY_CORRUPTED } from "../errors";
 import { withRegistryLock } from "./lock";
 import {
@@ -219,26 +220,16 @@ function buildUnifiedPayload(data: GlobalRegistryData): object {
   };
 }
 
-let tmpFileSeq = 0;
-
 /**
  * 在已持有注册表锁的上下文中直接原子落盘（供复合读改写流程使用）；调用方必须已持有对应锁。
+ * 写盘模式收敛至 storage/atomic-json 的单一事实源；注册表文件供所有用户读写，
+ * 权限位采用 0o644，与 manifest、lockfile 等普通配置一致。
  */
 export async function writeRegistryLocked(data: GlobalRegistryData, customHome?: string): Promise<void> {
   const filePath = getRegistryFilePath(customHome);
   ensureRegistryDir(filePath);
   const payload = JSON.stringify(buildUnifiedPayload(data), null, 2) + "\n";
-  await writeRegistryPayloadLocked(filePath, payload);
-}
-
-/**
- * 原子落盘单次写入：临时文件写盘后 rename；文件名含进程号与自增序号，
- * 确保同一进程内多次保存也不会冲突。
- */
-async function writeRegistryPayloadLocked(filePath: string, payload: string): Promise<void> {
-  const tempPath = `${filePath}.${process.pid}.${++tmpFileSeq}.tmp`;
-  await writeFile(tempPath, payload, "utf-8");
-  await rename(tempPath, filePath);
+  await writeJsonAtomic(filePath, payload, { mode: 0o644 });
 }
 
 function ensureRegistryDir(filePath: string): void {
