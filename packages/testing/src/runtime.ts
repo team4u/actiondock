@@ -358,7 +358,7 @@ export interface TestRuntime {
  * 三形态归一化委托 core 的 normalizeActionCollection 单一事实源，
  * 本函数仅叠加测试专用短名双写语义。
  */
-export function normalizeActionsInput(
+function normalizeActionsInput(
   actions: TestRuntimeOptions["actions"],
   packageId: string
 ): Map<string, ActionDefinition> {
@@ -377,7 +377,7 @@ export function normalizeActionsInput(
  * 登记与检索委托 core 的 ActionRegistry 单一事实源，本类仅叠加
  * 测试专用的修订号跟踪与短名/全限定名双写语义。
  */
-export class TestActionRegistry {
+class TestActionRegistry {
   private readonly core = new ActionRegistry();
   /** 每次成功写入递增，供服务懒加载检测注册表变更 */
   public revision = 0;

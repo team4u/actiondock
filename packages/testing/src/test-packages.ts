@@ -225,8 +225,6 @@ export function createSharedTestServiceFactory(
 ): {
   /** 获取当前有效的共享服务（按需惰性创建或重建） */
   (): Promise<ActionDockService>;
-  /** 读取当前修订快照（不触发创建） */
-  peekRevisions(): { actionsSize: number; actionsRevision: number; mockRevision: number };
 } {
   let servicePromise: Promise<ActionDockService> | undefined;
   let lastActionsSize = -1;
@@ -280,12 +278,6 @@ export function createSharedTestServiceFactory(
 
     return await servicePromise;
   };
-
-  factory.peekRevisions = () => ({
-    actionsSize: options.actionsMap.size,
-    actionsRevision: options.actionsRevision(),
-    mockRevision: options.actionsMock.revision,
-  });
 
   return factory;
 }
