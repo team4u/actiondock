@@ -168,10 +168,10 @@ export function mapInputValidationFailure(
       return mapFailureByTable(
         {
           rules: {
-            MAX_JSON_DEPTH: { message: "Max JSON depth limit exceeded" },
+            MAX_JSON_DEPTH: { message: "Max JSON depth limit exceeded", construct: inputLimitExceeded },
             NON_FINITE_NUMBER: { message: "Number is non-finite or NaN", construct: invalidJson },
           },
-          fallback: { message: "Invalid JSON value in Action input", construct: inputLimitExceeded, reasonLabel: "INVALID_JSON_VALUE" },
+          fallback: { message: "Invalid JSON value in Action input", construct: invalidJson, reasonLabel: "INVALID_JSON_VALUE" },
           extraFields: { path },
         },
         code,
