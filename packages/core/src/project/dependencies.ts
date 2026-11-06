@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, globSync, readFileSync, realpathSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { findPackageJSON } from "node:module";
 import { dirname, join, matchesGlob, relative, resolve } from "node:path";
@@ -16,7 +16,7 @@ import { pathExistsAsync } from "../utils";
 import {
   runPackageManager,
 } from "./package-manager";
-import { acquireProjectLockAsync, hasPendingTransactions } from "./transactions";
+import { acquireProjectLock, hasPendingTransactions } from "./transactions";
 
 export interface EnsureProjectDependenciesOptions {
   /** 是否允许自动安装（默认依据 process.env.ACTIONDOCK_AUTO_INSTALL !== "false"） */
@@ -452,10 +452,75 @@ async function readJsonFileAsync(path: string): Promise<any> {
 }
 
 /**
- * 检查目标工程链、安装根及声明工作区成员中是否存在已有的 node_modules 目录（异步版）。
- * 工作区成员扫描走 fs/promises glob 迭代器，避免执行分发链路同步 glob 扫描阻塞事件循环。
+ * 检查目标工程链、安装根及声明工作区成员中是否存在已有的 node_modules 目录（同步版）。
+ * 执行分发链路专用：从锁获取到 spawn 的同步原子窗口内使用，杜绝取消信号
+ * 落在安装前异步间隙导致取消清理时序偏离基线语义。
+ *
+ * 契约：
+ * - 若安装根或从 packageRoot 到 installRoot 路径链上已存在 node_modules，返回其完整路径；
+ * - 若为工作区，检索已声明工作区成员目录下是否已存在 node_modules，避免冷安装（如 npm ci）破坏性清除子包已有依赖；
+ * - 若不存在任何已有依赖目录，返回 null。
  */
-async function findExistingNodeModulesAsync(
+function findExistingNodeModules(
+  installRoot: string,
+  packageRoot: string,
+  isWorkspace: boolean,
+  patterns: string[] = []
+): string | null {
+  const rootNm = join(installRoot, "node_modules");
+  if (existsSync(rootNm)) {
+    return rootNm;
+  }
+
+  const rootAbs = resolve(installRoot);
+  let curr = resolve(packageRoot);
+  while (curr.startsWith(rootAbs)) {
+    const nm = join(curr, "node_modules");
+    if (existsSync(nm)) {
+      return nm;
+    }
+    if (curr === rootAbs) break;
+    const parent = dirname(curr);
+    if (parent === curr) break;
+    curr = parent;
+  }
+
+  if (isWorkspace && patterns.length > 0) {
+    for (const raw of patterns) {
+      if (typeof raw !== "string") continue;
+      let p = raw.replace(/\\/g, "/").trim();
+      if (p.startsWith("./")) p = p.slice(2);
+      if (p.endsWith("/")) p = p.slice(0, -1);
+      if (p.startsWith("!")) continue;
+
+      try {
+        const globPattern = `${p}/node_modules`;
+        const matches = globSync(globPattern, { cwd: installRoot });
+        for (const match of matches) {
+          const matchPath = join(installRoot, match);
+          const memberRel = dirname(match).replace(/\\/g, "/");
+          if (matchesWorkspacePatterns(patterns, memberRel) && existsSync(matchPath)) {
+            return matchPath;
+          }
+        }
+      } catch (error: any) {
+        throw new ActionDockError(
+          DEPENDENCIES_NOT_READY,
+          `Cannot inspect workspace dependency directories in '${installRoot}': ${error?.message || String(error)}`,
+          { installRoot, pattern: p, cause: error }
+        );
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 检查目标工程链、安装根及声明工作区成员中是否存在已有的 node_modules 目录（异步版）。
+ * 工作区成员扫描走 fs/promises glob 迭代器，供长驻异步链路使用。
+ */
+export async function findExistingNodeModulesAsync(
   installRoot: string,
   packageRoot: string,
   isWorkspace: boolean,
@@ -982,24 +1047,27 @@ export async function ensureProjectDependencies(
   requestedPackageRoot: string,
   options: EnsureProjectDependenciesOptions = {}
 ): Promise<EnsureProjectDependenciesResult> {
-  // 执行分发链路专用：安装根解析、物化检查与已有依赖目录探测全部走
-  // fs/promises 异步实现（决策语义与同步版完全一致），消除首次分发的同步扫描阻塞。
-  const rootResolution = await resolveInstallRootAsync(requestedPackageRoot);
+  // 执行分发链路：安装根解析与物化检查复用同步实现（决策内核与异步版共享单一事实源）。
+  // 关键约束：从工程锁获取到底层 spawn 之间严禁引入事件循环让出点，
+  // 保证取消信号只能落在 spawn 之前（锁前拒绝 ACTION_CANCELLED）或 spawn 之后
+  // （统一 terminate 清理路径），维持取消清理时序与基线语义完全一致；
+  // 异步探测实现保留给宿主初始化与事务恢复等长驻异步链路。
+  const rootResolution = resolveInstallRoot(requestedPackageRoot);
   if (rootResolution.skip || !rootResolution.installRoot) {
     return { installed: false };
   }
 
-  const packageRoot = await resolvePackageDirectoryAsync(requestedPackageRoot);
+  const packageRoot = resolvePackageDirectory(requestedPackageRoot);
   const installRoot = rootResolution.installRoot;
 
   // 1. 快速检查：若必需生产依赖已物化，直接返回无需持锁
-  const initialStatus = await checkDependenciesMaterializedAsync(packageRoot);
+  const initialStatus = checkDependenciesMaterialized(packageRoot);
   if (initialStatus.ready) {
     return { installed: false, installRoot };
   }
 
   // 2. 依赖未就绪场景判定
-  const existingNm = await findExistingNodeModulesAsync(
+  const existingNm = findExistingNodeModules(
     installRoot,
     packageRoot,
     rootResolution.isWorkspace,
@@ -1039,18 +1107,18 @@ export async function ensureProjectDependencies(
   // 3. 检查悬空事务与提前取消（锁前与锁内复用同一断言单一事实源）
   assertInstallable({ installRoot, signal: options.signal });
 
-  // 4. 获取工程排他锁（异步驱动：争用路径不阻塞事件循环）并在锁内复核状态
-  const releaseLock = await acquireProjectLockAsync(installRoot);
+  // 4. 获取工程排他锁并在锁内复核状态
+  const releaseLock = acquireProjectLock(installRoot);
 
   try {
     assertInstallable({ installRoot, signal: options.signal });
 
-    const lockedStatus = await checkDependenciesMaterializedAsync(packageRoot);
+    const lockedStatus = checkDependenciesMaterialized(packageRoot);
     if (lockedStatus.ready) {
       return { installed: false, installRoot };
     }
 
-    const lockedExistingNm = await findExistingNodeModulesAsync(
+    const lockedExistingNm = findExistingNodeModules(
       installRoot,
       packageRoot,
       rootResolution.isWorkspace,
@@ -1071,8 +1139,8 @@ export async function ensureProjectDependencies(
       );
     }
 
-    // 5. 包管理器决策与安装参数规划（锁内路径走 fs/promises 异步探测，不阻塞事件循环）
-    const plan = await resolvePackageManagerPlanAsync(installRoot);
+    // 5. 包管理器决策与安装参数规划
+    const plan = resolvePackageManagerPlan(installRoot);
     const pm = plan.manager;
 
     const reportProgress = (msg: string) => {
@@ -1097,6 +1165,6 @@ export async function ensureProjectDependencies(
 
     return { installed: true, installRoot, packageManager: pm };
   } finally {
-    await releaseLock();
+    releaseLock();
   }
 }

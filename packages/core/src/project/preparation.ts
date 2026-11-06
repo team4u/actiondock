@@ -8,7 +8,7 @@ import type {
 import { ActionDockError, ACTION_CANCELLED, DEPENDENCIES_NOT_READY } from "../errors";
 import {
   ensureProjectDependencies,
-  resolveInstallRootAsync,
+  resolveInstallRoot,
   type EnsureProjectDependenciesOptions,
 } from "./dependencies";
 
@@ -123,7 +123,10 @@ export function createLocalPackagePreparer(
     const instanceKey = getPackageInstanceKey(target);
     if (readyCache.has(instanceKey)) return;
 
-    const root = await resolveInstallRootAsync(target.packageRoot);
+    // 安装根解析保持同步实现：此处若改用异步探测会在调用方之间引入额外的事件循环
+    // 让出点，使得并发等待者在在途任务登记前各自独立推进，破坏同一根调用内
+    // 同一安装目录共享在途安装任务（仅一次 installer 调用）的协调契约。
+    const root = resolveInstallRoot(target.packageRoot);
     if (root.skip || !root.installRoot) {
       if (context.signal.aborted) throw cancellationError(context.signal.reason);
       readyCache.add(instanceKey);
