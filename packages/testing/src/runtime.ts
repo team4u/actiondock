@@ -21,6 +21,7 @@ import type {
   StateStore,
 } from "@actiondock/sdk";
 import { ActionRuntimeError } from "@actiondock/sdk";
+import { ActionRegistry, normalizeActionCollection } from "@actiondock/core";
 import { FakeClock } from "./clock";
 import { MockProcessExecutor } from "./process";
 import { MemoryStorage } from "./storage";
@@ -352,6 +353,83 @@ export interface TestRuntime {
 }
 
 /**
+ * 归一化三形态的 actions 输入（Map、数组、对象）为统一映射，
+ * 并为短名键补写全限定双写键（`pkg/id` 形态）。
+ * 三形态归一化委托 core 的 normalizeActionCollection 单一事实源，
+ * 本函数仅叠加测试专用短名双写语义。
+ */
+export function normalizeActionsInput(
+  actions: TestRuntimeOptions["actions"],
+  packageId: string
+): Map<string, ActionDefinition> {
+  const actionsMap = normalizeActionCollection(actions as Parameters<typeof normalizeActionCollection>[0]).actionsMap;
+  for (const [id, act] of [...actionsMap]) {
+    if (!id.includes("/")) {
+      actionsMap.set(`${packageId}/${id}`, act);
+    }
+  }
+  return actionsMap;
+}
+
+/**
+ * 测试动作注册表：登记、获取、列举与修订号跟踪，供懒加载服务与
+ * 修订号同步检测共享。
+ * 登记与检索委托 core 的 ActionRegistry 单一事实源，本类仅叠加
+ * 测试专用的修订号跟踪与短名/全限定名双写语义。
+ */
+export class TestActionRegistry {
+  private readonly core = new ActionRegistry();
+  /** 每次成功写入递增，供服务懒加载检测注册表变更 */
+  public revision = 0;
+
+  constructor(entries?: Map<string, ActionDefinition>) {
+    if (entries) {
+      for (const [k, v] of entries) {
+        this.core.registerAction(k, v);
+      }
+    }
+  }
+
+  /** 以规范键与本地短键双写登记动作（同一对象重复登记免计修订号）。 */
+  setAction(id: string, act: ActionDefinition, packageId: string): void {
+    const parsed = parseActionRef(id);
+    const canonical = `${parsed.packageId ?? packageId}/${parsed.actionId}`;
+    const local = !parsed.packageId || parsed.packageId === packageId;
+    const map = this.core.map;
+    if (map.get(canonical) === act && (!local || map.get(parsed.actionId) === act)) return;
+    this.core.registerAction(canonical, act);
+    if (local) this.core.registerAction(parsed.actionId, act);
+    this.revision++;
+  }
+
+  get(id: string): ActionDefinition | undefined {
+    return this.core.getAction(id);
+  }
+
+  get size(): number {
+    return this.core.map.size;
+  }
+
+  entries(): IterableIterator<[string, ActionDefinition]> {
+    return this.core.map.entries();
+  }
+
+  values(): IterableIterator<ActionDefinition> {
+    return this.core.map.values();
+  }
+
+  /** 按短名或全限定名查找动作定义。 */
+  find(id: string, packageId: string): ActionDefinition | undefined {
+    return this.core.getAction(id) || this.core.getAction(`${packageId}/${id}`);
+  }
+
+  /** 内部映射的 live 引用（注册表唯一事实源，供懒加载装配直接迭代）。 */
+  getAll(): Map<string, ActionDefinition> {
+    return this.core.map;
+  }
+}
+
+/**
  * 创建全功能测试运行时实例。
  * 基于统一 createActionDock 服务门面协调执行全生命周期，并暴露配置、状态、时钟、进程与事件等调试接口。
  *
@@ -397,32 +475,10 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
   const events = new TestEventSink();
   const memoryLogger = options.logger ?? new MemoryLogger();
 
-  const actionsMap = new Map<string, ActionDefinition>();
-  if (options.actions) {
-    if (options.actions instanceof Map) {
-      for (const [k, v] of options.actions) {
-        actionsMap.set(k, v);
-      }
-    } else if (Array.isArray(options.actions)) {
-      for (const item of options.actions) {
-        const id = (item as any).id;
-        const act = (item as any).action ?? item;
-        if (id) actionsMap.set(id, act);
-      }
-    } else if (typeof options.actions === "object") {
-      for (const [k, v] of Object.entries(options.actions)) {
-        actionsMap.set(k, v as ActionDefinition);
-      }
-    }
-  }
-  for (const [id, act] of [...actionsMap]) {
-    if (!id.includes("/")) {
-      actionsMap.set(`${packageId}/${id}`, act);
-    }
-  }
+  const registry = new TestActionRegistry(normalizeActionsInput(options.actions, packageId));
+  const actionsMap = registry.getAll();
 
   const actionsMock = options.actionsMock ?? new MockActionInvoker(packageId, clock);
-  let actionsRevision = 0;
 
   const testConfig = new TestConfigStore(
     storage,
@@ -460,22 +516,13 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
       | (({ id: string; action?: ActionDefinition } & Partial<ActionDefinition>) | ActionDefinition),
     maybeAction?: ActionDefinition
   ): void => {
-    const setAction = (id: string, act: ActionDefinition) => {
-      const parsed = parseActionRef(id);
-      const canonical = `${parsed.packageId ?? packageId}/${parsed.actionId}`;
-      const local = !parsed.packageId || parsed.packageId === packageId;
-      if (actionsMap.get(canonical) === act && (!local || actionsMap.get(parsed.actionId) === act)) return;
-      actionsMap.set(canonical, act);
-      if (local) actionsMap.set(parsed.actionId, act);
-      actionsRevision++;
-    };
     if (typeof idOrAction === "string") {
       if (!maybeAction) {
         throw new Error(
           `registerAction(id, action) requires action definition: id=${idOrAction}`
         );
       }
-      setAction(idOrAction, maybeAction);
+      registry.setAction(idOrAction, maybeAction, packageId);
       return;
     }
 
@@ -483,18 +530,16 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
     const id = actObj.id;
     const act = actObj.action ?? (typeof actObj.run === "function" ? (idOrAction as ActionDefinition) : undefined);
     if (id && act) {
-      setAction(id, act);
+      registry.setAction(id, act, packageId);
     }
   };
 
-  const getAction = (id: string): ActionDefinition | undefined => {
-    return actionsMap.get(id) || actionsMap.get(`${packageId}/${id}`);
-  };
+  const getAction = (id: string): ActionDefinition | undefined => registry.find(id, packageId);
 
   const listActions = (): ActionDefinition[] => {
     const seen = new Set<ActionDefinition>();
     const list: ActionDefinition[] = [];
-    for (const act of actionsMap.values()) {
+    for (const act of registry.values()) {
       if (!seen.has(act)) {
         seen.add(act);
         list.push(act);
@@ -511,7 +556,7 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
     projectConfig: options.projectConfig,
     configOverrides: options.configOverrides,
     actionsMap,
-    actionsRevision: () => actionsRevision,
+    actionsRevision: () => registry.revision,
     actionsMock,
     sharedStorage: safeStorage,
     platform: testPlatform,

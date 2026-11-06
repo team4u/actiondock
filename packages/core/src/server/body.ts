@@ -133,3 +133,36 @@ export async function readJsonBody<T = any>(
     throw new InvalidJsonError(`Failed to parse request body: ${err.message}`);
   }
 }
+
+/**
+ * 可选 JSON 请求体读取结果：空请求体回退为空对象，格式错误与超限携带可映射异常。
+ */
+export type OptionalJsonBodyResult =
+  | { ok: true; body: any }
+  | { ok: false; error: RequestTooLargeError | InvalidJsonError };
+
+/**
+ * 读取可选 JSON 请求体：空请求体与空白体回退为空对象；格式错误与超限不静默吞没，
+ * 以 RequestTooLargeError / InvalidJsonError 交由调用方映射 413 / 400。
+ *
+ * 单一事实源：cancel、clear、clean-expired 等可选 body 端点统一经由本函数，
+ * 禁止在路由处理函数内散落 `.catch(() => ({}))` 宽吞。
+ */
+export async function readOptionalJsonBody(
+  req: Request,
+  options: ReadJsonBodyOptions = {}
+): Promise<OptionalJsonBodyResult> {
+  try {
+    return { ok: true, body: await readJsonBody(req, options) };
+  } catch (error) {
+    if (error instanceof RequestTooLargeError || error instanceof InvalidJsonError) {
+      return { ok: false, error };
+    }
+    return {
+      ok: false,
+      error: new InvalidJsonError(
+        `Failed to parse request body: ${error instanceof Error ? error.message : String(error)}`
+      ),
+    };
+  }
+}

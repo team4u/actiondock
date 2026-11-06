@@ -1,17 +1,20 @@
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
+import fsp from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { SelectionPlan } from "./types";
 
 /**
  * 物化锁定生产依赖到产物 node_modules 目录（vendorDeps 开启时）。
+ *
+ * 构建主链异步入口：目录递归与文件拷贝全部走 fs/promises，不阻塞事件循环。
  */
-export function vendorDependencies(
+export async function vendorDependencies(
   root: string,
   stagingDir: string,
   plan: SelectionPlan
-): void {
+): Promise<void> {
   const destNodeModules = join(stagingDir, "node_modules");
-  mkdirSync(destNodeModules, { recursive: true });
+  await fsp.mkdir(destNodeModules, { recursive: true });
 
   // 尝试复制本地已解析的生产依赖
   const sourceCandidates = [
@@ -22,10 +25,9 @@ export function vendorDependencies(
   // 嵌套 node_modules 不再跳过：多版本共存时传递依赖必须完整物化，
   // 否则产物运行时 Cannot find module 且构建阶段无任何警告；
   // 保留 .git、.bin 等目录排除（.bin 为平台相关的命令行 shim，不参与运行时模块解析）
-  const copyVendorPackage = (srcDir: string, destDir: string): void => {
-    if (!existsSync(srcDir)) return;
-    mkdirSync(destDir, { recursive: true });
-    const entries = readdirSync(srcDir);
+  const copyVendorPackage = async (srcDir: string, destDir: string): Promise<void> => {
+    await fsp.mkdir(destDir, { recursive: true });
+    const entries = await fsp.readdir(srcDir);
     for (const entry of entries) {
       if (
         entry === ".git" ||
@@ -39,15 +41,15 @@ export function vendorDependencies(
       const srcPath = join(srcDir, entry);
       const destPath = join(destDir, entry);
       try {
-        const stat = lstatSync(srcPath);
+        const stat = await fsp.lstat(srcPath);
         if (stat.isSymbolicLink()) {
           // 软链接不进行递归物理穿越，避免链接环路死锁
           continue;
         }
         if (stat.isDirectory()) {
-          copyVendorPackage(srcPath, destPath);
+          await copyVendorPackage(srcPath, destPath);
         } else if (stat.isFile()) {
-          copyFileSync(srcPath, destPath);
+          await fsp.copyFile(srcPath, destPath);
         }
       } catch (err) {
         // 防御与透明：记录系统读取异常日志
@@ -64,8 +66,8 @@ export function vendorDependencies(
       const srcDep = join(baseModules, dep.name);
       if (existsSync(srcDep)) {
         const targetDep = join(destNodeModules, dep.name);
-        mkdirSync(dirname(targetDep), { recursive: true });
-        copyVendorPackage(srcDep, targetDep);
+        await fsp.mkdir(dirname(targetDep), { recursive: true });
+        await copyVendorPackage(srcDep, targetDep);
         break;
       }
     }
@@ -77,8 +79,8 @@ export function vendorDependencies(
       const srcDep = join(baseModules, internalPkg);
       if (existsSync(srcDep)) {
         const targetDep = join(destNodeModules, internalPkg);
-        mkdirSync(dirname(targetDep), { recursive: true });
-        copyVendorPackage(srcDep, targetDep);
+        await fsp.mkdir(dirname(targetDep), { recursive: true });
+        await copyVendorPackage(srcDep, targetDep);
         break;
       }
     }

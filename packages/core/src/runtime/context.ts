@@ -14,7 +14,7 @@ import type { ConfigItemDefinition } from "../project/types";
 import { assertConcreteConfigKey, assertValidConfigDeclarations, resolveConfigDeclaration, validateConfigValue } from "../project/config-declarations";
 import type { RuntimeStorage } from "../storage/types";
 import { readConfigWithProtection } from "../storage";
-import { MemoryProcessDriver, ProcessManager, type ProcessOwner } from "../process";
+import { createMemoryBackedProcessApi, ProcessManager, type ProcessOwner } from "../process";
 import { createDefaultProcessOwner } from "../invocation/types";
 import { resolveEnvValue } from "./env";
 import {
@@ -416,14 +416,13 @@ export function createActionContext(options: ContextOptions): ActionContext {
       ? injectedProcess.forOwner(effectiveOwner, currentRunId, signal)
       : isSharedContextProcessApi
       ? injectedProcess.manager.forOwner(effectiveOwner, currentRunId, signal)
-      : options.process ||
-        (options.processManager
-          ? options.processManager.forOwner(effectiveOwner, currentRunId, signal)
-          : new ProcessManager({ driver: new MemoryProcessDriver() }).forOwner(
-              effectiveOwner,
-              currentRunId,
-              signal
-            ));
+      : options.process
+      ? options.process
+      : options.processManager
+      ? options.processManager.forOwner(effectiveOwner, currentRunId, signal)
+      : // 未注入进程接口时的隔离兜底：内存驱动（无法派生真实系统进程），
+        // 由进程平台层统一提供，生产链路经 platform.process 已解析真实驱动，不会落到此分支
+        createMemoryBackedProcessApi(effectiveOwner, currentRunId, signal);
   const progressApi: ProgressReporter = options.progress || {
     report() {},
   };

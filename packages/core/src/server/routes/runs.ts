@@ -1,5 +1,4 @@
 import {
-  ACTION_FORBIDDEN,
   CAPABILITY_UNAVAILABLE,
   EVENT_BACKPRESSURE_LIMIT,
   EVENT_CURSOR_EXPIRED,
@@ -16,11 +15,21 @@ import {
 } from "../../errors";
 import { isTerminalRunStatus } from "../../storage/types";
 import type { ExecutionEvent, RunRecord } from "@actiondock/sdk";
-import { createAbortError } from "../../ipc/service";
+import { createAbortError } from "../../utils/abort-error";
 import { parseDuration } from "../../utils";
-import { InvalidJsonError, readJsonBody, RequestTooLargeError } from "../body";
+import { readOptionalJsonBody } from "../body";
 import { parseActionRef } from "../../catalog/resolve-action";
-import { getSubPath, isActionAllowedByPolicy, isFullAccessGranted, isPackageAllowedByPolicy, isPackageVisibleByPolicy, jsonResponse, type RouteContext } from "./common";
+import {
+  actionForbiddenResponse,
+  getSubPath,
+  isActionAllowedByPolicy,
+  isFullAccessGranted,
+  isPackageAllowedByPolicy,
+  isPackageVisibleByPolicy,
+  jsonResponse,
+  packageForbiddenResponse,
+  type RouteContext,
+} from "./common";
 import type { EffectiveServerPolicy } from "../types";
 
 /** 清理范围必须落在整包或精确动作授权内，全局清理必须显式拥有全部授权。 */
@@ -88,219 +97,66 @@ function resolveRunCleanupScope(
 }
 
 /**
- * 解析运行记录列表查询参数（offset / limit 边界防护）。
- * offset 非法返回 400；limit 未提供保持默认 50，提供则夹紧在 1 至 500 区间。
+ * 处理历史运行记录查询、清理、详情及 SSE 流式日志接口。
+ * 按子路径分派到独立的路由处理函数。
  */
-function parseRunsListPagination(
-  url: URL,
-  corsHeaders: Record<string, string>
-): { ok: true; offset: number; limit: number } | { ok: false; response: Response } {
-  let offset = 0;
-  const rawOffset = url.searchParams.get("offset");
-  if (rawOffset !== null && rawOffset !== "") {
-    const parsedOffset = Number(rawOffset);
-    if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0 || parsedOffset > 100_000) {
-      return {
-        ok: false,
-        response: jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: INVALID_ARGUMENT,
-              message: `Invalid offset '${rawOffset}': must be a non-negative safe integer <= 100000`,
-            },
-          },
-          400,
-          corsHeaders
-        ),
-      };
-    }
-    offset = parsedOffset;
+export async function handleRunsRoutes(ctx: RouteContext): Promise<Response | null> {
+  const { req, pathname } = ctx;
+  const subpath = getSubPath(pathname);
+
+  if (subpath === "/runs" && req.method === "GET") {
+    return handleRunsList(ctx);
   }
 
-  let limit = 50;
-  const rawLimit = url.searchParams.get("limit");
-  if (rawLimit !== null) {
-    const parsedLimit = parseInt(rawLimit, 10);
-    if (Number.isFinite(parsedLimit)) {
-      limit = Math.min(Math.max(parsedLimit, 1), 500);
-    }
+  if (
+    (subpath === "/runs/clear" && req.method === "POST") ||
+    (subpath === "/runs" && req.method === "DELETE")
+  ) {
+    return handleRunsClear(ctx);
   }
 
-  return { ok: true, offset, limit };
+  if (subpath === "/runs/clean-expired" && req.method === "POST") {
+    return handleRunsCleanExpired(ctx);
+  }
+
+  const runEventsMatch = subpath.match(/^\/runs\/([^/]+)\/(events|stream)$/);
+  if (runEventsMatch && req.method === "GET") {
+    return handleRunEvents(ctx, decodeURIComponent(runEventsMatch[1]));
+  }
+
+  const runShowMatch = subpath.match(/^\/runs\/([^/]+)$/);
+  if (runShowMatch && req.method === "GET") {
+    return handleRunShow(ctx, decodeURIComponent(runShowMatch[1]));
+  }
+
+  const runCancelMatch = subpath.match(/^\/runs\/([^/]+)\/cancel$/);
+  if (runCancelMatch && req.method === "POST") {
+    return handleRunCancel(ctx, decodeURIComponent(runCancelMatch[1]));
+  }
+
+  return null;
+}
+
+/** 策略下推的包可见性并集；仍须逐条校验动作，不能丢弃单动作授权包的记录。 */
+function resolveVisiblePackageIds(policy: EffectiveServerPolicy): string[] {
+  return [
+    ...(policy.packageAllowlist || []).filter((id) => id !== "*"),
+    ...(policy.actionAllowlist || []).map((ref) => parseActionRef(ref).packageId!),
+  ];
 }
 
 /**
- * GET /runs：查询历史运行记录。
- * 受限授权下底层仅下推包可见性并集，逐条以完整引用二次过滤并自行分页计数。
+ * 受限策略下分页拉取并逐条鉴权：包可见性拦无关包，动作授权保留单动作授权目标。
+ * 返回页内记录与全量匹配总数。
  */
-async function handleRunsList(ctx: RouteContext): Promise<Response> {
-  const { req, url, corsHeaders, service, activePolicy: policy } = ctx;
-
-  try {
-    const status = url.searchParams.get("status") || undefined;
-    const actionId = url.searchParams.get("actionId") || undefined;
-    const packageId = url.searchParams.get("packageId") || undefined;
-    const channel = url.searchParams.get("channel") || undefined;
-    const view = url.searchParams.get("view") || undefined;
-    const since = url.searchParams.get("since") || undefined;
-    const until = url.searchParams.get("until") || undefined;
-    const rootRunId = url.searchParams.get("rootRunId") || undefined;
-    const parentRunId = url.searchParams.get("parentRunId") || undefined;
-    const withTotal = url.searchParams.get("withTotal") === "true";
-    const intent = url.searchParams.get("intent") || undefined;
-    // requestId 反查：支持 requestId 与 requestIds 重复查询参数，将每一个参数值作为原样字符串保存
-    const requestIds = [
-      ...url.searchParams.getAll("requestId"),
-      ...url.searchParams.getAll("requestIds"),
-    ].filter((id) => id.length > 0);
-
-    const pagination = parseRunsListPagination(url, corsHeaders);
-    if (!pagination.ok) {
-      return pagination.response;
-    }
-    const { offset, limit } = pagination;
-
-    if (packageId && !isPackageVisibleByPolicy(packageId, policy)) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: PACKAGE_FORBIDDEN,
-            message: `Package '${packageId}' is not in the allowed package list`,
-          },
-        },
-        403,
-        corsHeaders
-      );
-    }
-
-    if (actionId && (packageId || actionId.includes("/")) && !isActionAllowedByPolicy({ packageId, actionId }, policy)) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: ACTION_FORBIDDEN,
-            message: `Action '${packageId ? `${packageId}/${actionId}` : actionId}' is not in the allowed action list`,
-          },
-        },
-        403,
-        corsHeaders
-      );
-    }
-
-    // 下推的是包可见性并集，仍须逐条校验动作，不能丢弃单动作授权包的记录。
-    const visiblePackageIds = new Set([
-      ...(policy.packageAllowlist || []).filter((id) => id !== "*"),
-      ...(policy.actionAllowlist || []).map((ref) => parseActionRef(ref).packageId!),
-    ]);
-    const backendPackageFilter = isFullAccessGranted(policy) ? undefined : [...visiblePackageIds];
-    if (backendPackageFilter?.length === 0) {
-      return jsonResponse({ ok: true, items: [], total: 0, limit, offset }, 200, corsHeaders);
-    }
-
-    const queryOptions: import("../../service/types").ListRunsOptions = {
-      actionId,
-      status,
-      packageId,
-      channel,
-      view,
-      since,
-      until,
-      rootRunId,
-      parentRunId,
-      withTotal,
-      intent,
-      requestIds: requestIds.length > 0 ? requestIds : undefined,
-      signal: req.signal,
-      packageAllowlist: backendPackageFilter,
-    };
-
-    const hasPolicyFilter = !isFullAccessGranted(policy);
-
-    let runs: RunRecord[];
-    let total: number | undefined;
-
-    if (hasPolicyFilter) {
-      const filtered = await listRunsUnderPolicy(ctx, queryOptions, { offset, limit });
-      runs = filtered.runs;
-      total = filtered.total;
-    } else {
-      // 当 hasPolicyFilter 为 false 时：下推 limit 与 offset 到底层查询
-      if (req.signal?.aborted) {
-        throw createAbortError(req.signal.reason);
-      }
-
-      runs = await service.runs.list(
-        {
-          ...queryOptions,
-          limit,
-          offset,
-          signal: req.signal,
-        },
-        { signal: req.signal }
-      );
-
-      if (req.signal?.aborted) {
-        throw createAbortError(req.signal.reason);
-      }
-
-      // 统计总数 total 的可靠处理：
-      if (typeof service.runs.count === "function") {
-        total = await service.runs.count(
-          {
-            ...queryOptions,
-            signal: req.signal,
-          },
-          { signal: req.signal }
-        );
-      } else if (runs.length === 0 && offset === 0) {
-        total = 0;
-      } else if (runs.length > 0 && runs.length < limit) {
-        total = offset + runs.length;
-      } else {
-        total = undefined;
-      }
-    }
-
-    const responseData: { ok: true; items: RunRecord[]; total?: number; limit: number; offset: number } = {
-      ok: true,
-      items: runs,
-      limit,
-      offset,
-    };
-    if (typeof total === "number") {
-      responseData.total = total;
-    }
-
-    return jsonResponse(
-      responseData,
-      200,
-      corsHeaders
-    );
-  } catch (err: any) {
-    if (req.signal?.aborted || err?.name === "AbortError") {
-      throw err;
-    }
-    return jsonResponse(
-      { ok: false, error: { code: RUNS_LIST_ERROR, message: err.message } },
-      500,
-      corsHeaders
-    );
-  }
-}
-
-/**
- * 受限授权下的列表查询：批量拉取并逐条以完整引用过滤，返回当页数据与总数。
- */
-async function listRunsUnderPolicy(
+async function pageRunsWithPolicy(
   ctx: RouteContext,
+  policy: EffectiveServerPolicy,
   queryOptions: import("../../service/types").ListRunsOptions,
-  page: { offset: number; limit: number }
+  offset: number,
+  limit: number
 ): Promise<{ runs: RunRecord[]; total: number }> {
-  const { req, service, activePolicy: policy } = ctx;
-  const { offset, limit } = page;
-
+  const { req, service } = ctx;
   const BATCH_SIZE = 100;
   let cursorOffset = 0;
   let matchedCount = 0;
@@ -330,8 +186,6 @@ async function listRunsUnderPolicy(
     }
 
     for (const run of batch) {
-      // 逐条以实际 packageId/actionId 完整引用判定授权：
-      // 包可见性拦无关包，动作授权保留单动作授权目标（如 B/read）
       const packageAllowed = isPackageVisibleByPolicy(run.packageId, policy);
       const actionAllowed = isActionAllowedByPolicy(
         { packageId: run.packageId, actionId: run.actionId },
@@ -354,73 +208,207 @@ async function listRunsUnderPolicy(
   return { runs: pagedRuns, total: matchedCount };
 }
 
-/**
- * 读取 JSON 请求体；损坏（非法 JSON / 超限）返回结构化 400/413，
- * 与 actions 路由对齐，调用方可区分「未传 body」与「body 损坏」。
- */
-async function readRunsJsonBody(
-  req: Request,
-  corsHeaders: Record<string, string>,
-  maxBytes: number | undefined
-): Promise<{ ok: true; body: any } | { ok: false; response: Response }> {
+/** 全量授权下 total 的兕底推算：优先 count 接口，其次由页内记录数推断。 */
+async function resolveRunsTotal(
+  ctx: RouteContext,
+  queryOptions: import("../../service/types").ListRunsOptions,
+  runs: RunRecord[],
+  offset: number,
+  limit: number
+): Promise<number | undefined> {
+  const { req, service } = ctx;
+  if (typeof service.runs.count === "function") {
+    return await service.runs.count(
+      {
+        ...queryOptions,
+        signal: req.signal,
+      },
+      { signal: req.signal }
+    );
+  }
+  if (runs.length === 0 && offset === 0) {
+    return 0;
+  }
+  if (runs.length > 0 && runs.length < limit) {
+    return offset + runs.length;
+  }
+  return undefined;
+}
+
+/** Runs List: GET /api/v2/runs, GET /runs */
+async function handleRunsList(ctx: RouteContext): Promise<Response> {
+  const { req, url, corsHeaders, service, activePolicy: policy } = ctx;
   try {
-    const body = await readJsonBody(req, { maxBytes });
-    return { ok: true, body };
-  } catch (err: any) {
-    if (err instanceof RequestTooLargeError) {
-      return {
-        ok: false,
-        response: jsonResponse(
+    const status = url.searchParams.get("status") || undefined;
+    const actionId = url.searchParams.get("actionId") || undefined;
+    const packageId = url.searchParams.get("packageId") || undefined;
+    const channel = url.searchParams.get("channel") || undefined;
+    const view = url.searchParams.get("view") || undefined;
+    const since = url.searchParams.get("since") || undefined;
+    const until = url.searchParams.get("until") || undefined;
+    const rootRunId = url.searchParams.get("rootRunId") || undefined;
+    const parentRunId = url.searchParams.get("parentRunId") || undefined;
+    const withTotal = url.searchParams.get("withTotal") === "true";
+    const intent = url.searchParams.get("intent") || undefined;
+    // requestId 反查：支持 requestId 与 requestIds 重复查询参数，将每一个参数值作为原样字符串保存
+    const requestIds = [
+      ...url.searchParams.getAll("requestId"),
+      ...url.searchParams.getAll("requestIds"),
+    ].filter((id) => id.length > 0);
+
+    // offset 校验：非负安全整数，默认为 0，上限 100000 防止滥用
+    const rawOffset = url.searchParams.get("offset");
+    let offset = 0;
+    if (rawOffset !== null && rawOffset !== "") {
+      const parsedOffset = Number(rawOffset);
+      if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0 || parsedOffset > 100_000) {
+        return jsonResponse(
           {
             ok: false,
-            error: { code: REQUEST_TOO_LARGE, message: err.message },
-          },
-          413,
-          corsHeaders
-        ),
-      };
-    }
-    if (err instanceof InvalidJsonError) {
-      return {
-        ok: false,
-        response: jsonResponse(
-          {
-            ok: false,
-            error: { code: INVALID_JSON, message: err.message },
+            error: {
+              code: INVALID_ARGUMENT,
+              message: `Invalid offset '${rawOffset}': must be a non-negative safe integer <= 100000`,
+            },
           },
           400,
           corsHeaders
-        ),
-      };
+        );
+      }
+      offset = parsedOffset;
     }
-    return {
-      ok: false,
-      response: jsonResponse(
-        {
-          ok: false,
-          error: { code: INVALID_JSON, message: `Failed to parse request body: ${err.message}` },
-        },
-        400,
-        corsHeaders
-      ),
+
+    // limit 边界防护：未提供保持默认值 50，提供则夹紧在 1 至 500 区间
+    const rawLimit = url.searchParams.get("limit");
+    let limit = 50;
+    if (rawLimit !== null) {
+      const parsedLimit = parseInt(rawLimit, 10);
+      if (Number.isFinite(parsedLimit)) {
+        limit = Math.min(Math.max(parsedLimit, 1), 500);
+      }
+    }
+
+    if (packageId && !isPackageVisibleByPolicy(packageId, policy)) {
+      return packageForbiddenResponse(packageId, corsHeaders);
+    }
+
+    if (actionId && (packageId || actionId.includes("/")) && !isActionAllowedByPolicy({ packageId, actionId }, policy)) {
+      return actionForbiddenResponse({ packageId, actionId }, corsHeaders);
+    }
+
+    // 下推的是包可见性并集，仍须逐条校验动作，不能丢弃单动作授权包的记录。
+    const visiblePackageIds = new Set(resolveVisiblePackageIds(policy));
+    const backendPackageFilter = isFullAccessGranted(policy) ? undefined : [...visiblePackageIds];
+    if (backendPackageFilter?.length === 0) {
+      return jsonResponse({ ok: true, items: [], total: 0, limit, offset }, 200, corsHeaders);
+    }
+
+    const queryOptions: import("../../service/types").ListRunsOptions = {
+      actionId,
+      status,
+      packageId,
+      channel,
+      view,
+      since,
+      until,
+      rootRunId,
+      parentRunId,
+      withTotal,
+      intent,
+      requestIds: requestIds.length > 0 ? requestIds : undefined,
+      signal: req.signal,
+      packageAllowlist: backendPackageFilter,
     };
+
+    const hasPolicyFilter = !isFullAccessGranted(policy);
+
+    let runs: RunRecord[];
+    let total: number | undefined;
+
+    if (hasPolicyFilter) {
+      const paged = await pageRunsWithPolicy(ctx, policy, queryOptions, offset, limit);
+      runs = paged.runs;
+      total = paged.total;
+    } else {
+      // 当 hasPolicyFilter 为 false 时：下推 limit 与 offset 到底层查询
+      if (req.signal?.aborted) {
+        throw createAbortError(req.signal.reason);
+      }
+
+      runs = await service.runs.list(
+        {
+          ...queryOptions,
+          limit,
+          offset,
+          signal: req.signal,
+        },
+        { signal: req.signal }
+      );
+
+      if (req.signal?.aborted) {
+        throw createAbortError(req.signal.reason);
+      }
+
+      total = await resolveRunsTotal(ctx, queryOptions, runs, offset, limit);
+    }
+
+    const responseData: { ok: true; items: RunRecord[]; total?: number; limit: number; offset: number } = {
+      ok: true,
+      items: runs,
+      limit,
+      offset,
+    };
+    if (typeof total === "number") {
+      responseData.total = total;
+    }
+
+    return jsonResponse(
+      responseData,
+      200,
+      corsHeaders
+    );
+  } catch (err: any) {
+    if (req.signal?.aborted || err?.name === "AbortError") {
+      throw err;
+    }
+    return jsonResponse(
+      { ok: false, error: { code: RUNS_LIST_ERROR, message: err.message } },
+      500,
+      corsHeaders
+    );
   }
 }
 
-/**
- * POST /runs/clear 与 DELETE /runs：按包、Action、状态、保留策略清空运行记录。
- */
+/** 可选 body 读取失败时的错误信封响应（与 actions 路由的 413/400 映射对齐）。 */
+function optionalBodyErrorResponse(
+  error: unknown,
+  corsHeaders: Record<string, string>
+): Response {
+  const anyError = error as any;
+  if (anyError?.name === "RequestTooLargeError" || anyError?.code === "REQUEST_TOO_LARGE") {
+    return jsonResponse(
+      { ok: false, error: { code: REQUEST_TOO_LARGE, message: anyError.message } },
+      413,
+      corsHeaders
+    );
+  }
+  return jsonResponse(
+    { ok: false, error: { code: INVALID_JSON, message: anyError.message } },
+    400,
+    corsHeaders
+  );
+}
+
+/** Runs Clear: POST /api/v2/runs/clear, DELETE /api/v2/runs */
 async function handleRunsClear(ctx: RouteContext): Promise<Response> {
   const { req, url, corsHeaders, options, service, activePolicy: policy } = ctx;
-
   try {
     let body: any = {};
     if (req.method === "POST" || req.headers.get("content-type")?.includes("json")) {
-      const parsed = await readRunsJsonBody(req, corsHeaders, options.maxBodyBytes);
-      if (!parsed.ok) {
-        return parsed.response;
+      const readResult = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+      if (!readResult.ok) {
+        return optionalBodyErrorResponse(readResult.error, corsHeaders);
       }
-      body = parsed.body;
+      body = readResult.body;
     }
     const packageId = url.searchParams.get("packageId") || body.packageId || undefined;
     const actionId = url.searchParams.get("actionId") || body.actionId || undefined;
@@ -437,7 +425,22 @@ async function handleRunsClear(ctx: RouteContext): Promise<Response> {
     } else if (typeof rawOlderThan === "string" && rawOlderThan.trim()) {
       try {
         olderThanMs = parseDuration(rawOlderThan);
-      } catch {}
+      } catch (err: any) {
+        // 非法时间过滤条件禁止静默丢弃：破坏性清理操作一旦降级为无过滤全量清理，
+        // 语义将从“仅清理旧记录”变为“清空全部匹配记录”，必须以 400 结构化错误拒绝，
+        // 与 CLI 侧 ArgumentError 行为对齐
+        return jsonResponse(
+          {
+            ok: false,
+            error: {
+              code: INVALID_ARGUMENT,
+              message: `Invalid olderThan '${rawOlderThan}': ${err?.message || "unsupported duration format"}`,
+            },
+          },
+          400,
+          corsHeaders
+        );
+      }
     }
 
     const rawKeep = url.searchParams.get("keep") || body.keep;
@@ -488,13 +491,9 @@ async function handleRunsClear(ctx: RouteContext): Promise<Response> {
   }
 }
 
-/**
- * POST /runs/clean-expired：按保留策略清理过期及超额运行记录。
- * 此操作无法按包或动作收窄范围，只允许显式的全部授权。
- */
+/** Runs Clean Expired: POST /api/v2/runs/clean-expired。此操作无法按包或动作收窄范围，只允许显式的全部授权。 */
 async function handleRunsCleanExpired(ctx: RouteContext): Promise<Response> {
   const { req, corsHeaders, options, service, activePolicy: policy } = ctx;
-
   if (!isFullAccessGranted(policy)) {
     return jsonResponse(
       {
@@ -511,11 +510,11 @@ async function handleRunsCleanExpired(ctx: RouteContext): Promise<Response> {
   try {
     let body: any = {};
     if (req.headers.get("content-type")?.includes("json")) {
-      const parsed = await readRunsJsonBody(req, corsHeaders, options.maxBodyBytes);
-      if (!parsed.ok) {
-        return parsed.response;
+      const readResult = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+      if (!readResult.ok) {
+        return optionalBodyErrorResponse(readResult.error, corsHeaders);
       }
-      body = parsed.body;
+      body = readResult.body;
     }
     let cleanedCount = 0;
     if (service.runs.cleanExpired) {
@@ -531,30 +530,8 @@ async function handleRunsCleanExpired(ctx: RouteContext): Promise<Response> {
   }
 }
 
-/** 解析 Last-Event-ID 请求头或 query 参数 after 游标 */
-function parseEventsAfterCursor(req: Request, url: URL): number | string | undefined {
-  const lastEventIdHeader =
-    req.headers.get("Last-Event-ID") ||
-    req.headers.get("last-event-id") ||
-    url.searchParams.get("after") ||
-    undefined;
-
-  if (lastEventIdHeader !== undefined && lastEventIdHeader.trim() !== "") {
-    const trimmed = lastEventIdHeader.trim();
-    if (/^-?\d+$/.test(trimmed)) {
-      return parseInt(trimmed, 10);
-    }
-    return trimmed;
-  }
-  return undefined;
-}
-
-/**
- * GET /runs/:runId/events：SSE 流式推送运行事件。
- * 游标过期检测仅等待首事件一小段时间（过期错误通常在拉取瞬间抛出）；
- * 超时后立即开流，保证响应头及时下发，不再等首事件到达。
- */
-async function handleRunsEvents(ctx: RouteContext, runId: string): Promise<Response> {
+/** Run Events SSE: GET /api/v2/runs/:runId/events (and stream alias) */
+async function handleRunEvents(ctx: RouteContext, runId: string): Promise<Response> {
   const { req, url, corsHeaders, service, activePolicy: policy } = ctx;
   const run = await service.runs.get(runId);
 
@@ -567,34 +544,32 @@ async function handleRunsEvents(ctx: RouteContext, runId: string): Promise<Respo
   }
 
   if (!isPackageVisibleByPolicy(run.packageId, policy)) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: {
-          code: PACKAGE_FORBIDDEN,
-          message: `Package '${run.packageId || "unknown"}' is not in the allowed package list`,
-        },
-      },
-      403,
-      corsHeaders
-    );
+    return packageForbiddenResponse(run.packageId, corsHeaders);
   }
 
   if (!isActionAllowedByPolicy({ packageId: run.packageId, actionId: run.actionId }, policy)) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: {
-          code: ACTION_FORBIDDEN,
-          message: `Action '${run.packageId ? `${run.packageId}/${run.actionId}` : run.actionId}' is not in the allowed action list`,
-        },
-      },
-      403,
+    return actionForbiddenResponse(
+      { packageId: run.packageId, actionId: run.actionId },
       corsHeaders
     );
   }
 
-  const afterCursor = parseEventsAfterCursor(req, url);
+  // 解析 Last-Event-ID 请求头或 query 参数 after 游标
+  const lastEventIdHeader =
+    req.headers.get("Last-Event-ID") ||
+    req.headers.get("last-event-id") ||
+    url.searchParams.get("after") ||
+    undefined;
+
+  let afterCursor: number | string | undefined = undefined;
+  if (lastEventIdHeader !== undefined && lastEventIdHeader.trim() !== "") {
+    const trimmed = lastEventIdHeader.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      afterCursor = parseInt(trimmed, 10);
+    } else {
+      afterCursor = trimmed;
+    }
+  }
 
   if (!service.events) {
     return jsonResponse(
@@ -619,6 +594,8 @@ async function handleRunsEvents(ctx: RouteContext, runId: string): Promise<Respo
     return encoder.encode(`${idField}event: ${eventType}\ndata: ${JSON.stringify(evt)}\n\n`);
   };
 
+  // 游标过期检测：仅等待首事件一小段时间（过期错误通常在拉取瞬间抛出）；
+  // 超时后立即开流，保证响应头及时下发，不再等首事件到达
   const CURSOR_PROBE_MS = 250;
   let firstResult: IteratorResult<ExecutionEvent> | undefined;
   let cursorExpired: any = null;
@@ -690,15 +667,15 @@ async function handleRunsEvents(ctx: RouteContext, runId: string): Promise<Respo
             timestamp: run.finishedAt || new Date().toISOString(),
             result:
               run.status === "success"
-                ? { ok: true, runId, data: run.output ?? null }
-                : {
-                    ok: false,
-                    runId,
-                    error: run.error || {
-                      code: run.status === "interrupted" ? RUN_INTERRUPTED : EXECUTION_FAILED,
-                      message: `Run finished with status ${run.status}`,
+                  ? { ok: true, runId, data: run.output ?? null }
+                  : {
+                      ok: false,
+                      runId,
+                      error: run.error || {
+                        code: run.status === "interrupted" ? RUN_INTERRUPTED : EXECUTION_FAILED,
+                        message: `Run finished with status ${run.status}`,
+                      },
                     },
-                  },
           };
           controller.enqueue(
             encoder.encode(`event: finish\ndata: ${JSON.stringify(finishEvt)}\n\n`)
@@ -737,9 +714,7 @@ async function handleRunsEvents(ctx: RouteContext, runId: string): Promise<Respo
   });
 }
 
-/**
- * GET /runs/:runId：查询单条运行记录详情。
- */
+/** Run Show: GET /api/v2/runs/:runId */
 async function handleRunShow(ctx: RouteContext, runId: string): Promise<Response> {
   const { req, corsHeaders, service, activePolicy: policy } = ctx;
   const run = await service.runs.get(runId, { signal: req.signal });
@@ -759,29 +734,12 @@ async function handleRunShow(ctx: RouteContext, runId: string): Promise<Response
   }
 
   if (!isPackageVisibleByPolicy(run.packageId, policy)) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: {
-          code: PACKAGE_FORBIDDEN,
-          message: `Package '${run.packageId || "unknown"}' is not in the allowed package list`,
-        },
-      },
-      403,
-      corsHeaders
-    );
+    return packageForbiddenResponse(run.packageId, corsHeaders);
   }
 
   if (!isActionAllowedByPolicy({ packageId: run.packageId, actionId: run.actionId }, policy)) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: {
-          code: ACTION_FORBIDDEN,
-          message: `Action '${run.packageId ? `${run.packageId}/${run.actionId}` : run.actionId}' is not in the allowed action list`,
-        },
-      },
-      403,
+    return actionForbiddenResponse(
+      { packageId: run.packageId, actionId: run.actionId },
       corsHeaders
     );
   }
@@ -789,48 +747,28 @@ async function handleRunShow(ctx: RouteContext, runId: string): Promise<Response
   return jsonResponse(run, 200, corsHeaders);
 }
 
-/**
- * POST /runs/:runId/cancel：取消运行中的记录。
- * 受限授权下先解析目标记录并按完整引用校验，再执行取消。
- */
+/** Run Cancel: POST /api/v2/runs/:runId/cancel */
 async function handleRunCancel(ctx: RouteContext, runId: string): Promise<Response> {
   const { req, corsHeaders, options, service, activePolicy: policy } = ctx;
-
   if (!isFullAccessGranted(policy)) {
     const run = await service.runs.get(runId);
     if (run) {
       if (!isPackageVisibleByPolicy(run.packageId, policy)) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_FORBIDDEN,
-              message: `Package '${run.packageId || "unknown"}' is not in the allowed package list`,
-            },
-          },
-          403,
-          corsHeaders
-        );
+        return packageForbiddenResponse(run.packageId, corsHeaders);
       }
       if (!isActionAllowedByPolicy({ packageId: run.packageId, actionId: run.actionId }, policy)) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: ACTION_FORBIDDEN,
-              message: `Action '${run.packageId ? `${run.packageId}/${run.actionId}` : run.actionId}' is not in the allowed action list`,
-            },
-          },
-          403,
+        return actionForbiddenResponse(
+          { packageId: run.packageId, actionId: run.actionId },
           corsHeaders
         );
       }
     }
   }
-  let body: any = {};
-  try {
-    body = await readJsonBody(req, { maxBytes: options.maxBodyBytes });
-  } catch {}
+  const bodyRead = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+  if (!bodyRead.ok) {
+    return optionalBodyErrorResponse(bodyRead.error, corsHeaders);
+  }
+  const body = bodyRead.body;
 
   const reason = body?.reason || "Cancelled by client request";
   const cancelResult = await service.runs.cancel(runId, reason);
@@ -873,53 +811,4 @@ async function handleRunCancel(ctx: RouteContext, runId: string): Promise<Respon
     200,
     corsHeaders
   );
-}
-
-/**
- * 处理历史运行记录查询、清理、详情及 SSE 流式日志接口。
- */
-export async function handleRunsRoutes(ctx: RouteContext): Promise<Response | null> {
-  const { req, pathname } = ctx;
-  const subpath = getSubPath(pathname);
-
-  // 1. Runs List: GET /api/v2/runs, GET /runs
-  if (subpath === "/runs" && req.method === "GET") {
-    return handleRunsList(ctx);
-  }
-
-  // 2. Runs Clear: POST /api/v2/runs/clear, DELETE /api/v2/runs, etc.
-  if (
-    (subpath === "/runs/clear" && req.method === "POST") ||
-    (subpath === "/runs" && req.method === "DELETE")
-  ) {
-    return handleRunsClear(ctx);
-  }
-
-  // 2.1 Runs Clean Expired: POST /api/v2/runs/clean-expired, POST /runs/clean-expired
-  if (subpath === "/runs/clean-expired" && req.method === "POST") {
-    return handleRunsCleanExpired(ctx);
-  }
-
-  // 3. Run Events SSE: GET /api/v2/runs/:runId/events (and stream alias)
-  const runEventsMatch = subpath.match(/^\/runs\/([^/]+)\/(events|stream)$/);
-  if (runEventsMatch && req.method === "GET") {
-    const runId = decodeURIComponent(runEventsMatch[1]);
-    return handleRunsEvents(ctx, runId);
-  }
-
-  // 4. Run Show: GET /api/v2/runs/:runId, GET /runs/:runId
-  const runShowMatch = subpath.match(/^\/runs\/([^/]+)$/);
-  if (runShowMatch && req.method === "GET") {
-    const runId = decodeURIComponent(runShowMatch[1]);
-    return handleRunShow(ctx, runId);
-  }
-
-  // 5. Run Cancel: POST /api/v2/runs/:runId/cancel, POST /runs/:runId/cancel
-  const runCancelMatch = subpath.match(/^\/runs\/([^/]+)\/cancel$/);
-  if (runCancelMatch && req.method === "POST") {
-    const runId = decodeURIComponent(runCancelMatch[1]);
-    return handleRunCancel(ctx, runId);
-  }
-
-  return null;
 }

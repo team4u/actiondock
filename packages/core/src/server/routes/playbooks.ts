@@ -1,6 +1,14 @@
 import { filterByIntent } from "../../utils/intent";
 import { PACKAGE_NOT_ALLOWED, PLAYBOOK_NOT_FOUND, PLAYBOOKS_LIST_ERROR } from "../../errors";
-import { assertPackageAllowed, getSubPath, isPackageAllowedByPolicy, jsonResponse, type RouteContext } from "./common";
+import {
+  assertPackageAllowed,
+  getSubPath,
+  isPackageNotAllowedError,
+  isPackageAllowedByPolicy,
+  jsonResponse,
+  packageNotAllowedResponse,
+  type RouteContext,
+} from "./common";
 
 /**
  * 处理 Playbook 规程相关的 HTTP 路由（列表与 SOP 详情查询）。
@@ -38,18 +46,8 @@ export async function handlePlaybooksRoutes(ctx: RouteContext): Promise<Response
 
       return jsonResponse(pbs, 200, corsHeaders);
     } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
+      if (isPackageNotAllowedError(err)) {
+        return packageNotAllowedResponse(err, corsHeaders);
       }
       return jsonResponse(
         { ok: false, error: { code: PLAYBOOKS_LIST_ERROR, message: err.message } },
@@ -135,18 +133,8 @@ export async function handlePlaybooksRoutes(ctx: RouteContext): Promise<Response
       assertPackageAllowed(pkgId, policy);
       return jsonResponse(pb, 200, corsHeaders);
     } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
+      if (isPackageNotAllowedError(err)) {
+        return packageNotAllowedResponse(err, corsHeaders);
       }
       return jsonResponse(
         { ok: false, error: { code: PLAYBOOK_NOT_FOUND, message: err.message } },

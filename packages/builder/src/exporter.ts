@@ -137,7 +137,7 @@ export class SkillExporter {
     let usedExistingSkillMd: string | undefined;
 
     try {
-      usedExistingSkillMd = stageSourceSkill(root, stagingDir, plan, options, pkgSlug);
+      usedExistingSkillMd = await stageSourceSkill(root, stagingDir, plan, options, pkgSlug);
       await replaceDirAtomic(stagingDir, targetSkillDir);
     } finally {
       if (existsSync(stagingDir)) {

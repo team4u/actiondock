@@ -15,6 +15,7 @@ import type { Clock } from "../storage/clock";
 import type { EventSink } from "../runtime/events";
 import type { RuntimeStorage } from "../storage/types";
 import type { ModuleLoader } from "../platform/module-loader";
+import type { LocalActionLoader } from "./local-action-loader";
 import {
   type PackageIdentity,
   type RunOptions,
@@ -79,6 +80,8 @@ export interface ExecutionServiceOptions {
   maxActiveRuns?: number;
   ownerId?: string;
   actionResolver?: LocalActionResolver;
+  /** 工程磁盘兑底装载器（未注入时按自身工程上下文构造默认装载器） */
+  localActionLoader?: LocalActionLoader;
   customHome?: string;
   moduleLoader?: ModuleLoader;
   actionInvoker?: ActionInvoker;

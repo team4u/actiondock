@@ -7,7 +7,9 @@ import {
   assertPackageVisible,
   filterPackagesByPolicy,
   getSubPath,
+  isPackageNotAllowedError,
   jsonResponse,
+  packageNotAllowedResponse,
   requiresMinimalPackageProjection,
   type RouteContext,
 } from "./common";
@@ -162,18 +164,8 @@ export async function handleInfoRoute(ctx: RouteContext): Promise<Response | nul
         corsHeaders
       );
     } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
+      if (isPackageNotAllowedError(err)) {
+        return packageNotAllowedResponse(err, corsHeaders);
       }
       return jsonResponse(
         {
@@ -339,18 +331,8 @@ export async function handleInfoRoute(ctx: RouteContext): Promise<Response | nul
         corsHeaders
       );
     } catch (err: any) {
-      if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: {
-              code: PACKAGE_NOT_ALLOWED,
-              message: err.message || "Package is not in the allowed package list",
-            },
-          },
-          403,
-          corsHeaders
-        );
+      if (isPackageNotAllowedError(err)) {
+        return packageNotAllowedResponse(err, corsHeaders);
       }
       return jsonResponse(
         { ok: false, error: { code: INFO_ERROR, message: err.message } },

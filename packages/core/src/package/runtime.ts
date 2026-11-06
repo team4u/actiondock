@@ -8,6 +8,7 @@ import type {
   RunRecord,
 } from "@actiondock/sdk";
 import { DefaultExecutionService } from "../execution/service";
+import { createLocalActionLoader } from "../execution/local-action-loader";
 import type {
   ActionInvoker,
   CancelResult,
@@ -27,9 +28,8 @@ import {
   resolveConfigDeclaration,
   validateConfigValue,
 } from "../project/config-declarations";
-import { decodeStateKey } from "../storage/sqlite";
+import { decodeStateKeyLoose } from "../storage/sqlite";
 import type { RuntimeStorage } from "../storage/types";
-import { applyRunRecordFilters } from "../storage/run-filter";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import {
   ACTION_NOT_FOUND,
@@ -40,10 +40,11 @@ import {
   NOT_FOUND,
   SERVICE_CLOSED,
 } from "../errors";
-import { createAbortError } from "../ipc/service";
+import { createAbortError } from "../utils/abort-error";
 import { createRootInvocationContext, type InvocationContext, type RunOptions } from "../invocation/types";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import { buildStaticActionMap, buildStaticPlaybookMap } from "./static-index";
+import { applyRunFilters, compareRunsByStartedAtDesc } from "../utils/run-filter";
 import type {
   ActionSpec,
   ActionSummary,
@@ -537,6 +538,13 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         maxActiveRuns: this.options.maxActiveRuns,
         ownerId: this.options.ownerId,
         actionResolver: this.options.actionResolver,
+        // 工程磁盘兑底装载器由包运行时装配注入，执行引擎只消费装载器端口
+        localActionLoader: createLocalActionLoader({
+          projectRoot: this.packageRoot,
+          projectConfig: this.projectConfig,
+          moduleLoader: this.platform.modules,
+          packageId: this.packageId,
+        }),
         customHome: this.options.customHome,
         moduleLoader: this.platform.modules,
         // 委托优先级：最后一次绑定的 pendingInvoker 优先，否则透传显式注入的构造选项委托
@@ -961,12 +969,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
    * 解码失败时按无命名空间处理。
    */
   private decodeStateKeyParts(key: string): { namespace: string; key: string } {
-    try {
-      const decoded = decodeStateKey(key);
-      return { namespace: decoded.namespace, key: decoded.key };
-    } catch {
-      return { namespace: "", key };
-    }
+    return decodeStateKeyLoose(key);
   }
 
   private hasExplicitStateScope(options?: StateScopeOptions): boolean {
@@ -1214,14 +1217,8 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         return [];
       }
       let records = storage.listRunsByRequestIds(options.requestIds, options);
-      if (options.actionId) {
-        records = records.filter((r) => r.actionId === options.actionId);
-      }
-      if (options.status) {
-        records = records.filter((r) => r.status === options.status);
-      }
-      records = applyRunRecordFilters(records, options);
-      records.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+      records = applyRunFilters(records, options);
+      records.sort(compareRunsByStartedAtDesc);
       if (typeof options.offset === "number" && options.offset > 0) {
         records = records.slice(options.offset);
       }
@@ -1279,15 +1276,8 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     }
     if (options?.requestIds && options.requestIds.length > 0) {
       if (typeof storage.listRunsByRequestIds === "function") {
-        let records = storage.listRunsByRequestIds(options.requestIds, options);
-        if (options.actionId) {
-          records = records.filter((r) => r.actionId === options.actionId);
-        }
-        if (options.status) {
-          records = records.filter((r) => r.status === options.status);
-        }
-        records = applyRunRecordFilters(records, options);
-        return records.length;
+        const records = storage.listRunsByRequestIds(options.requestIds, options);
+        return applyRunFilters(records, options).length;
       }
       return 0;
     }
@@ -1302,11 +1292,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       parentRunId: options?.parentRunId,
       limit: 100_000,
     });
-    let filtered = records;
-    if (options?.actionId) filtered = filtered.filter((r) => r.actionId === options.actionId);
-    if (options?.status) filtered = filtered.filter((r) => r.status === options.status);
-    filtered = applyRunRecordFilters(filtered, options);
-    return filtered.length;
+    return applyRunFilters(records, options ?? {}).length;
   }
 
   async clearRuns(options?: {

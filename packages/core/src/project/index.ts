@@ -10,6 +10,7 @@ export {
 } from "../invocation/bindings";
 export * from "./digest";
 export * from "./dependencies";
+export * from "./config-env";
 export * from "./preparation";
 export * from "./package-manager";
 export * from "./installer-detection";
@@ -28,6 +29,7 @@ export {
   runFrozenInstall,
   hasPendingTransactions,
   hasPendingTransactionsAsync,
+  ensureNoPendingTransactions,
   beginTransaction,
   recoverPendingTransactions,
 } from "./transactions";

@@ -43,46 +43,6 @@ export function formatHostForUrl(host: string): string {
 }
 
 /**
- * MCP 委托归一化（单一事实源）。
- *
- * handler 支持两种形态：
- * - 二元请求处理函数（形参元数大于等于 2）：按请求处理器包装并绑定视图策略；
- * - 工厂函数：先以视图策略求值，工厂产出函数时直接采纳为委托；
- *   其余产出回退按请求处理器包装，并吞掉工厂返回的.thenable 拒绝，杜绝未处理拒绝。
- * 视图级 mcpHandler 与全局 mcpHandler 两个来源共用本函数，仅传入 handler 不同。
- */
-function normalizeMcpDelegate(
-  handler: NonNullable<ServerOptions["mcpHandler"]>,
-  policy: EffectiveServerPolicy
-): McpDelegateHandler {
-  if (handler.length >= 2) {
-    const requestHandler = handler as (
-      req: Request,
-      view?: EffectiveServerPolicy
-    ) => Promise<Response | null | undefined> | Response | null | undefined;
-    return (req: Request) => requestHandler(req, policy);
-  }
-
-  let factoryResult: unknown;
-  try {
-    factoryResult = (handler as (view: EffectiveServerPolicy) => unknown)(policy);
-  } catch {
-    factoryResult = null;
-  }
-  if (typeof factoryResult === "function") {
-    return factoryResult as McpDelegateHandler;
-  }
-  if (factoryResult && typeof (factoryResult as Promise<unknown>).catch === "function") {
-    (factoryResult as Promise<unknown>).catch(() => {});
-  }
-  const requestHandler = handler as (
-    req: Request,
-    view?: EffectiveServerPolicy
-  ) => Promise<Response | null | undefined> | Response | null | undefined;
-  return (req: Request) => requestHandler(req, policy);
-}
-
-/**
  * 根据当前运行时环境启动标准 Web Request/Response 兼容的 HTTP 服务。
  */
 export async function launchHttpServer(
@@ -109,40 +69,86 @@ export async function launchHttpServer(
 }
 
 /**
- * 启动 ActionDock 原生轻量级 HTTP 服务端。
- * 面向 ActionDockService 服务端口，负责中间件流转、认证拦截与路由分发。
+ * MCP 视图钩子类型：请求处理函数或接收视图策略的工厂函数。
  */
-export async function startActionDockServer(
+type McpViewHook = NonNullable<ServerOptions["mcpHandler"]>;
+
+/**
+ * 重载参数归一：服务实例优先识别，否则视为纯选项对象。
+ */
+function resolveServerArgs(
   arg1?: ServerOptions | ActionDockService,
   arg2?: ServerOptions
-): Promise<ActionDockServerInstance> {
-  let options: ServerOptions;
+): ServerOptions {
   if (arg1 && typeof arg1 === "object" && ("discovery" in arg1 || "execution" in arg1 || "runs" in arg1)) {
-    options = { ...(arg2 || {}), service: arg1 as ActionDockService };
-  } else {
-    options = (arg1 as ServerOptions) || {};
+    return { ...(arg2 || {}), service: arg1 as ActionDockService };
   }
-  const hostString =
-    typeof options.hostname === "string"
-      ? options.hostname
-      : typeof options.host === "string"
-        ? options.host
-        : "127.0.0.1";
+  return (arg1 as ServerOptions) || {};
+}
 
-  const port = options.port ?? 5177;
-  const host = hostString;
-  const token = options.token;
-  const customHome = options.customHome;
-  const projectRoot = options.projectRoot
-    ? resolve(options.projectRoot)
-    : findProjectRoot(process.cwd());
+/**
+ * 将双重形态的 MCP 钩子协商为统一的委托处理器：
+ * arity >= 2 视为请求处理函数直接绑定视图策略；否则视为工厂函数，
+ * 工厂返回函数则直接采用，工厂抛错或返回非函数时回退为请求处理函数形态。
+ * 同时返回工厂调用结果供调用方附加未处理 Promise Rejection 防护。
+ */
+function negotiateMcpDelegate(
+  handler: McpViewHook,
+  policy: EffectiveServerPolicy
+): { delegate: McpDelegateHandler; factoryResult?: unknown } {
+  const invoke = handler as (req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined;
+  if (handler.length >= 2) {
+    return { delegate: (req: Request) => invoke(req, policy) };
+  }
+  const factory = handler as unknown as (view: EffectiveServerPolicy) => unknown;
+  let factoryResult: unknown;
+  try {
+    factoryResult = factory(policy);
+  } catch {
+    factoryResult = null;
+  }
+  if (typeof factoryResult === "function") {
+    return { delegate: factoryResult as McpDelegateHandler, factoryResult };
+  }
+  return { delegate: (req: Request) => invoke(req, policy), factoryResult };
+}
 
-  // 1. 归一化解析视图配置集合（含默认视图与自定义视图）
-  const { defaultView, views } = normalizeServerViews(options);
+/**
+ * 解析视图集合中引用但未在工程清单声明的包，供服务自举时补充装载。
+ */
+function collectReferencedPackageIds(views: Map<string, NormalizedServerView>): Set<string> {
+  const referencedPackages = new Set<string>();
+  for (const view of views.values()) {
+    for (const pkgId of view.policy.packageAllowlist || []) {
+      if (pkgId !== "*") referencedPackages.add(pkgId);
+    }
+    for (const action of view.policy.actionAllowlist || []) {
+      referencedPackages.add(parseActionRef(action).packageId!);
+    }
+  }
+  return referencedPackages;
+}
 
-  // 非回环地址强制要求配置 Token 鉴权（防裸奔）
+/**
+ * 解析主机地址：优先 hostname，其次 host，缺省回环地址。
+ */
+function resolveHostAddress(options: ServerOptions): string {
+  if (typeof options.hostname === "string") return options.hostname;
+  if (typeof options.host === "string") return options.host;
+  return "127.0.0.1";
+}
+
+/**
+ * 非回环地址强制 Token 鉴权（防裸奔）。
+ */
+function ensureLoopbackAuthPolicy(
+  host: string,
+  options: ServerOptions,
+  defaultView: NormalizedServerView,
+  views: Map<string, NormalizedServerView>
+): void {
   const hasTokenConfigured = Boolean(
-    token ||
+    options.token ||
     defaultView.policy.token ||
     Array.from(views.values()).some((v) => Boolean(v.policy.token))
   );
@@ -152,41 +158,34 @@ export async function startActionDockServer(
       "Authentication token is required when binding to a non-loopback address. Use --allow-insecure-no-auth to override."
     );
   }
+}
 
-  let serviceInstance: ActionDockService | undefined = options.service;
+/**
+ * 启动 ActionDock 原生轻量级 HTTP 服务端。
+ * 面向 ActionDockService 服务端口，负责中间件流转、认证拦截与路由分发。
+ */
+export async function startActionDockServer(
+  arg1?: ServerOptions | ActionDockService,
+  arg2?: ServerOptions
+): Promise<ActionDockServerInstance> {
+  const options = resolveServerArgs(arg1, arg2);
+  const host = resolveHostAddress(options);
+  const port = options.port ?? 5177;
+  const customHome = options.customHome;
+  const projectRoot = options.projectRoot
+    ? resolve(options.projectRoot)
+    : findProjectRoot(process.cwd());
 
-  // 包授权与单动作引用都参与自建服务的装载；外部注入服务自行负责能力装配。
-  if (!serviceInstance) {
-    const declaredId = projectRoot ? loadProjectConfig(projectRoot).id : undefined;
-    const referencedPackages = new Set<string>();
-    for (const view of views.values()) {
-      for (const pkgId of view.policy.packageAllowlist || []) {
-        if (pkgId !== "*") referencedPackages.add(pkgId);
-      }
-      for (const action of view.policy.actionAllowlist || []) {
-        referencedPackages.add(parseActionRef(action).packageId!);
-      }
-    }
-    const extraPackages: Array<{ packageRoot: string }> = [];
-    for (const pkgId of referencedPackages) {
-      if (pkgId === declaredId) continue;
-      const root = resolvePackageRoot(pkgId, projectRoot || undefined, customHome);
-      if (root && !extraPackages.some((pkg) => pkg.packageRoot === root)) {
-        extraPackages.push({ packageRoot: root });
-      }
-    }
-    serviceInstance = await createActionDock({
-      projectRoot: projectRoot || undefined,
-      packages: extraPackages.length > 0 ? extraPackages : undefined,
+  // 1. 归一化解析视图配置集合（含默认视图与自定义视图）
+  const { defaultView, views } = normalizeServerViews(options);
+  ensureLoopbackAuthPolicy(host, options, defaultView, views);
+
+  // 2. 服务自举：包授权与单动作引用都参与自建服务的装载；外部注入服务自行负责能力装配。
+  const serviceInstance = options.service ??
+    (await bootstrapServerService(options, views, {
+      projectRoot: projectRoot ?? undefined,
       customHome,
-      platform: options.platform,
-      dataDir: options.dataDir,
-      inMemory: options.inMemory,
-      scanLinkedPackages: options.scanLinkedPackages ?? !projectRoot,
-      enableManagement: options.enableManagement,
-    });
-  }
-
+    }));
   if (!serviceInstance) {
     throw new ActionDockError(SERVICE_ERROR, "Failed to initialize ActionDockService for server");
   }
@@ -195,15 +194,7 @@ export async function startActionDockServer(
   if (options.enableMcp !== false) {
     for (const v of views.values()) {
       if (v.enableMcp !== false) {
-        let delegate: McpDelegateHandler | undefined;
-        if (v.rawOptions.mcpHandler) {
-          delegate = normalizeMcpDelegate(v.rawOptions.mcpHandler, v.policy);
-        } else if (options.mcpHandlerFactory) {
-          delegate = options.mcpHandlerFactory(v.policy);
-        } else if (options.mcpHandler) {
-          delegate = normalizeMcpDelegate(options.mcpHandler, v.policy);
-        }
-
+        const delegate = resolveViewMcpDelegate(options, v);
         if (delegate) {
           v.mcpEndpointHandler = createMcpEndpointHandler(delegate, {
             token: v.policy.token,
@@ -216,7 +207,105 @@ export async function startActionDockServer(
     }
   }
 
-  const fetchHandler = async (req: Request): Promise<Response> => {
+  const fetchHandler = createServerFetchHandler({
+    options,
+    views,
+    defaultView,
+    projectRoot,
+    customHome,
+    service: serviceInstance,
+  });
+
+  return assembleServerInstance({
+    options,
+    host,
+    port,
+    service: serviceInstance,
+    httpServer: await launchHttpServer(port, host, fetchHandler, options.tls),
+  });
+}
+
+/**
+ * 服务自举：解析视图引用的外部包并自建 ActionDockService。
+ */
+async function bootstrapServerService(
+  options: ServerOptions,
+  views: Map<string, NormalizedServerView>,
+  context: { projectRoot?: string; customHome?: string }
+): Promise<ActionDockService> {
+  const { projectRoot, customHome } = context;
+  const declaredId = projectRoot ? loadProjectConfig(projectRoot).id : undefined;
+  const referencedPackages = collectReferencedPackageIds(views);
+  const extraPackages = await resolveExtraPackages(referencedPackages, declaredId, projectRoot, customHome);
+  return createActionDock({
+    projectRoot: projectRoot || undefined,
+    packages: extraPackages.length > 0 ? extraPackages : undefined,
+    customHome,
+    platform: options.platform,
+    dataDir: options.dataDir,
+    inMemory: options.inMemory,
+    scanLinkedPackages: options.scanLinkedPackages ?? !projectRoot,
+    enableManagement: options.enableManagement,
+  });
+}
+
+/**
+ * 解析引用包对应的根目录并去重。
+ */
+async function resolveExtraPackages(
+  referencedPackages: Set<string>,
+  declaredId: string | undefined,
+  projectRoot: string | undefined,
+  customHome?: string
+): Promise<Array<{ packageRoot: string }>> {
+  const extraPackages: Array<{ packageRoot: string }> = [];
+  for (const pkgId of referencedPackages) {
+    if (pkgId === declaredId) continue;
+    const root = resolvePackageRoot(pkgId, projectRoot, customHome) ?? undefined;
+    if (root && !extraPackages.some((pkg) => pkg.packageRoot === root)) {
+      extraPackages.push({ packageRoot: root });
+    }
+  }
+  return extraPackages;
+}
+
+/**
+ * 解析单个视图的 MCP 委托：视图级钩子优先，其次全局工厂，最后全局钩子。
+ */
+function resolveViewMcpDelegate(
+  options: ServerOptions,
+  view: NormalizedServerView
+): McpDelegateHandler | undefined {
+  if (view.rawOptions.mcpHandler) {
+    return negotiateMcpDelegate(view.rawOptions.mcpHandler, view.policy).delegate;
+  }
+  if (options.mcpHandlerFactory) {
+    return options.mcpHandlerFactory(view.policy);
+  }
+  if (options.mcpHandler) {
+    const { delegate, factoryResult } = negotiateMcpDelegate(options.mcpHandler, view.policy);
+    // 工厂调用可能返回 Promise：附加 catch 防止未处理 Promise Rejection
+    if (factoryResult && typeof (factoryResult as Promise<unknown>).catch === "function") {
+      (factoryResult as Promise<unknown>).catch(() => {});
+    }
+    return delegate;
+  }
+  return undefined;
+}
+
+/**
+ * 组装服务端请求处理器：视图路由匹配、MCP 网关委托、鉴权拦截与业务路由分发。
+ */
+function createServerFetchHandler(deps: {
+  options: ServerOptions;
+  views: Map<string, NormalizedServerView>;
+  defaultView: NormalizedServerView;
+  projectRoot: string | null;
+  customHome?: string;
+  service: ActionDockService;
+}): (req: Request) => Promise<Response> {
+  const { options, views, defaultView, projectRoot, customHome, service: serviceInstance } = deps;
+  return async (req: Request): Promise<Response> => {
     const origin = req.headers.get("origin");
     const corsHeaders = resolveCorsHeaders(origin, options.corsOrigins);
 
@@ -393,8 +482,20 @@ export async function startActionDockServer(
       corsHeaders
     );
   };
+}
 
-  const server: CoreHttpServerInstance = await launchHttpServer(port, host, fetchHandler, options.tls);
+/**
+ * 组装最终服务端实例句柄：端口、URL、后台清理定时器与停机流程。
+ */
+async function assembleServerInstance(deps: {
+  options: ServerOptions;
+  host: string;
+  port: number;
+  service: ActionDockService;
+  httpServer: CoreHttpServerInstance;
+}): Promise<ActionDockServerInstance> {
+  const { options, host, port, service: serviceInstance } = deps;
+  const server = deps.httpServer;
   if (server.ready) {
     await server.ready;
   }

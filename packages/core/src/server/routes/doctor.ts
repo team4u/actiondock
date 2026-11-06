@@ -1,6 +1,14 @@
 import { DOCTOR_ERROR, PACKAGE_NOT_ALLOWED } from "../../errors";
 import { runDoctorChecks } from "../../doctor/doctor";
-import { assertPackageAllowed, getSubPath, isFullAccessGranted, jsonResponse, type RouteContext } from "./common";
+import {
+  assertPackageAllowed,
+  getSubPath,
+  isFullAccessGranted,
+  isPackageNotAllowedError,
+  jsonResponse,
+  packageNotAllowedResponse,
+  type RouteContext,
+} from "./common";
 
 /**
  * 处理环境与依赖诊断接口（GET /api/v2/doctor 与 /doctor）。
@@ -50,18 +58,8 @@ export async function handleDoctorRoute(ctx: RouteContext): Promise<Response | n
     });
     return jsonResponse({ ok: true, report }, 200, corsHeaders);
   } catch (err: any) {
-    if (err.code === PACKAGE_NOT_ALLOWED || err.status === 403) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: PACKAGE_NOT_ALLOWED,
-            message: err.message || "Package is not in the allowed package list",
-          },
-        },
-        403,
-        corsHeaders
-      );
+    if (isPackageNotAllowedError(err)) {
+      return packageNotAllowedResponse(err, corsHeaders);
     }
     return jsonResponse(
       { ok: false, error: { code: DOCTOR_ERROR, message: err.message } },

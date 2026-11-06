@@ -62,3 +62,24 @@ export function decodeStateKey(fullKey: string): { namespace: string; key: strin
     message: `Ambiguous state key '${fullKey}': contains multiple unescaped colon delimiters`,
   });
 }
+
+/**
+ * 宽松解析复合状态键名：歧义（多个未转义冒号）时不抛错，按裸键处理。
+ *
+ * 回退策略的单一事实源：各层（包运行时、独立命令、HTTP 路由与 CLI）
+ * 统一消费本函数，消除「失败按裸键处理」回退包装的多份拷贝。
+ * onAmbiguous 回调供调用方注入告警通道（如 CLI 的 stderr 提示）。
+ */
+export function decodeStateKeyLoose(
+  fullKey: string,
+  onAmbiguous?: (fullKey: string) => void
+): { namespace: string; key: string } {
+  try {
+    return decodeStateKey(fullKey);
+  } catch {
+    if (onAmbiguous) {
+      onAmbiguous(fullKey);
+    }
+    return { namespace: "", key: fullKey };
+  }
+}

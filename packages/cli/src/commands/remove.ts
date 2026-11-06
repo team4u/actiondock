@@ -6,6 +6,7 @@ import {
   saveLockfile,
   saveManifest,
 } from "@actiondock/core/project";
+import { isRefScopedToPackage } from "@actiondock/core/graph";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError } from "../errors";
 import { renderResult, writeStderr } from "../renderer";
@@ -58,12 +59,7 @@ export function registerRemoveCommand(program: Command, context?: CliContext): v
       if (manifest.actions) {
         for (const [actionId, actionEntry] of Object.entries(manifest.actions)) {
           if (actionEntry.uses && Array.isArray(actionEntry.uses)) {
-            const hasRef = actionEntry.uses.some(
-              (u) =>
-                u === targetPackageId ||
-                u === `${targetPackageId}/*` ||
-                u.startsWith(`${targetPackageId}/`)
-            );
+            const hasRef = actionEntry.uses.some((u) => isRefScopedToPackage(u, targetPackageId));
             if (hasRef) {
               throw new ExecutionError(
                 `Cannot remove package '${targetPackageId}': action '${actionId}' declares dependency on it in 'uses'. Please remove the 'uses' declaration first.`,
@@ -79,12 +75,7 @@ export function registerRemoveCommand(program: Command, context?: CliContext): v
       if (manifest.playbooks) {
         for (const [pbId, pbEntry] of Object.entries(manifest.playbooks)) {
           if (pbEntry.actions && Array.isArray(pbEntry.actions)) {
-            const hasRef = pbEntry.actions.some(
-              (a) =>
-                a === targetPackageId ||
-                a === `${targetPackageId}/*` ||
-                a.startsWith(`${targetPackageId}/`)
-            );
+            const hasRef = pbEntry.actions.some((a) => isRefScopedToPackage(a, targetPackageId));
             if (hasRef) {
               throw new ExecutionError(
                 `Cannot remove package '${targetPackageId}': playbook '${pbId}' references it in 'actions'. Please update the playbook first.`,

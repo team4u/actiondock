@@ -368,6 +368,10 @@ export function assertWithinProjectRoot(
   assertPathWithinRoot(projectRoot, subDir, fieldName);
 }
 
+export type { RunsQueryFilterOptions } from "./run-filter";
+export { applyRunFilters, compareRunsByStartedAtDesc, fetchRunsBatch } from "./run-filter";
+export { isActionTimeoutReason } from "./timeout-reason";
+
 /**
  * 异步判定路径是否存在（基于 fs/promises stat，不阻塞事件循环）。
  * 各异步链路（宿主链接包扫描、包图构建、悬空事务检查等）共用的单一事实源。

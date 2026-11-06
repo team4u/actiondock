@@ -252,6 +252,28 @@ function renderTroubleshootingSection(referenceRelPath: string): string {
 /** 运行时参考文件的导出目录内相对路径（单一事实源） */
 export const RUNTIME_REFERENCE_REL_PATH = "references/actiondock-runtime.md";
 
+/**
+ * 组装技能文档槽位文本为最终 SKILL.md 正文（单一事实源）。
+ * 自定义段落按文件顺序倒序插入到对应槽位之后，保证同槽位多段保持先后；
+ * 空白段落过滤后以空行拼接收尾。
+ */
+function assembleSkillParts(
+  parts: Array<{ slot: CompositeCustomSlot; text: string }>,
+  customSections: CompositeCustomSection[]
+): string {
+  for (const section of [...customSections].reverse()) {
+    const anchorIndex = parts.findIndex((p) => p.slot === section.slot);
+    parts.splice(anchorIndex + 1, 0, { slot: section.slot, text: section.content });
+  }
+
+  return (
+    parts
+      .filter((p) => p.text.trim().length > 0)
+      .map((p) => p.text.trim())
+      .join("\n\n") + "\n"
+  );
+}
+
 export function generateSourceSkillMd(
   config: ProjectConfig,
   actions: SkillActionItem[],
@@ -352,18 +374,7 @@ ad state get KEY --package ${pkgId}
     { slot: "append", text: sTroubleshooting },
   ];
 
-  const customSections = options?.customSections ?? [];
-  for (const section of [...customSections].reverse()) {
-    const anchorIndex = parts.findIndex((p) => p.slot === section.slot);
-    parts.splice(anchorIndex + 1, 0, { slot: section.slot, text: section.content });
-  }
-
-  return (
-    parts
-      .filter((p) => p.text.trim().length > 0)
-      .map((p) => p.text.trim())
-      .join("\n\n") + "\n"
-  );
+  return assembleSkillParts(parts, options?.customSections ?? []);
 }
 
 export function generateStandaloneSkillMd(
@@ -452,18 +463,7 @@ npm install --omit=dev
     { slot: "append", text: sTroubleshooting },
   ];
 
-  const customSections = options?.customSections ?? [];
-  for (const section of [...customSections].reverse()) {
-    const anchorIndex = parts.findIndex((p) => p.slot === section.slot);
-    parts.splice(anchorIndex + 1, 0, { slot: section.slot, text: section.content });
-  }
-
-  return (
-    parts
-      .filter((p) => p.text.trim().length > 0)
-      .map((p) => p.text.trim())
-      .join("\n\n") + "\n"
-  );
+  return assembleSkillParts(parts, options?.customSections ?? []);
 }
 
 export interface CompositeSkillPackageInfo {
@@ -586,18 +586,7 @@ ${renderJsonEnvelopeSection("envelope", { withDescriptions: false })}`;
     { slot: "append", text: sTroubleshooting },
   ];
 
-  // 自定义段落按文件顺序插入到对应槽位（倒序插入保证同槽位多段保持先后）
-  const customSections = options?.customSections ?? [];
-  for (const section of [...customSections].reverse()) {
-    const anchorIndex = parts.findIndex((p) => p.slot === section.slot);
-    parts.splice(anchorIndex + 1, 0, { slot: section.slot, text: section.content });
-  }
-
-  return (
-    parts
-      .filter((p) => p.text.trim().length > 0)
-      .map((p) => p.text.trim())
-      .join("\n\n") + "\n"
-  );
+  // 自定义段落插入与正文拼接由 assembleSkillParts 统一完成
+  return assembleSkillParts(parts, options?.customSections ?? []);
 }
 

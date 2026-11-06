@@ -112,22 +112,9 @@ function makeStreamBuffer(maxBytes: number): StreamBuffer {
 }
 
 /**
- * 面向工程工具的一次性命令适配执行器。
- *
- * 核心设计契约：
- * - 复用底层 ProcessDriver 平台驱动，严格保持进程组隔离与进程树收敛能力；
- * - 绝不启用系统 Shell，参数列表原样透传，杜绝命令注入与参数转义漏洞；
- * - 默认每流上限 512KiB 字节有界捕获，超出上限继续排空或转发并置 truncated 标志；
- * - 捕获字节独立深拷贝，脱离原始底层缓冲区以防内存滞留与复用篡改；
- * - 仅当显式指定 onOutput 时流式转发，严格保证跨分块 UTF-8 字符解码完整性；
- * - 规范化取消、超时与异常收敛：等待 driver.terminate 与 outputClosed 终态后抛出结构化 ProcessError。
+ * 参数合法性前置校验纯函数：maxOutputBytes 与 timeoutMs 的双重前置检查。
  */
-export async function executeCommand(
-  executable: string,
-  args: readonly string[],
-  options?: ExecuteCommandOptions
-): Promise<CommandExecutionResult> {
-  // 参数合法性前置校验
+function validateExecuteCommandOptions(options?: ExecuteCommandOptions): void {
   if (options?.maxOutputBytes !== undefined) {
     if (
       !Number.isSafeInteger(options.maxOutputBytes) ||
@@ -152,6 +139,256 @@ export async function executeCommand(
       );
     }
   }
+}
+
+/**
+ * 组装环境变量白名单纯函数：未传 env 时显式复制 process.env 中非 undefined 项，
+ * 通过 inherit: 'none' 保留私有凭据与配置。
+ */
+function buildLaunchEnv(env?: Record<string, string | undefined>): Record<string, string> {
+  const envSet: Record<string, string> = {};
+  if (env) {
+    for (const [k, v] of Object.entries(env)) {
+      if (v !== undefined) {
+        envSet[k] = v;
+      }
+    }
+  } else {
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined) {
+        envSet[k] = v;
+      }
+    }
+  }
+  return envSet;
+}
+
+/**
+ * 单次命令运行的会话状态机：中止触发、输出分发、解码器冲刷与
+ * observer 生命周期收敛为独立类，主函数仅保留编排主干。
+ */
+class CommandRunSession {
+  private readonly stdoutBuffer: StreamBuffer;
+  private readonly stderrBuffer: StreamBuffer;
+  private readonly stdoutDecoder: TextDecoder | undefined;
+  private readonly stderrDecoder: TextDecoder | undefined;
+  private readonly executable: string;
+  private readonly args: readonly string[];
+  private readonly options: ExecuteCommandOptions | undefined;
+
+  private abortReason: AbortReason | null = null;
+  private abortCause: unknown = null;
+  private resolveAbort!: () => void;
+  public readonly abortTriggeredPromise: Promise<void>;
+
+  public readonly state: {
+    exitResult: { code: number | null; signal: string | null } | null;
+    faultError: Error | null;
+    closed: boolean;
+  } = { exitResult: null, faultError: null, closed: false };
+
+  private resolveOutputClosed!: () => void;
+  public readonly outputClosedPromise: Promise<void>;
+
+  constructor(
+    executable: string,
+    args: readonly string[],
+    options: ExecuteCommandOptions | undefined
+  ) {
+    this.executable = executable;
+    this.args = args;
+    this.options = options;
+    const maxBytes = options?.maxOutputBytes ?? 512 * 1024;
+    this.stdoutBuffer = makeStreamBuffer(maxBytes);
+    this.stderrBuffer = makeStreamBuffer(maxBytes);
+    this.stdoutDecoder = options?.onOutput ? new TextDecoder("utf-8") : undefined;
+    this.stderrDecoder = options?.onOutput ? new TextDecoder("utf-8") : undefined;
+    this.abortTriggeredPromise = new Promise<void>((r) => {
+      this.resolveAbort = r;
+    });
+    this.outputClosedPromise = new Promise<void>((r) => {
+      this.resolveOutputClosed = r;
+    });
+  }
+
+  /** 中止原因与关联异常的对外只读视图（供错误构造读取）。 */
+  get currentAbortReason(): AbortReason | null {
+    return this.abortReason;
+  }
+
+  get currentAbortCause(): unknown {
+    return this.abortCause;
+  }
+
+  /** 触发一次中止：首个原因生效，后续触发被忽略。 */
+  triggerAbort(reason: AbortReason, cause?: unknown): void {
+    if (this.abortReason) return;
+    this.abortReason = reason;
+    this.abortCause = cause;
+    this.resolveAbort();
+  }
+
+  /** 分发流式输出文本：会话已关闭或中止后静默，回调异常转为 output-error 中止。 */
+  dispatchOutput(stream: "stdout" | "stderr", text: string): void {
+    if (this.state.closed || this.abortReason !== null || !this.options?.onOutput) return;
+    try {
+      this.options.onOutput(stream, text);
+    } catch (err) {
+      this.triggerAbort("output-error", err);
+    }
+  }
+
+  /** 冲刷双流解码器残留字节并分发尾部文本。 */
+  flushDecoders(): void {
+    if (this.stdoutDecoder) {
+      const rem = this.stdoutDecoder.decode();
+      if (rem.length > 0) {
+        this.dispatchOutput("stdout", rem);
+      }
+    }
+    if (this.stderrDecoder) {
+      const rem = this.stderrDecoder.decode();
+      if (rem.length > 0) {
+        this.dispatchOutput("stderr", rem);
+      }
+    }
+  }
+
+  /** 构造驱动 observer：输出累积、退出登记与异常/非自然关闭收敛。 */
+  buildObserver(): ProcessObserver {
+    return {
+      output: (stream, data) => {
+        if (this.state.closed || this.abortReason !== null) {
+          return;
+        }
+        // pty 输出不属于一次性管道命令的捕获范围，忽略
+        if (stream !== "stdout" && stream !== "stderr") {
+          return;
+        }
+        const buffer = stream === "stdout" ? this.stdoutBuffer : this.stderrBuffer;
+        const decoder = stream === "stdout" ? this.stdoutDecoder : this.stderrDecoder;
+        buffer.push(data);
+        if (decoder) {
+          const text = decoder.decode(data, { stream: true });
+          if (text.length > 0) {
+            this.dispatchOutput(stream, text);
+          }
+        }
+      },
+      exited: (result) => {
+        this.state.exitResult = result;
+      },
+      outputClosed: (reason: "natural" | "drain-timeout" | "host-lost" = "natural") => {
+        if (this.state.closed) return;
+        if (reason === "natural") {
+          this.flushDecoders();
+          this.state.closed = true;
+          this.resolveOutputClosed();
+          return;
+        }
+        this.state.closed = true;
+        if (reason === "drain-timeout") {
+          this.triggerAbort(
+            "drain-timeout",
+            new ProcessError(
+              PROCESS_TIMEOUT,
+              `Process output drain timed out before completion: ${this.executable}`,
+              { executable: this.executable, args: [...this.args] }
+            )
+          );
+        } else {
+          this.triggerAbort(
+            "host-lost",
+            new ProcessError(
+              PROCESS_SPAWN_ERROR,
+              `Process host connection was lost: ${this.executable}`,
+              { executable: this.executable, args: [...this.args] }
+            )
+          );
+        }
+        this.resolveOutputClosed();
+      },
+      fault: (err) => {
+        this.state.faultError = err;
+        this.triggerAbort("fault", err);
+      },
+    };
+  }
+
+  /** 解码双流捕获文本。 */
+  decodeStdout(): string {
+    return this.stdoutBuffer.decode();
+  }
+
+  decodeStderr(): string {
+    return this.stderrBuffer.decode();
+  }
+
+  /** 双流是否任一发生截断。 */
+  get truncated(): boolean {
+    return this.stdoutBuffer.truncated || this.stderrBuffer.truncated;
+  }
+
+  /** 将当前中止原因与关联异常映射为规范的结构化 ProcessError。 */
+  buildAbortError(): Error {
+    switch (this.abortReason) {
+      case "output-error":
+        return this.abortCause as Error;
+      case "fault":
+        return new ProcessError(
+          PROCESS_SPAWN_ERROR,
+          `Process reported fault: ${this.state.faultError?.message ?? String(this.abortCause)}`,
+          { cause: this.abortCause, executable: this.executable }
+        );
+      case "drain-timeout":
+      case "host-lost":
+        if (this.abortCause instanceof Error) {
+          return this.abortCause;
+        }
+        return this.abortReason === "drain-timeout"
+          ? new ProcessError(
+              PROCESS_TIMEOUT,
+              `Process output drain timed out before completion: ${this.executable}`,
+              { executable: this.executable, args: [...this.args] }
+            )
+          : new ProcessError(
+              PROCESS_SPAWN_ERROR,
+              `Process host connection was lost: ${this.executable}`,
+              { executable: this.executable, args: [...this.args] }
+            );
+      case "timeout":
+        return new ProcessError(
+          PROCESS_TIMEOUT,
+          `Command execution timed out after ${this.options?.timeoutMs}ms: ${this.executable}`,
+          { timeoutMs: this.options?.timeoutMs, executable: this.executable }
+        );
+      default:
+        return new ProcessError(
+          PROCESS_CANCELLED,
+          `Command execution was cancelled: ${this.executable}`,
+          { cause: this.abortCause, executable: this.executable }
+        );
+    }
+  }
+}
+
+/**
+ * 面向工程工具的一次性命令适配执行器。
+ *
+ * 核心设计契约：
+ * - 复用底层 ProcessDriver 平台驱动，严格保持进程组隔离与进程树收敛能力；
+ * - 绝不启用系统 Shell，参数列表原样透传，杜绝命令注入与参数转义漏洞；
+ * - 默认每流上限 512KiB 字节有界捕获，超出上限继续排空或转发并置 truncated 标志；
+ * - 捕获字节独立深拷贝，脱离原始底层缓冲区以防内存滞留与复用篡改；
+ * - 仅当显式指定 onOutput 时流式转发，严格保证跨分块 UTF-8 字符解码完整性；
+ * - 规范化取消、超时与异常收敛：等待 driver.terminate 与 outputClosed 终态后抛出结构化 ProcessError。
+ */
+export async function executeCommand(
+  executable: string,
+  args: readonly string[],
+  options?: ExecuteCommandOptions
+): Promise<CommandExecutionResult> {
+  validateExecuteCommandOptions(options);
 
   const driver =
     options?.driver ??
@@ -166,224 +403,53 @@ export async function executeCommand(
     );
   }
 
-  // 组装环境变量：未传 env 时显式复制 process.env 中非 undefined 项，通过 inherit: 'none' 保留私有凭据与配置
-  const envSet: Record<string, string> = {};
-  if (options?.env) {
-    for (const [k, v] of Object.entries(options.env)) {
-      if (v !== undefined) {
-        envSet[k] = v;
-      }
-    }
-  } else {
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined) {
-        envSet[k] = v;
-      }
-    }
-  }
-
   const spec: LaunchSpec = {
     executable,
     args: [...args],
     cwd: options?.cwd,
     env: {
       inherit: "none",
-      set: envSet,
+      set: buildLaunchEnv(options?.env),
     },
     io: {
       mode: "pipe",
     },
   };
 
-  const maxBytes = options?.maxOutputBytes ?? 512 * 1024;
-  const stdoutBuffer = makeStreamBuffer(maxBytes);
-  const stderrBuffer = makeStreamBuffer(maxBytes);
-
-  const stdoutDecoder = options?.onOutput ? new TextDecoder("utf-8") : undefined;
-  const stderrDecoder = options?.onOutput ? new TextDecoder("utf-8") : undefined;
-
-  let abortReason: AbortReason | null = null;
-  let abortCause: unknown = null;
-
-  let resolveAbort: () => void;
-  const abortTriggeredPromise = new Promise<void>((r) => {
-    resolveAbort = r;
-  });
-
-  const triggerAbort = (reason: AbortReason, cause?: unknown) => {
-    if (abortReason) return;
-    abortReason = reason;
-    abortCause = cause;
-    resolveAbort();
-  };
-
-  const dispatchOutput = (stream: "stdout" | "stderr", text: string) => {
-    if (state.closed || abortReason !== null || !options?.onOutput) return;
-    try {
-      options.onOutput(stream, text);
-    } catch (err) {
-      triggerAbort("output-error", err);
-    }
-  };
-
-  const flushDecoders = () => {
-    if (stdoutDecoder) {
-      const rem = stdoutDecoder.decode();
-      if (rem.length > 0) {
-        dispatchOutput("stdout", rem);
-      }
-    }
-    if (stderrDecoder) {
-      const rem = stderrDecoder.decode();
-      if (rem.length > 0) {
-        dispatchOutput("stderr", rem);
-      }
-    }
-  };
-
-  const state: {
-    exitResult: { code: number | null; signal: string | null } | null;
-    faultError: Error | null;
-    closed: boolean;
-  } = { exitResult: null, faultError: null, closed: false };
-
-  let resolveOutputClosed: () => void;
-  const outputClosedPromise = new Promise<void>((r) => {
-    resolveOutputClosed = r;
-  });
-
-  // 在 spawn 之前创建 observer 与关联 promise，杜绝同步驱动或测试桩发出的生命周期事件丢失
-  const observer: ProcessObserver = {
-    output(stream, data) {
-      if (state.closed || abortReason !== null) {
-        return;
-      }
-      // pty 输出不属于一次性管道命令的捕获范围，保持与原实现一致地忽略
-      if (stream !== "stdout" && stream !== "stderr") {
-        return;
-      }
-      const buffer = stream === "stdout" ? stdoutBuffer : stderrBuffer;
-      const decoder = stream === "stdout" ? stdoutDecoder : stderrDecoder;
-      buffer.push(data);
-      if (decoder) {
-        const text = decoder.decode(data, { stream: true });
-        if (text.length > 0) {
-          dispatchOutput(stream, text);
-        }
-      }
-    },
-    exited(result) {
-      state.exitResult = result;
-    },
-    outputClosed(reason: "natural" | "drain-timeout" | "host-lost" = "natural") {
-      if (state.closed) return;
-      if (reason === "natural") {
-        flushDecoders();
-        state.closed = true;
-        resolveOutputClosed();
-        return;
-      }
-      state.closed = true;
-      if (reason === "drain-timeout") {
-        triggerAbort(
-          "drain-timeout",
-          new ProcessError(
-            PROCESS_TIMEOUT,
-            `Process output drain timed out before completion: ${executable}`,
-            { executable, args: [...args] }
-          )
-        );
-      } else {
-        triggerAbort(
-          "host-lost",
-          new ProcessError(
-            PROCESS_SPAWN_ERROR,
-            `Process host connection was lost: ${executable}`,
-            { executable, args: [...args] }
-          )
-        );
-      }
-      resolveOutputClosed();
-    },
-    fault(err) {
-      state.faultError = err;
-      triggerAbort("fault", err);
-    },
-  };
+  const session = new CommandRunSession(executable, args, options);
+  const observer = session.buildObserver();
 
   // 绑定外部取消信号与超时定时器
   let timeoutTimer: NodeJS.Timeout | undefined;
   const onSignalAbort = () => {
-    triggerAbort("cancelled", options?.signal?.reason);
+    session.triggerAbort("cancelled", options?.signal?.reason);
   };
 
   if (options?.signal) {
     options.signal.addEventListener("abort", onSignalAbort, { once: true });
     // 监听注册后再次检查，消除注册前后的时序竞态
     if (options.signal.aborted) {
-      triggerAbort("cancelled", options.signal.reason);
+      session.triggerAbort("cancelled", options.signal.reason);
     }
   }
 
   if (options?.timeoutMs && options.timeoutMs > 0) {
     timeoutTimer = setTimeout(() => {
-      triggerAbort("timeout");
+      session.triggerAbort("timeout");
     }, options.timeoutMs);
   }
-
-  let handle: ProcessHandle | undefined;
-
-  // 将当前中止原因与关联异常映射为规范的结构化 ProcessError
-  const buildAbortError = (): Error => {
-    switch (abortReason) {
-      case "output-error":
-        return abortCause as Error;
-      case "fault":
-        return new ProcessError(
-          PROCESS_SPAWN_ERROR,
-          `Process reported fault: ${state.faultError?.message ?? String(abortCause)}`,
-          { cause: abortCause, executable }
-        );
-      case "drain-timeout":
-      case "host-lost":
-        if (abortCause instanceof Error) {
-          return abortCause;
-        }
-        return abortReason === "drain-timeout"
-          ? new ProcessError(
-              PROCESS_TIMEOUT,
-              `Process output drain timed out before completion: ${executable}`,
-              { executable, args: [...args] }
-            )
-          : new ProcessError(
-              PROCESS_SPAWN_ERROR,
-              `Process host connection was lost: ${executable}`,
-              { executable, args: [...args] }
-            );
-      case "timeout":
-        return new ProcessError(
-          PROCESS_TIMEOUT,
-          `Command execution timed out after ${options?.timeoutMs}ms: ${executable}`,
-          { timeoutMs: options?.timeoutMs, executable }
-        );
-      default:
-        return new ProcessError(
-          PROCESS_CANCELLED,
-          `Command execution was cancelled: ${executable}`,
-          { cause: abortCause, executable }
-        );
-    }
-  };
 
   // 统一的中止清理与错误抛出函数：真实等待驱动终止与输出闭合，绝不吞错，绝不假放行
   const performAbortCleanupAndThrow = async (activeHandle?: ProcessHandle): Promise<never> => {
     if (activeHandle) {
-      await driver.terminate(activeHandle, abortReason === "output-error" ? 0 : 200);
-      await outputClosedPromise;
+      await driver.terminate(activeHandle, session.currentAbortReason === "output-error" ? 0 : 200);
+      await session.outputClosedPromise;
     }
 
-    throw buildAbortError();
+    throw session.buildAbortError();
   };
+
+  let handle: ProcessHandle | undefined;
 
   try {
     try {
@@ -401,56 +467,56 @@ export async function executeCommand(
     }
 
     // 检查在派生过程（await driver.spawn）中是否发生了取消、超时或异常
-    if (abortReason) {
+    if (session.currentAbortReason) {
       await performAbortCleanupAndThrow(handle);
     }
 
     // 派生成功后立即发送 EOF 关闭标准输入，防止子进程因等待输入而死锁挂起
-    if (driver.inputEOF && !state.closed) {
+    if (driver.inputEOF && !session.state.closed) {
       const eof = Promise.resolve().then(() => driver.inputEOF!(handle!)).then(
         () => ({ error: undefined as unknown, failed: false }),
         (error: unknown) => ({ error, failed: true })
       );
       const result = await Promise.race([
         eof,
-        abortTriggeredPromise.then(() => undefined),
+        session.abortTriggeredPromise.then(() => undefined),
       ]);
       if (result?.failed) {
         const error = result.error as { code?: string } | null;
         const isClosedError = error?.code === INPUT_CLOSED || error?.code === "EPIPE" || error?.code === "ERR_STREAM_DESTROYED";
-        if (!isClosedError && !state.closed) {
-          triggerAbort("output-error", result.error);
+        if (!isClosedError && !session.state.closed) {
+          session.triggerAbort("output-error", result.error);
         }
       }
     }
 
     // 检查发送 EOF 期间是否已被触发中止
-    if (abortReason) {
+    if (session.currentAbortReason) {
       await performAbortCleanupAndThrow(handle);
     }
 
     // 等待输出完全收敛或中途触发中止
-    await Promise.race([outputClosedPromise, abortTriggeredPromise]);
+    await Promise.race([session.outputClosedPromise, session.abortTriggeredPromise]);
 
-    if (abortReason) {
+    if (session.currentAbortReason) {
       await performAbortCleanupAndThrow(handle);
     }
 
     // 若底层 observer 上报严重故障，无论 exitResult 是否存在，均终结为 PROCESS_SPAWN_ERROR
-    if (state.faultError) {
+    if (session.state.faultError) {
       throw new ProcessError(
         PROCESS_SPAWN_ERROR,
-        `Process reported fault: ${state.faultError.message}`,
-        { cause: state.faultError, executable }
+        `Process reported fault: ${session.state.faultError.message}`,
+        { cause: session.state.faultError, executable }
       );
     }
 
     return {
-      status: state.exitResult?.code ?? null,
-      signal: state.exitResult?.signal ?? null,
-      stdout: stdoutBuffer.decode(),
-      stderr: stderrBuffer.decode(),
-      truncated: stdoutBuffer.truncated || stderrBuffer.truncated,
+      status: session.state.exitResult?.code ?? null,
+      signal: session.state.exitResult?.signal ?? null,
+      stdout: session.decodeStdout(),
+      stderr: session.decodeStderr(),
+      truncated: session.truncated,
     };
   } finally {
     if (timeoutTimer) {

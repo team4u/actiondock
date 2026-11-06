@@ -18,7 +18,6 @@ export { normalizeSqliteParams } from "./params";
 export * from "./sqlite-driver";
 export * from "./mask";
 export * from "./params";
-export * from "./run-filter";
 export * from "./sqlite";
 export * from "./types";
 export * from "./utils";

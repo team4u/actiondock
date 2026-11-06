@@ -43,6 +43,8 @@ import type {
   StateScopeOptions,
 } from "../service/types";
 import type { StateEntry } from "../storage/types";
+// AbortError 构造能力单一事实源位于 utils/abort-error，此处转引再导出维持既有导入路径兼容
+import { createAbortError } from "../utils/abort-error";
 import type {
   IpcAbortMessage,
   IpcCallMessage,
@@ -50,20 +52,7 @@ import type {
   IpcServiceOptions,
 } from "./types";
 
-/**
- * 创建标准 AbortError 异常对象。
- */
-export function createAbortError(reason?: unknown): Error {
-  const message =
-    reason instanceof Error
-      ? (reason.message || "The operation was aborted")
-      : reason !== undefined
-        ? String(reason)
-        : "The operation was aborted";
-  const err = new Error(message, reason !== undefined ? { cause: reason } : undefined);
-  err.name = "AbortError";
-  return err;
-}
+export { createAbortError };
 
 /**
  * 跨进程取消信号占位标记字段名。
@@ -160,6 +149,212 @@ export function markIpcSignal<T extends Record<string, any>>(
   } finally {
     ancestors.delete(options);
   }
+}
+
+/**
+ * IPC 远端调用函数签名：方法名与参数列表映射到子进程远端调用。
+ */
+export type IpcCallRemote = <T>(method: string, args: unknown[], signal?: AbortSignal) => Promise<T>;
+
+/**
+ * 生成 IPC 服务端口集合（发现、执行、运行记录与管理）。
+ * 端口方法全部转发到 callRemote，方法名与参数列表即唯一事实源。
+ */
+export function createIpcPorts(callRemote: IpcCallRemote): {
+  discovery: DiscoveryPort;
+  execution: ExecutionPort;
+  runs: RunsPort;
+  management?: { config: ConfigPort; state: StatePort };
+} {
+  /**
+   * 生成方法级端口转发器：把端口方法调用映射为 callRemote 远端调用。
+   * 方法名与参数列表的对应关系即唯一事实源，杜绝手写转发样板膨胀。
+   */
+  const forward = <T>(method: string, args: unknown[], signal?: AbortSignal): Promise<T> =>
+    callRemote<T>(method, args, signal);
+
+  const discovery: DiscoveryPort = {
+    async listPackages(): Promise<PackageInfo[]> {
+      return forward<PackageInfo[]>("listPackages", []);
+    },
+
+    async listActions(opts?: ListActionsOptions): Promise<ActionSummary[]> {
+      return forward<ActionSummary[]>("listActions", [opts]);
+    },
+
+    async describeAction(ref: ActionRef | string): Promise<ActionSpec> {
+      return forward<ActionSpec>("describeAction", [ref]);
+    },
+
+    async listPlaybooks(opts?: { intent?: string; package?: string }): Promise<PlaybookSummary[]> {
+      return forward<PlaybookSummary[]>("listPlaybooks", [opts]);
+    },
+
+    async describePlaybook(id: string): Promise<PlaybookSpec> {
+      return forward<PlaybookSpec>("describePlaybook", [id]);
+    },
+  };
+
+  const execution: ExecutionPort = {
+    async run(
+      ref: ActionRef | string,
+      input?: unknown,
+      opts?: RunOptions
+    ): Promise<ExecutionResult> {
+      if (opts?.signal?.aborted) {
+        return {
+          ok: false,
+          runId: randomUUID(),
+          error: {
+            code: EXECUTION_ABORTED,
+            message: "Execution was aborted before starting",
+          },
+        };
+      }
+      const serializableOptions = markIpcSignal(opts);
+      return callRemote<ExecutionResult>("runAction", [ref, input ?? {}, serializableOptions], opts?.signal);
+    },
+
+    async start(
+      ref: ActionRef | string,
+      input?: unknown,
+      opts?: RunOptions
+    ): Promise<ExecutionTicket> {
+      if (opts?.signal?.aborted) {
+        throw new ActionDockError(EXECUTION_ABORTED, "Execution was aborted before starting");
+      }
+      const serializableOptions = markIpcSignal(opts);
+      return callRemote<ExecutionTicket>("startAction", [ref, input ?? {}, serializableOptions], opts?.signal);
+    },
+  };
+
+  const runs: RunsPort = {
+    async list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
+      const signal = options?.signal ?? query?.signal;
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      const serializableQuery = markIpcSignal(query);
+      const serializableOptions = markIpcSignal(options);
+      const args =
+        serializableOptions !== undefined
+          ? [serializableQuery ?? {}, serializableOptions]
+          : [serializableQuery];
+      return forward<RunRecord[]>("listRuns", args, signal);
+    },
+
+    async count(query?: ListRunsOptions, options?: RunReadOptions): Promise<number> {
+      const signal = options?.signal ?? query?.signal;
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      const serializableQuery = markIpcSignal(query);
+      const serializableOptions = markIpcSignal(options);
+      const args =
+        serializableOptions !== undefined
+          ? [serializableQuery ?? {}, serializableOptions]
+          : [serializableQuery];
+      return forward<number>("countRuns", args, signal);
+    },
+
+    async get(runId: string, options?: RunReadOptions): Promise<RunRecord | undefined> {
+      const signal = options?.signal ?? (options as any)?.query?.signal;
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      const serializableOptions = markIpcSignal(options);
+      const args = serializableOptions !== undefined ? [runId, serializableOptions] : [runId];
+      const res = await forward<RunRecord | null | undefined>("getRun", args, signal);
+      return res ?? undefined;
+    },
+
+    async cancel(runId: string, reason?: string): Promise<CancelResult> {
+      return forward<CancelResult>("cancelRun", [runId, reason]);
+    },
+
+    async clear(opts?: { packageId?: string; actionId?: string; status?: string; olderThanMs?: number; keep?: number }): Promise<number> {
+      return forward<number>("clearRuns", [opts]);
+    },
+
+    async cleanExpired(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
+      return forward<number>("cleanExpiredRuns", [policy]);
+    },
+  };
+
+  const management = {
+    config: {
+      async get(packageId: string, key: string): Promise<ConfigValueView> {
+        return forward<ConfigValueView>("getConfig", [packageId, key]);
+      },
+
+      async set(packageId: string, key: string, value: JsonValue): Promise<void> {
+        return forward<void>("setConfig", [packageId, key, value]);
+      },
+
+      async delete(packageId: string, key: string): Promise<boolean> {
+        return forward<boolean>("deleteConfig", [packageId, key]);
+      },
+
+      async list(packageId: string): Promise<ConfigValueView[]> {
+        return forward<ConfigValueView[]>("listConfig", [packageId]);
+      },
+    },
+
+    state: {
+      async get<T extends JsonValue = JsonValue>(
+        packageId: string,
+        actionId: string,
+        key: string,
+        opts?: StateScopeOptions
+      ): Promise<T | undefined> {
+        return forward<T | undefined>("getState", [packageId, actionId, key, opts]);
+      },
+
+      async set<T extends JsonValue = JsonValue>(
+        packageId: string,
+        actionId: string,
+        key: string,
+        value: T,
+        opts?: StateScopeOptions
+      ): Promise<void> {
+        return forward<void>("setState", [packageId, actionId, key, value, opts]);
+      },
+
+      async delete(
+        packageId: string,
+        actionId: string,
+        key: string,
+        opts?: StateScopeOptions
+      ): Promise<boolean> {
+        return forward<boolean>("deleteState", [packageId, actionId, key, opts]);
+      },
+
+      async list(
+        packageId: string,
+        actionId?: string,
+        opts?: StateScopeOptions
+      ): Promise<string[]> {
+        return forward<string[]>("listStateKeys", [packageId, actionId, opts]);
+      },
+
+      async clear(
+        packageId: string,
+        actionId?: string,
+        opts?: StateScopeOptions
+      ): Promise<number> {
+        return forward<number>("clearState", [packageId, actionId, opts]);
+      },
+
+      async listEntries(
+        packageId: string,
+        opts?: any
+      ): Promise<StateEntry[]> {
+        return forward<StateEntry[]>("listStateEntries", [packageId, opts]);
+      },
+    },
+  };
+
+  return { discovery, execution, runs, management };
 }
 
 /**
@@ -275,196 +470,14 @@ export class IpcActionDockService implements ActionDockService {
       resolveReady();
     });
 
-    const self = this;
-
-    /**
-     * 生成方法级端口转发器：把端口方法调用映射为 callRemote 远端调用。
-     * 方法名与参数列表的对应关系即唯一事实源，杜绝手写转发样板膨胀。
-     */
-    const forward = <T>(method: string, args: unknown[], signal?: AbortSignal): Promise<T> =>
-      self.callRemote<T>(method, args, signal);
-
-    this.discovery = {
-      async listPackages(): Promise<PackageInfo[]> {
-        return forward<PackageInfo[]>("listPackages", []);
-      },
-
-      async listActions(opts?: ListActionsOptions): Promise<ActionSummary[]> {
-        return forward<ActionSummary[]>("listActions", [opts]);
-      },
-
-      async describeAction(ref: ActionRef | string): Promise<ActionSpec> {
-        return forward<ActionSpec>("describeAction", [ref]);
-      },
-
-      async listPlaybooks(opts?: { intent?: string; package?: string }): Promise<PlaybookSummary[]> {
-        return forward<PlaybookSummary[]>("listPlaybooks", [opts]);
-      },
-
-      async describePlaybook(id: string): Promise<PlaybookSpec> {
-        return forward<PlaybookSpec>("describePlaybook", [id]);
-      },
-    };
-
-    this.execution = {
-      async run(
-        ref: ActionRef | string,
-        input?: unknown,
-        opts?: RunOptions
-      ): Promise<ExecutionResult> {
-        if (opts?.signal?.aborted) {
-          return {
-            ok: false,
-            runId: randomUUID(),
-            error: {
-              code: EXECUTION_ABORTED,
-              message: "Execution was aborted before starting",
-            },
-          };
-        }
-        const serializableOptions = markIpcSignal(opts);
-        return self.callRemote<ExecutionResult>("runAction", [ref, input ?? {}, serializableOptions], opts?.signal);
-      },
-
-      async start(
-        ref: ActionRef | string,
-        input?: unknown,
-        opts?: RunOptions
-      ): Promise<ExecutionTicket> {
-        if (opts?.signal?.aborted) {
-          throw new ActionDockError(EXECUTION_ABORTED, "Execution was aborted before starting");
-        }
-        const serializableOptions = markIpcSignal(opts);
-        return self.callRemote<ExecutionTicket>("startAction", [ref, input ?? {}, serializableOptions], opts?.signal);
-      },
-    };
-
-    this.runs = {
-      async list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
-        const signal = options?.signal ?? query?.signal;
-        if (signal?.aborted) {
-          throw createAbortError(signal.reason);
-        }
-        const serializableQuery = markIpcSignal(query);
-        const serializableOptions = markIpcSignal(options);
-        const args =
-          serializableOptions !== undefined
-            ? [serializableQuery ?? {}, serializableOptions]
-            : [serializableQuery];
-        return forward<RunRecord[]>("listRuns", args, signal);
-      },
-
-      async count(query?: ListRunsOptions, options?: RunReadOptions): Promise<number> {
-        const signal = options?.signal ?? query?.signal;
-        if (signal?.aborted) {
-          throw createAbortError(signal.reason);
-        }
-        const serializableQuery = markIpcSignal(query);
-        const serializableOptions = markIpcSignal(options);
-        const args =
-          serializableOptions !== undefined
-            ? [serializableQuery ?? {}, serializableOptions]
-            : [serializableQuery];
-        return forward<number>("countRuns", args, signal);
-      },
-
-      async get(runId: string, options?: RunReadOptions): Promise<RunRecord | undefined> {
-        const signal = options?.signal ?? (options as any)?.query?.signal;
-        if (signal?.aborted) {
-          throw createAbortError(signal.reason);
-        }
-        const serializableOptions = markIpcSignal(options);
-        const args = serializableOptions !== undefined ? [runId, serializableOptions] : [runId];
-        const res = await forward<RunRecord | null | undefined>("getRun", args, signal);
-        return res ?? undefined;
-      },
-
-      async cancel(runId: string, reason?: string): Promise<CancelResult> {
-        return forward<CancelResult>("cancelRun", [runId, reason]);
-      },
-
-      async clear(opts?: { packageId?: string; actionId?: string; status?: string; olderThanMs?: number; keep?: number }): Promise<number> {
-        return forward<number>("clearRuns", [opts]);
-      },
-
-      async cleanExpired(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
-        return forward<number>("cleanExpiredRuns", [policy]);
-      },
-    };
-
+    const ports = createIpcPorts(<T>(method: string, args: unknown[], signal?: AbortSignal) =>
+      this.callRemote<T>(method, args, signal)
+    );
+    this.discovery = ports.discovery;
+    this.execution = ports.execution;
+    this.runs = ports.runs;
     if (options.enableManagement !== false) {
-      this.management = {
-        config: {
-          async get(packageId: string, key: string): Promise<ConfigValueView> {
-            return forward<ConfigValueView>("getConfig", [packageId, key]);
-          },
-
-          async set(packageId: string, key: string, value: JsonValue): Promise<void> {
-            return forward<void>("setConfig", [packageId, key, value]);
-          },
-
-          async delete(packageId: string, key: string): Promise<boolean> {
-            return forward<boolean>("deleteConfig", [packageId, key]);
-          },
-
-          async list(packageId: string): Promise<ConfigValueView[]> {
-            return forward<ConfigValueView[]>("listConfig", [packageId]);
-          },
-        },
-
-        state: {
-          async get<T extends JsonValue = JsonValue>(
-            packageId: string,
-            actionId: string,
-            key: string,
-            opts?: StateScopeOptions
-          ): Promise<T | undefined> {
-            return forward<T | undefined>("getState", [packageId, actionId, key, opts]);
-          },
-
-          async set<T extends JsonValue = JsonValue>(
-            packageId: string,
-            actionId: string,
-            key: string,
-            value: T,
-            opts?: StateScopeOptions
-          ): Promise<void> {
-            return forward<void>("setState", [packageId, actionId, key, value, opts]);
-          },
-
-          async delete(
-            packageId: string,
-            actionId: string,
-            key: string,
-            opts?: StateScopeOptions
-          ): Promise<boolean> {
-            return forward<boolean>("deleteState", [packageId, actionId, key, opts]);
-          },
-
-          async list(
-            packageId: string,
-            actionId?: string,
-            opts?: StateScopeOptions
-          ): Promise<string[]> {
-            return forward<string[]>("listStateKeys", [packageId, actionId, opts]);
-          },
-
-          async clear(
-            packageId: string,
-            actionId?: string,
-            opts?: StateScopeOptions
-          ): Promise<number> {
-            return forward<number>("clearState", [packageId, actionId, opts]);
-          },
-
-          async listEntries(
-            packageId: string,
-            opts?: any
-          ): Promise<StateEntry[]> {
-            return forward<StateEntry[]>("listStateEntries", [packageId, opts]);
-          },
-        },
-      };
+      this.management = ports.management;
     }
   }
 

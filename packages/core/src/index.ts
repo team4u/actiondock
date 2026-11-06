@@ -44,6 +44,9 @@ export type { TerminalRunStatus } from "./storage/types";
 export { parseDuration } from "./utils";
 export { toSnakeUpperCase, resolveEnvValue } from "./runtime/env";
 export type { ResolvedEnv } from "./runtime/env";
+export { normalizeActionCollection } from "./runtime/action-collection";
+export type { NormalizedActionCollection } from "./runtime/action-collection";
+export { ActionRegistry } from "./runtime/action-registry";
 
 // 3. 执行配置与结果模型（转引 SDK 规范类型与核心执行契约）
 export type {
@@ -194,6 +197,7 @@ export {
   describeActionLoadFailure,
   createErrorEnvelope,
   resolveExecutionHint,
+  renderExecutionFailure,
 } from "./errors";
 
 // 一次性工程命令执行工具

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { basename } from "node:path";
 import type {
   ActionInvokeOptions,
   ActionRef,
@@ -12,10 +11,8 @@ import type {
 import { DefaultPackageRuntime } from "../package/runtime";
 import { applyActionSummaryFilters } from "../package/types";
 import type {
-  HostManagedPackageRuntime,
   PackageInfo,
   PackageRuntime,
-  PackageRuntimeOptions,
   ActionSpec,
   ActionSummary,
   ListActionsOptions,
@@ -26,37 +23,23 @@ import type {
   ActionInvoker,
   CancelResult,
   ExecutionTicket,
-} from "../execution/types";
-import {
+} from "../execution/types";import {
   createRootInvocationContext,
   type InvocationContext,
   type LocalPackagePreparer,
   type RunOptions,
 } from "../invocation/types";
-import { findProjectRoot, loadProjectConfigAsync } from "../project/loader";
-import {
-  hasPendingTransactionsAsync,
-  isProjectLockHeldAsync,
-  recoverPendingTransactions,
-} from "../project/transactions";
-import { loadRegistryAsync } from "../registry/registry";
-import { collectLinkedPackageEntriesAsync } from "../registry/linked-packages";
-import { createPackageIdConflictError, isSameRealPathAsync } from "../registry/package-conflict";
 import { InMemoryEventSink, type EventSink } from "../runtime/events";
+import type { PackageIdentity } from "../runtime/identity";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import {
   ActionDockError,
   ACTION_CANCELLED,
   ACTION_NOT_FOUND,
-  ACTION_PACKAGE_VERSION_CONFLICT,
-  ACTION_SUBRUN_LIMIT,
   ACTION_TIMEOUT,
   EXECUTION_FAILED,
   INVALID_ACTION_REF,
-  PACKAGE_ID_CONFLICT,
   PACKAGE_NOT_FOUND,
-  PROJECT_BUSY,
-  PROJECT_RECOVERY_REQUIRED,
   SERVICE_CLOSED,
   UNDECLARED_ACTION_DEPENDENCY,
   type ErrorCode,
@@ -64,25 +47,15 @@ import {
 import { InvocationPolicy } from "../invocation/policy";
 import {
   loadActionBindings,
-  resolveActionBinding,
+  loadActionBindingsAsync,
   validateActionBindings,
-  type ActionBindings,
 } from "../invocation/bindings";
 import { RemoteInvocationExecutor } from "../invocation/remote";
-import { resolveTarget } from "../profile/manager";
-import { createAbortError } from "../ipc/service";
 import { DataDirLock } from "../storage/data-dir-lock";
 import {
-  DefaultActionCatalog,
-  DefaultPackageGraph,
-  PackageGraphBuilder,
   resolveAction,
-  type ActionCatalog,
-  type DiscoveredPackage,
-  type PackageGraph,
   type ResolvedAction,
 } from "../catalog";
-import { parseActionRef } from "../catalog/resolve-action";
 import {
   buildRuntimeError,
   collectPackageInfos,
@@ -92,35 +65,38 @@ import {
   listVisiblePlaybooks,
   packageNotFoundMessage,
   parseRefLoose,
-  resolveProjectRoot,
 } from "./routing";
 import type { ActionDockHost, ActionDockHostOptions, HostEventsPort } from "./types";
-import { createHostPortAdapters } from "./ports";
-import * as hostConfigState from "./config-state";
+import { HostRuntimeRegistry } from "./runtime-registry";
+import { HostProjectLoader, type HostProjectLoaderOptions } from "./project-loader";
+import { HostInvocationAuthorizer } from "./invocation-authorizer";
 import {
-  collectIntentMatchedRunsAcrossRuntimes,
-  findRunOwnerRuntime,
-  sliceRunRecords,
-  sortRunRecordsByStartedAtDesc,
-  withAbortSignal,
-} from "./runs-aggregator";
+  createDiscoveryPort,
+  createEventsPort,
+  createExecutionPort,
+  createManagementPort,
+  createRunsPort,
+  type HostPortTarget,
+} from "./ports";
+import * as configState from "./config-state";
+import * as runQuery from "./run-query";
 import type {
-  RemoteServiceOptions,
   ConfigPort,
   ConfigValueView,
   DiscoveryPort,
   ExecutionPort,
   ListRunsOptions,
+  RunEventSubscriptionOptions,
   RunsPort,
   StatePort,
   StateScopeOptions,
 } from "../service/types";
-import { createGlobalStorage } from "../storage";
-import { applyRunRecordFilters } from "../storage/run-filter";
+import { createGlobalStorage, redactConfigValueAtPaths, redactConfigValueForDeclarations } from "../storage";
 import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
-import { pathExistsAsync } from "../utils";
+import { isActionTimeoutReason } from "../utils/timeout-reason";
+import { resolveConfigDeclaration } from "../project/config-declarations";
 
 function isPackageRuntime(item: unknown): item is PackageRuntime {
   return (
@@ -133,38 +109,88 @@ function isPackageRuntime(item: unknown): item is PackageRuntime {
   );
 }
 
-/** 子调用目标解析结果（createActionInvoker 委托链的中间模型） */
-interface ResolvedInvocationTarget {
-  targetPackageId: string;
-  targetActionId: string;
-  /** 本地分发目标 runtime；远端绑定时为 undefined */
-  targetRuntime: PackageRuntime | undefined;
-  targetScope: string | undefined;
-  isRemote: boolean;
-  remoteProfile: string | undefined;
-  /** 目标要求显式 uses 声明（远端绑定或 invocationTargets 覆盖） */
-  requiresExplicitUses: boolean;
-  isLogicalSamePackage: boolean;
-  isPhysicalSameRuntime: boolean;
+/** 并发解析运行记录归属包（公共端口查询，不新建执行服务） */
+async function findRunOwnerRuntime(
+  runtimes: readonly PackageRuntime[],
+  runId: string
+): Promise<PackageRuntime | undefined> {
+  const results = await Promise.all(
+    runtimes.map(async (rt) => ({ rt, record: await rt.getRun(runId).catch(() => undefined) }))
+  );
+  return results.find((r) => r.record !== undefined)?.rt;
 }
 
-function isActionTimeoutReason(reason: unknown): boolean {
-  if (!reason) return false;
-  const code = (reason as any)?.code;
-  if (code === ACTION_TIMEOUT) return true;
-  if ((reason as any)?.details?.code === ACTION_TIMEOUT) return true;
-  return false;
+/** 统一失败票据构造：本地调度链各阶段的失败早退共用同一组装口径。 */
+function failTicket(
+  runId: string,
+  code: ErrorCode,
+  message: string,
+  details?: Record<string, unknown>
+): ExecutionTicket {
+  return {
+    runId,
+    status: "failed",
+    result: Promise.resolve({
+      ok: false,
+      runId,
+      error: buildRuntimeError(code, message, details),
+    }),
+  };
+}
+
+/** 将准备阶段异常归类为统一错误码与消息（超时/关闭/外部取消/透传原始错误码四级判定）。 */
+function classifyPrepareError(args: {
+  err: any;
+  initialTimeoutMs: number | undefined;
+  fallbackTimeoutMs: number | undefined;
+  timeoutAborted: boolean;
+  externalCancelled: boolean;
+  externalCancelReason: unknown;
+  hostClosed: boolean;
+}): { code: ErrorCode; message: string } {
+  const { err, initialTimeoutMs, fallbackTimeoutMs, timeoutAborted, externalCancelled, externalCancelReason, hostClosed } = args;
+  const errCode = err?.code;
+  const isTimeout =
+    timeoutAborted ||
+    isActionTimeoutReason(externalCancelReason) ||
+    errCode === ACTION_TIMEOUT ||
+    (err?.details && (err.details as any).code === ACTION_TIMEOUT);
+
+  if (isTimeout) {
+    return {
+      code: ACTION_TIMEOUT,
+      message:
+        err?.message && err.message.includes("exceeded timeout")
+          ? err.message
+          : `Action exceeded timeout of ${initialTimeoutMs ?? fallbackTimeoutMs}ms`,
+    };
+  }
+  if (err instanceof ActionDockError) {
+    return { code: err.code, message: err.message || "Package preparation failed" };
+  }
+  if (hostClosed) {
+    return { code: SERVICE_CLOSED, message: "ActionDockHost is closed: new tasks rejected" };
+  }
+  if (externalCancelled) {
+    return { code: ACTION_CANCELLED, message: "Action execution was cancelled" };
+  }
+  if (err?.code && typeof err.code === "string") {
+    return { code: err.code as ErrorCode, message: err?.message || "Package preparation failed" };
+  }
+  return { code: EXECUTION_FAILED, message: err?.message || "Package preparation failed" };
 }
 
 export class DefaultActionDockHost implements ActionDockHost {
   public readonly hostSessionId: string;
   public readonly options: ActionDockHostOptions;
   public readonly allowInstall?: boolean;
-  private runtimes = new Map<string, PackageRuntime>();
-  private extraRuntimes = new Set<PackageRuntime>();
-  private extraRuntimeScopes = new Map<PackageRuntime, string>();
   public readonly policy: InvocationPolicy;
-  private hostPublicPackageIds = new Set<string>();
+  /** 运行时注册表：包登记、身份路由与图目录重建的单一事实源 */
+  private readonly registry: HostRuntimeRegistry;
+  /** 工程加载器：显式包、工程闭包与链接包三路装配的单一事实源 */
+  private readonly projectLoader: HostProjectLoader;
+  /** 调用链鉴权器：目标解析与三重校验的单一事实源 */
+  private readonly authorizer: HostInvocationAuthorizer;
   private maxCallDepth: number;
   private maxSubRuns: number;
   private eventSink: EventSink;
@@ -178,13 +204,9 @@ export class DefaultActionDockHost implements ActionDockHost {
   private failedAutoLoad?: { projectRoot: string; error: string };
   /** 透传给内部创建 Runtime 的存储收割开关（Host 默认持有者身份，显式可关） */
   private recoverOrphans: boolean;
-  private graph: PackageGraph;
-  private catalog: ActionCatalog;
   private globalStorage?: RuntimeStorage;
   private initPromise?: Promise<void>;
   private isInitialized = false;
-  private readonly actionBindings = new Map<string, ActionBindings>();
-  private readonly remoteTargets = new Map<string, RemoteServiceOptions>();
   private readonly remoteInvoker: RemoteInvocationExecutor;
 
   public readonly discovery: DiscoveryPort;
@@ -229,19 +251,71 @@ export class DefaultActionDockHost implements ActionDockHost {
     this.eventSink = options.eventSink ?? options.platform?.eventSink ?? new InMemoryEventSink();
     // Host 默认声明数据目录持有者身份；查询旁观方（CLI 查询命令）显式置 false
     this.recoverOrphans = options.recoverOrphans !== false;
-    this.graph = new DefaultPackageGraph(new Map());
-    this.catalog = new DefaultActionCatalog(this.graph);
 
-    // 端口适配器统一由 host/ports.ts 工厂装配（生命周期就绪断言 + 同名领域方法薄转发），
-    // management 端口按 enableManagement 选项条件构造
-    const adapters = createHostPortAdapters(this);
-    this.discovery = adapters.discovery;
-    this.execution = adapters.execution;
-    this.runs = adapters.runs;
-    this.events = adapters.events;
+    // 协作对象装配：注册表、工程加载器与调用链鉴权器（Host 仅保留生命周期编排与端口装配）
+    this.registry = new HostRuntimeRegistry({
+      customHome: options.customHome,
+      explicitActionBindings: options.actionBindings as Record<string, unknown> | undefined,
+      policy: this.policy,
+      createInvoker: (runtime) => this.createActionInvoker(runtime),
+    });
+    this.projectLoader = new HostProjectLoader({
+      hostOptions: options as HostProjectLoaderOptions["hostOptions"],
+      registry: this.registry,
+      createHostRuntime: (args) => this.createHostRuntime(args),
+      registerRuntimeAsync: (runtime, isPublic) => this.registerRuntimeInternalAsync(runtime, isPublic),
+      failedLinkedPackages: this.failedLinkedPackages,
+      recoverOrphans: this.recoverOrphans,
+      allowInstall: this.allowInstall,
+    });
+    this.projectLoader.onAutoLoadFailed((failure) => {
+      this.failedAutoLoad = failure;
+    });
+    this.authorizer = new HostInvocationAuthorizer({
+      policy: this.policy,
+      registry: this.registry,
+      resolveInvocationTargetOverride: (actionRef, invokeOptions, context) =>
+        options.platform?.invocationTargets?.resolve(actionRef, invokeOptions, context),
+      failedLinkedPackages: this.failedLinkedPackages,
+    });
+
+    const self: HostPortTarget = {
+      portReady: () => this.ensureInitialized(),
+      portEvents: (runId, options) => this.subscribeEvents(runId, options),
+      info: ( ) => this.info(),
+      listActions: (options) => this.listActions(options),
+      describeAction: (ref) => this.describeAction(ref),
+      listPlaybooks: (options) => this.listPlaybooks(options),
+      describePlaybook: (id) => this.describePlaybook(id),
+      runAction: (ref, input, options) => this.runAction(ref, input, options),
+      startAction: (ref, input, options) => this.startAction(ref, input, options),
+      listRuns: (query, signal) => this.listRuns(query, signal),
+      countRuns: (query, signal) => this.countRuns(query, signal),
+      getRun: (runId, signal) => this.getRun(runId, signal),
+      cancelRun: (runId, reason) => this.cancelRun(runId, reason),
+      clearRuns: (options) => this.clearRuns(options),
+      cleanExpiredRuns: (policy) => this.cleanExpiredRuns(policy),
+      getConfig: (packageId, key) => this.getConfig(packageId, key),
+      setConfig: (packageId, key, value) => this.setConfig(packageId, key, value),
+      deleteConfig: (packageId, key) => this.deleteConfig(packageId, key),
+      listConfig: (packageId) => this.listConfig(packageId),
+      getState: (packageId, actionId, key, opts) => this.getState(packageId, actionId, key, opts),
+      setState: (packageId, actionId, key, value, opts) => this.setState(packageId, actionId, key, value, opts),
+      deleteState: (packageId, actionId, key, opts) => this.deleteState(packageId, actionId, key, opts),
+      listStateKeys: (packageId, actionId, opts) => this.listStateKeys(packageId, actionId, opts),
+      clearState: (packageId, actionId, opts) => this.clearState(packageId, actionId, opts),
+      listStateEntries: (packageId, options) => this.listStateEntries(packageId, options),
+    };
+
+    this.discovery = createDiscoveryPort(self);
+    this.execution = createExecutionPort(self);
+    this.runs = createRunsPort(self);
+    this.events = createEventsPort(self);
+
     if (options.enableManagement !== false) {
-      this.management = adapters.management;
+      this.management = createManagementPort(self);
     }
+
   }
 
   /**
@@ -272,7 +346,7 @@ export class DefaultActionDockHost implements ActionDockHost {
    * 当通过 ActionDockHost.create() / createActionDockHost() 创建时在工厂阶段预先就绪；
    * 当直接通过 new DefaultActionDockHost() 构造时，在首次异步调用时惰性触发加载。
    */
-  async ensureInitialized(): Promise<void> {
+  private async ensureInitialized(): Promise<void> {
     if (this.isInitialized) {
       return;
     }
@@ -301,19 +375,20 @@ export class DefaultActionDockHost implements ActionDockHost {
       }
 
       // 阶段一：注册显式传入的 packages 列表（仅建立身份与路由，不打开资源）
-      this.registerExplicitPackages(this.options);
+      await this.projectLoader.registerExplicitPackages();
 
       // 阶段二：自动加载当前工程（若发现工程根目录且未显式禁用）
       if (this.options.autoLoadCurrentProject !== false) {
-        await this.loadCurrentProject(this.options);
+        await this.projectLoader.loadCurrentProject();
       }
 
       // 阶段三：扫描已软链接的外部包并注册至 Host（仅建立身份与路由）
       if (this.options.scanLinkedPackages) {
-        await this.registerLinkedPackages(this.options);
+        await this.projectLoader.registerLinkedPackages();
       }
 
-      this.rebuildGraphAndCatalog();
+      // 图目录重建走异步委托收集（fs/promises），与初始化链路的非阻塞语义保持一致
+      await this.registry.rebuildGraphAndCatalogAsync();
 
       // 阶段四：持有者身份在工厂返回前显式预热全部内部包的存储与运行记录恢复；
       // 旁观身份（recoverOrphans: false）跳过预热，首次持久化调用时才按需打开
@@ -340,7 +415,7 @@ export class DefaultActionDockHost implements ActionDockHost {
    * 外部注入的 Runtime 保持既有生命周期约定，不在此预热。
    */
   private async prewarmManagedRuntimes(): Promise<void> {
-    const managed = Array.from(this.runtimes.values()).filter(
+    const managed = this.registry.listRuntimes().filter(
       (rt) => rt instanceof DefaultPackageRuntime
     ) as DefaultPackageRuntime[];
     if (managed.length === 0) {
@@ -351,13 +426,8 @@ export class DefaultActionDockHost implements ActionDockHost {
     this.getGlobalStorage();
   }
 
-  /** 返回的 Runtime 由 Host 统一接管，端口只清理自身缓存和附属资源。 */
-  private async closeInvocationTargets(): Promise<unknown[]> {
-    const extras = Array.from(this.extraRuntimes).filter(
-      (runtime) => this.runtimes.get(runtime.packageId) !== runtime
-    );
-    this.extraRuntimes.clear();
-    this.extraRuntimeScopes.clear();
+  /** 关闭外部调用目标运行时与平台调用目标端口（清理结果由资源善后统一归集）。 */
+  private async closeInvocationTargets(extras: PackageRuntime[]): Promise<unknown[]> {
     const results = await Promise.allSettled(extras.map((runtime) => runtime.close()));
     const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
     try {
@@ -369,25 +439,22 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   /**
-   * 异步安全回滚初始化失败时所占用的资源。
+   * 资源善后单一事实源：关闭全部 Runtime、调用目标、远程执行器、
+   * 全局存储与数据目录锁，并清理身份路由表。close 与 rollbackInitialization 共用。
    */
-  public async rollbackInitialization(): Promise<void> {
-    this.isInitialized = false;
-    this.initPromise = undefined;
-    const allRuntimes = Array.from(this.runtimes.values());
+  private async teardownResources(options?: { timeoutMs?: number; graceMs?: number }): Promise<void> {
+    // 单次清理注册表：获取待关闭集合后立即清空登记，防止清理期间新装配残留
+    const { extraRuntimes, allRuntimes } = this.registry.drainForTeardown();
     await Promise.all(
       allRuntimes.map(async (runtime) => {
         try {
-          await runtime.close();
+          await runtime.close(options);
         } catch {
-          // 忽略 Runtime 关闭异常
+          // 忽略 Runtime 关闭异常，确保全部安全释放
         }
       })
     );
-    const invocationCloseErrors = await this.closeInvocationTargets();
-    this.runtimes.clear();
-    this.actionBindings.clear();
-    this.remoteTargets.clear();
+    const invocationCloseErrors = await this.closeInvocationTargets(extraRuntimes);
     await this.remoteInvoker.close();
 
     try {
@@ -400,48 +467,64 @@ export class DefaultActionDockHost implements ActionDockHost {
     try {
       this.dataDirLock?.release();
     } catch {
-      // 忽略排他锁释放异常
+      // 忽略目录排他锁释放异常
     }
     this.dataDirLock = undefined;
-    this.isClosed = true;
     if (invocationCloseErrors.length) throw new AggregateError(invocationCloseErrors, "Invocation target cleanup failed");
   }
 
   /**
-   * 阶段函数：注册显式传入的 packages 列表（PackageRuntimeOptions 配置或包目录物理路径）。
+   * 异步安全回滚初始化失败时所占用的资源。
    */
-  private registerExplicitPackages(options: ActionDockHostOptions): void {
-    if (!options.packages || !Array.isArray(options.packages)) {
-      return;
-    }
-    for (const item of options.packages) {
-      if (isPackageRuntime(item)) {
-        this.registerRuntimeInternal(item, true);
-      } else {
-        const packageOptions: PackageRuntimeOptions =
-          typeof item === "string" ? { packageRoot: item } : item;
-        const runtime = new DefaultPackageRuntime({
-          ...packageOptions,
-          hostSessionId: this.hostSessionId,
-          globalStorage: (packageOptions as any).globalStorage,
-          globalStorageProvider: () => this.getGlobalStorage(),
-          platform: packageOptions.platform ?? options.platform,
-          inMemory: packageOptions.inMemory ?? options.inMemory,
-          customHome: packageOptions.customHome ?? options.customHome,
-          dataDir: packageOptions.dataDir ?? options.dataDir,
-          clock: packageOptions.clock ?? options.clock,
-          process: packageOptions.process ?? options.process,
-          logger: packageOptions.logger ?? options.logger,
-          eventSink: (packageOptions as any).eventSink ?? this.eventSink,
-          maxCallDepth: packageOptions.maxCallDepth ?? this.maxCallDepth,
-          maxSubRuns: packageOptions.maxSubRuns ?? this.maxSubRuns,
-          recoverOrphans: this.recoverOrphans,
-        });
-        this.registerRuntimeInternal(runtime, true);
-      }
-    }
+  public async rollbackInitialization(): Promise<void> {
+    this.isInitialized = false;
+    this.initPromise = undefined;
+    await this.teardownResources();
+    this.isClosed = true;
   }
 
+  /**
+   * 统一装配宿主级参数创建包运行时（单一事实源：注册显式包/工程闭包/链接包三路共用）。
+   * 只接收各调用点的差异项，宿主级公共参数在此统一合并。
+   */
+  private createHostRuntime(args: {
+    packageRoot: string;
+    projectConfig?: any;
+    identity?: PackageIdentity;
+    platform?: unknown;
+    inMemory?: boolean;
+    customHome?: string;
+    dataDir?: string;
+    clock?: unknown;
+    process?: unknown;
+    logger?: any;
+    overrides?: Record<string, unknown>;
+  }): DefaultPackageRuntime {
+    return new DefaultPackageRuntime({
+      packageRoot: args.packageRoot,
+      projectConfig: args.projectConfig,
+      identity: args.identity,
+      hostSessionId: this.hostSessionId,
+      globalStorageProvider: () => this.getGlobalStorage(),
+      platform: args.platform as any,
+      inMemory: args.inMemory,
+      customHome: args.customHome,
+      dataDir: args.dataDir,
+      clock: args.clock as any,
+      process: args.process as any,
+      logger: args.logger,
+      eventSink: this.eventSink,
+      maxCallDepth: this.maxCallDepth,
+      maxSubRuns: this.maxSubRuns,
+      recoverOrphans: this.recoverOrphans,
+      ...(args.overrides || {}),
+    } as any);
+  }
+
+  /**
+   * 阶段函数：注册显式传入的 packages 列表（PackageRuntimeOptions 配置或包目录物理路径）。
+   * 初始化链路专用：绑定文件读取走 fs/promises，不阻塞事件循环。
+   */
   /**
    * 阶段函数：自动加载当前工程并注册依赖闭包内的全部包。
    *
@@ -451,178 +534,27 @@ export class DefaultActionDockHost implements ActionDockHost {
    * - 自动探测场景（未传 projectRoot，由 findProjectRoot 发现）失败时记录实例诊断
    *   failedAutoLoad 并在创建时输出单行告警，保持宿主其余能力可用但绝不无声。
    */
-  private async loadCurrentProject(options: ActionDockHostOptions): Promise<void> {
-    const explicitRoot = options.projectRoot;
-    const root = resolveProjectRoot(options, () => findProjectRoot());
-    if (!root) {
-      return;
-    }
-
-    if (await isProjectLockHeldAsync(root)) {
-      throw new ActionDockError(
-        PROJECT_BUSY,
-        "PROJECT_BUSY: Project directory is locked by another active process holding project.lock"
-      );
-    }
-    if (await hasPendingTransactionsAsync(root)) {
-      // 旁观路径（recoverOrphans: false）不自动恢复待恢复事务：
-      // 不触发依赖安装或清单回滚，直接报告恢复需求，由持有者入口完成恢复
-      if (!this.recoverOrphans) {
-        throw new ActionDockError(
-          PROJECT_RECOVERY_REQUIRED,
-          `PROJECT_RECOVERY_REQUIRED: Project at '${root}' has pending transactions requiring recovery. Run an owner command (e.g. 'ad add' or 'ad run') to complete recovery before querying.`
-        );
-      }
-      if (this.allowInstall === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false") {
-        throw new ActionDockError(
-          PROJECT_RECOVERY_REQUIRED,
-          `PROJECT_RECOVERY_REQUIRED: Project at '${root}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
-        );
-      }
-      await recoverPendingTransactions(root, { frozenInstall: true, allowInstall: this.allowInstall });
-    }
-
-    try {
-      const config = await loadProjectConfigAsync(root);
-      const builder = new PackageGraphBuilder({
-        projectRoot: root,
-        manifest: config,
-        allowDevLinks: options.scanLinkedPackages,
-        customHome: options.customHome,
-      });
-
-      const graph = await builder.buildAsync();
-      if (graph.rootPackageId) {
-        this.hostPublicPackageIds.add(graph.rootPackageId);
-      }
-      for (const depId of graph.directDependencyIds) {
-        this.hostPublicPackageIds.add(depId);
-      }
-
-      for (const pkg of graph.packages.values()) {
-        if (!this.runtimes.has(pkg.packageId)) {
-          const isDirectOrRoot = this.hostPublicPackageIds.has(pkg.packageId);
-          const runtime = new DefaultPackageRuntime({
-            packageRoot: pkg.root,
-            projectConfig: pkg.manifest,
-            identity: pkg.identity,
-            hostSessionId: this.hostSessionId,
-            globalStorageProvider: () => this.getGlobalStorage(),
-            platform: options.platform,
-            inMemory: options.inMemory,
-            customHome: options.customHome,
-            dataDir: options.dataDir,
-            clock: options.clock,
-            process: options.process,
-            logger: options.logger,
-            eventSink: this.eventSink,
-            maxCallDepth: this.maxCallDepth,
-            maxSubRuns: this.maxSubRuns,
-            recoverOrphans: this.recoverOrphans,
-          });
-          this.registerRuntimeInternal(runtime, isDirectOrRoot);
-        }
-      }
-    } catch (err: any) {
-      if (
-        err?.code === ACTION_PACKAGE_VERSION_CONFLICT ||
-        err?.code === PROJECT_RECOVERY_REQUIRED ||
-        err?.code === PROJECT_BUSY ||
-        err?.code === PACKAGE_ID_CONFLICT
-      ) {
-        throw err;
-      }
-      if (explicitRoot) {
-        // 显式指定的工程根目录解析失败必须抛出：调用方明确指定了位置，损坏配置不允许被吞没
-        throw err;
-      }
-      // 自动探测场景：记录实例诊断并输出单行告警，避免损坏工程被无声跳过
-      const detail = err?.message || String(err);
-      this.failedAutoLoad = { projectRoot: root, error: detail };
-      console.warn(`[Host] Failed to auto-load project at '${root}': ${detail}`);
-    }
-  }
-
   /**
    * 阶段函数：扫描全局注册表中已软链接的外部包并注册至 Host。
+   * 初始化链路专用：注册表读取走 loadRegistryAsync，路径探测走 fs/promises，
+   * 全链路无同步磁盘 IO，不阻塞事件循环。
    * 加载失败的链接包记录至 failedLinkedPackages 诊断并在调阅时透传精准失败原因。
-   * 注册表读取、链接包收集与逐包清单加载均走异步实现，不阻塞事件循环。
    */
-  private async registerLinkedPackages(options: ActionDockHostOptions): Promise<void> {
-    const reg = await loadRegistryAsync(options.customHome);
-    const { packages, corrupted } = await collectLinkedPackageEntriesAsync(reg);
-
-    for (const item of corrupted) {
-      const errDetail = item.error instanceof Error ? item.error.message : String(item.error);
-      const pkgId = item.id || basename(item.path);
-      this.failedLinkedPackages.set(pkgId, { path: item.path, error: errDetail });
-      options.logger?.warn?.(
-        `[Host] Failed to load linked package '${pkgId}' from '${item.path}': ${errDetail}`
-      );
-    }
-
-    for (const linked of packages) {
-      if (!(await pathExistsAsync(linked.path))) {
-        const err = `Linked package '${linked.id}' path does not exist on disk: '${linked.path}'`;
-        this.failedLinkedPackages.set(linked.id, { path: linked.path, error: err });
-        options.logger?.warn?.(`[Host] ${err}`);
-        continue;
-      }
-      if (this.runtimes.has(linked.id)) {
-        const existing = this.runtimes.get(linked.id)!;
-        const existingPath = existing.packageRoot;
-        if (!existingPath || !(await isSameRealPathAsync(existingPath, linked.path))) {
-          throw createPackageIdConflictError(
-            { id: linked.id, path: existingPath || linked.id, isCurrentProject: true },
-            { id: linked.id, path: linked.path, workspaceRoot: linked.workspaceRoot }
-          );
-        }
-        continue;
-      }
-      try {
-        const config = await loadProjectConfigAsync(linked.path);
-        this.hostPublicPackageIds.add(linked.id);
-        const runtime = new DefaultPackageRuntime({
-          packageRoot: linked.path,
-          projectConfig: config,
-          hostSessionId: this.hostSessionId,
-          globalStorageProvider: () => this.getGlobalStorage(),
-          platform: options.platform,
-          inMemory: options.inMemory,
-          customHome: options.customHome,
-          dataDir: options.dataDir,
-          clock: options.clock,
-          process: options.process,
-          logger: options.logger,
-          eventSink: this.eventSink,
-          maxCallDepth: this.maxCallDepth,
-          maxSubRuns: this.maxSubRuns,
-          recoverOrphans: this.recoverOrphans,
-        });
-        this.registerRuntimeInternal(runtime, true);
-      } catch (err: any) {
-        if (err?.code === PACKAGE_ID_CONFLICT) {
-          throw err;
-        }
-        const errDetail = err?.message || String(err);
-        this.failedLinkedPackages.set(linked.id, { path: linked.path, error: errDetail });
-        options.logger?.warn?.(
-          `[Host] Failed to load linked package '${linked.id}' from '${linked.path}': ${errDetail}`
-        );
-      }
-    }
-  }
-
-  private bindRuntime(runtime: PackageRuntime): void {
-    const invoker = this.createActionInvoker(runtime);
-    if ("setActionInvoker" in runtime && typeof (runtime as HostManagedPackageRuntime).setActionInvoker === "function") {
-      (runtime as HostManagedPackageRuntime).setActionInvoker(invoker);
-    }
-  }
-
+  /**
+   * 阶段函数：解析子调用目标（裸引用消歧、绑定覆盖、远程绑定三路装配）。
+   * 返回规范化目标标识、目标运行时（本地路径）、远程配置与可见性上下文。
+   */
+  /**
+   * 阶段函数：跨包 uses 依赖声明校验（统一委托 InvocationPolicy 单一事实源）。
+   */
+  /**
+   * 阶段函数：调用深度、环路死锁与子运行配额三重校验（统一委托 InvocationPolicy）。
+   * 返回环路检测给出的下一个调用栈键。
+   */
   /**
    * 构造应用专属动作调用委托器。
    * 铁律 2：跨包调用改走 ActionInvoker 回到 Host 执行主链，经由唯一的 InvocationPolicy 授权后调用目标 Package 的 ExecutionService。
+   * 主闭包仅保留阶段编排与本地/远程双路径分发。
    */
   private createActionInvoker(
     callerRuntime: PackageRuntime
@@ -636,71 +568,90 @@ export class DefaultActionDockHost implements ActionDockHost {
       if (this.isClosed) throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed");
       if (context.signal.aborted) throw new ActionDockError(ACTION_CANCELLED, "Caller invocation is cancelled");
 
-      const target = this.resolveInvocationTarget(callerRuntime, childAction, context, options);
+      const resolved = this.authorizer.resolveTarget({
+        callerRuntime,
+        childAction,
+        context,
+        options,
+        graph: this.registry.currentGraph,
+        catalog: this.registry.currentCatalog,
+      });
+      const { targetPackageId, targetActionId, targetRuntime, targetScope, isRemote, remoteProfile, requiresExplicitUses } = resolved;
 
-      // 跨包 uses 依赖声明校验（统一委托 InvocationPolicy 单一事实源）
-      await this.authorizeSubInvocationUses(callerRuntime, target, context);
+      const isLogicalSamePackage = targetPackageId === callerRuntime.packageId;
+      const isPhysicalSameRuntime = Boolean(targetRuntime && targetRuntime === callerRuntime);
 
-      // 调用嵌套深度限制校验
-      const depthErr = this.policy.checkCallDepth(
-        context.callStack,
-        target.targetActionId,
-        context.maxCallDepth
-      );
-      if (depthErr) {
-        throw new ActionDockError(depthErr.code, depthErr.message, depthErr.details);
-      }
+      // 跨包 uses 依赖声明校验
+      await this.authorizer.authorizeUsesDeclaration({
+        callerRuntime,
+        context,
+        targetPackageId,
+        targetActionId,
+        requiresExplicitUses,
+        isLogicalSamePackage,
+      });
 
-      // 调用链环路死锁检测
-      const cycle = this.policy.checkCycle(
-        context.callStack,
-        target.targetActionId,
-        target.targetPackageId,
-        callerRuntime.packageId,
-        target.targetScope
-      );
-      if (cycle.error) {
-        throw new ActionDockError(cycle.error.code, cycle.error.message, cycle.error.details);
-      }
-
-      // 针对根运行的并发子任务配额校验与申请
       const rootRunId = context.rootRunId;
-      const quotaErr = this.policy.checkSubRunQuota(rootRunId);
-      if (quotaErr) {
-        throw new ActionDockError(quotaErr.code, quotaErr.message, quotaErr.details);
-      }
-      if (!this.policy.acquireSubRun(rootRunId)) {
-        throw new ActionDockError(
-          ACTION_SUBRUN_LIMIT,
-          `Maximum concurrent sub-runs (${this.policy.maxSubRuns}) reached`,
-          { limit: this.policy.maxSubRuns }
-        );
-      }
+      const callKey = this.authorizer.authorizeCallChainAndAcquireQuota({
+        callerRuntime,
+        context,
+        targetPackageId,
+        targetActionId,
+        targetScope,
+      });
 
       try {
-        const nextCallStack = [...context.callStack, cycle.callKey];
-        if (target.isRemote) {
-          const candidate = this.catalog.find({ packageId: target.targetPackageId, actionId: target.targetActionId })[0];
+        const nextCallStack = [...context.callStack, callKey];
+        if (isRemote) {
+          const candidate = this.registry.currentCatalog.find({ packageId: targetPackageId, actionId: targetActionId })[0];
           return await this.remoteInvoker.invoke(
-            this.remoteTargets.get(target.remoteProfile!)!,
-            { packageId: target.targetPackageId, actionId: target.targetActionId },
+            this.registry.remoteTargetOf(remoteProfile!)!,
+            { packageId: targetPackageId, actionId: targetActionId },
             childInput,
             { ...context, callStack: nextCallStack },
-            { binding: options?.binding ?? "default", profile: target.remoteProfile! },
+            { binding: options?.binding ?? "default", profile: remoteProfile! },
             candidate?.contract
           );
         }
+        const targetOwner = context.owner
+          ? {
+              tenantId: context.owner.tenantId,
+              principalId: context.owner.principalId,
+              packageInstanceId: isPhysicalSameRuntime
+                ? (context.owner.packageInstanceId || callerRuntime.identity.instanceId)
+                : targetRuntime!.identity.instanceId,
+              generationId: isPhysicalSameRuntime
+                ? (context.owner.generationId || callerRuntime.identity.generation)
+                : targetRuntime!.identity.generation,
+            }
+          : undefined;
 
-        const subInvocationContext = this.buildSubInvocationContext({
-          callerRuntime,
-          target,
-          context,
-          nextCallStack,
-        });
+        const subInvocationContext: InvocationContext = {
+          runId: context.runId,
+          rootRunId: context.rootRunId,
+          parentRunId: context.parentRunId,
+          caller: context.caller,
+          callStack: nextCallStack,
+          targetScope,
+          package: targetRuntime!.identity,
+          signal: context.signal,
+          timeoutMs: context.timeoutMs,
+          config: context.config,
+          requestId: context.requestId,
+          tenantId: context.tenantId,
+          principalId: context.principalId,
+          hostSessionId: context.hostSessionId || this.hostSessionId,
+          maxCallDepth: context.maxCallDepth ?? this.maxCallDepth,
+          logger: context.logger,
+          progress: context.progress,
+          process: context.process,
+          owner: targetOwner,
+          origin: context.origin,
+        };
 
         const ticket = await this.dispatchLocalInvocation(
-          target.targetRuntime!,
-          target.targetActionId,
+          targetRuntime!,
+          targetActionId,
           childInput,
           subInvocationContext
         );
@@ -718,276 +669,52 @@ export class DefaultActionDockHost implements ActionDockHost {
     };
   }
 
-  /**
-   * 解析子调用目标：引用解析 → invocationTargets 覆盖 → 绑定解析（remote/local）。
-   *
-   * 同步纯解析阶段：不引入执行或网络调用链；override 命中时注册额外 runtime
-   * 并回填作用域标记，远端绑定仅记录 profile 与作用域，不含 runtime。
-   */
-  private resolveInvocationTarget(
-    callerRuntime: PackageRuntime,
-    childAction: ActionRef | string,
-    context: InvocationContext,
-    options?: ActionInvokeOptions
-  ): ResolvedInvocationTarget {
-    const parsed = parseActionRef(childAction);
-    // 裸引用仍由既有解析器消歧；远端专属依赖须使用完全限定引用。
-    const localResolved = parsed.packageId ? undefined : resolveAction(childAction, {
-      caller: callerRuntime.packageId,
-      graph: this.graph,
-      catalog: this.catalog,
-    });
-    const targetPackageId = parsed.packageId ?? localResolved!.package.id;
-    const targetActionId = parsed.actionId;
-    const canonicalRef = `${targetPackageId}/${targetActionId}`;
-    const canonicalActionRef = { packageId: targetPackageId, actionId: targetActionId };
-    const callerBindings = this.actionBindings.get(callerRuntime.packageId) ?? {};
-    const isNamedTarget = Boolean(options?.binding && options.binding !== "default");
-
-    // 目标装配是同步解析，不在此引入另一条执行或网络调用链。
-    const targetOverride = this.options.platform?.invocationTargets?.resolve(
-      canonicalActionRef,
-      options,
-      {
-        packageId: callerRuntime.packageId,
-        actionId: context.caller?.actionId,
-      }
-    );
-
-    let targetRuntime: PackageRuntime | undefined;
-    let targetScope: string | undefined;
-    let isRemote = false;
-    let remoteProfile: string | undefined;
-
-    if (targetOverride) {
-      if (targetOverride.runtime.packageId !== targetPackageId) {
-        throw new ActionDockError(
-          INVALID_ACTION_REF,
-          `Invocation target packageId mismatch: expected '${targetPackageId}', got '${targetOverride.runtime.packageId}'`
-        );
-      }
-      targetRuntime = targetOverride.runtime;
-      this.extraRuntimes.add(targetRuntime);
-      this.bindRuntime(targetRuntime);
-      targetScope = targetOverride.scope ?? (isNamedTarget ? `binding:${options?.binding}` : undefined);
-      if (targetScope) this.extraRuntimeScopes.set(targetRuntime, targetScope);
-    } else {
-      // 没有绑定的旧调用不引入额外的清单命名约束，保持编程式 Runtime 兼容。
-      const binding = options?.binding !== undefined || Object.hasOwn(callerBindings, canonicalRef)
-        ? resolveActionBinding(callerBindings, canonicalRef, options?.binding)
-        : undefined;
-      if (binding?.type === "remote") {
-        isRemote = true;
-        remoteProfile = binding.profile;
-        targetScope = `profile:${binding.profile}`;
-      } else {
-        isRemote = false;
-        if (!localResolved) {
-          resolveAction(childAction, { caller: callerRuntime.packageId, graph: this.graph, catalog: this.catalog });
-        }
-        const isLogicalSamePackage = targetPackageId === callerRuntime.packageId;
-        targetRuntime = isLogicalSamePackage ? callerRuntime : this.getRuntime(targetPackageId);
-        if (targetRuntime) targetScope = this.extraRuntimeScopes.get(targetRuntime);
-        if (!targetRuntime) {
-          throw new ActionDockError(PACKAGE_NOT_FOUND, packageNotFoundMessage(targetPackageId, this.failedLinkedPackages));
-        }
-      }
-    }
-
-    const isLogicalSamePackage = targetPackageId === callerRuntime.packageId;
-    const isPhysicalSameRuntime = Boolean(targetRuntime && targetRuntime === callerRuntime);
-    const requiresExplicitUses = Boolean(
-      isRemote ||
-      targetOverride?.requiresExplicitUses ||
-      (isNamedTarget && targetOverride !== undefined)
-    );
-
-    return {
-      targetPackageId,
-      targetActionId,
-      targetRuntime,
-      targetScope,
-      isRemote,
-      remoteProfile,
-      requiresExplicitUses,
-      isLogicalSamePackage,
-      isPhysicalSameRuntime,
-    };
-  }
-
-  /**
-   * 跨包 uses 依赖声明校验：声明缺失时回退拉取调用方动作规范。
-   * 同包且无显式覆盖时跳过；授权失败透传策略错误（含 hint 拼接）。
-   */
-  private async authorizeSubInvocationUses(
-    callerRuntime: PackageRuntime,
-    target: ResolvedInvocationTarget,
-    context: InvocationContext
-  ): Promise<void> {
-    if (!target.isLogicalSamePackage || target.requiresExplicitUses) {
-      let declaredUses = context.caller?.declaredUses;
-      if (!declaredUses) {
-        try {
-          const callerSpec = await callerRuntime.describeAction(context.caller?.actionId || "");
-          declaredUses = callerSpec.uses;
-        } catch {
-          // 忽略规范提取异常
-        }
-      }
-      const authErr = this.policy.checkUsesAuthorization(
-        {
-          packageId: callerRuntime.packageId,
-          actionId: context.caller?.actionId || "",
-          declaredUses,
-        },
-        {
-          packageId: target.targetPackageId,
-          actionId: target.targetActionId,
-          requiresExplicitUses: target.requiresExplicitUses,
-        },
-        this.graph
-      );
-      if (authErr) {
-        const hint = (authErr.details as any)?.hint;
-        const msg = hint ? `${authErr.message}\n${hint}` : authErr.message;
-        throw new ActionDockError(authErr.code, msg, authErr.details, undefined, hint);
-      }
-    }
-  }
-
-  /**
-   * 组装本地子调用上下文：owner 三元（物理同运行时回退调用方实例标识）
-   * 与十五字段子运行上下文展开。
-   */
-  private buildSubInvocationContext(args: {
-    callerRuntime: PackageRuntime;
-    target: ResolvedInvocationTarget;
-    context: InvocationContext;
-    nextCallStack: string[];
-  }): InvocationContext {
-    const { callerRuntime, target, context, nextCallStack } = args;
-    const targetOwner = context.owner
-      ? {
-          tenantId: context.owner.tenantId,
-          principalId: context.owner.principalId,
-          packageInstanceId: target.isPhysicalSameRuntime
-            ? (context.owner.packageInstanceId || callerRuntime.identity.instanceId)
-            : target.targetRuntime!.identity.instanceId,
-          generationId: target.isPhysicalSameRuntime
-            ? (context.owner.generationId || callerRuntime.identity.generation)
-            : target.targetRuntime!.identity.generation,
-        }
-      : undefined;
-
-    return {
-      runId: context.runId,
-      rootRunId: context.rootRunId,
-      parentRunId: context.parentRunId,
-      caller: context.caller,
-      callStack: nextCallStack,
-      targetScope: target.targetScope,
-      package: target.targetRuntime!.identity,
-      signal: context.signal,
-      timeoutMs: context.timeoutMs,
-      config: context.config,
-      requestId: context.requestId,
-      tenantId: context.tenantId,
-      principalId: context.principalId,
-      hostSessionId: context.hostSessionId || this.hostSessionId,
-      maxCallDepth: context.maxCallDepth ?? this.maxCallDepth,
-      logger: context.logger,
-      progress: context.progress,
-      process: context.process,
-      owner: targetOwner,
-      origin: context.origin,
-    };
-  }
-
-  /** 路由可见性上下文（公开包集合与包依赖图） */
-  private visibility() {
-    return {
-      hostPublicPackageIds: this.hostPublicPackageIds as ReadonlySet<string>,
-      graph: this.graph,
-    };
-  }
-
-  private rebuildGraphAndCatalog(): void {
-    const discovered: DiscoveredPackage[] = Array.from(this.runtimes.values()).map((runtime) => ({
-      id: runtime.packageId,
-      root: runtime.packageRoot || "",
-      manifest: runtime.projectConfig,
-      identity: runtime.identity,
-      isCurrentProject: this.hostPublicPackageIds.has(runtime.packageId),
-    }));
-
-    const rootRuntime = Array.from(this.runtimes.values()).find((runtime) =>
-      this.hostPublicPackageIds.has(runtime.packageId)
-    );
-
-    const builder = new PackageGraphBuilder({
-      packages: discovered,
-      root: rootRuntime?.packageRoot || rootRuntime?.packageId,
-    });
-    this.graph = builder.buildSync();
-    this.catalog = new DefaultActionCatalog(this.graph, (pkgId) => {
-      const runtime = this.getRuntime(pkgId);
-      if (!runtime) return undefined;
-      return new Map<string, any>((runtime as any).actionsMap);
-    });
-    this.policy.setVisibilityContext(this.visibility());
-  }
-
   getRuntime(packageId: string): PackageRuntime | undefined {
-    return this.runtimes.get(packageId);
+    return this.registry.getRuntime(packageId);
+  }
+
+  /**
+   * 兼容访问器：公开包标识集合（委托注册表测试钩子；内部诊断与契约测试的既有访问面）。
+   * 读写均直接作用于注册表持有的集合，保持单一事实源。
+   */
+  private get hostPublicPackageIds(): Set<string> {
+    return this.registry.hostPublicPackageIdsForTest();
+  }
+
+  private set hostPublicPackageIds(value: Set<string>) {
+    this.registry.replaceHostPublicPackageIdsForTest(value);
+  }
+
+  /** 兼容入口：重建包依赖图与动作目录（委托注册表单一事实源）。 */
+  private rebuildGraphAndCatalog(): void {
+    this.registry.rebuildGraphAndCatalog();
   }
 
   listRuntimes(): PackageRuntime[] {
-    return Array.from(this.runtimes.values());
+    return this.registry.listRuntimes();
   }
 
-  private registerRuntimeInternal(runtime: PackageRuntime, isPublic: boolean): void {
-    if (this.runtimes.has(runtime.packageId)) {
-      const existing = this.runtimes.get(runtime.packageId)!;
-      if (existing === runtime) {
-        return;
-      }
-      throw new ActionDockError(
-        PACKAGE_ID_CONFLICT,
-        `Package ID conflict: package '${runtime.packageId}' is already registered in host`
-      );
-    }
+  /** 异步注册：初始化链路专用，绑定文件走 fs/promises 读取不阻塞事件循环。 */
+  private async registerRuntimeInternalAsync(runtime: PackageRuntime, isPublic: boolean): Promise<void> {
+    const explicitBindings = this.options.actionBindings;
+    const bindings = explicitBindings && Object.hasOwn(explicitBindings, runtime.packageId)
+      ? validateActionBindings(explicitBindings[runtime.packageId])
+      : runtime.packageRoot ? await loadActionBindingsAsync(runtime.packageRoot) : validateActionBindings({});
+    await this.registry.registerWithBindingsAsync(runtime, isPublic, bindings);
+  }
+
+  registerRuntime(runtime: PackageRuntime): void {
+    // 同步公共端口：绑定文件走同步读取（与异步初始化链路共用注册单一事实源）
     const explicitBindings = this.options.actionBindings;
     const bindings = explicitBindings && Object.hasOwn(explicitBindings, runtime.packageId)
       ? validateActionBindings(explicitBindings[runtime.packageId])
       : runtime.packageRoot ? loadActionBindings(runtime.packageRoot) : validateActionBindings({});
-    for (const group of Object.values(bindings)) {
-      for (const target of Object.values(group)) {
-        if (target.type !== "remote" || this.remoteTargets.has(target.profile)) continue;
-        const resolved = resolveTarget({ profile: target.profile }, this.options.customHome);
-        if (resolved.type !== "remote" || !resolved.serverUrl) {
-          throw new ActionDockError(INVALID_ACTION_REF, `Binding profile '${target.profile}' must identify a remote service`);
-        }
-        this.remoteTargets.set(target.profile, Object.freeze({
-          serverUrl: resolved.serverUrl,
-          token: resolved.token,
-          insecure: resolved.insecure,
-          allowInsecureHttp: resolved.allowInsecureHttp,
-        }));
-      }
-    }
-    this.actionBindings.set(runtime.packageId, bindings);
-    this.runtimes.set(runtime.packageId, runtime);
-    if (isPublic) {
-      this.hostPublicPackageIds.add(runtime.packageId);
-    }
-    this.bindRuntime(runtime);
-    this.rebuildGraphAndCatalog();
-    // 注册阶段只建立身份与路由；运行记录恢复收敛到包存储准备路径（持有者工厂预热时统一执行），
-    // 旁观 Host 注册不触碰其他进程的在途记录
+    this.registry.registerWithBindings(runtime, true, bindings);
   }
 
-  registerRuntime(runtime: PackageRuntime): void {
-    this.registerRuntimeInternal(runtime, true);
+  async registerRuntimeAsync(runtime: PackageRuntime): Promise<void> {
+    // 异步公共端口：复用异步注册链，绑定文件读取与图重建走异步 IO 不阻塞事件循环
+    await this.registerRuntimeInternalAsync(runtime, true);
   }
 
   async info(): Promise<PackageInfo[]> {
@@ -1003,7 +730,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     for (const runtime of runtimes) {
       const runtimeSummaries = await runtime.listActions();
       for (const item of runtimeSummaries) {
-        if (!isRootCallVisible(runtime.packageId, item.id, this.hostPublicPackageIds, this.graph)) {
+        if (!isRootCallVisible(runtime.packageId, item.id, this.registry.visibility().hostPublicPackageIds, this.registry.currentGraph)) {
           continue;
         }
         const qualifiedId =
@@ -1025,16 +752,16 @@ export class DefaultActionDockHost implements ActionDockHost {
     return describeActionAcrossRuntimes(
       ref,
       this.listRuntimes(),
-      this.visibility(),
+      this.registry.visibility(),
       this.failedLinkedPackages,
-      this.catalog,
-      this.graph
+      this.registry.currentCatalog,
+      this.registry.currentGraph
     );
   }
 
   async listPlaybooks(options?: { intent?: string; package?: string }): Promise<PlaybookSummary[]> {
     await this.ensureInitialized();
-    let pbs = await listVisiblePlaybooks(this.listRuntimes(), this.visibility());
+    let pbs = await listVisiblePlaybooks(this.listRuntimes(), this.registry.visibility());
     if (options?.package) {
       pbs = pbs.filter((p) => p.packageId === options.package);
     }
@@ -1051,7 +778,7 @@ export class DefaultActionDockHost implements ActionDockHost {
 
   async describePlaybook(id: string): Promise<PlaybookSpec> {
     await this.ensureInitialized();
-    return describeVisiblePlaybook(this.listRuntimes(), id, this.visibility());
+    return describeVisiblePlaybook(this.listRuntimes(), id, this.registry.visibility());
   }
 
   async runAction(
@@ -1085,8 +812,8 @@ export class DefaultActionDockHost implements ActionDockHost {
     let resolved: ResolvedAction;
     try {
       resolved = resolveAction(ref, {
-        graph: this.graph,
-        catalog: this.catalog,
+        graph: this.registry.currentGraph,
+        catalog: this.registry.currentCatalog,
       });
     } catch (err: any) {
       const runId = randomUUID();
@@ -1139,7 +866,7 @@ export class DefaultActionDockHost implements ActionDockHost {
 
     // 根调用可见性鉴权（统一委托 InvocationPolicy 单一事实源断言）
     try {
-      this.policy.assertRootVisibility(resolved, this.visibility());
+      this.policy.assertRootVisibility(resolved, this.registry.visibility());
     } catch (err: any) {
       const runId = randomUUID();
       return {
@@ -1189,17 +916,11 @@ export class DefaultActionDockHost implements ActionDockHost {
     context: InvocationContext
   ): Promise<ExecutionTicket> {
     if (this.isClosed) {
-      const runId = context.runId;
-      const error = buildRuntimeError(
-        SERVICE_CLOSED,
-        "ActionDockHost is closed: new tasks rejected",
-        { package: targetRuntime.packageId, action: targetActionId, phase: "dispatch" }
-      );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
+      return failTicket(context.runId, SERVICE_CLOSED, "ActionDockHost is closed: new tasks rejected", {
+        package: targetRuntime.packageId,
+        action: targetActionId,
+        phase: "dispatch",
+      });
     }
 
     const isRootCall = !context.caller;
@@ -1207,20 +928,15 @@ export class DefaultActionDockHost implements ActionDockHost {
     const deadline = context.deadline ?? (initialTimeoutMs !== undefined ? Date.now() + initialTimeoutMs : undefined);
 
     if (context.signal.aborted) {
-      const runId = context.runId;
       const isTimeout = isActionTimeoutReason(context.signal.reason);
-      const error = buildRuntimeError(
+      return failTicket(
+        context.runId,
         isTimeout ? ACTION_TIMEOUT : ACTION_CANCELLED,
         isTimeout
           ? `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`
           : "Action execution was cancelled before starting",
         { package: targetRuntime.packageId, action: targetActionId, phase: "dispatch" }
       );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
     }
 
     let timeoutController: AbortController | undefined;
@@ -1272,52 +988,24 @@ export class DefaultActionDockHost implements ActionDockHost {
           prepTimeoutTimer = undefined;
         }
 
-        const errCode = (err as any)?.code;
-        const isClosed = this.closeController.signal.aborted;
-        const isExternalCancelled = context.signal.aborted;
-        const isTimeout =
-          timeoutController?.signal.aborted ||
-          isActionTimeoutReason(context.signal.reason) ||
-          errCode === ACTION_TIMEOUT ||
-          (err?.details && (err.details as any).code === ACTION_TIMEOUT);
-
-        let code: ErrorCode;
-        let message = err?.message || "Package preparation failed";
-        if (isTimeout) {
-          code = ACTION_TIMEOUT;
-          message = (err?.message && err.message.includes("exceeded timeout"))
-            ? err.message
-            : `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`;
-        } else if (err instanceof ActionDockError) {
-          code = err.code;
-        } else if (isClosed) {
-          code = SERVICE_CLOSED;
-          message = "ActionDockHost is closed: new tasks rejected";
-        } else if (isExternalCancelled) {
-          code = ACTION_CANCELLED;
-          message = "Action execution was cancelled";
-        } else if (err?.code && typeof err.code === "string") {
-          code = err.code as ErrorCode;
-        } else {
-          code = EXECUTION_FAILED;
-        }
+        const { code, message } = classifyPrepareError({
+          err,
+          initialTimeoutMs,
+          fallbackTimeoutMs: context.timeoutMs,
+          timeoutAborted: Boolean(timeoutController?.signal.aborted),
+          externalCancelled: context.signal.aborted,
+          externalCancelReason: context.signal.reason,
+          hostClosed: this.closeController.signal.aborted,
+        });
 
         const hint = err?.details?.hint ?? (err as any)?.hint;
-        const details = {
+        return failTicket(context.runId, code, message, {
           ...(err?.details || {}),
           package: targetRuntime.packageId,
           action: targetActionId,
           phase: "preparation",
           ...(hint ? { hint } : {}),
-        };
-
-        const runId = context.runId;
-        const error = buildRuntimeError(code, message, details);
-        return {
-          runId,
-          status: "failed",
-          result: Promise.resolve({ ok: false, runId, error }),
-        };
+        });
       } finally {
         this.activePreparations.delete(prepPromise);
       }
@@ -1330,51 +1018,35 @@ export class DefaultActionDockHost implements ActionDockHost {
 
     // 准备后再次复核取消与 Host 关闭状态
     if (this.isClosed || this.closeController.signal.aborted) {
-      const runId = context.runId;
-      const error = buildRuntimeError(
-        SERVICE_CLOSED,
-        "ActionDockHost is closed: new tasks rejected",
-        { package: targetRuntime.packageId, action: targetActionId, phase: "post-preparation" }
-      );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
+      return failTicket(context.runId, SERVICE_CLOSED, "ActionDockHost is closed: new tasks rejected", {
+        package: targetRuntime.packageId,
+        action: targetActionId,
+        phase: "post-preparation",
+      });
     }
 
     if (context.signal.aborted) {
-      const runId = context.runId;
       const isTimeout = isActionTimeoutReason(context.signal.reason);
-      const error = buildRuntimeError(
+      return failTicket(
+        context.runId,
         isTimeout ? ACTION_TIMEOUT : ACTION_CANCELLED,
         isTimeout
           ? `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`
           : "Action execution was cancelled after preparation",
         { package: targetRuntime.packageId, action: targetActionId, phase: "post-preparation" }
       );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
     }
 
     const remainingBudget = deadline !== undefined
       ? Math.max(0, deadline - Date.now())
       : context.timeoutMs;
     if (deadline !== undefined && typeof remainingBudget === "number" && remainingBudget <= 0) {
-      const runId = context.runId;
-      const error = buildRuntimeError(
+      return failTicket(
+        context.runId,
         ACTION_TIMEOUT,
         `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`,
         { package: targetRuntime.packageId, action: targetActionId, phase: "post-preparation" }
       );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
     }
 
     const effectiveContext: InvocationContext = {
@@ -1403,146 +1075,15 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   async getRun(runId: string, signal?: AbortSignal): Promise<RunRecord | undefined> {
-    await this.ensureInitialized();
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
-    }
-    for (const runtime of this.listRuntimes()) {
-      if (signal?.aborted) {
-        throw createAbortError(signal.reason);
-      }
-      const record = await runtime.getRun(runId);
-      if (signal?.aborted) {
-        throw createAbortError(signal.reason);
-      }
-      if (record) return record;
-    }
-    return undefined;
-  }
-
-  /** 依据查询条件解析目标 runtime 集合：单包指定 → 包白名单 → 全量 */
-  private resolveQueryRuntimes(query?: ListRunsOptions): PackageRuntime[] {
-    if (query?.packageId) {
-      return [this.getRuntime(query.packageId)].filter(Boolean) as PackageRuntime[];
-    }
-    if (query?.packageAllowlist && query.packageAllowlist.length > 0) {
-      return query.packageAllowlist.map((id) => this.getRuntime(id)).filter(Boolean) as PackageRuntime[];
-    }
-    return this.listRuntimes();
+    return runQuery.getRun(this.runQueryTarget(), runId, signal);
   }
 
   async listRuns(query?: ListRunsOptions, signal?: AbortSignal): Promise<RunRecord[]> {
-    await this.ensureInitialized();
-    const effectiveSignal = signal ?? query?.signal;
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
-    const runtimes = this.resolveQueryRuntimes(query);
-
-    // 当存在 intent 过滤时：分批读取并在内存中累积命中记录，先过滤后分页
-    if (query?.intent) {
-      const neededCount = query.limit !== undefined ? (query.offset ?? 0) + query.limit : undefined;
-      const matchedRecords = await collectIntentMatchedRunsAcrossRuntimes(
-        runtimes,
-        query,
-        query.intent,
-        effectiveSignal,
-        neededCount
-      );
-      return sliceRunRecords(matchedRecords, query.limit, query.offset);
-    }
-
-    // 当不存在 intent 过滤时：
-    if (runtimes.length === 1) {
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      const runtime = runtimes[0];
-      const recs = await runtime.listRuns(query ? { ...query, signal: effectiveSignal } : { signal: effectiveSignal });
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      return recs.map((r) => ({
-        ...r,
-        packageId: (r as any).packageId || runtime.packageId,
-      }));
-    }
-
-    // 跨包联合查询：下推 limit/offset 或合并排序
-    const records: RunRecord[] = [];
-    const fetchLimit = query?.limit !== undefined
-      ? (query.offset ?? 0) + query.limit
-      : undefined;
-    for (const runtime of runtimes) {
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      const recs = await runtime.listRuns({
-        ...query,
-        offset: 0,
-        limit: fetchLimit,
-        signal: effectiveSignal,
-      });
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      for (const r of recs) {
-        records.push({
-          ...r,
-          packageId: (r as any).packageId || runtime.packageId,
-        });
-      }
-    }
-    sortRunRecordsByStartedAtDesc(records);
-    return sliceRunRecords(records, query?.limit, query?.offset);
+    return runQuery.listRuns(this.runQueryTarget(), query, signal);
   }
 
   async countRuns(query?: ListRunsOptions, signal?: AbortSignal): Promise<number> {
-    await this.ensureInitialized();
-    const effectiveSignal = signal ?? query?.signal;
-    if (effectiveSignal?.aborted) {
-      throw createAbortError(effectiveSignal.reason);
-    }
-    const runtimes = this.resolveQueryRuntimes(query);
-
-    if (query?.intent) {
-      const matchedRecords = await collectIntentMatchedRunsAcrossRuntimes(
-        runtimes,
-        query,
-        query.intent,
-        effectiveSignal
-      );
-      return matchedRecords.length;
-    }
-
-    let total = 0;
-    for (const runtime of runtimes) {
-      if (effectiveSignal?.aborted) {
-        throw createAbortError(effectiveSignal.reason);
-      }
-      if (typeof runtime.countRuns === "function") {
-        total += await runtime.countRuns(query ? { ...query, signal: effectiveSignal } : { signal: effectiveSignal });
-      } else {
-        const all = await runtime.listRuns({
-          actionId: query?.actionId,
-          status: query?.status,
-          channel: query?.channel,
-          view: query?.view,
-          since: query?.since,
-          until: query?.until,
-          rootRunId: query?.rootRunId,
-          parentRunId: query?.parentRunId,
-          requestIds: query?.requestIds,
-          limit: 100_000,
-          signal: effectiveSignal,
-        });
-        if (effectiveSignal?.aborted) {
-          throw createAbortError(effectiveSignal.reason);
-        }
-        total += applyRunRecordFilters(all, query).length;
-      }
-    }
-    return total;
+    return runQuery.countRuns(this.runQueryTarget(), query, signal);
   }
 
   async clearRuns(options?: {
@@ -1552,42 +1093,27 @@ export class DefaultActionDockHost implements ActionDockHost {
     olderThanMs?: number;
     keep?: number;
   }): Promise<number> {
-    await this.ensureInitialized();
-    const runtimes = options?.packageId
-      ? [this.getRuntime(options.packageId)].filter(Boolean) as PackageRuntime[]
-      : this.listRuntimes();
-    let total = 0;
-    for (const runtime of runtimes) {
-      const res = await runtime.clearRuns(options);
-      total += res;
-    }
-    return total;
+    return runQuery.clearRuns(this.runQueryTarget(), options);
   }
 
   async cleanExpiredRuns(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
-    await this.ensureInitialized();
-    let total = 0;
-    for (const runtime of this.listRuntimes()) {
-      if (typeof runtime.cleanExpiredRuns === "function") {
-        const res = await runtime.cleanExpiredRuns(policy);
-        total += res;
-      }
-    }
-    return total;
+    return runQuery.cleanExpiredRuns(this.runQueryTarget(), policy);
   }
 
   async cancelRun(runId: string, reason?: string): Promise<CancelResult> {
-    await this.ensureInitialized();
-    for (const runtime of this.listRuntimes()) {
-      const res = await runtime.cancelRun(runId, reason);
-      if (res.outcome !== "not_found") {
-        return res;
-      }
-    }
-    return { outcome: "not_found", runId };
+    return runQuery.cancelRun(this.runQueryTarget(), runId, reason);
   }
 
-  subscribeEvents(
+  /** 构造运行记录聚合查询服务的宿主视图（桥接私有方法到服务函数） */
+  private runQueryTarget(): runQuery.HostRunQueryTarget {
+    return {
+      ensureInitialized: () => this.ensureInitialized(),
+      getRuntime: (packageId) => this.getRuntime(packageId),
+      listRuntimes: () => this.listRuntimes(),
+    };
+  }
+
+  private subscribeEvents(
     runId: string,
     options?: { after?: number | string; signal?: AbortSignal; maxQueueSize?: number }
   ): AsyncIterable<ExecutionEvent> {
@@ -1606,7 +1132,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     })();
   }
 
-  getGlobalStorage(): RuntimeStorage {
+  private getGlobalStorage(): RuntimeStorage {
     if (!this.globalStorage) {
       const hasInMemoryPackage =
         this.options.packages?.some((item) => {
@@ -1616,7 +1142,7 @@ export class DefaultActionDockHost implements ActionDockHost {
           }
           return Boolean(item.inMemory);
         }) ||
-        Array.from(this.runtimes.values()).some((rt) => Boolean(rt.inMemory || (rt as any).options?.inMemory));
+        this.registry.listRuntimes().some((rt) => Boolean(rt.inMemory || (rt as any).options?.inMemory));
       const inMemory = Boolean(this.options.inMemory || hasInMemoryPackage);
       // 旧版本全局库迁移的声明并集：取首次打开时已加载包的声明字典；
       // 后续 registerRuntime 带来的新声明属当前版本正常写入，不重跑历史迁移
@@ -1641,20 +1167,60 @@ export class DefaultActionDockHost implements ActionDockHost {
     return this.globalStorage;
   }
 
+  private findAllDeclaredConfigItems(key: string): ConfigItemDefinition[] {
+    const items: ConfigItemDefinition[] = [];
+    for (const runtime of this.listRuntimes()) {
+      const decl = resolveConfigDeclaration(runtime.projectConfig?.config, key);
+      if (decl?.item) {
+        items.push(decl.item);
+      }
+    }
+    return items;
+  }
+
+  private protectGlobalConfigView(view: ConfigValueView): ConfigValueView {
+    if (view.source !== "global") return view;
+    const items = this.findAllDeclaredConfigItems(view.key);
+    if (items.length === 0) return view;
+    // 外部注入的运行时可能持有独立全局库；只能加强它返回的安全值，不能换读 Host 的库。
+    const merged = redactConfigValueForDeclarations(view.value, items);
+    const safe = redactConfigValueAtPaths(merged.value, [...view.redactedPaths, ...merged.redactedPaths]);
+    return { ...view, ...safe, secret: view.secret || merged.secret };
+  }
+
+  private resolveRuntime(packageId?: string): PackageRuntime | undefined {
+    if (packageId) {
+      return this.getRuntime(packageId);
+    }
+    const runtimes = this.listRuntimes();
+    return runtimes.length === 1 ? runtimes[0] : undefined;
+  }
+
+  /**
+   * 解析目标包运行时：未命中时抛出统一的包未找到错误。
+   */
+  private requireRuntime(packageId: string): PackageRuntime {
+    const runtime = this.resolveRuntime(packageId);
+    if (!runtime) {
+      throw new ActionDockError(PACKAGE_NOT_FOUND, `Package '${packageId}' not found in host`);
+    }
+    return runtime;
+  }
+
   async getConfig(packageId: string, key: string): Promise<ConfigValueView> {
-    return hostConfigState.getConfig(this, packageId, key);
+    return configState.getConfig(this.configStateTarget(), packageId, key);
   }
 
   async setConfig(packageId: string, key: string, value: JsonValue): Promise<void> {
-    return hostConfigState.setConfig(this, packageId, key, value);
+    return configState.setConfig(this.configStateTarget(), packageId, key, value);
   }
 
   async deleteConfig(packageId: string, key: string): Promise<boolean> {
-    return hostConfigState.deleteConfig(this, packageId, key);
+    return configState.deleteConfig(this.configStateTarget(), packageId, key);
   }
 
   async listConfig(packageId: string): Promise<ConfigValueView[]> {
-    return hostConfigState.listConfig(this, packageId);
+    return configState.listConfig(this.configStateTarget(), packageId);
   }
 
   async getState<T extends JsonValue = JsonValue>(
@@ -1663,7 +1229,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     key: string,
     options?: StateScopeOptions
   ): Promise<T | undefined> {
-    return hostConfigState.getState<T>(this, packageId, actionId, key, options);
+    return configState.getState<T>(this.configStateTarget(), packageId, actionId, key, options);
   }
 
   async setState<T extends JsonValue = JsonValue>(
@@ -1673,7 +1239,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     value: T,
     options?: StateScopeOptions
   ): Promise<void> {
-    return hostConfigState.setState<T>(this, packageId, actionId, key, value, options);
+    return configState.setState<T>(this.configStateTarget(), packageId, actionId, key, value, options);
   }
 
   async deleteState(
@@ -1682,7 +1248,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     key: string,
     options?: StateScopeOptions
   ): Promise<boolean> {
-    return hostConfigState.deleteState(this, packageId, actionId, key, options);
+    return configState.deleteState(this.configStateTarget(), packageId, actionId, key, options);
   }
 
   async listStateKeys(
@@ -1690,7 +1256,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     actionId?: string,
     options?: StateScopeOptions
   ): Promise<string[]> {
-    return hostConfigState.listStateKeys(this, packageId, actionId, options);
+    return configState.listStateKeys(this.configStateTarget(), packageId, actionId, options);
   }
 
   async clearState(
@@ -1698,14 +1264,26 @@ export class DefaultActionDockHost implements ActionDockHost {
     actionId?: string,
     options?: StateScopeOptions
   ): Promise<number> {
-    return hostConfigState.clearState(this, packageId, actionId, options);
+    return configState.clearState(this.configStateTarget(), packageId, actionId, options);
   }
 
   async listStateEntries(
     packageId: string,
     options?: any
   ): Promise<StateEntry[]> {
-    return hostConfigState.listStateEntries(this, packageId, options);
+    return configState.listStateEntries(this.configStateTarget(), packageId, options);
+  }
+
+  /** 构造配置与状态服务的宿主视图（桥接私有方法到服务函数） */
+  private configStateTarget(): configState.HostConfigStateTarget {
+    return {
+      ensureInitialized: () => this.ensureInitialized(),
+      getGlobalStorage: () => this.getGlobalStorage(),
+      findAllDeclaredConfigItems: (key) => this.findAllDeclaredConfigItems(key),
+      protectGlobalConfigView: (view) => this.protectGlobalConfigView(view),
+      requireRuntime: (packageId) => this.requireRuntime(packageId),
+      resolveRuntime: (packageId) => this.resolveRuntime(packageId),
+    };
   }
 
   /**
@@ -1725,36 +1303,7 @@ export class DefaultActionDockHost implements ActionDockHost {
         await Promise.allSettled(Array.from(this.activePreparations));
       }
 
-      const allRuntimes = Array.from(this.runtimes.values());
-      await Promise.all(
-        allRuntimes.map(async (runtime) => {
-          try {
-            await runtime.close(options);
-          } catch {
-            // 忽略 Runtime 关闭异常，确保全部安全释放
-          }
-        })
-      );
-      const invocationCloseErrors = await this.closeInvocationTargets();
-      this.runtimes.clear();
-      this.actionBindings.clear();
-      this.remoteTargets.clear();
-      await this.remoteInvoker.close();
-
-      try {
-        this.globalStorage?.close();
-      } catch {
-        // 忽略全局存储关闭异常
-      }
-      this.globalStorage = undefined;
-
-      try {
-        this.dataDirLock?.release();
-      } catch {
-        // 忽略目录排他锁释放异常
-      }
-      this.dataDirLock = undefined;
-      if (invocationCloseErrors.length) throw new AggregateError(invocationCloseErrors, "Invocation target cleanup failed");
+      await this.teardownResources(options);
     })();
 
     return this.closePromise;

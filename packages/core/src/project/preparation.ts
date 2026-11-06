@@ -8,7 +8,7 @@ import type {
 import { ActionDockError, ACTION_CANCELLED, DEPENDENCIES_NOT_READY } from "../errors";
 import {
   ensureProjectDependencies,
-  resolveInstallRoot,
+  resolveInstallRootAsync,
   type EnsureProjectDependenciesOptions,
 } from "./dependencies";
 
@@ -123,7 +123,7 @@ export function createLocalPackagePreparer(
     const instanceKey = getPackageInstanceKey(target);
     if (readyCache.has(instanceKey)) return;
 
-    const root = resolveInstallRoot(target.packageRoot);
+    const root = await resolveInstallRootAsync(target.packageRoot);
     if (root.skip || !root.installRoot) {
       if (context.signal.aborted) throw cancellationError(context.signal.reason);
       readyCache.add(instanceKey);

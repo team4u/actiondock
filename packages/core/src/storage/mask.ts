@@ -2,6 +2,11 @@ import type { JsonValue } from "@actiondock/sdk";
 import type { ConfigItemDefinition, ConfigValueSchema } from "../project/types";
 
 /**
+ * 敏感值统一掩码字符串（单一事实源：所有脱敏展示口径必须引用本常量）。
+ */
+export const SECRET_MASK = "********";
+
+/**
  * 递归检查 Schema 是否包含任何标记为 secret: true 的节点。
  */
 function schemaHasSecret(schema?: ConfigValueSchema | boolean): boolean {
@@ -60,7 +65,7 @@ export function isSecretConfigKey(
 export function maskSecretValue(value: unknown): string {
   if (value === undefined) return "undefined";
   if (value === null) return "null";
-  return "********";
+  return SECRET_MASK;
 }
 
 /**
@@ -117,7 +122,7 @@ function redactNode(
   // 模式显式标记敏感节点：直接掩码并终止下钻
   if (schema?.secret === true) {
     return {
-      value: "********",
+      value: SECRET_MASK,
       redacted: true,
       paths: [path],
     };
@@ -132,7 +137,7 @@ function redactNode(
   // 结构与声明类型不符：保守隐藏该节点
   if (incompatibleShape || (schema?.type && !isTypeMatch(val, schema.type))) {
     return {
-      value: "********",
+      value: SECRET_MASK,
       redacted: true,
       paths: [path],
     };
@@ -156,7 +161,7 @@ function redactNode(
       // 数组按 items 遍历，无对应声明则元素隐藏
       for (let i = 0; i < val.length; i++) {
         const elemPath = path === "" ? `/${i}` : `${path}/${i}`;
-        newArr.push("********");
+        newArr.push(SECRET_MASK);
         childPaths.push(elemPath);
       }
       if (val.length > 0) {
@@ -195,7 +200,7 @@ function redactNode(
         childPaths.push(...res.paths);
       } else {
         // 对象未知属性值隐藏
-        entries.push([k, "********"]);
+        entries.push([k, SECRET_MASK]);
         childRedacted = true;
         childPaths.push(propPath);
       }
@@ -285,7 +290,7 @@ export function redactConfigValueAtPaths(value: unknown, paths: string[]): Redac
     if (node === null || typeof node !== "object") return hideRoot();
     const leaf = tokens[tokens.length - 1];
     if (Object.hasOwn(node, leaf)) {
-      Object.defineProperty(node, leaf, { value: "********", enumerable: true, writable: true, configurable: true });
+      Object.defineProperty(node, leaf, { value: SECRET_MASK, enumerable: true, writable: true, configurable: true });
     }
   }
   return { value: copy as JsonValue | undefined, secret: minimal.length > 0, redactedPaths: minimal };

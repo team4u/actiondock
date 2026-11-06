@@ -4,8 +4,8 @@ import {
   ensureProjectDependencies,
   createLocalPackagePreparer,
   loadManifest,
-  hasPendingTransactions,
-  recoverPendingTransactions,
+  ensureNoPendingTransactions,
+  isAutoInstallAllowed,
 } from "@actiondock/core/project";
 import {
   resolveTarget,
@@ -16,13 +16,13 @@ import {
 import {
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
-  PROJECT_RECOVERY_REQUIRED,
   ActionDockError,
   NOT_FOUND,
   findProjectRoot,
+  renderExecutionFailure,
   resolveExecutionHint,
-  type LocalPackagePreparer,
   type ActionDockService,
+  type LocalPackagePreparer,
 } from "@actiondock/core";
 import type { ExecutionResult, JsonValue } from "@actiondock/sdk";
 import { Command } from "commander";
@@ -32,8 +32,7 @@ import {
   resolveActionDefaultTextField,
   writeStderr,
   writeStdout,
-} from "../renderer";
-import type { CliContext } from "../types";
+} from "../renderer";import type { CliContext } from "../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
@@ -87,19 +86,7 @@ export function renderRawExecutionResult(
 
     writeStdout(rawText, context);
   } else {
-    writeStderr(`Error [${result.error.code}]: ${result.error.message}`, context);
-    if (result.error.details) {
-      writeStderr(
-        typeof result.error.details === "string"
-          ? result.error.details
-          : JSON.stringify(result.error.details, null, 2),
-        context
-      );
-    }
-    const hint = resolveExecutionHint(targetRef, result.error);
-    if (hint) {
-      writeStderr(hint, context);
-    }
+    renderExecutionFailure(targetRef, result, (msg) => writeStderr(msg, context));
     if (context) {
       context.exitCode = 1;
     }
@@ -110,29 +97,172 @@ export function renderRawExecutionResult(
 }
 
 /**
- * 本地执行准备结果：包寻址、依赖环境、执行信号与超时预算的统一装配产物。
+ * 阶段函数：装配执行输入与临时配置覆盖。
+ *
+ * 单一职责：解析输入（含扁平参数与 stdin 绑定）、校验 JSON 合法性、
+ * 解析超时时长与 `-c` 配置覆盖赋值，不涉及目标拓扑与本地环境准备。
  */
-interface LocalExecutionPreparation {
-  /** 解析出的全限定目标动作引用（-P 前缀归一） */
-  targetRef: string;
-  /** 本地目标包根目录（未寻址到时为 undefined） */
-  targetPackageRoot: string | undefined;
-  /** 本地包预处理器（依赖安装与装载准备） */
-  prepareLocalPackage: LocalPackagePreparer | undefined;
-  /** 合并外部取消与超时取消后的执行信号 */
-  executionSignal: AbortSignal | undefined;
-  /** 是否允许自动安装缺失依赖 */
-  allowInstall: boolean;
-  /** 释放超时计时器（不触发取消，幂等） */
-  dispose(): void;
+async function prepareRunInput(
+  id: string,
+  options: any,
+  context: CliContext | undefined,
+  flatArgs: string[] | undefined,
+  effectiveSignal: AbortSignal | undefined
+): Promise<{ input: JsonValue; timeoutMs: number | undefined; configOverrides: Record<string, JsonValue> }> {
+  const effectiveFlatArgs = flatArgs ?? options.flatArgs;
+  const input = await resolveInput({
+    input: options.input,
+    inputFile: options.inputFile,
+    flatArgs: effectiveFlatArgs && effectiveFlatArgs.length > 0 ? effectiveFlatArgs : undefined,
+    stdinField: options.stdinField,
+    stdin: context?.stdin,
+    signal: effectiveSignal,
+  });
+
+  const check = validateActionInputValue(input);
+  if (!check.valid) {
+    throw mapInputValidationFailure("cli-pre-target", check);
+  }
+
+  const timeoutMs = resolveTimeoutMs(options.timeout);
+
+  const configOverrides: Record<string, JsonValue> = {};
+  if (options.config) {
+    const list = Array.isArray(options.config) ? options.config : [options.config];
+    for (const item of list) {
+      const { key, value } = parseConfigOverrideAssignment(item);
+      Object.defineProperty(configOverrides, key, { value: value as JsonValue, enumerable: true, writable: true, configurable: true });
+    }
+  }
+
+  return { input: input as JsonValue, timeoutMs, configOverrides };
 }
 
 /**
- * 校验执行选项的自洽性（textField 与 stdinField 的互斥与形态约束）。
+ * 阶段函数：本地执行分支的目标包寻址、依赖准备与事务恢复。
  *
- * @param options 执行选项
+ * 单一职责：解析本地包根、待定事务恢复、依赖就绪检查与本地包准备器构造；
+ * 超时定时器与外部取消信号的合并装配也收敛于此（仅本地分支需要本地超时守护）。
  */
-function validateExecutionOptions(options: any): void {
+async function resolveLocalExecutionScope(args: {
+  options: any;
+  context: CliContext | undefined;
+  effectiveSignal: AbortSignal | undefined;
+  effectiveControl: InvocationControl | undefined;
+  timeoutMs: number | undefined;
+  allowInstall: boolean;
+}): Promise<{
+  targetPackageRoot: string | undefined;
+  prepareLocalPackage: LocalPackagePreparer | undefined;
+  timer: NodeJS.Timeout | undefined;
+  executionSignal: AbortSignal | undefined;
+}> {
+  const { options, context, effectiveSignal, effectiveControl, timeoutMs, allowInstall } = args;
+
+  let timer: NodeJS.Timeout | undefined;
+  let timeoutController: AbortController | undefined;
+
+  if (timeoutMs !== undefined) {
+    timeoutController = new AbortController();
+    const timeoutReason = new ActionDockError(
+      ACTION_TIMEOUT,
+      `Action execution timed out after ${timeoutMs}ms.`
+    );
+    timer = setTimeout(() => {
+      timeoutController?.abort(timeoutReason);
+    }, timeoutMs);
+    timer.unref?.();
+  }
+
+  const signals: AbortSignal[] = [];
+  if (effectiveSignal) signals.push(effectiveSignal);
+  if (timeoutController) signals.push(timeoutController.signal);
+  const executionSignal = signals.length > 1
+    ? AbortSignal.any(signals)
+    : signals.length === 1
+      ? signals[0]
+      : undefined;
+
+  let targetPackageRoot: string | undefined;
+  let prepareLocalPackage: LocalPackagePreparer | undefined;
+
+  try {
+    const resolvedRoot = resolveLocalPackageRoot(options.package);
+    if (options.package && !resolvedRoot) {
+      throw packageNotFoundError(options.package);
+    }
+    targetPackageRoot = resolvedRoot || undefined;
+
+    const currentRoot = targetPackageRoot || findProjectRoot() || undefined;
+    if (currentRoot) {
+      // 待定事务检查与恢复统一入口：禁装时抛 PROJECT_RECOVERY_REQUIRED，否则执行恢复
+      await ensureNoPendingTransactions(currentRoot, {
+        allowInstall,
+        frozenInstall: true,
+        signal: executionSignal,
+      });
+
+      const manifest = loadManifest(currentRoot);
+      const hasActionDependencies = Object.keys(manifest?.dependencies ?? {}).length > 0;
+      if (hasActionDependencies) {
+        await ensureProjectDependencies(currentRoot, {
+          install: allowInstall,
+          signal: executionSignal,
+          onProgress: (msg) => writeStderr(msg, context),
+        });
+      }
+    }
+
+    prepareLocalPackage = createLocalPackagePreparer({
+      install: allowInstall,
+      onProgress: (msg) => writeStderr(msg, context),
+    });
+
+    if (timeoutController?.signal.aborted) {
+      throw timeoutController.signal.reason;
+    }
+  } catch (err: any) {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    const isSigint =
+      effectiveControl?.cancellationSource === "sigint" ||
+      err?.code === "SIGINT_INTERRUPTED" ||
+      err instanceof SigintError;
+    if (isSigint) {
+      throw new SigintError();
+    }
+    const signalReason = executionSignal?.reason;
+    if (
+      (signalReason as any)?.code === ACTION_TIMEOUT ||
+      (signalReason as any)?.details?.code === ACTION_TIMEOUT
+    ) {
+      throw signalReason;
+    }
+    throw err;
+  }
+
+  return { targetPackageRoot, prepareLocalPackage, timer, executionSignal };
+}
+
+/**
+ * 统一执行 Action 核心逻辑（使用 ActionDockService 服务端口）。
+ *
+ * @param id 目标 Action 标识
+ * @param options 执行选项（由 Command 统一构造）
+ */
+/**
+ * 阶段函数：选项互斥校验。
+ *
+ * 单一职责：--text-field / --stdin-field 选项校验，不涉及输入解析、
+ * 目标拓扑与环境准备。
+ */
+function validateRunOptions(id: string, options: any): void {
+  if (!id) {
+    throw new ArgumentError("Action ID is required for run");
+  }
+
   if (options.textField !== undefined) {
     if (typeof options.textField !== "string" || options.textField.trim() === "") {
       throw new ArgumentError("The --text-field option requires a non-empty field name.");
@@ -155,48 +285,17 @@ function validateExecutionOptions(options: any): void {
 }
 
 /**
- * 解析 -c/--config 覆盖项为键值映射。
+ * 阶段函数：目标拓扑解析与目标引用拼装。
  *
- * @param options 执行选项
- * @returns 配置覆盖映射（未指定时为空对象）
+ * 单一职责：解析目标拓扑（本地模式拒绝 --async）并按 --package
+ * 拼装目标引用，不涉及输入与环境准备。
  */
-function resolveConfigOverrides(options: any): Record<string, JsonValue> {
-  const configOverrides: Record<string, JsonValue> = {};
-  if (options.config) {
-    const list = Array.isArray(options.config) ? options.config : [options.config];
-    for (const item of list) {
-      const { key, value } = parseConfigOverrideAssignment(item);
-      Object.defineProperty(configOverrides, key, { value: value as JsonValue, enumerable: true, writable: true, configurable: true });
-    }
-  }
-  return configOverrides;
-}
-
-/**
- * 装配本地执行准备：拓扑判定、超时预算与执行信号、事务恢复、
- * 依赖准备与本地包预处理器构造。
- *
- * 远端拓扑仅完成目标引用归一与自动安装开关解析（不做本机包查找
- * 与环境准备）；本地拓扑额外执行待恢复事务与工程依赖准备。
- * 异步执行要求远端目标，本地拓扑直接拒绝。
- *
- * @param id 目标 Action 标识
- * @param options 执行选项
- * @param context 命令行上下文
- * @param effectiveControl 生效的调用控制句柄
- * @param timeoutMs 已解析的执行超时预算（毫秒；undefined 表示不限时）
- * @returns 本地执行准备结果（dispose 释放超时计时器）
- */
-async function prepareLocalExecution(
+function resolveExecutionTargetRef(
   id: string,
   options: any,
-  context: CliContext | undefined,
-  effectiveControl: InvocationControl | undefined,
-  timeoutMs: number | undefined
-): Promise<LocalExecutionPreparation> {
-  const effectiveSignal = effectiveControl?.signal;
-
-  // 拓扑判定：异步执行仅支持远端目标，本地模式直接拒绝
+  context?: CliContext
+): { resolvedTopologyType: "local" | "remote"; targetRef: string } {
+  // 异步执行仅支持远端目标，本地模式直接拒绝
   const resolvedTopology = resolveTarget(
     {
       profile: options.profile,
@@ -217,194 +316,98 @@ async function prepareLocalExecution(
     targetRef = `${options.package}/${id}`;
   }
 
-  const allowInstall =
-    options.install !== false && process.env.ACTIONDOCK_AUTO_INSTALL !== "false";
-
-  let targetPackageRoot: string | undefined;
-  let prepareLocalPackage: LocalPackagePreparer | undefined;
-  let executionSignal: AbortSignal | undefined = effectiveSignal;
-  let timeoutController: AbortController | undefined;
-  let timer: NodeJS.Timeout | undefined;
-  let disposed = false;
-  const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
-    if (timer) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-  };
-
-  try {
-    // 仅在 local 本地分支执行当前工程依赖准备与包寻址（remote 分支不进行本机包查找与环境准备）
-    if (resolvedTopology.type === "local") {
-      if (timeoutMs !== undefined) {
-      timeoutController = new AbortController();
-      const timeoutReason = new ActionDockError(
-        ACTION_TIMEOUT,
-        `Action execution timed out after ${timeoutMs}ms.`
-      );
-      timer = setTimeout(() => {
-        timeoutController?.abort(timeoutReason);
-      }, timeoutMs);
-      timer.unref?.();
-    }
-
-    const signals: AbortSignal[] = [];
-    if (effectiveSignal) signals.push(effectiveSignal);
-    if (timeoutController) signals.push(timeoutController.signal);
-    executionSignal = signals.length > 1
-      ? AbortSignal.any(signals)
-      : signals.length === 1
-        ? signals[0]
-        : undefined;
-
-    try {
-      const resolvedRoot = resolveLocalPackageRoot(options.package);
-      if (options.package && !resolvedRoot) {
-        throw packageNotFoundError(options.package);
-      }
-      targetPackageRoot = resolvedRoot || undefined;
-
-      const currentRoot = targetPackageRoot || findProjectRoot() || undefined;
-      if (currentRoot) {
-        const isInstallDisabled =
-          options.install === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false";
-        if (isInstallDisabled && hasPendingTransactions(currentRoot)) {
-          throw new ActionDockError(
-            PROJECT_RECOVERY_REQUIRED,
-            `PROJECT_RECOVERY_REQUIRED: Project at '${currentRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
-          );
-        }
-
-        if (hasPendingTransactions(currentRoot)) {
-          await recoverPendingTransactions(currentRoot, {
-            frozenInstall: true,
-            allowInstall,
-            signal: executionSignal,
-          });
-        }
-
-        const manifest = loadManifest(currentRoot);
-        const hasActionDependencies = Object.keys(manifest?.dependencies ?? {}).length > 0;
-        if (hasActionDependencies) {
-          await ensureProjectDependencies(currentRoot, {
-            install: allowInstall,
-            signal: executionSignal,
-            onProgress: (msg) => writeStderr(msg, context),
-          });
-        }
-      }
-
-      prepareLocalPackage = createLocalPackagePreparer({
-        install: allowInstall,
-        onProgress: (msg) => writeStderr(msg, context),
-      });
-
-      if (timeoutController?.signal.aborted) {
-        throw timeoutController.signal.reason;
-      }
-    } catch (err: any) {
-      const isSigint =
-        effectiveControl?.cancellationSource === "sigint" ||
-        err?.code === "SIGINT_INTERRUPTED" ||
-        err instanceof SigintError;
-      if (isSigint) {
-        throw new SigintError();
-      }
-      const signalReason = executionSignal?.reason;
-      if (
-        (signalReason as any)?.code === ACTION_TIMEOUT ||
-        (signalReason as any)?.details?.code === ACTION_TIMEOUT
-      ) {
-        throw signalReason;
-      }
-      throw err;
-    }
-    }
-
-    return {
-      targetRef,
-      targetPackageRoot,
-      prepareLocalPackage,
-      executionSignal,
-      allowInstall,
-      dispose,
-    };
-  } catch (err) {
-    // 准备阶段抛错时同样必须清理已创建的超时计时器，杜绝异常路径泄漏
-    dispose();
-    throw err;
-  }
+  return { resolvedTopologyType: resolvedTopology.type, targetRef };
 }
 
 /**
- * 解析人类输出模式下的默认正文输出字段（来自动作注解声明）。
+ * 阶段函数：执行结果渲染（异步票据与同步结果的双格式输出）。
  *
- * 动作未找到时不阻断（交由 execution.run 生成统一结果），其余错误透传。
+ * 单一职责：--async 票据输出（machine/human 双格式）、同步执行的
+ * textField 探测回退、双格式结果渲染与失败退出码设置；
+ * sigint 归并与超时清理由主链统一包装。
  */
-async function resolveEffectiveTextField(
-  service: ActionDockService,
-  targetRef: string,
-  options: any
-): Promise<string | undefined> {
-  if (options.textField !== undefined) {
-    return options.textField;
-  }
-  if (options.json) {
-    return undefined;
-  }
-  try {
-    const spec = await service.discovery.describeAction(targetRef);
-    return resolveActionDefaultTextField(spec.annotations);
-  } catch (err: any) {
-    if (err?.code === ACTION_NOT_FOUND || err?.code === NOT_FOUND) {
-      // 若动作未找到，继续交由 execution.run 生成统一的执行与提示结果
-      return undefined;
-    }
-    throw err;
-  }
-}
-
-/**
- * 渲染异步执行受理票据（机器 JSON 或人类可读双行输出）并标记失败退出码。
- */
-function renderAsyncTicket(
-  ticket: { status: string; runId: string },
-  options: any,
-  context: CliContext | undefined
-): void {
+async function renderExecutionOutcome(args: {
+  service: ActionDockService;
+  targetRef: string;
+  input: JsonValue;
+  options: any;
+  context?: CliContext;
+  executionSignal: AbortSignal | undefined;
+  timeoutMs: number | undefined;
+  configOverrides: Record<string, JsonValue>;
+  isSigintCancellation: boolean;
+}): Promise<void> {
+  const {
+    service,
+    targetRef,
+    input,
+    options,
+    context,
+    executionSignal,
+    timeoutMs,
+    configOverrides,
+    isSigintCancellation,
+  } = args;
   const isMachine = Boolean(options.json);
-  if (isMachine) {
-    const asyncOutput = {
-      ok: ticket.status !== "failed",
-      runId: ticket.runId,
-      status: ticket.status,
-    };
-    writeStdout(JSON.stringify(asyncOutput, null, 2), context);
-  } else {
-    writeStderr(`[${ticket.status}] runId: ${ticket.runId}`, context);
-    writeStdout(ticket.runId, context);
+
+  if (options.async) {
+    const ticket = await service.execution.start(targetRef, input, {
+      signal: executionSignal,
+      timeoutMs,
+      config: configOverrides,
+      requestId: options.requestId,
+    });
+
+    if (isMachine) {
+      const asyncOutput = {
+        ok: ticket.status !== "failed",
+        runId: ticket.runId,
+        status: ticket.status,
+      };
+      writeStdout(JSON.stringify(asyncOutput, null, 2), context);
+    } else {
+      writeStderr(`[${ticket.status}] runId: ${ticket.runId}`, context);
+      writeStdout(ticket.runId, context);
+    }
+
+    if (ticket.status === "failed") {
+      if (context) {
+        context.exitCode = 1;
+      }
+      return;
+    }
+    return;
   }
 
-  if (ticket.status === "failed") {
-    if (context) {
-      context.exitCode = 1;
+  let effectiveTextField: string | undefined = options.textField;
+
+  if (!isMachine && effectiveTextField === undefined) {
+    try {
+      const spec = await service.discovery.describeAction(targetRef);
+      effectiveTextField = resolveActionDefaultTextField(spec.annotations);
+    } catch (err: any) {
+      if (err?.code === ACTION_NOT_FOUND || err?.code === NOT_FOUND) {
+        // 若动作未找到，继续交由 execution.run 生成统一的执行与提示结果
+      } else {
+        throw err;
+      }
     }
   }
-}
 
-/**
- * 渲染同步执行终态结果（机器 JSON 或原始纯文本）并标记失败退出码。
- */
-function renderSyncResult(
-  result: ExecutionResult,
-  targetRef: string,
-  effectiveTextField: string | undefined,
-  options: any,
-  context: CliContext | undefined
-): void {
-  const isMachine = Boolean(options.json);
+  const result = await service.execution.run(targetRef, input, {
+    signal: executionSignal,
+    timeoutMs,
+    config: configOverrides,
+    requestId: options.requestId,
+  });
+
+  if (
+    isSigintCancellation &&
+    (executionSignal?.aborted || (!result.ok && result.error?.code === "ACTION_CANCELLED"))
+  ) {
+    throw new SigintError();
+  }
+
   if (isMachine) {
     if (!result.ok) {
       const hint = resolveExecutionHint(targetRef, result.error);
@@ -426,7 +429,7 @@ function renderSyncResult(
 
 /**
  * 统一执行 Action 核心逻辑（使用 ActionDockService 服务端口）。
- * 
+ *
  * @param id 目标 Action 标识
  * @param options 执行选项（由 Command 统一构造）
  */
@@ -437,83 +440,67 @@ export async function executeAction(
   flatArgs?: string[],
   control?: InvocationControl
 ): Promise<void> {
-  if (!id) {
-    throw new ArgumentError("Action ID is required for run");
-  }
-
-  validateExecutionOptions(options);
+  // 阶段一：选项互斥校验（失败时未占用任何资源）
+  validateRunOptions(id, options);
 
   const effectiveControl = control ?? context?.control;
   const effectiveSignal = effectiveControl?.signal;
 
-  const effectiveFlatArgs = flatArgs ?? options.flatArgs;
-  const input = await resolveInput({
-    input: options.input,
-    inputFile: options.inputFile,
-    flatArgs: effectiveFlatArgs && effectiveFlatArgs.length > 0 ? effectiveFlatArgs : undefined,
-    stdinField: options.stdinField,
-    stdin: context?.stdin,
-    signal: effectiveSignal,
-  });
+  const { input, timeoutMs, configOverrides } = await prepareRunInput(
+    id,
+    options,
+    context,
+    flatArgs,
+    effectiveSignal
+  );
 
-  const check = validateActionInputValue(input);
-  if (!check.valid) {
-    throw mapInputValidationFailure("cli-pre-target", check);
-  }
-
-  const configOverrides = resolveConfigOverrides(options);
-  const timeoutMs = resolveTimeoutMs(options.timeout);
+  let timer: NodeJS.Timeout | undefined;
 
   try {
-    const preparation = await prepareLocalExecution(id, options, context, effectiveControl, timeoutMs);
-    const { targetRef, executionSignal, allowInstall } = preparation;
+    // 阶段二：目标拓扑解析（本地模式拒绝 --async）与目标引用拼装
+    const { resolvedTopologyType, targetRef } = resolveExecutionTargetRef(id, options, context);
 
-    try {
-      // 通过 Service 统一执行
-      await withService(
+    const allowInstall = isAutoInstallAllowed(options);
+
+    let targetPackageRoot: string | undefined;
+    let prepareLocalPackage: LocalPackagePreparer | undefined;
+    let executionSignal: AbortSignal | undefined = effectiveSignal;
+
+    // 仅在 local 本地分支执行当前工程依赖准备与包寻址（remote 分支不进行本机包查找与环境准备）
+    if (resolvedTopologyType === "local") {
+      const localScope = await resolveLocalExecutionScope({
         options,
         context,
-        async (service) => {
-          if (options.async) {
-            const ticket = await service.execution.start(targetRef, input as JsonValue, {
-              signal: executionSignal,
-              timeoutMs,
-              config: configOverrides,
-              requestId: options.requestId,
-            });
-
-            renderAsyncTicket(ticket, options, context);
-          } else {
-            const effectiveTextField = await resolveEffectiveTextField(service, targetRef, options);
-
-            const result = await service.execution.run(targetRef, input as JsonValue, {
-              signal: executionSignal,
-              timeoutMs,
-              config: configOverrides,
-              requestId: options.requestId,
-            });
-
-            if (
-              effectiveControl?.cancellationSource === "sigint" &&
-              (executionSignal?.aborted || (!result.ok && result.error?.code === "ACTION_CANCELLED"))
-            ) {
-              throw new SigintError();
-            }
-
-            renderSyncResult(result, targetRef, effectiveTextField, options, context);
-          }
-        },
-        {
-          localRoot: preparation.targetPackageRoot || undefined,
-          scanLinkedPackages: true,
-          ownDataDir: true,
-          allowInstall,
-          prepareLocalPackage: preparation.prepareLocalPackage,
-        }
-      );
-    } finally {
-      preparation.dispose();
+        effectiveSignal,
+        effectiveControl,
+        timeoutMs,
+        allowInstall,
+      });
+      targetPackageRoot = localScope.targetPackageRoot;
+      prepareLocalPackage = localScope.prepareLocalPackage;
+      timer = localScope.timer;
+      executionSignal = localScope.executionSignal;
     }
+
+    // 通过 Service 统一执行，结果渲染收敛至 renderExecutionOutcome
+    await withService(
+      options,
+      context,
+      async (service) => {
+        await renderExecutionOutcome({
+          service,
+          targetRef,
+          input: input as JsonValue,
+          options,
+          context,
+          executionSignal,
+          timeoutMs,
+          configOverrides,
+          isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+        });
+      },
+      { localRoot: targetPackageRoot || undefined, scanLinkedPackages: true, ownDataDir: true, allowInstall, prepareLocalPackage }
+    );
   } catch (err: any) {
     // sigint 取消源、中断链路特征错误码或 SigintError 本身，均统一归并为 SigintError
     // 原 if 中额外的「cancellationSource 为 sigint 且 AbortError/aborted/ACTION_CANCELLED」
@@ -526,6 +513,11 @@ export async function executeAction(
       throw new SigintError();
     }
     throw err;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
   }
 }
 
@@ -551,7 +543,7 @@ Flat Input Syntax & Examples:
     # Sequential array indexing (zero-indexed, consecutive)
     ad run <id> -- paths.0="src" paths.1="docs"
     # Or direct JSON array
-    ad run <id> -- paths:='["src","docs"]'
+    ad run <id> -- paths:='["src", "docs"]'
 
     # Nested object properties
     ad run <id> -- user.name="alice" user.age:=30

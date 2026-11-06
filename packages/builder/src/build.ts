@@ -1,21 +1,13 @@
 import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { getPackageSlug } from "@actiondock/core/project";
-import { createZipArchiveAsync } from "./archive";
-import { BuilderError } from "./errors";
+import { createZipArchiveAsync } from "./archive";import { BuilderError } from "./errors";
 import { collectRelativeFiles, getInternalDependencyVersion, replaceDirAtomic } from "./fs-utils";
 import { assertValidManifestActionIds, serializePlanManifest } from "./manifest";
 import { SelectionPlanner } from "./planner";
-import { copyPlanEntries } from "./stage-sources";
+import { copyPlanEntriesAsync } from "./stage-sources";
 import { generateNodeHostEntrySource, generateNodeSupervisorEntrySource } from "./entry-generators";
 import { vendorDependencies } from "./vendor";
 import { generateStandaloneSkillMd } from "./skill/templates";
@@ -87,36 +79,36 @@ function detectLifecycleScripts(
 }
 
 /**
- * 计算目录内容规范化 SHA-256 摘要。
+ * 计算目录内容规范化 SHA-256 摘要（异步逐文件读取，不阻塞事件循环）。
  */
-function calculateDirectoryDigest(dir: string): string {
+async function calculateDirectoryDigest(dir: string): Promise<string> {
   const files = collectRelativeFiles(dir);
   const hasher = createHash("sha256");
   for (const file of files) {
     hasher.update(file);
     const fullPath = join(dir, file);
-    hasher.update(readFileSync(fullPath));
+    hasher.update(await fsPromises.readFile(fullPath));
   }
   return hasher.digest("hex");
 }
 
 /**
  * 拷贝 Action 源码、Playbook 规程与声明的代码文件/静态资产到暂存目录。
- * 拷贝内核统一复用 stage-sources 的 copyPlanEntries，无差异化调优时直接全量拷贝。
+ * 拷贝内核统一复用 stage-sources 的 copyPlanEntriesAsync，无差异化调优时直接全量拷贝。
  */
-function stageSources(stagingDir: string, plan: SelectionPlan): string[] {
-  return copyPlanEntries(stagingDir, plan);
+async function stageSources(stagingDir: string, plan: SelectionPlan): Promise<string[]> {
+  return copyPlanEntriesAsync(stagingDir, plan);
 }
 
 /**
  * 生成裁剪后的 actiondock.json（项目元数据与清单的单一事实源）。
  */
-function writeManifest(stagingDir: string, plan: SelectionPlan): void {
+async function writeManifest(stagingDir: string, plan: SelectionPlan): Promise<void> {
   const exportedConfig = serializePlanManifest(plan);
   if (exportedConfig.actions && typeof exportedConfig.actions === "object") {
     assertValidManifestActionIds(exportedConfig.actions as Record<string, unknown>);
   }
-  writeFileSync(
+  await fsPromises.writeFile(
     join(stagingDir, "actiondock.json"),
     JSON.stringify(exportedConfig, null, 2) + "\n",
     "utf-8"
@@ -126,12 +118,12 @@ function writeManifest(stagingDir: string, plan: SelectionPlan): void {
 /**
  * 生成部署用 package.json（指向监督父进程双入口体系）并复制锁文件。
  */
-function writePkgJsonAndLockfiles(
+async function writePkgJsonAndLockfiles(
   root: string,
   stagingDir: string,
   plan: SelectionPlan,
   pkgSlug: string
-): void {
+): Promise<void> {
   // 准备锁定的生产依赖
   const productionDependencies: Record<string, string> = {
     "@actiondock/core": getInternalDependencyVersion(),
@@ -157,7 +149,7 @@ function writePkgJsonAndLockfiles(
     },
     dependencies: productionDependencies,
   };
-  writeFileSync(
+  await fsPromises.writeFile(
     join(stagingDir, "package.json"),
     JSON.stringify(deploymentPkg, null, 2) + "\n",
     "utf-8"
@@ -165,34 +157,34 @@ function writePkgJsonAndLockfiles(
 
   // 复制锁文件（若存在）
   if (plan.lockfile && existsSync(plan.lockfile.path)) {
-    copyFileSync(plan.lockfile.path, join(stagingDir, plan.lockfile.name));
+    await fsPromises.copyFile(plan.lockfile.path, join(stagingDir, plan.lockfile.name));
   }
   const actiondockLock = join(root, "actiondock.lock.json");
   if (existsSync(actiondockLock)) {
-    copyFileSync(actiondockLock, join(stagingDir, "actiondock.lock.json"));
+    await fsPromises.copyFile(actiondockLock, join(stagingDir, "actiondock.lock.json"));
   }
 }
 
 /**
  * 生成三个入口脚本（Host 子进程、监督父进程与兼容代理转发入口）并设置可执行权限。
  */
-function writeEntrypoints(stagingDir: string, plan: SelectionPlan): void {
+async function writeEntrypoints(stagingDir: string, plan: SelectionPlan): Promise<void> {
   const hostCode = generateNodeHostEntrySource(plan);
   const hostPath = join(stagingDir, "entry-host.js");
-  writeFileSync(hostPath, hostCode, "utf-8");
+  await fsPromises.writeFile(hostPath, hostCode, "utf-8");
 
   const supervisorCode = generateNodeSupervisorEntrySource(plan);
   const supervisorPath = join(stagingDir, "entry-supervisor.js");
-  writeFileSync(supervisorPath, supervisorCode, "utf-8");
+  await fsPromises.writeFile(supervisorPath, supervisorCode, "utf-8");
 
   const forwarderCode = `#!/usr/bin/env node\n// AUTO-GENERATED ENTRYPOINT FORWARDER BY ACTIONDOCK BUILDER. DO NOT EDIT.\nimport "./entry-supervisor.js";\n`;
   const forwarderPath = join(stagingDir, "entry.mjs");
-  writeFileSync(forwarderPath, forwarderCode, "utf-8");
+  await fsPromises.writeFile(forwarderPath, forwarderCode, "utf-8");
 
   try {
-    chmodSync(hostPath, 0o755);
-    chmodSync(supervisorPath, 0o755);
-    chmodSync(forwarderPath, 0o755);
+    await fsPromises.chmod(hostPath, 0o755);
+    await fsPromises.chmod(supervisorPath, 0o755);
+    await fsPromises.chmod(forwarderPath, 0o755);
   } catch (err) {
     // Windows 平台不支持类 Unix 权限模式；非 Windows 环境下输出预警
     if (process.platform !== "win32") {
@@ -258,21 +250,21 @@ export async function buildProjectWithPlan(
   }
 
   const parentDir = dirname(outputDir);
-  mkdirSync(parentDir, { recursive: true });
+  await fsPromises.mkdir(parentDir, { recursive: true });
 
   const stagingDir = join(
     parentDir,
     `.tmp-build-${basename(outputDir)}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
-  mkdirSync(stagingDir, { recursive: true });
+  await fsPromises.mkdir(stagingDir, { recursive: true });
 
   let platformInfo: { os: string; arch: string; nodeAbi: string } | undefined;
 
   try {
-    stageSources(stagingDir, plan);
-    writeManifest(stagingDir, plan);
-    writePkgJsonAndLockfiles(root, stagingDir, plan, pkgSlug);
-    writeEntrypoints(stagingDir, plan);
+    await stageSources(stagingDir, plan);
+    await writeManifest(stagingDir, plan);
+    await writePkgJsonAndLockfiles(root, stagingDir, plan, pkgSlug);
+    await writeEntrypoints(stagingDir, plan);
 
     // 若开启 options.vendorDeps，物化锁定生产依赖
     if (options.vendorDeps) {
@@ -281,7 +273,7 @@ export async function buildProjectWithPlan(
         arch: process.arch,
         nodeAbi: process.versions.modules,
       };
-      vendorDependencies(root, stagingDir, plan);
+      await vendorDependencies(root, stagingDir, plan);
     }
 
     // 生成构建元数据 artifact.json
@@ -309,7 +301,7 @@ export async function buildProjectWithPlan(
       files: collectRelativeFiles(stagingDir),
     };
 
-    writeFileSync(
+    await fsPromises.writeFile(
       join(stagingDir, "artifact.json"),
       JSON.stringify(metadataObj, null, 2) + "\n",
       "utf-8"
@@ -319,7 +311,7 @@ export async function buildProjectWithPlan(
     await replaceDirAtomic(stagingDir, outputDir);
   } finally {
     if (existsSync(stagingDir)) {
-      rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await fsPromises.rm(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 
@@ -329,12 +321,12 @@ export async function buildProjectWithPlan(
     const defaultArchive = `${outputDir}.zip`;
     archivePath = defaultArchive;
     if (existsSync(archivePath)) {
-      rmSync(archivePath, { force: true });
+      await fsPromises.rm(archivePath, { force: true });
     }
     await createZipArchiveAsync(outputDir, archivePath);
   }
 
-  const sha256 = calculateDirectoryDigest(outputDir);
+  const sha256 = await calculateDirectoryDigest(outputDir);
   const finalEntrypoint = join(outputDir, "entry-supervisor.js");
   const finalMetadata = join(outputDir, "artifact.json");
 

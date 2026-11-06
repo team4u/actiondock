@@ -32,6 +32,49 @@ export type ValidationFailureInput =
       [key: string]: unknown;
     };
 
+/** 失败映射构造器：接收最终消息与附加字段（reason 标签与 source/path 等差异项）。 */
+type FailureConstructor = (
+  message: string,
+  extra: Record<string, unknown>
+) => InputError;
+
+/** 单个错误码的映射行：默认文案、可选的构造器覆盖与 reason 标签重映射。 */
+interface FailureRule {
+  message: string;
+  construct?: FailureConstructor;
+  reasonLabel?: string;
+}
+
+/** 单个输入来源的失败映射表：错误码映射行为单一事实源，兜底行为单独声明。 */
+interface FailureTable {
+  /** 错误码到「默认文案 + 可选构造器/标签重映射」的映射 */
+  rules: Record<string, FailureRule>;
+  /** 兜底映射（未命中 rules 的错误码走此行） */
+  fallback: FailureRule & { construct: FailureConstructor };
+  /** 附加字段：由各分支注入 source 标签与 path 等差异项 */
+  extraFields: Record<string, unknown>;
+}
+
+/**
+ * 表驱动映射执行器：命中 rules 用行内文案与构造器，
+ * 未命中走 fallback；文案优先取调用方提供的 reason，
+ * reason 标签默认取原始错误码（行内 reasonLabel 可重映射）。
+ */
+function mapFailureByTable(
+  table: FailureTable,
+  code: string,
+  reason: string | undefined
+): InputError {
+  const rule: FailureRule & { construct: FailureConstructor } =
+    code in table.rules
+      ? { construct: table.fallback.construct, ...table.rules[code] }
+      : table.fallback;
+  return rule.construct(reason || rule.message, {
+    ...table.extraFields,
+    reason: rule.reasonLabel ?? code,
+  });
+}
+
 /**
  * 将校验失败结果根据输入来源映射为统一结构化异常。
  * 遵循技术设计文档第 19 节 Mapping Table 规范。
@@ -52,30 +95,20 @@ export function mapInputValidationFailure(
     failure.kind === "input-policy" || code === "FORBIDDEN_PROPERTY";
 
   switch (source) {
-    case "flat-json-literal": {
-      if (code === "SYNTAX_ERROR") {
-        return invalidJsonLiteral(reason || "Invalid JSON literal syntax", {
-          reason: "SYNTAX_ERROR",
-          path,
-        });
-      }
-      if (code === "NON_FINITE_NUMBER") {
-        return invalidJsonLiteral(reason || "Non-finite number in JSON literal", {
-          reason: "NON_FINITE_NUMBER",
-          path,
-        });
-      }
-      if (code === "MAX_JSON_DEPTH") {
-        return invalidJsonLiteral(reason || "Max JSON depth limit exceeded in JSON literal", {
-          reason: "MAX_JSON_DEPTH",
-          path,
-        });
-      }
-      return invalidJsonLiteral(reason || "Invalid JSON literal value", {
-        reason: "INVALID_JSON_VALUE",
-        path,
-      });
-    }
+    case "flat-json-literal":
+      return mapFailureByTable(
+        {
+          rules: {
+            SYNTAX_ERROR: { message: "Invalid JSON literal syntax" },
+            NON_FINITE_NUMBER: { message: "Non-finite number in JSON literal" },
+            MAX_JSON_DEPTH: { message: "Max JSON depth limit exceeded in JSON literal" },
+          },
+          fallback: { message: "Invalid JSON literal value", construct: invalidJsonLiteral, reasonLabel: "INVALID_JSON_VALUE" },
+          extraFields: { path },
+        },
+        code,
+        reason
+      );
 
     case "full-json-inline":
     case "full-json-file":
@@ -87,68 +120,38 @@ export function mapInputValidationFailure(
             ? "file"
             : "stdin";
 
-      if (code === "SYNTAX_ERROR") {
-        return invalidJson(reason || "Invalid JSON syntax", {
-          reason: "SYNTAX_ERROR",
-          source: cliSource,
-          path,
-        });
-      }
-      if (code === "INVALID_UTF8") {
-        return invalidJson(reason || "Invalid UTF-8 encoding in JSON input", {
-          reason: "INVALID_UTF8",
-          source: cliSource,
-          path,
-        });
-      }
-      if (code === "NON_FINITE_NUMBER") {
-        return invalidJson(reason || "Number is non-finite or NaN", {
-          reason: "NON_FINITE_NUMBER",
-          source: cliSource,
-          path,
-        });
-      }
-      if (code === "MAX_JSON_DEPTH") {
-        return invalidJson(reason || "Max JSON depth limit exceeded", {
-          reason: "MAX_JSON_DEPTH",
-          source: cliSource,
-          path,
-        });
-      }
-      return invalidJson(reason || "Invalid JSON value", {
-        reason: "INVALID_JSON_VALUE",
-        source: cliSource,
-        path,
-      });
-    }
-
-    case "flat-materialized": {
-      if (code === "MAX_JSON_DEPTH") {
-        return flatInputLimitExceeded(
-          reason || "Materialized JSON depth limit exceeded",
-          {
-            reason: "MAX_MATERIALIZED_JSON_DEPTH",
-            path,
-          }
-        );
-      }
-      if (code === "MAX_MATERIALIZED_BYTES") {
-        return flatInputLimitExceeded(
-          reason || "Materialized input size exceeds limit",
-          {
-            reason: "MAX_MATERIALIZED_BYTES",
-            path,
-          }
-        );
-      }
-      return flatInputLimitExceeded(
-        reason || "Materialized input validation failed",
+      return mapFailureByTable(
         {
-          reason: "INVALID_JSON_VALUE",
-          path,
-        }
+          rules: {
+            SYNTAX_ERROR: { message: "Invalid JSON syntax" },
+            INVALID_UTF8: { message: "Invalid UTF-8 encoding in JSON input" },
+            NON_FINITE_NUMBER: { message: "Number is non-finite or NaN" },
+            MAX_JSON_DEPTH: { message: "Max JSON depth limit exceeded" },
+          },
+          fallback: { message: "Invalid JSON value", construct: invalidJson, reasonLabel: "INVALID_JSON_VALUE" },
+          extraFields: { source: cliSource, path },
+        },
+        code,
+        reason
       );
     }
+
+    case "flat-materialized":
+      return mapFailureByTable(
+        {
+          rules: {
+            MAX_JSON_DEPTH: {
+              message: "Materialized JSON depth limit exceeded",
+              reasonLabel: "MAX_MATERIALIZED_JSON_DEPTH",
+            },
+            MAX_MATERIALIZED_BYTES: { message: "Materialized input size exceeds limit" },
+          },
+          fallback: { message: "Materialized input validation failed", construct: flatInputLimitExceeded, reasonLabel: "INVALID_JSON_VALUE" },
+          extraFields: { path },
+        },
+        code,
+        reason
+      );
 
     case "cli-pre-target": {
       if (isPolicyViolation) {
@@ -162,22 +165,18 @@ export function mapInputValidationFailure(
           }
         );
       }
-      if (code === "MAX_JSON_DEPTH") {
-        return inputLimitExceeded(reason || "Max JSON depth limit exceeded", {
-          reason: "MAX_JSON_DEPTH",
-          path,
-        });
-      }
-      if (code === "NON_FINITE_NUMBER") {
-        return invalidJson(reason || "Number is non-finite or NaN", {
-          reason: "NON_FINITE_NUMBER",
-          path,
-        });
-      }
-      return invalidJson(reason || "Invalid JSON value in Action input", {
-        reason: "INVALID_JSON_VALUE",
-        path,
-      });
+      return mapFailureByTable(
+        {
+          rules: {
+            MAX_JSON_DEPTH: { message: "Max JSON depth limit exceeded" },
+            NON_FINITE_NUMBER: { message: "Number is non-finite or NaN", construct: invalidJson },
+          },
+          fallback: { message: "Invalid JSON value in Action input", construct: inputLimitExceeded, reasonLabel: "INVALID_JSON_VALUE" },
+          extraFields: { path },
+        },
+        code,
+        reason
+      );
     }
 
     case "runtime": {

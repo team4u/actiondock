@@ -227,8 +227,11 @@ export interface ActionDockHost extends ActionDockService {
   /** 获取所有当前已注册的 Runtime 实例列表 */
   listRuntimes(): PackageRuntime[];
 
-  /** 注册新的 Runtime 实例至当前宿主容器 */
+  /** 注册新的 Runtime 实例至当前宿主容器（同步公共端口，绑定文件走同步读取） */
   registerRuntime(runtime: PackageRuntime): void;
+
+  /** 注册新的 Runtime 实例至当前宿主容器（异步变体，绑定文件读取与图重建走异步 IO 不阻塞事件循环） */
+  registerRuntimeAsync(runtime: PackageRuntime): Promise<void>;
 
   /** 优雅关闭宿主容器。统一完整关闭所管理的所有 Runtime 实例并安全释放底层资源。 */
   close(options?: { timeoutMs?: number; graceMs?: number }): Promise<void>;

@@ -1,6 +1,6 @@
 import type { PackageInfo } from "../../package/types";
 import { assertValidPackageId } from "../../utils";
-import { ActionDockError, PACKAGE_NOT_ALLOWED, PACKAGE_NOT_FOUND } from "../../errors";
+import { ACTION_FORBIDDEN, PACKAGE_FORBIDDEN, PACKAGE_NOT_ALLOWED, PACKAGE_NOT_FOUND, ActionDockError } from "../../errors";
 import type { EffectiveServerPolicy, RouteContext, ServerOptions } from "../types";
 import {
   ActionForbiddenError,
@@ -44,6 +44,73 @@ export function jsonResponse(data: unknown, status = 200, corsHeaders: Record<st
 
 export function getSubPath(pathname: string): string {
   return pathname.startsWith("/api/v2/") ? pathname.slice(7) : pathname;
+}
+
+/**
+ * 构造包级鉴权 403 响应（单一事实源，供 runs 与 actions 路由共用）。
+ */
+export function packageForbiddenResponse(
+  packageId: string | undefined,
+  corsHeaders: Record<string, string>
+): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      error: {
+        code: PACKAGE_FORBIDDEN,
+        message: `Package '${packageId || "unknown"}' is not in the allowed package list`,
+      },
+    },
+    403,
+    corsHeaders
+  );
+}
+
+/**
+ * 构造动作级鉴权 403 响应（单一事实源，供 runs 与 actions 路由共用）。
+ * extraBody 字段（如执行路由的 runId 占位）由调用方展开合并。
+ */
+export function actionForbiddenResponse(
+  ref: { packageId?: string; actionId: string },
+  corsHeaders: Record<string, string>,
+  extraBody?: Record<string, unknown>
+): Response {
+  const qualified = ref.packageId ? `${ref.packageId}/${ref.actionId}` : ref.actionId;
+  return jsonResponse(
+    {
+      ok: false,
+      ...(extraBody || {}),
+      error: {
+        code: ACTION_FORBIDDEN,
+        message: `Action '${qualified}' is not in the allowed action list`,
+      },
+    },
+    403,
+    corsHeaders
+  );
+}
+
+/** 判定错误是否为包级鉴权拒绝（PACKAGE_NOT_ALLOWED 或任一 403）。 */
+export function isPackageNotAllowedError(err: any): boolean {
+  return err?.code === PACKAGE_NOT_ALLOWED || err?.status === 403;
+}
+
+/**
+ * 构造包不在允许清单的 403 响应（单一事实源，供各管理路由共用）。
+ * 命中条件见 isPackageNotAllowedError，消息透传原始错误或使用默认文案。
+ */
+export function packageNotAllowedResponse(err: any, corsHeaders: Record<string, string>): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      error: {
+        code: PACKAGE_NOT_ALLOWED,
+        message: err.message || "Package is not in the allowed package list",
+      },
+    },
+    403,
+    corsHeaders
+  );
 }
 
 export function assertActionAllowed(

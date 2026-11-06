@@ -177,7 +177,7 @@ async function probePackageManager(command: "npm" | "bun"): Promise<boolean> {
  * 白名单与锁文件归属统一委托 installer-detection 共享单一事实源。
  * 优先级：
  * - 环境变量 ACTIONDOCK_INSTALLER 显式指定（严格白名单校验：npm, bun）；
- * - 依据项目根目录下现存的锁文件进行精确匹配（bun.lock/bun.lockb -> bun, package-lock.json/npm-shrinkwrap.json -> npm）；
+ * - 依据项目根目录下现存的锁文件进行精确匹配（锁文件归属判定委托 dependencies 单一事实源）；
  * - 候选回退优先级异步探测（npm > bun）。
  */
 export async function getInstallCommand(projectRoot?: string): Promise<string[]> {
@@ -460,13 +460,7 @@ export function loadPlaybooks(
         );
       }
       const content = readFileSync(fullPath, "utf-8");
-      const def = parsePlaybookContent(content, fullPath, {
-        id: playbookId,
-        name: (pbEntry as any)?.name,
-        description: pbEntry.description,
-        actions: pbEntry.actions,
-      });
-      playbooks.set(playbookId, def);
+      playbooks.set(playbookId, parsePlaybookDefinition(content, fullPath, playbookId, pbEntry));
     }
   }
 
@@ -522,15 +516,25 @@ export async function loadPlaybooksAsync(
         }
         throw err;
       }
-      const def = parsePlaybookContent(content, fullPath, {
-        id: playbookId,
-        name: (pbEntry as any)?.name,
-        description: pbEntry.description,
-        actions: pbEntry.actions,
-      });
-      playbooks.set(playbookId, def);
+      playbooks.set(playbookId, parsePlaybookDefinition(content, fullPath, playbookId, pbEntry));
     }
   }
 
   return playbooks;
 }
+
+/** 解析单条规程正文为定义（同步与异步分支共用的单一事实源）。 */
+function parsePlaybookDefinition(
+  content: string,
+  fullPath: string,
+  playbookId: string,
+  pbEntry: PlaybookManifestEntry
+): PlaybookDefinition {
+  return parsePlaybookContent(content, fullPath, {
+    id: playbookId,
+    name: (pbEntry as any)?.name,
+    description: pbEntry.description,
+    actions: pbEntry.actions,
+  });
+}
+

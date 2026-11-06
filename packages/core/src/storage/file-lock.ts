@@ -343,6 +343,183 @@ function* tryAcquireReclaimGuard(reclaimPath: string, staleMs: number, clock: Cl
   return false;
 }
 
+/**
+ * 锁元数据回读核验失败哨兵错误：由调用方统一转译为具体错误语义。
+ */
+class LockMetadataVerificationError extends Error {
+  constructor() {
+    super("Lock metadata verification failed");
+    this.name = "LockMetadataVerificationError";
+  }
+}
+
+/**
+ * 构造锁获取冲突错误：优先调用方注入的 createLockError，回退 STORAGE_BUSY。
+ */
+function createBusyError(options: FileLockOptions | undefined, message: string): Error {
+  if (options?.createLockError) {
+    return options.createLockError(message);
+  }
+  return new ActionDockError(STORAGE_BUSY, message);
+}
+
+/**
+ * 构造锁元数据写入或核验失败错误（优先 createLockError，回退 STORAGE_BUSY）。
+ */
+function createMetadataVerifyError(options: FileLockOptions | undefined, message: string): Error {
+  return createBusyError(options, message);
+}
+
+/**
+ * 写入锁元数据并回读核验 token（写临时文件 → rename 原子替换 → 回读核验）。
+ * 锁获取成功路径与守卫接管路径共用的单一事实源。
+ */
+function* writeAndVerifyLockMetadata(
+  lockPath: string,
+  token: string,
+  options: FileLockOptions | undefined,
+  clock: { now(): Date }
+): Generator<any, { metadata: FileLockMetadata }, any> {
+  const metadata: FileLockMetadata = {
+    pid: process.pid,
+    createdAt: clock.now().toISOString(),
+    ...options?.metadata,
+    token,
+  };
+
+  const metaPath = join(lockPath, LOCK_METADATA_FILE);
+  const tmpPath = join(lockPath, `meta.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
+  yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
+  yield (d: LockDriver<any>) => d.rename(tmpPath, metaPath);
+
+  const raw = yield (d: LockDriver<any>) => d.readFile(metaPath, "utf-8");
+  const verify = JSON.parse(raw);
+  if (verify?.token !== token) {
+    throw new LockMetadataVerificationError();
+  }
+  return { metadata };
+}
+
+/** 守卫回收陈旧锁的结果：成功接管时携带元数据，未能接管时携带可观测原因。 */
+type ReclaimStaleResult =
+  | { acquired: true; token: string; metadata: FileLockMetadata }
+  | { acquired: false; reason: "guard_contention" | "lock_reactivated" | "owner_reclaimed" };
+
+/**
+ * 子生成器：守卫独占保护下回收陈旧锁。
+ *
+ * 职责边界：陈旧判定 → 回收守卫获取 → 二次陈旧复核 → 主锁所有权仲裁 →
+ * 元数据写入核验，成功路径由本生成器完成全部接管动作；任何一步未能推进时
+ * 返回未接管原因，由主循环决定同步快速失败或异步退避重试。
+ * 守卫目录的清理给终在 finally 中执行，不因中途异常残留守卫。
+ */
+function* reclaimStaleLock(
+  lockPath: string,
+  reclaimPath: string,
+  options: FileLockOptions | undefined,
+  isAsync: boolean,
+  clock: Clock,
+  staleMs: number
+): Generator<any, ReclaimStaleResult, any> {
+  const staleFirstPass = yield* checkStaleWithTolerantEnoent(lockPath, staleMs, options, clock);
+  if (!staleFirstPass) {
+    return { acquired: false, reason: "lock_reactivated" };
+  }
+
+  const guardAcquired = yield* tryAcquireReclaimGuard(reclaimPath, staleMs, clock);
+  if (!guardAcquired) {
+    return { acquired: false, reason: "guard_contention" };
+  }
+
+  try {
+    // 守卫就位后二次复核陈旧：他人在守卫间隙重新激活主锁时放弃接管。
+    const stillStale = yield* checkStaleWithTolerantEnoent(lockPath, staleMs, options, clock);
+    if (!stillStale) {
+      return { acquired: false, reason: "lock_reactivated" };
+    }
+
+    const claimable = yield* arbitrateMainLockOwnership(lockPath, isAsync, options);
+    if (!claimable) {
+      return { acquired: false, reason: "owner_reclaimed" };
+    }
+
+    // 在接管守卫独占保护下写入并核验元数据，杜绝外部并发读取到残余陈旧元数据
+    const token = randomUUID();
+    try {
+      const written = yield* writeAndVerifyLockMetadata(lockPath, token, options, clock);
+      return { acquired: true, token, metadata: written.metadata };
+    } catch (err) {
+      if (err instanceof LockMetadataVerificationError) {
+        throw createMetadataVerifyError(
+          options,
+          `Failed to verify acquired lock ownership in '${lockPath}'`
+        );
+      }
+      throw err;
+    }
+  } finally {
+    try {
+      yield (d: LockDriver<any>) => d.rmdir(reclaimPath, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+/** 陈旧判定包装：主锁消失视为仍陈旧，其余异常透传。 */
+function* checkStaleWithTolerantEnoent(
+  lockPath: string,
+  staleMs: number,
+  options: FileLockOptions | undefined,
+  clock: Clock
+): Generator<any, boolean, any> {
+  try {
+    return yield* checkIsStaleLock(lockPath, staleMs, options, clock);
+  } catch (err: any) {
+    if (err.code === "ENOENT") return true;
+    throw err;
+  }
+}
+
+/**
+ * 子生成器：主锁所有权仲裁。
+ *
+ * 陈旧目录在守卫独占保护下不可能被他人新建，可直接接管；
+ * 陈旧单文件被 unlink 后存在创建间隙，仅当本回收者亲自 mkdir 成功才可宣称所有权，
+ * 否则主锁已被他人在守卫外真实创建，严禁覆盖现存元数据或删除赢家。
+ */
+function* arbitrateMainLockOwnership(
+  lockPath: string,
+  isAsync: boolean,
+  options: FileLockOptions | undefined
+): Generator<any, boolean, any> {
+  let isDir = false;
+  try {
+    const s = yield (d: LockDriver<any>) => d.stat(lockPath);
+    isDir = s.isDirectory();
+  } catch {}
+
+  if (isDir) {
+    return true;
+  }
+
+  try {
+    yield (d: LockDriver<any>) => d.unlink(lockPath);
+  } catch {}
+  try {
+    yield (d: LockDriver<any>) => d.mkdir(lockPath, { mode: 0o700 });
+    return true;
+  } catch (err: any) {
+    if (err.code !== "EEXIST") throw err;
+  }
+  if (!isAsync) {
+    // 同步语义：主锁已被他人真实创建，当轮快速失败，不得向调用方泄露原始 EEXIST
+    throw createBusyError(
+      options,
+      `Lock '${lockPath}' is currently held by another active process`
+    );
+  }
+  return false;
+}
+
 function* acquireLockMachine(
   lockPath: string,
   options: FileLockOptions | undefined,
@@ -367,15 +544,17 @@ function* acquireLockMachine(
   let metadata: FileLockMetadata | undefined;
   let reclaimMetadataWritten = false;
 
+  // 状态机骨架：无守卫回收冲突时先直接竞争主锁，命中陈旧锁则走守卫回收，
+  // 未接管时按同步快速失败或异步退避重试推进。
   let acquired = false;
   while (!acquired) {
     const guardActive = yield* checkIsReclaimGuardActive(reclaimPath, staleMs, clock);
     if (guardActive) {
       if (!isAsync) {
-        if (options?.createLockError) {
-          throw options.createLockError(`Lock '${lockPath}' is currently being reclaimed by another active process`);
-        }
-        throw new ActionDockError(STORAGE_BUSY, `Lock '${lockPath}' is currently being reclaimed by another active process`);
+        throw createBusyError(
+          options,
+          `Lock '${lockPath}' is currently being reclaimed by another active process`
+        );
       }
     } else {
       try {
@@ -398,101 +577,40 @@ function* acquireLockMachine(
       }
 
       if (stale) {
-        const guardAcquired = yield* tryAcquireReclaimGuard(reclaimPath, staleMs, clock);
-        if (!guardAcquired) {
-          if (!isAsync) {
-            if (options?.createLockError) {
-              throw options.createLockError(`Lock '${lockPath}' is currently held by another active process`);
-            }
-            throw new ActionDockError(STORAGE_BUSY, `Lock '${lockPath}' is currently held by another active process`);
-          }
-        } else {
-          try {
-            let stillStale = false;
-            try {
-              stillStale = yield* checkIsStaleLock(lockPath, staleMs, options, clock);
-            } catch (err: any) {
-              if (err.code === "ENOENT") stillStale = true;
-              else throw err;
-            }
-
-            if (!stillStale) {
-              if (options?.createLockError) {
-                throw options.createLockError(`Lock '${lockPath}' is currently held by another active process`);
-              }
-              throw new ActionDockError(STORAGE_BUSY, `Lock '${lockPath}' is currently held by another active process`);
-            }
-
-            let isDir = false;
-            try {
-              const s = yield (d: LockDriver<any>) => d.stat(lockPath);
-              isDir = s.isDirectory();
-            } catch {}
-
-            // 所有权仲裁：陈旧目录在守卫独占保护下不可能被他人新建，可直接接管；
-            // 陈旧单文件被 unlink 后存在创建间隙，仅当本回收者亲自 mkdir 成功才可宣称所有权，
-            // 否则主锁已被他人在守卫外真实创建，严禁覆盖现存元数据或删除赢家
-            let mainLockClaimable = isDir;
-            if (!isDir) {
-              try {
-                yield (d: LockDriver<any>) => d.unlink(lockPath);
-              } catch {}
-              try {
-                yield (d: LockDriver<any>) => d.mkdir(lockPath, { mode: 0o700 });
-                mainLockClaimable = true;
-              } catch (err: any) {
-                if (err.code !== "EEXIST") throw err;
-              }
-              if (!mainLockClaimable && !isAsync) {
-                // 同步语义：主锁已被他人真实创建，当轮快速失败，不得向调用方泄露原始 EEXIST
-                if (options?.createLockError) {
-                  throw options.createLockError(`Lock '${lockPath}' is currently held by another active process`);
-                }
-                throw new ActionDockError(STORAGE_BUSY, `Lock '${lockPath}' is currently held by another active process`);
-              }
-            }
-
-            if (mainLockClaimable) {
-              // 在接管守卫独占保护下写入并核验元数据，杜绝外部并发读取到残余陈旧元数据
-              token = randomUUID();
-              metadata = {
-                pid: process.pid,
-                createdAt: clock.now().toISOString(),
-                ...options?.metadata,
-                token,
-              };
-
-              const metaPath = join(lockPath, LOCK_METADATA_FILE);
-              const tmpPath = lockTempPathFor(metaPath);
-              yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
-              yield (d: LockDriver<any>) => d.rename(tmpPath, metaPath);
-
-              const raw = yield (d: LockDriver<any>) => d.readFile(metaPath, "utf-8");
-              const verify = JSON.parse(raw);
-              if (verify?.token !== token) {
-                if (options?.createLockError) {
-                  throw options.createLockError(`Failed to verify acquired lock ownership in '${lockPath}'`);
-                }
-                throw new ActionDockError(STORAGE_BUSY, `Failed to verify acquired lock ownership in '${lockPath}'`);
-              }
-
-              activeLockPaths.add(resolvedPath);
-              acquired = true;
-              reclaimMetadataWritten = true;
-            }
-          } finally {
-            try {
-              yield (d: LockDriver<any>) => d.rmdir(reclaimPath, { recursive: true, force: true });
-            } catch {}
-          }
+        const reclaim = yield* reclaimStaleLock(
+          lockPath,
+          reclaimPath,
+          options,
+          isAsync,
+          clock,
+          staleMs
+        );
+        if (reclaim.acquired) {
+          token = reclaim.token;
+          metadata = reclaim.metadata;
+          activeLockPaths.add(resolvedPath);
+          reclaimMetadataWritten = true;
+          acquired = true;
+        } else if (reclaim.reason === "lock_reactivated") {
+          // 守卫间隙内主锁被真实重新激活：与既有行为一致，双模式下均快速失败，
+          // 不退避重试掩盖活跃持有者的存在。
+          throw createBusyError(
+            options,
+            `Lock '${lockPath}' is currently held by another active process`
+          );
+        } else if (!isAsync) {
+          // 同步语义：守卫争用或主锁被他人重建时当轮快速失败。
+          throw createBusyError(
+            options,
+            `Lock '${lockPath}' is currently held by another active process`
+          );
         }
       }
     }
 
     if (!acquired) {
       if (isAsync) {
-        const exceeded = clock.monotonic() >= deadline;
-        if (exceeded) {
+        if (clock.monotonic() >= deadline) {
           if (options?.createLockError) {
             throw options.createLockError(`Failed to acquire lock '${lockPath}' within ${acquireTimeoutMs}ms`);
           }
@@ -500,35 +618,20 @@ function* acquireLockMachine(
         }
         yield () => clock.sleep(retryDelayMs);
       } else {
-        if (options?.createLockError) {
-          throw options.createLockError(`Lock '${lockPath}' is currently held by another active process`);
-        }
-        throw new ActionDockError(STORAGE_BUSY, `Lock '${lockPath}' is currently held by another active process`);
+        throw createBusyError(
+          options,
+          `Lock '${lockPath}' is currently held by another active process`
+        );
       }
     }
   }
 
   if (!reclaimMetadataWritten) {
     token = randomUUID();
-    metadata = {
-      pid: process.pid,
-      createdAt: clock.now().toISOString(),
-      ...options?.metadata,
-      token,
-    };
-
-    const metaPath = join(lockPath, LOCK_METADATA_FILE);
-    const tmpPath = lockTempPathFor(metaPath);
 
     try {
-      yield (d: LockDriver<any>) => d.writeFile(tmpPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
-      yield (d: LockDriver<any>) => d.rename(tmpPath, metaPath);
-
-      const raw = yield (d: LockDriver<any>) => d.readFile(metaPath, "utf-8");
-      const verify = JSON.parse(raw);
-      if (verify?.token !== token) {
-        throw new Error("Lock metadata verification failed");
-      }
+      const written = yield* writeAndVerifyLockMetadata(lockPath, token, options, clock);
+      metadata = written.metadata;
     } catch (err) {
       activeLockPaths.delete(resolvedPath);
       try {

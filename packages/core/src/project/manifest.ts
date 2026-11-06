@@ -19,7 +19,52 @@ export const ACTION_ID_REGEX = /^[a-z0-9][a-z0-9._-]*$/;
 export const PLAYBOOK_ID_REGEX = /^[a-z0-9][a-z0-9._-]*$/;
 
 /**
- * 解析清单文本内容（同步与异步加载的单一事实源）。
+ * 读取并解析项目的声明式清单文件（actiondock.json 为唯一事实源）。
+ * 若文件不存在则返回 null。
+ */
+export function loadManifest(projectRoot: string): ActionDockManifest | null {
+  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
+  if (!existsSync(filePath)) {
+    return null;
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf-8");
+  } catch (err: any) {
+    throw createManifestReadFailedError(filePath, err);
+  }
+  return parseManifestContent(raw, filePath, projectRoot);
+}
+
+/**
+ * 读取并解析项目的声明式清单文件（异步版）。
+ * 异步建图等宿主初始化链路专用，磁盘读取走 fs/promises 不阻塞事件循环；
+ * 若文件不存在则返回 null，校验语义与同步版完全一致（共用同一解析单一事实源）。
+ */
+export async function loadManifestAsync(projectRoot: string): Promise<ActionDockManifest | null> {
+  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return null;
+    }
+    throw createManifestReadFailedError(filePath, err);
+  }
+  return parseManifestContent(raw, filePath, projectRoot);
+}
+
+/** 构造清单读取失败错误（同步与异步分支共用）。 */
+function createManifestReadFailedError(filePath: string, err: any): ActionDockError {
+  return new ActionDockError(
+    MANIFEST_READ_FAILED,
+    `Failed to read manifest at ${filePath}: ${err.message}`
+  );
+}
+
+/**
+ * 解析并校验清单文本内容（同步与异步读取分支共用的单一事实源）。
  */
 function parseManifestContent(raw: string, filePath: string, projectRoot: string): ActionDockManifest {
   let parsed: any;
@@ -61,55 +106,177 @@ function parseManifestContent(raw: string, filePath: string, projectRoot: string
 }
 
 /**
- * 读取并解析项目的声明式清单文件（actiondock.json 为唯一事实源）。
- * 若文件不存在则返回 null。
- */
-export function loadManifest(projectRoot: string): ActionDockManifest | null {
-  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
-  if (!existsSync(filePath)) {
-    return null;
-  }
-  let raw: string;
-  try {
-    raw = readFileSync(filePath, "utf-8");
-  } catch (err: any) {
-    throw new ActionDockError(
-      MANIFEST_READ_FAILED,
-      `Failed to read manifest at ${filePath}: ${err.message}`
-    );
-  }
-
-  return parseManifestContent(raw, filePath, projectRoot);
-}
-
-/**
- * 异步读取并解析项目的声明式清单文件。
- * 解析与错误语义与同步版完全一致，文件读取走 fs/promises 不阻塞事件循环。
- */
-export async function loadManifestAsync(projectRoot: string): Promise<ActionDockManifest | null> {
-  const filePath = join(projectRoot, MANIFEST_FILE_NAME);
-  let raw: string;
-  try {
-    raw = await readFile(filePath, "utf-8");
-  } catch (err: any) {
-    if (err?.code === "ENOENT") {
-      return null;
-    }
-    throw new ActionDockError(
-      MANIFEST_READ_FAILED,
-      `Failed to read manifest at ${filePath}: ${err.message}`
-    );
-  }
-
-  return parseManifestContent(raw, filePath, projectRoot);
-}
-
-/**
  * 保存声明式清单文件至项目根目录（actiondock.json）。
  */
 export function saveManifest(projectRoot: string, manifest: ActionDockManifest): void {
   const filePath = join(projectRoot, MANIFEST_FILE_NAME);
   writeJsonAtomicSync(filePath, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o644 });
+}
+
+/**
+ * 校验相对 entry 路径的静态安全性：绝对路径、穿越段与工程根越界。
+ * 返回首个命中的错误消息，安全时返回 undefined。
+ */
+function checkEntryPathBoundary(
+  entry: string,
+  projectRoot: string | undefined
+): string | undefined {
+  if (isAbsolute(entry)) {
+    return `entry cannot be an absolute path: ${entry}`;
+  }
+  if (entry.split("/").some((part) => part === ".." || part === "\\..")) {
+    return `entry cannot contain path traversal: ${entry}`;
+  }
+  if (projectRoot) {
+    const resolvedPath = resolve(projectRoot, entry);
+    const rel = relative(projectRoot, resolvedPath);
+    if (isPathOutsideBoundary(rel)) {
+      return `entry escapes project root: ${entry}`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 可选的符号链接越界磁盘探测：目标存在时以 realpath 二次校验，
+ * 解析失败或越界时返回对应错误消息，安全时返回 undefined。
+ */
+function checkSymlinkBoundary(
+  kind: string,
+  name: string,
+  entry: string,
+  projectRoot: string
+): string | undefined {
+  const resolvedPath = resolve(projectRoot, entry);
+  if (!existsSync(resolvedPath)) {
+    return undefined;
+  }
+  try {
+    const realEntry = realpathSync(resolvedPath);
+    const realRoot = realpathSync(projectRoot);
+    const relReal = relative(realRoot, realEntry);
+    if (isPathOutsideBoundary(relReal)) {
+      return `${kind} '${name}' entry symlink resolves outside project root: ${entry}`;
+    }
+  } catch (err: any) {
+    return `Failed to resolve real path for ${kind} '${name}': ${err.message}`;
+  }
+  return undefined;
+}
+
+/**
+ * 校验单个 Action 声明项：id 正则、entry 存在与路径安全、uses 与 tags 类型。
+ * 返回错误消息数组（安全时为空数组）。
+ */
+function validateActionEntry(
+  actionId: string,
+  item: unknown,
+  options?: { projectRoot?: string }
+): string[] {
+  const errors: string[] = [];
+  if (!ACTION_ID_REGEX.test(actionId)) {
+    errors.push(`Invalid action ID '${actionId}' in manifest. Action IDs must match ${ACTION_ID_REGEX}`);
+  }
+  if (!item || typeof item !== "object") {
+    errors.push(`Action entry '${actionId}' must be an object`);
+    return errors;
+  }
+  const entry = (item as any).entry;
+  if (!entry || typeof entry !== "string") {
+    errors.push(`Action '${actionId}' must specify string 'entry'`);
+  } else {
+    const boundaryErr = checkEntryPathBoundary(entry, options?.projectRoot);
+    if (boundaryErr) {
+      errors.push(`Action '${actionId}' ${boundaryErr}`);
+    } else if (options?.projectRoot) {
+      const symlinkErr = checkSymlinkBoundary("Action", actionId, entry, options.projectRoot);
+      if (symlinkErr) errors.push(symlinkErr);
+    }
+  }
+  if ((item as any).uses && !Array.isArray((item as any).uses)) {
+    errors.push(`Action '${actionId}' property 'uses' must be an array`);
+  }
+  if ((item as any).tags && !Array.isArray((item as any).tags)) {
+    errors.push(`Action '${actionId}' property 'tags' must be an array`);
+  }
+  return errors;
+}
+
+/**
+ * 校验单个 Playbook 声明项：id 正则、entry 存在与路径安全、actions 类型。
+ * 返回错误消息数组（安全时为空数组）。
+ */
+function validatePlaybookEntry(
+  playbookId: string,
+  item: unknown,
+  options?: { projectRoot?: string }
+): string[] {
+  const errors: string[] = [];
+  if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
+    errors.push(`Invalid playbook ID '${playbookId}' in manifest. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`);
+  }
+  if (!item || typeof item !== "object") {
+    errors.push(`Playbook entry '${playbookId}' must be an object`);
+    return errors;
+  }
+  const entry = (item as any).entry;
+  if (!entry || typeof entry !== "string") {
+    errors.push(`Playbook '${playbookId}' must specify string 'entry'`);
+  } else {
+    const boundaryErr = checkEntryPathBoundary(entry, options?.projectRoot);
+    if (boundaryErr) {
+      errors.push(`Playbook '${playbookId}' ${boundaryErr}`);
+    } else if (options?.projectRoot) {
+      const symlinkErr = checkSymlinkBoundary("Playbook", playbookId, entry, options.projectRoot);
+      if (symlinkErr) errors.push(symlinkErr);
+    }
+  }
+  if ((item as any).actions && !Array.isArray((item as any).actions)) {
+    errors.push(`Playbook '${playbookId}' property 'actions' must be an array`);
+  }
+  return errors;
+}
+
+/**
+ * 校验单个资产路径：字符串类型、绝对路径、穿越段与工程根越界及符号链接探测。
+ */
+function validateAssetEntry(asset: unknown, options?: { projectRoot?: string }): string[] {
+  const errors: string[] = [];
+  if (typeof asset !== "string") {
+    errors.push("Asset entry must be a string");
+    return errors;
+  }
+  if (isAbsolute(asset)) {
+    errors.push(`Asset path cannot be an absolute path: ${asset}`);
+    return errors;
+  }
+  if (asset.split("/").some((part) => part === ".." || part === "\\\\..")) {
+    errors.push(`Asset path cannot contain path traversal: ${asset}`);
+    return errors;
+  }
+  if (!options?.projectRoot) {
+    return errors;
+  }
+  const resolvedPath = resolve(options.projectRoot, asset);
+  const rel = relative(options.projectRoot, resolvedPath);
+  if (isPathOutsideBoundary(rel)) {
+    errors.push(`Asset path escapes project root: ${asset}`);
+    return errors;
+  }
+  if (!existsSync(resolvedPath)) {
+    return errors;
+  }
+  try {
+    const realAsset = realpathSync(resolvedPath);
+    const realRoot = realpathSync(options.projectRoot);
+    const relReal = relative(realRoot, realAsset);
+    if (isPathOutsideBoundary(relReal)) {
+      errors.push(`Asset symlink resolves outside project root: ${asset}`);
+    }
+  } catch (err: any) {
+    errors.push(`Failed to resolve real path for asset '${asset}': ${err.message}`);
+  }
+  return errors;
 }
 
 /**
@@ -150,45 +317,7 @@ export function validateManifest(
       errors.push("Manifest 'actions' must be an object");
     } else {
       for (const [actionId, item] of Object.entries(m.actions)) {
-        if (!ACTION_ID_REGEX.test(actionId)) {
-          errors.push(`Invalid action ID '${actionId}' in manifest. Action IDs must match ${ACTION_ID_REGEX}`);
-        }
-        if (!item || typeof item !== "object") {
-          errors.push(`Action entry '${actionId}' must be an object`);
-          continue;
-        }
-        if (!item.entry || typeof item.entry !== "string") {
-          errors.push(`Action '${actionId}' must specify string 'entry'`);
-        } else {
-          if (isAbsolute(item.entry)) {
-            errors.push(`Action '${actionId}' entry cannot be an absolute path: ${item.entry}`);
-          } else if (item.entry.split("/").some((part) => part === ".." || part === "\\..")) {
-            errors.push(`Action '${actionId}' entry cannot contain path traversal: ${item.entry}`);
-          } else if (options?.projectRoot) {
-            const resolvedPath = resolve(options.projectRoot, item.entry);
-            const rel = relative(options.projectRoot, resolvedPath);
-            if (isPathOutsideBoundary(rel)) {
-              errors.push(`Action '${actionId}' entry escapes project root: ${item.entry}`);
-            } else if (existsSync(resolvedPath)) {
-              try {
-                const realEntry = realpathSync(resolvedPath);
-                const realRoot = realpathSync(options.projectRoot);
-                const relReal = relative(realRoot, realEntry);
-                if (isPathOutsideBoundary(relReal)) {
-                  errors.push(`Action '${actionId}' entry symlink resolves outside project root: ${item.entry}`);
-                }
-              } catch (err: any) {
-                errors.push(`Failed to resolve real path for Action '${actionId}': ${err.message}`);
-              }
-            }
-          }
-        }
-        if (item.uses && !Array.isArray(item.uses)) {
-          errors.push(`Action '${actionId}' property 'uses' must be an array`);
-        }
-        if (item.tags && !Array.isArray(item.tags)) {
-          errors.push(`Action '${actionId}' property 'tags' must be an array`);
-        }
+        errors.push(...validateActionEntry(actionId, item, options));
       }
     }
   }
@@ -198,42 +327,7 @@ export function validateManifest(
       errors.push("Manifest 'playbooks' must be an object");
     } else {
       for (const [playbookId, item] of Object.entries(m.playbooks)) {
-        if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
-          errors.push(`Invalid playbook ID '${playbookId}' in manifest. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`);
-        }
-        if (!item || typeof item !== "object") {
-          errors.push(`Playbook entry '${playbookId}' must be an object`);
-          continue;
-        }
-        if (!item.entry || typeof item.entry !== "string") {
-          errors.push(`Playbook '${playbookId}' must specify string 'entry'`);
-        } else {
-          if (isAbsolute(item.entry)) {
-            errors.push(`Playbook '${playbookId}' entry cannot be an absolute path: ${item.entry}`);
-          } else if (item.entry.split("/").some((part) => part === ".." || part === "\\..")) {
-            errors.push(`Playbook '${playbookId}' entry cannot contain path traversal: ${item.entry}`);
-          } else if (options?.projectRoot) {
-            const resolvedPath = resolve(options.projectRoot, item.entry);
-            const rel = relative(options.projectRoot, resolvedPath);
-            if (isPathOutsideBoundary(rel)) {
-              errors.push(`Playbook '${playbookId}' entry escapes project root: ${item.entry}`);
-            } else if (existsSync(resolvedPath)) {
-              try {
-                const realEntry = realpathSync(resolvedPath);
-                const realRoot = realpathSync(options.projectRoot);
-                const relReal = relative(realRoot, realEntry);
-                if (isPathOutsideBoundary(relReal)) {
-                  errors.push(`Playbook '${playbookId}' entry symlink resolves outside project root: ${item.entry}`);
-                }
-              } catch (err: any) {
-                errors.push(`Failed to resolve real path for Playbook '${playbookId}': ${err.message}`);
-              }
-            }
-          }
-        }
-        if (item.actions && !Array.isArray(item.actions)) {
-          errors.push(`Playbook '${playbookId}' property 'actions' must be an array`);
-        }
+        errors.push(...validatePlaybookEntry(playbookId, item, options));
       }
     }
   }
@@ -249,30 +343,7 @@ export function validateManifest(
       errors.push("Manifest 'assets' must be an array");
     } else {
       for (const asset of m.assets) {
-        if (typeof asset !== "string") {
-          errors.push("Asset entry must be a string");
-        } else if (isAbsolute(asset)) {
-          errors.push(`Asset path cannot be an absolute path: ${asset}`);
-        } else if (asset.split("/").some((part) => part === ".." || part === "\\..")) {
-          errors.push(`Asset path cannot contain path traversal: ${asset}`);
-        } else if (options?.projectRoot) {
-          const resolvedPath = resolve(options.projectRoot, asset);
-          const rel = relative(options.projectRoot, resolvedPath);
-          if (isPathOutsideBoundary(rel)) {
-            errors.push(`Asset path escapes project root: ${asset}`);
-          } else if (existsSync(resolvedPath)) {
-            try {
-              const realAsset = realpathSync(resolvedPath);
-              const realRoot = realpathSync(options.projectRoot);
-              const relReal = relative(realRoot, realAsset);
-              if (isPathOutsideBoundary(relReal)) {
-                errors.push(`Asset symlink resolves outside project root: ${asset}`);
-              }
-            } catch (err: any) {
-              errors.push(`Failed to resolve real path for asset '${asset}': ${err.message}`);
-            }
-          }
-        }
+        errors.push(...validateAssetEntry(asset, options));
       }
     }
   }

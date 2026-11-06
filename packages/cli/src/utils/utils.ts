@@ -3,7 +3,7 @@ import {
   loadProjectConfig,
 } from "@actiondock/core";
 import {
-  hasPendingTransactions,
+  hasPendingTransactionsAsync,
   loadManifest,
   recoverPendingTransactions,
   type ActionDockManifest,
@@ -216,7 +216,7 @@ export async function prepareProjectManifestRoot(
 ): Promise<{ root: string; manifest: ActionDockManifest }> {
   const root = resolveProjectManifestDirectory(packageOption);
   context?.control?.signal?.throwIfAborted();
-  if (hasPendingTransactions(root)) {
+  if (await hasPendingTransactionsAsync(root)) {
     await recoverPendingTransactions(root, { signal: context?.control?.signal });
   }
   context?.control?.signal?.throwIfAborted();

@@ -4,7 +4,7 @@
  * 职责：
  * - 集中定义所有跨模块、跨包协议中传输的结构化错误码字符串常量。
  * - 任何新错误码必须先在此登记再使用，严禁在业务代码中散落硬编码字面量。
- * - 附带 Action 加载失败根因的统一判定与结构化描述构造能力。
+ * - 面向调用方的自愈提示与失败渲染单一事实源位于 guidance.ts，此处转引再导出维持既有导入路径兼容。
  */
 
 /** 目标包未安装或不可解析 */
@@ -251,53 +251,6 @@ export function isMissingModuleError(message: string): boolean {
     message.includes("ERR_MODULE_NOT_FOUND") ||
     message.includes("Could not resolve")
   );
-}
-
-/**
- * Action 加载失败的上下文信息。
- */
-export interface ActionLoadFailureContext {
-  /** 加载失败的 Action 标识 */
-  actionId: string;
-  /** 所属包标识 */
-  packageId: string;
-  /** 包项目根目录绝对路径 */
-  projectRoot: string;
-}
-
-/**
- * 统一构造 ACTION_LOAD_FAILED 结构化错误描述。
- * 作为 Runner 与执行服务两处加载失败错误构造的单一事实源。
- */
-export function describeActionLoadFailure(
-  err: unknown,
-  context: ActionLoadFailureContext
-): {
-  code: typeof ACTION_LOAD_FAILED;
-  message: string;
-  details: {
-    packageId: string;
-    projectRoot: string;
-    rootCause: string;
-    hint: string | undefined;
-  };
-} {
-  const rootCause = err instanceof Error ? err.message : String(err ?? "");
-  const isMissingModule = isMissingModuleError(rootCause);
-  const hint = isMissingModule
-    ? `Project dependencies are missing. Run 'npm install --omit=dev' in '${context.projectRoot}' and try again.`
-    : undefined;
-
-  return {
-    code: ACTION_LOAD_FAILED,
-    message: `Failed to load action '${context.actionId}' from package '${context.packageId}' (${context.projectRoot}): ${rootCause}`,
-    details: {
-      packageId: context.packageId,
-      projectRoot: context.projectRoot,
-      rootCause,
-      hint,
-    },
-  };
 }
 
 /** 访问被拒绝或缺少必要权限 */
@@ -566,46 +519,13 @@ export function createErrorEnvelope(
   return result;
 }
 
-/**
- * 根据 Action 执行失败错误解析自愈指引提示文案。
- *
- * 作为 CLI 与独立分发器（StandaloneDispatcher）执行失败时提示解析的单一事实源。
- *
- * @param targetRef 目标 Action 引用标识（如 "greet" 或 "pkg/greet"）
- * @param error 执行失败错误对象
- */
-export function resolveExecutionHint(
-  targetRef: string,
-  error?: { code?: string; details?: unknown; hint?: string }
-): string | undefined {
-  if (!error) return undefined;
-  if (error.code === INPUT_VALIDATION_FAILED) {
-    return `Tip: Run 'ad describe ${targetRef}' to inspect schema and syntax examples.`;
-  }
-  if (error.code === ACTION_NOT_FOUND) {
-    return "Tip: Run 'ad list' to discover available actions, or 'ad info' to inspect packages.";
-  }
-  if (error.code === ACTION_TIMEOUT) {
-    return "Tip: Increase timeout via '--timeout <duration>', or run in background via '--async' and track with 'ad runs show <runId>'.";
-  }
-  if (error.code === DEPENDENCIES_NOT_READY) {
-    return error.hint || (error.details as any)?.hint || "Tip: Install missing dependencies using 'npm install' or 'bun install'.";
-  }
-  if (error.code === DEPENDENCY_INSTALL_FAILED) {
-    return error.hint || (error.details as any)?.hint || "Tip: Check error output above and try running the package manager manually.";
-  }
-  if (error.hint && typeof error.hint === "string") {
-    return error.hint;
-  }
-  if (
-    error.details &&
-    typeof error.details === "object" &&
-    typeof (error.details as any).hint === "string"
-  ) {
-    return (error.details as any).hint;
-  }
-  return undefined;
-}
+// 自愈提示文案与失败渲染单一事实源位于 guidance.ts，转引再导出维持既有导入路径兼容
+export {
+  describeActionLoadFailure,
+  resolveExecutionHint,
+  renderExecutionFailure,
+} from "./guidance";
+export type { ActionLoadFailureContext } from "./guidance";
 
 /**
  * 集中定义的标准结构化错误码联合类型。

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { loadProjectConfig } from "@actiondock/core";
 import type { ActionDockManifest } from "@actiondock/core/project";
 import { listLinkedPackages, type LinkedPackageEntry } from "@actiondock/core/registry";
+import { writeStderr } from "../renderer";
 import type { CliContext } from "../types";
 
 /**
@@ -19,10 +20,11 @@ export interface LinkedPackageSource {
  *
  * 逐包执行 existsSync 物理检查与 loadProjectConfig 清单加载，
  * 任一环节失败（磁盘失效、清单损坏或装载回调抛错）时跳过该包
- * 继续聚合其余包，不阻断整体命令。固定透传 context.customHome
- * 寻址链接注册表，保证各命令的注册表口径一致。
+ * 继续聚合其余包，不阻断整体命令；跳过必须可观测：向 stderr 输出
+ * 包路径与原因告警留痕，避免键列表与规程列表静默缺失无从排查。
+ * 固定透传 context.customHome 寻址链接注册表，保证各命令的注册表口径一致。
  *
- * @param context 命令行上下文（提供 customHome 寻址链接注册表）
+ * @param context 命令行上下文（提供 customHome 寻址链接注册表与告警输出通道）
  * @param load 单包装载回调（如加载 Playbook、读取状态键）
  * @returns 各可用链接包装载成功的结果列表（保持注册表顺序）
  */
@@ -37,8 +39,13 @@ export async function collectLinkedPackageSummaries<T>(
     try {
       const config = loadProjectConfig(entry.path);
       summaries.push(await load({ entry, config }));
-    } catch {
-      // 单个链接包清单损坏或装载回调失败时跳过，继续聚合其余包
+    } catch (err: any) {
+      // 单个链接包清单损坏或装载回调失败时跳过，继续聚合其余包；
+      // 跳过必须可观测：输出告警留痕，避免列表静默缺失无从排查
+      writeStderr(
+        `[actiondock] Warning: Skipped linked package at '${entry.path}' while collecting linked package summaries: ${err?.message || String(err)}`,
+        context
+      );
     }
   }
   return summaries;

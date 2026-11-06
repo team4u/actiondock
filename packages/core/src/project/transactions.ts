@@ -1,23 +1,25 @@
 import { randomUUID } from "node:crypto";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { join } from "node:path";
 import {
+  acquireFileLock,
   acquireFileLockSync,
   isLockHeld,
   isLockHeldAsync,
   safeReleaseFileLockSync,
 } from "../storage/file-lock";
 import { isProcessAlive, pathExistsAsync } from "../utils";
+import {
+  detectLockfilesAsync,
+  isAutoInstallAllowed,
+  type LockfilePresence,
+} from "./dependencies";
 import { ActionDockError, PROJECT_BUSY, PROJECT_RECOVERY_REQUIRED } from "../errors";
 import { LOCKFILE_NAME } from "./lockfile";
 import { MANIFEST_FILE_NAME } from "./manifest";
@@ -81,6 +83,7 @@ export function isProjectLockHeld(projectRoot: string, excludeSelf = true): bool
   return isLockHeld(lockPath, excludeSelf);
 }
 
+
 /**
  * 检查项目修改锁是否被其他活跃进程持有（异步入口，异步链路专用）。
  *
@@ -91,7 +94,6 @@ export async function isProjectLockHeldAsync(projectRoot: string, excludeSelf = 
   const lockPath = join(projectRoot, ".actiondock", LOCK_DIR_NAME);
   return isLockHeldAsync(lockPath, excludeSelf);
 }
-
 /**
  * 获取工程修改排他锁（.actiondock/project.lock）。
  * 基于统一轻量文件锁原语实现，非阻塞且支持原子抢占与崩溃恢复。
@@ -146,7 +148,74 @@ export function acquireProjectLock(
 }
 
 /**
+ * 获取工程修改排他锁的异步变体：争用路径上的锁元数据读写不阻塞事件循环，
+ * 重试与心跳由异步锁驱动提供。锁语义与同步版完全一致。
+ *
+ * @param projectRoot 项目根目录
+ * @param options 锁配置参数
+ */
+export async function acquireProjectLockAsync(
+  projectRoot: string,
+  options: { sessionToken?: string; acquireTimeoutMs?: number } = {}
+): Promise<() => Promise<void>> {
+  const metaDir = join(projectRoot, ".actiondock");
+  await fsPromises.mkdir(metaDir, { recursive: true });
+
+  const lockPath = join(metaDir, LOCK_DIR_NAME);
+  const sessionToken = options.sessionToken || randomUUID();
+  const lockToken = randomUUID();
+  const lockData = {
+    pid: process.pid,
+    sessionToken,
+    lockToken,
+    createdAt: Date.now(),
+  };
+
+  const handle = await acquireFileLock(lockPath, {
+    metadata: lockData,
+    createLockError() {
+      return new ActionDockError(
+        PROJECT_BUSY,
+        `PROJECT_BUSY: Project modification lock is held by another process. Another command is running in ${projectRoot}.`
+      );
+    },
+    assertHolderReclaimable(info) {
+      const holderPid = info.pid as number | undefined;
+      if (holderPid && isProcessAlive(holderPid)) {
+        throw new ActionDockError(
+          PROJECT_BUSY,
+          `PROJECT_BUSY: Project modification lock is held by PID ${holderPid}. Another command is running in ${projectRoot}.`
+        );
+      }
+    },
+  });
+
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    await handle.release();
+  };
+}
+
+/**
+ * 依据锁文件归属推导恢复安装的包管理器与安装参数（探测单一事实源：dependencies）。
+ * 无锁文件时回退 npm 普通安装；bun 锁走冻结安装，npm 锁走 ci；
+ * pnpm/yarn 锁在恢复链路无自动安装语义，与历史行为一致按无锁回退 npm 普通安装。
+ */
+function resolveRecoveryInstallPlan(locks: LockfilePresence): { pm: "npm" | "bun"; args: string[] } {
+  if (locks.bun) {
+    return { pm: "bun", args: ["install", "--frozen-lockfile", "--ignore-scripts"] };
+  }
+  if (locks.npm) {
+    return { pm: "npm", args: ["ci", "--ignore-scripts"] };
+  }
+  return { pm: "npm", args: ["install", "--ignore-scripts"] };
+}
+
+/**
  * 依据恢复后的锁文件异步执行禁用安装脚本的冻结安装，使 node_modules 与声明重新一致。
+ * 锁文件归属判定委托 dependencies 的探测单一事实源，不再内联重复锁文件决策。
  */
 export async function runFrozenInstall(
   projectRoot: string,
@@ -155,28 +224,16 @@ export async function runFrozenInstall(
   const signal = options instanceof AbortSignal ? options : options?.signal;
   signal?.throwIfAborted();
 
-  if (process.env.ACTIONDOCK_AUTO_INSTALL === "false") {
+  if (!isAutoInstallAllowed()) {
     return;
   }
 
   const pkgJsonPath = join(projectRoot, "package.json");
-  if (!existsSync(pkgJsonPath)) {
+  if (!(await pathExistsAsync(pkgJsonPath))) {
     return;
   }
 
-  const hasBunLock = existsSync(join(projectRoot, "bun.lock")) || existsSync(join(projectRoot, "bun.lockb"));
-  const hasNpmLock = existsSync(join(projectRoot, "package-lock.json")) || existsSync(join(projectRoot, "npm-shrinkwrap.json"));
-
-  let pm: "npm" | "bun" = "npm";
-  let args: string[] = ["install", "--ignore-scripts"];
-
-  if (hasBunLock) {
-    pm = "bun";
-    args = ["install", "--frozen-lockfile", "--ignore-scripts"];
-  } else if (hasNpmLock) {
-    pm = "npm";
-    args = ["ci", "--ignore-scripts"];
-  }
+  const { pm, args } = resolveRecoveryInstallPlan(await detectLockfilesAsync(projectRoot));
 
   const env: Record<string, string | undefined> = {
     ...process.env,
@@ -216,11 +273,27 @@ export async function runFrozenInstall(
 }
 
 /**
+ * 判定事务元数据的悬空状态：pending 返回 true，损坏元数据按无事务处理。
+ */
+function isPendingTransactionMeta(raw: string): boolean {
+  let meta: any;
+  try {
+    meta = JSON.parse(raw);
+  } catch {
+    // 损坏的元数据按无事务处理：无法判定状态的事务不触发恢复链路
+    return false;
+  }
+  return meta?.status === "pending";
+}
+
+/**
  * 检查项目是否存在未完成提交的悬空事务（同步入口，仅供同步诊断路径）。
+ * 决策语义与异步版一致（共用 isPendingTransactionMeta 判定单一事实源）。
  *
- * 目录扫描与元数据读取为同步实现：调用方为 beginTransaction 等 CLI 同步
- * 写路径。异步链路（依赖分发等）必须改用 hasPendingTransactionsAsync，
- * 避免同步扫描阻塞事件循环。
+ * 边界安全：事务目录不存在（ENOENT）视为无悬空事务；单条 transaction.json
+ * 解析失败按无事务处理（与恢复链路的客错语义一致）；其余读取异常（如目录
+ * 存在但不可读）输出告警并按存在悬空事务处理，杜绝损坏的悬空事务绕过
+ * 恢复链路被后续写操作静默覆盖。
  */
 export function hasPendingTransactions(projectRoot: string): boolean {
   if (isProjectLockHeld(projectRoot)) {
@@ -228,34 +301,47 @@ export function hasPendingTransactions(projectRoot: string): boolean {
   }
 
   const txBaseDir = join(projectRoot, ".actiondock", "transactions");
-  if (!existsSync(txBaseDir)) {
-    return false;
-  }
-
+  let entries: string[];
   try {
-    const entries = readdirSync(txBaseDir);
-    for (const entry of entries) {
-      const metaPath = join(txBaseDir, entry, "transaction.json");
-      if (existsSync(metaPath)) {
-        const raw = readFileSync(metaPath, "utf-8");
-        const meta = JSON.parse(raw);
-        if (meta.status === "pending") {
-          return true;
-        }
-      }
+    entries = readdirSync(txBaseDir);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return false;
     }
-  } catch {
-    return false;
+    console.warn(
+      `[Transactions] Failed to inspect pending transactions at '${txBaseDir}': ${err?.message || String(err)}`
+    );
+    return true;
   }
 
-  return false;
+  let sawUnreadableEntry = false;
+  for (const entry of entries) {
+    const metaPath = join(txBaseDir, entry, "transaction.json");
+    if (!existsSync(metaPath)) {
+      continue;
+    }
+    let raw: string;
+    try {
+      raw = readFileSync(metaPath, "utf-8");
+    } catch (err: any) {
+      console.warn(
+        `[Transactions] Failed to read transaction metadata at '${metaPath}': ${err?.message || String(err)}`
+      );
+      sawUnreadableEntry = true;
+      continue;
+    }
+    if (isPendingTransactionMeta(raw)) {
+      return true;
+    }
+  }
+
+  return sawUnreadableEntry;
 }
 
 /**
  * 检查项目是否存在未完成提交的悬空事务（异步入口，异步链路专用）。
- *
- * 决策语义与同步版完全一致；目录扫描与元数据读取走 fs/promises，
- * 不阻塞事件循环，供执行分发链路（依赖首装检查）消费。
+ * 决策语义与同步版一致（共用 isPendingTransactionMeta 判定单一事实源）；
+ * 目录扫描与元数据读取走 fs/promises，不阻塞事件循环。
  */
 export async function hasPendingTransactionsAsync(projectRoot: string): Promise<boolean> {
   if (await isProjectLockHeldAsync(projectRoot)) {
@@ -263,27 +349,41 @@ export async function hasPendingTransactionsAsync(projectRoot: string): Promise<
   }
 
   const txBaseDir = join(projectRoot, ".actiondock", "transactions");
-  if (!(await pathExistsAsync(txBaseDir))) {
-    return false;
-  }
-
+  let entries: string[];
   try {
-    const entries = await fsPromises.readdir(txBaseDir);
-    for (const entry of entries) {
-      const metaPath = join(txBaseDir, entry, "transaction.json");
-      if (await pathExistsAsync(metaPath)) {
-        const raw = await fsPromises.readFile(metaPath, "utf-8");
-        const meta = JSON.parse(raw);
-        if (meta.status === "pending") {
-          return true;
-        }
-      }
+    entries = await fsPromises.readdir(txBaseDir);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return false;
     }
-  } catch {
-    return false;
+    console.warn(
+      `[Transactions] Failed to inspect pending transactions at '${txBaseDir}': ${err?.message || String(err)}`
+    );
+    return true;
   }
 
-  return false;
+  let sawUnreadableEntry = false;
+  for (const entry of entries) {
+    const metaPath = join(txBaseDir, entry, "transaction.json");
+    if (!(await pathExistsAsync(metaPath))) {
+      continue;
+    }
+    let raw: string;
+    try {
+      raw = await fsPromises.readFile(metaPath, "utf-8");
+    } catch (err: any) {
+      console.warn(
+        `[Transactions] Failed to read transaction metadata at '${metaPath}': ${err?.message || String(err)}`
+      );
+      sawUnreadableEntry = true;
+      continue;
+    }
+    if (isPendingTransactionMeta(raw)) {
+      return true;
+    }
+  }
+
+  return sawUnreadableEntry;
 }
 
 /**
@@ -294,6 +394,8 @@ export async function beginTransaction(
   projectRoot: string,
   description?: string
 ): Promise<ProjectTransaction> {
+  // 锁释放经由公共接口 ProjectTransaction.releaseLock(): void 暴露，
+  // 保持同步释放语义不变；获取路径维持同步锁（CLI 写路径，非宿主热路径）。
   const releaseLock = acquireProjectLock(projectRoot);
   try {
     if (hasPendingTransactions(projectRoot)) {
@@ -307,7 +409,7 @@ export async function beginTransaction(
     const txDir = join(projectRoot, ".actiondock", "transactions", txId);
     const snapshotDir = join(txDir, "snapshot");
 
-    mkdirSync(snapshotDir, { recursive: true });
+    await fsPromises.mkdir(snapshotDir, { recursive: true });
 
     const fileRecords: TransactionFileRecord[] = [];
 
@@ -315,7 +417,7 @@ export async function beginTransaction(
       const srcPath = join(projectRoot, file);
       if (existsSync(srcPath)) {
         const destPath = join(snapshotDir, file);
-        copyFileSync(srcPath, destPath);
+        await fsPromises.copyFile(srcPath, destPath);
         fileRecords.push({ name: file, existed: true });
       } else {
         fileRecords.push({ name: file, existed: false });
@@ -330,7 +432,7 @@ export async function beginTransaction(
       files: fileRecords,
     };
 
-    writeFileSync(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+    await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
 
     let isFinalized = false;
 
@@ -340,8 +442,8 @@ export async function beginTransaction(
 
       meta.status = "committed";
       try {
-        writeFileSync(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
-        rmSync(txDir, { recursive: true, force: true });
+        await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+        await fsPromises.rm(txDir, { recursive: true, force: true });
       } finally {
         releaseLock();
       }
@@ -357,11 +459,11 @@ export async function beginTransaction(
           const snapPath = join(snapshotDir, rec.name);
           if (rec.existed) {
             if (existsSync(snapPath)) {
-              copyFileSync(snapPath, targetPath);
+              await fsPromises.copyFile(snapPath, targetPath);
             }
           } else {
             if (existsSync(targetPath)) {
-              unlinkSync(targetPath);
+              await fsPromises.unlink(targetPath);
             }
           }
         }
@@ -371,8 +473,8 @@ export async function beginTransaction(
         }
 
         meta.status = "rolled_back";
-        writeFileSync(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
-        rmSync(txDir, { recursive: true, force: true });
+        await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+        await fsPromises.rm(txDir, { recursive: true, force: true });
       } finally {
         releaseLock();
       }
@@ -393,6 +495,34 @@ export async function beginTransaction(
 }
 
 /**
+ * 待定事务检查与恢复的统一入口（禁装策略单一事实源）。
+ *
+ * 无待定事务时直接返回；存在且禁装（allowInstall === false 或
+ * ACTIONDOCK_AUTO_INSTALL=false）时抛 PROJECT_RECOVERY_REQUIRED；
+ * 否则执行恢复（含冻结安装）。供 CLI 执行链、宿主初始化链与
+ * 依赖安装链共同消费，消除三处各写的分支策略与错误消息模板。
+ */
+export async function ensureNoPendingTransactions(
+  projectRoot: string,
+  options?: { allowInstall?: boolean; signal?: AbortSignal; frozenInstall?: boolean }
+): Promise<void> {
+  if (!(await hasPendingTransactionsAsync(projectRoot))) {
+    return;
+  }
+  if (!isAutoInstallAllowed(options)) {
+    throw new ActionDockError(
+      PROJECT_RECOVERY_REQUIRED,
+      `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
+    );
+  }
+  await recoverPendingTransactions(projectRoot, {
+    frozenInstall: options?.frozenInstall,
+    allowInstall: options?.allowInstall,
+    signal: options?.signal,
+  });
+}
+
+/**
  * 依据事务日志恢复所有待恢复的悬空事务快照，并在成功后执行冻结安装。
  */
 export async function recoverPendingTransactions(
@@ -406,9 +536,9 @@ export async function recoverPendingTransactions(
     return [];
   }
 
-  let releaseLock: (() => void) | undefined;
+  let releaseLock: (() => Promise<void>) | undefined;
   try {
-    releaseLock = acquireProjectLock(projectRoot);
+    releaseLock = await acquireProjectLockAsync(projectRoot);
   } catch (err: any) {
     if (err?.code === "PROJECT_BUSY") {
       return [];
@@ -419,7 +549,7 @@ export async function recoverPendingTransactions(
   try {
     options?.signal?.throwIfAborted();
     const recoveredIds: string[] = [];
-    const entries = readdirSync(txBaseDir);
+    const entries = await fsPromises.readdir(txBaseDir);
 
     for (const entry of entries) {
       const txDir = join(txBaseDir, entry);
@@ -428,7 +558,7 @@ export async function recoverPendingTransactions(
 
       let meta: TransactionMetadata;
       try {
-        meta = JSON.parse(readFileSync(metaPath, "utf-8"));
+        meta = JSON.parse(await fsPromises.readFile(metaPath, "utf-8"));
       } catch {
         continue;
       }
@@ -436,10 +566,7 @@ export async function recoverPendingTransactions(
       if (meta.status === "pending") {
         options?.signal?.throwIfAborted();
 
-        if (
-          options?.frozenInstall !== false &&
-          (options?.allowInstall === false || process.env.ACTIONDOCK_AUTO_INSTALL === "false")
-        ) {
+        if (options?.frozenInstall !== false && !isAutoInstallAllowed(options)) {
           throw new ActionDockError(
             PROJECT_RECOVERY_REQUIRED,
             `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
@@ -452,11 +579,11 @@ export async function recoverPendingTransactions(
           const snapPath = join(snapshotDir, rec.name);
           if (rec.existed) {
             if (existsSync(snapPath)) {
-              copyFileSync(snapPath, targetPath);
+              await fsPromises.copyFile(snapPath, targetPath);
             }
           } else {
             if (existsSync(targetPath)) {
-              unlinkSync(targetPath);
+              await fsPromises.unlink(targetPath);
             }
           }
         }
@@ -467,17 +594,21 @@ export async function recoverPendingTransactions(
 
         meta.status = "rolled_back";
         try {
-          writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8");
-        } catch {
-          // 忽略写入异常
+          await fsPromises.writeFile(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8");
+        } catch (err: any) {
+          // 状态落盘失败不得继续删除事务证据：保留目录并向上抛出，避免目标文件已恢复但元数据丢失导致无法审计
+          throw new ActionDockError(
+            PROJECT_RECOVERY_REQUIRED,
+            `PROJECT_RECOVERY_REQUIRED: Failed to mark transaction '${meta.id}' as rolled_back at '${metaPath}': ${err?.message || String(err)}. Transaction directory is preserved for manual inspection.`
+          );
         }
-        rmSync(txDir, { recursive: true, force: true });
+        await fsPromises.rm(txDir, { recursive: true, force: true });
         recoveredIds.push(meta.id);
       }
     }
 
     return recoveredIds;
   } finally {
-    releaseLock?.();
+    await releaseLock?.();
   }
 }

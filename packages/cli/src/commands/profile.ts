@@ -29,7 +29,30 @@ export function registerProfileCommands(program: Command): void {
     .command("profile")
     .description("Manage multi-cloud and remote execution profiles");
 
-  // ad profile list
+  registerProfileListCommand(profileCmd);
+  registerProfileAddCommand(profileCmd);
+  registerProfileUpdateCommand(profileCmd);
+  registerProfileUseCommand(profileCmd);
+  registerProfileShowCommand(profileCmd);
+  registerProfileRemoveCommand(profileCmd);
+  registerProfileTestCommand(profileCmd);
+}
+
+/** Token 的掩码或明文展示：reveal 开关决定是否透出真实值。 */
+function renderTokenDisplay(token: string | undefined, reveal: boolean): string | undefined {
+  if (token === undefined) return undefined;
+  return reveal ? token : maskSecretValue(token);
+}
+
+/** 明文 Token 存储的弃用告警（add 与 update 共用）。 */
+function warnPlainTokenDeprecated(): void {
+  writeStderr(
+    "Warning: storing tokens directly in profiles.json is deprecated. Use --token-env or standard environment variables (e.g. ACTIONDOCK_<PROFILE>_TOKEN) instead."
+  );
+}
+
+/** ad profile list [patterns...] */
+function registerProfileListCommand(profileCmd: Command): void {
   profileCmd
     .command("list [patterns...]")
     .description("List all configured profiles")
@@ -56,7 +79,7 @@ export function registerProfileCommands(program: Command): void {
             tokenEnv: p.entry.tokenEnv,
             tokenConfigured: resolved.source !== "none",
             tokenSource: resolved.source,
-            token: reveal ? resolved.token : (resolved.token ? maskSecretValue(resolved.token) : undefined),
+            token: renderTokenDisplay(resolved.token, reveal),
             insecure: Boolean(p.entry.insecure),
           };
         });
@@ -116,8 +139,10 @@ export function registerProfileCommands(program: Command): void {
         throw wrapAsExecutionError(err);
       }
     });
+}
 
-  // ad profile add <name>
+/** ad profile add <name> */
+function registerProfileAddCommand(profileCmd: Command): void {
   profileCmd
     .command("add <name>")
     .description("Add or update a remote execution profile")
@@ -129,9 +154,7 @@ export function registerProfileCommands(program: Command): void {
     .action((name, options) => {
       try {
         if (options.token) {
-          writeStderr(
-            "Warning: storing tokens directly in profiles.json is deprecated. Use --token-env or standard environment variables (e.g. ACTIONDOCK_<PROFILE>_TOKEN) instead."
-          );
+          warnPlainTokenDeprecated();
         }
         addProfile(name, {
           serverUrl: options.server,
@@ -145,8 +168,10 @@ export function registerProfileCommands(program: Command): void {
         throw wrapAsExecutionError(err);
       }
     });
+}
 
-  // ad profile update <name>
+/** ad profile update <name> */
+function registerProfileUpdateCommand(profileCmd: Command): void {
   profileCmd
     .command("update <name>")
     .description("Update an existing remote execution profile")
@@ -159,9 +184,7 @@ export function registerProfileCommands(program: Command): void {
     .action((name, options) => {
       try {
         if (options.token) {
-          writeStderr(
-            "Warning: storing tokens directly in profiles.json is deprecated. Use --token-env or standard environment variables (e.g. ACTIONDOCK_<PROFILE>_TOKEN) instead."
-          );
+          warnPlainTokenDeprecated();
         }
         let insecure: boolean | undefined;
         if (options.insecure === true) {
@@ -182,8 +205,10 @@ export function registerProfileCommands(program: Command): void {
         throw wrapAsExecutionError(err);
       }
     });
+}
 
-  // ad profile use <name>
+/** ad profile use <name> */
+function registerProfileUseCommand(profileCmd: Command): void {
   profileCmd
     .command("use <name>")
     .description("Switch active default profile")
@@ -195,8 +220,10 @@ export function registerProfileCommands(program: Command): void {
         throw wrapAsExecutionError(err);
       }
     });
+}
 
-  // ad profile show [name]
+/** ad profile show [name] */
+function registerProfileShowCommand(profileCmd: Command): void {
   profileCmd
     .command("show [name]")
     .description("Display details of a profile (defaults to active profile)")
@@ -215,9 +242,7 @@ export function registerProfileCommands(program: Command): void {
         }
 
         const resolved = resolveProfileToken(targetName, entry);
-        const displayToken = reveal
-          ? resolved.token
-          : (resolved.token ? maskSecretValue(resolved.token) : undefined);
+        const displayToken = renderTokenDisplay(resolved.token, reveal);
 
         const data = {
           name: targetName,
@@ -264,8 +289,10 @@ export function registerProfileCommands(program: Command): void {
         throw wrapAsExecutionError(err);
       }
     });
+}
 
-  // ad profile rm / remove <name>
+/** ad profile rm / remove <name> */
+function registerProfileRemoveCommand(profileCmd: Command): void {
   profileCmd
     .command("rm <name>")
     .alias("remove")
@@ -284,8 +311,10 @@ export function registerProfileCommands(program: Command): void {
         throw wrapAsExecutionError(err);
       }
     });
+}
 
-  // ad profile test [name]
+/** ad profile test [name] */
+function registerProfileTestCommand(profileCmd: Command): void {
   profileCmd
     .command("test [name]")
     .description("Test connection latency and health of a profile")

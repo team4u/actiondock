@@ -1,16 +1,7 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { runNpmPack } from "./npm-pack";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { loadProjectConfig } from "@actiondock/core";
@@ -26,7 +17,7 @@ import {
 import { collectRelativeFiles } from "./fs-utils";
 import { SelectionPlanner } from "./planner";
 import { isOwnAction } from "./types";
-import { copyPlanEntries } from "./stage-sources";
+import { copyPlanEntriesAsync } from "./stage-sources";
 import type { PackOptions, PackResult, SelectionPlan } from "./types";
 
 /**
@@ -65,13 +56,13 @@ export async function packProject(options: PackOptions): Promise<PackResult> {
   assertNoFileProtocolDeps(sourcePkgJson.dependencies, "packed packages");
 
   // 创建干净临时目录，确保不改写源工程
-  const tempBase = mkdtempSync(join(tmpdir(), "ad-pack-"));
+  const tempBase = await fsPromises.mkdtemp(join(tmpdir(), "ad-pack-"));
   const stagingPkgDir = join(tempBase, "package");
-  mkdirSync(stagingPkgDir, { recursive: true });
+  await fsPromises.mkdir(stagingPkgDir, { recursive: true });
 
   try {
-    stageSources(root, stagingPkgDir, plan);
-    writeManifestAndPkgJson(stagingPkgDir, plan, sourcePkgJson);
+    await stageSources(root, stagingPkgDir, plan);
+    await writeManifestAndPkgJson(stagingPkgDir, plan, sourcePkgJson);
 
     // 收集打包文件相对清单与摘要
     const relativeFiles = collectRelativeFiles(stagingPkgDir);
@@ -98,7 +89,7 @@ export async function packProject(options: PackOptions): Promise<PackResult> {
       };
     }
 
-    mkdirSync(targetOutDir, { recursive: true });
+    await fsPromises.mkdir(targetOutDir, { recursive: true });
 
     // 优先使用 npm pack 返回的实名产物（保证与压缩包内 package.json name 一致），
     // 移动而非复制改名；仅当无法获取实名时回退到本地拼接名
@@ -109,26 +100,26 @@ export async function packProject(options: PackOptions): Promise<PackResult> {
       finalTarballPath = join(targetOutDir, tarballName);
       finalTarballName = tarballName;
       if (existsSync(finalTarballPath)) {
-        rmSync(finalTarballPath, { force: true });
+        await fsPromises.rm(finalTarballPath, { force: true });
       }
-      renameSync(generatedTarball, finalTarballPath);
+      await fsPromises.rename(generatedTarball, finalTarballPath);
     } else {
       finalTarballName = basename(generatedTarball);
       finalTarballPath = join(targetOutDir, finalTarballName);
       if (existsSync(finalTarballPath)) {
-        rmSync(finalTarballPath, { force: true });
+        await fsPromises.rm(finalTarballPath, { force: true });
       }
       try {
-        renameSync(generatedTarball, finalTarballPath);
+        await fsPromises.rename(generatedTarball, finalTarballPath);
       } catch {
         // 跨设备 rename 失败时回退为复制后删除源文件
-        copyFileSync(generatedTarball, finalTarballPath);
-        rmSync(generatedTarball, { force: true });
+        await fsPromises.copyFile(generatedTarball, finalTarballPath);
+        await fsPromises.rm(generatedTarball, { force: true });
       }
     }
 
-    const stat = statSync(finalTarballPath);
-    const fileBuf = readFileSync(finalTarballPath);
+    const stat = await fsPromises.stat(finalTarballPath);
+    const fileBuf = await fsPromises.readFile(finalTarballPath);
     const sha256 = createHash("sha256").update(fileBuf).digest("hex");
 
     return {
@@ -144,7 +135,7 @@ export async function packProject(options: PackOptions): Promise<PackResult> {
     };
   } finally {
     if (existsSync(tempBase)) {
-      rmSync(tempBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await fsPromises.rm(tempBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 }
@@ -153,8 +144,8 @@ export async function packProject(options: PackOptions): Promise<PackResult> {
  * 拷贝声明的 Action 源码、模块、静态资产、Playbook 与基础文档到暂存目录。
  * 依托 Node 24 原生类型擦除，完整保留 TypeScript 源码与声明资产。
  */
-function stageSources(root: string, stagingPkgDir: string, plan: SelectionPlan): void {
-  copyPlanEntries(stagingPkgDir, plan, {
+async function stageSources(root: string, stagingPkgDir: string, plan: SelectionPlan): Promise<void> {
+  await copyPlanEntriesAsync(stagingPkgDir, plan, {
     // pack 产物保留源工程相对路径
     playbookRelPath: (pb) => relative(root, pb.filePath),
   });
@@ -163,7 +154,7 @@ function stageSources(root: string, stagingPkgDir: string, plan: SelectionPlan):
   for (const doc of ["README.md", "readme.md", "LICENSE", "license"]) {
     const srcDoc = join(root, doc);
     if (existsSync(srcDoc)) {
-      copyFileSync(srcDoc, join(stagingPkgDir, doc));
+      await fsPromises.copyFile(srcDoc, join(stagingPkgDir, doc));
     }
   }
 }
@@ -171,11 +162,11 @@ function stageSources(root: string, stagingPkgDir: string, plan: SelectionPlan):
 /**
  * 生成并写入严格校验后的 actiondock.json 与规范化 package.json。
  */
-function writeManifestAndPkgJson(
+async function writeManifestAndPkgJson(
   stagingPkgDir: string,
   plan: SelectionPlan,
   sourcePkgJson: Record<string, any>
-): void {
+): Promise<void> {
   for (const act of plan.actions) {
     if (!isOwnAction(act)) continue;
     if (!existsSync(join(stagingPkgDir, act.entry))) {
@@ -200,7 +191,7 @@ function writeManifestAndPkgJson(
     assertValidManifestActionIds(packedConfig.actions as Record<string, unknown>);
   }
 
-  writeFileSync(
+  await fsPromises.writeFile(
     join(stagingPkgDir, "actiondock.json"),
     JSON.stringify(packedConfig, null, 2) + "\n",
     "utf-8"
@@ -208,7 +199,7 @@ function writeManifestAndPkgJson(
 
   // 规范化 package.json：导出 ./actiondock.json，设定 node 引擎约束与 ESM 类型
   const normalizedPkg = normalizePkgExportsAndEngines(sourcePkgJson);
-  writeFileSync(
+  await fsPromises.writeFile(
     join(stagingPkgDir, "package.json"),
     JSON.stringify(normalizedPkg, null, 2) + "\n",
     "utf-8"

@@ -3,6 +3,8 @@ import type {
   CliContext,
 } from "./types";
 import { formatError } from "./errors";
+// 错误信封构造单一事实源位于 core，转引再导出维持 renderer 既有导出面
+import { createErrorEnvelope as createCoreErrorEnvelope } from "@actiondock/core";
 
 export * from "./renderers/project";
 export * from "./renderers/action";
@@ -30,7 +32,10 @@ export function createSuccessEnvelope<T>(data: T, meta?: Record<string, unknown>
 
 /**
  * 构造标准失败结果信封。
- * 
+ *
+ * 函数体单一事实源复用 core 导出的 createErrorEnvelope，
+ * 此处仅保留 CLI 侧返回类型视图（Envelope<never> 与 core ErrorEnvelope 结构同构）。
+ *
  * @param code 错误码
  * @param message 错误描述信息
  * @param details 附加错误细节
@@ -43,27 +48,7 @@ export function createErrorEnvelope(
   meta?: Record<string, unknown>,
   hint?: string
 ): Envelope<never> {
-  const effectiveHint =
-    hint ??
-    (details && typeof details === "object" && typeof (details as any).hint === "string"
-      ? (details as any).hint
-      : undefined);
-
-  const result: Envelope<never> = {
-    ok: false,
-    error: {
-      code,
-      message,
-      ...(details !== undefined ? { details } : {}),
-    },
-  };
-  if (effectiveHint !== undefined) {
-    result.hint = effectiveHint;
-  }
-  if (meta && Object.keys(meta).length > 0) {
-    result.meta = meta;
-  }
-  return result;
+  return createCoreErrorEnvelope(code, message, details, meta, hint);
 }
 
 /**

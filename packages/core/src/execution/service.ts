@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { createActionCallKey } from "../invocation/policy";
 import type {
   ActionDefinition,
@@ -14,9 +13,9 @@ import type {
   RunStatus,
   RuntimeError,
 } from "@actiondock/sdk";
-import { parseActionRef } from "../catalog/resolve-action";
+import { parseActionRef, parseActionRefLoose } from "../catalog/resolve-action";
 import { computeDigest } from "../project/digest";
-import { loadActions, loadProjectConfig } from "../project/loader";
+import { createLocalActionLoader, type LocalActionLoader } from "./local-action-loader";
 import type { ProjectConfig } from "../project/types";
 import { type Clock, SystemClock } from "../storage/clock";
 import type { ModuleLoader } from "../platform/module-loader";
@@ -36,7 +35,6 @@ import {
   RUN_REPOSITORY_UNAVAILABLE,
   SERVICE_CLOSED,
   UNHANDLED_EXECUTION_ERROR,
-  describeActionLoadFailure,
 } from "../errors";
 import { resultStatusToRunStatus, type RuntimeStorage } from "../storage/types";
 import { type PackageIdentity } from "../runtime/identity";
@@ -59,8 +57,7 @@ import {
   ActionRegistry,
   isActionDefinitionObject,
   resolveAnonymousActionId,
-} from "../runtime/action-registry";
-import {
+} from "../runtime/action-registry";import {
   buildInitialRunRecord,
   createRunFinalizer,
   createRunOrThrow,
@@ -78,6 +75,7 @@ import {
   validateJsonValue,
 } from "./input-validation";
 import { ActiveRunRegistry, type ActiveRun } from "./active-run-registry";
+import { isActionTimeoutReason } from "../utils/timeout-reason";
 
 export type { ExecutionServiceOptions };
 export { RUN_HEARTBEAT_INTERVAL_MS } from "./active-run-registry";
@@ -99,6 +97,72 @@ interface ExecutionEventBridge {
 }
 
 /**
+ * 执行事件桥工厂纯函数（事件发射、进度报告器与双写日志适配器装配）：
+ * 依赖全部参数化注入，不携带实例状态。
+ */
+function createExecutionEventBridge(deps: {
+  runId: string;
+  context: InvocationContext;
+  effectiveClock?: Clock;
+  clock: Clock;
+  eventSink: EventSink;
+  logger?: Logger;
+}): ExecutionEventBridge {
+  const { runId, context, effectiveClock, clock, eventSink, logger } = deps;
+  let sequence = 0;
+  type EventPayload =
+    | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; data?: JsonValue }
+    | { type: "progress"; current?: number; total?: number; message?: string }
+    | { type: "status"; status: RunStatus }
+    | { type: "finish"; result: ExecutionResult };
+
+  const emitEvent = (payload: EventPayload) => {
+    const evt: ExecutionEvent = {
+      ...payload,
+      runId,
+      rootRunId: context.rootRunId || context.parentRunId || runId,
+      sequence: sequence++,
+      timestamp: (effectiveClock?.now() ?? clock.now()).toISOString(),
+    };
+    eventSink.emit(evt);
+  };
+
+  const progressReporter: ProgressReporter = {
+    report(current: number, total?: number, message?: string) {
+      context.progress?.report(current, total, message);
+      emitEvent({
+        type: "progress",
+        current,
+        total,
+        message,
+      });
+    },
+  };
+
+  const mkLevelLogger =
+    (level: "debug" | "info" | "warn" | "error") =>
+    (message: string, data?: unknown) => {
+      logger?.[level]?.(message, data);
+      context.logger?.[level]?.(message, data);
+      emitEvent({
+        type: "log",
+        level,
+        message,
+        data: data as JsonValue | undefined,
+      });
+    };
+
+  const executionLogger: Logger = {
+    debug: mkLevelLogger("debug"),
+    info: mkLevelLogger("info"),
+    warn: mkLevelLogger("warn"),
+    error: mkLevelLogger("error"),
+  };
+
+  return { emitEvent, progressReporter, executionLogger };
+}
+
+/**
  * 统一执行引擎（融合原协调服务与运行器）。
  * 消除双层 AbortController 与重复参数透传，收敛唯一生命周期与存储落库。
  */
@@ -115,12 +179,11 @@ export class DefaultExecutionService implements ExecutionService {
   private storage: RuntimeStorage;
   private globalStorage?: RuntimeStorage;
   private projectConfig?: ProjectConfig;
-  private projectRoot?: string;
   private configOverrides: Record<string, unknown>;
-  private moduleLoader?: ModuleLoader;
   private maxActiveRuns: number;
   private ownerId: string;
   private actionResolver?: LocalActionResolver;
+  private localActionLoader: LocalActionLoader;
   private logger?: Logger;
   private clock: Clock;
   private process?: ProcessAPI;
@@ -144,9 +207,7 @@ export class DefaultExecutionService implements ExecutionService {
     this.hostSessionId = options.hostSessionId;
     this.hostPid = process.pid;
     this.projectConfig = options.projectConfig;
-    this.projectRoot = options.projectRoot;
     this.configOverrides = options.configOverrides || {};
-    this.moduleLoader = options.moduleLoader;
     this.eventSink = options.eventSink || new InMemoryEventSink();
     this.maxActiveRuns = options.maxActiveRuns || 32;
     this.ownerId = options.ownerId || `host-${crypto.randomUUID().slice(0, 8)}`;
@@ -162,6 +223,16 @@ export class DefaultExecutionService implements ExecutionService {
       storage: this.storage,
       logger: this.logger,
     });
+    // 工程磁盘兑底装载委托独立装载器（构造选项未显式注入时按既有行为
+    // 以自身工程上下文构造默认装载器，保持直接构造路径行为不变）
+    this.localActionLoader =
+      options.localActionLoader ??
+      createLocalActionLoader({
+        projectRoot: options.projectRoot,
+        projectConfig: options.projectConfig,
+        moduleLoader: options.moduleLoader,
+        packageId: this.packageId,
+      });
   }
 
   /** 获取运行底层存储实例 */
@@ -246,6 +317,8 @@ export class DefaultExecutionService implements ExecutionService {
       );
     }
 
+    // 并发槽预占与释放：预占后全部出口（幂等回放、失败票据、成功票据、异常）
+    // 统一经 finally 单点释放，杜绝任一出口遗漏释放泄漏并发槽
     const releaseSlot = this.activeRunRegistry.reserveSlot();
 
     try {
@@ -259,11 +332,7 @@ export class DefaultExecutionService implements ExecutionService {
         this.registry.registerAction(targetActionId, ref);
         parsedRef = { packageId: this.packageId, actionId: targetActionId };
       } else {
-        try {
-          parsedRef = parseActionRef(ref);
-        } catch {
-          parsedRef = typeof ref === "object" ? ref : { actionId: ref };
-        }
+        parsedRef = parseActionRefLoose(ref);
       }
 
       const targetActionId = parsedRef.actionId;
@@ -281,7 +350,6 @@ export class DefaultExecutionService implements ExecutionService {
         effectiveClock
       );
       if (gateResult.ticket) {
-        releaseSlot();
         return gateResult.ticket as ExecutionTicket & ExecutionHandle;
       }
       const designatedRunId = gateResult.designatedRunId;
@@ -291,7 +359,6 @@ export class DefaultExecutionService implements ExecutionService {
         : await this.resolveExecutionTarget(parsedRef, targetPackageId, targetActionId);
 
       if (!target.action) {
-        releaseSlot();
         return this.failTicketForMissingAction({
           target,
           input,
@@ -502,9 +569,8 @@ export class DefaultExecutionService implements ExecutionService {
         });
 
       return ticket;
-    } catch (err) {
+    } finally {
       releaseSlot();
-      throw err;
     }
   }
 
@@ -689,18 +755,11 @@ export class DefaultExecutionService implements ExecutionService {
 
     if (controller.signal.aborted) {
       const reason = controller.signal.reason;
-      const reasonCode = (reason as any)?.code;
-      const isTimeoutReason =
-        reasonCode === ACTION_TIMEOUT ||
-        (reason?.details && (reason.details as any).code === ACTION_TIMEOUT) ||
-        (reason instanceof Error && reason.message?.includes("exceeded timeout")) ||
-        (typeof reason === "string" && reason.includes("exceeded timeout"));
-
-      if (isTimeoutReason) {
+      if (isActionTimeoutReason(reason)) {
         const error: RuntimeError = {
           code: ACTION_TIMEOUT,
           message:
-            (reason instanceof Error && reason.message?.includes("exceeded timeout"))
+            reason instanceof Error
               ? reason.message
               : `Action exceeded timeout of ${timeoutBudget}ms`,
         };
@@ -933,54 +992,29 @@ export class DefaultExecutionService implements ExecutionService {
       }
     }
 
-    if (this.projectRoot && existsSync(this.projectRoot)) {
-      let config: ProjectConfig;
-      try {
-        config = this.projectConfig || loadProjectConfig(this.projectRoot);
-      } catch (err: any) {
-        const resolveError = describeActionLoadFailure(err, {
-          actionId: targetActionId,
-          packageId: this.packageId,
-          projectRoot: this.projectRoot,
-        });
-        return { action: undefined, resolveError };
-      }
+    return this.resolveFromProjectDisk(targetPackageId, targetActionId);
+  }
 
-      let actionsMap: Map<string, ActionDefinition>;
-      try {
-        actionsMap = await loadActions(this.projectRoot, config.actionsDir, {
-          loader: this.moduleLoader,
-        });
-      } catch (err: any) {
-        const resolveError = describeActionLoadFailure(err, {
-          actionId: targetActionId,
-          packageId: this.packageId,
-          projectRoot: this.projectRoot,
-        });
-        return { action: undefined, resolveError };
-      }
-
-      const matched = actionsMap.get(targetActionId);
-      if (matched) {
-        this.registry.registerAction(targetActionId, matched);
-        return { action: matched };
-      }
+  /**
+   * 阶段函数：工程磁盘兑底加载。
+   *
+   * 首跳未命中 registry 与注入解析器时，委托注入的工程装载器
+   * （LocalActionLoader 端口）完成工程配置与 Action 源文件加载；
+   * 命中后回填 registry 缓存。执行引擎不内嵌包装载细节。
+   */
+  private async resolveFromProjectDisk(
+    targetPackageId: string,
+    targetActionId: string
+  ): Promise<{ action?: ActionDefinition; resolveError?: RuntimeError }> {
+    const loaded = await this.localActionLoader(targetPackageId, targetActionId);
+    if (loaded.action) {
+      this.registry.registerAction(targetActionId, loaded.action);
     }
-
-    const resolveError: RuntimeError = {
-      code: ACTION_NOT_FOUND,
-      message: `Action '${targetActionId}' not found in package '${targetPackageId}'`,
-    };
-    return { action: undefined, resolveError };
+    return loaded;
   }
 
   public async resolveAction(ref: ActionRef | string): Promise<ActionDefinition | undefined> {
-    let parsedRef: ActionRef;
-    try {
-      parsedRef = parseActionRef(ref);
-    } catch {
-      parsedRef = typeof ref === "object" ? ref : { actionId: ref };
-    }
+    const parsedRef = parseActionRefLoose(ref);
     const targetActionId = parsedRef.actionId;
     const targetPackageId = parsedRef.packageId || this.packageId;
     const target = await this.resolveExecutionTarget(parsedRef, targetPackageId, targetActionId);
@@ -1108,58 +1142,14 @@ export class DefaultExecutionService implements ExecutionService {
     context: InvocationContext;
     effectiveClock?: Clock;
   }): ExecutionEventBridge {
-    const { runId, context, effectiveClock } = args;
-    let sequence = 0;
-    type EventPayload =
-      | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; data?: JsonValue }
-      | { type: "progress"; current?: number; total?: number; message?: string }
-      | { type: "status"; status: RunStatus }
-      | { type: "finish"; result: ExecutionResult };
-
-    const emitEvent = (payload: EventPayload) => {
-      const evt: ExecutionEvent = {
-        ...payload,
-        runId,
-        rootRunId: context.rootRunId || context.parentRunId || runId,
-        sequence: sequence++,
-        timestamp: (effectiveClock?.now() ?? this.clock.now()).toISOString(),
-      };
-      this.eventSink.emit(evt);
-    };
-
-    const progressReporter: ProgressReporter = {
-      report(current: number, total?: number, message?: string) {
-        context.progress?.report(current, total, message);
-        emitEvent({
-          type: "progress",
-          current,
-          total,
-          message,
-        });
-      },
-    };
-
-    const mkLevelLogger =
-      (level: "debug" | "info" | "warn" | "error") =>
-      (message: string, data?: unknown) => {
-        this.logger?.[level](message, data);
-        context.logger?.[level](message, data);
-        emitEvent({
-          type: "log",
-          level,
-          message,
-          data: data as JsonValue | undefined,
-        });
-      };
-
-    const executionLogger: Logger = {
-      debug: mkLevelLogger("debug"),
-      info: mkLevelLogger("info"),
-      warn: mkLevelLogger("warn"),
-      error: mkLevelLogger("error"),
-    };
-
-    return { emitEvent, progressReporter, executionLogger };
+    return createExecutionEventBridge({
+      runId: args.runId,
+      context: args.context,
+      effectiveClock: args.effectiveClock,
+      clock: this.clock,
+      eventSink: this.eventSink,
+      logger: this.logger,
+    });
   }
 
   public async get(runId: string): Promise<RunRecord | undefined> {

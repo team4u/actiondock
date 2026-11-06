@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { ExecutionResult } from "@actiondock/sdk";
 import { ACTION_CANCELLED, ACTION_TIMEOUT, NETWORK_ERROR } from "../errors";
-import { getInsecureDispatcher } from "./dispatcher";
 import {
+  applyTransportOptions,
   assertSecureTransport,
   buildHeaders,
   buildQueryString,
@@ -142,11 +142,7 @@ export async function executeRemoteAction<T = unknown>(
       body: reqBody,
       signal: controller.signal,
     };
-    if (dispatcher) {
-      fetchInit.dispatcher = dispatcher;
-    } else if (insecure) {
-      fetchInit.dispatcher = getInsecureDispatcher();
-    }
+    applyTransportOptions(fetchInit, { dispatcher, insecure });
 
     let res: Response;
     try {
