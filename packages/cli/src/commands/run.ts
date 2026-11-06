@@ -32,7 +32,8 @@ import {
   resolveActionDefaultTextField,
   writeStderr,
   writeStdout,
-} from "../renderer";import type { CliContext } from "../types";
+} from "../renderer";
+import type { CliContext } from "../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
