@@ -329,11 +329,15 @@ export interface ProcessInfo {
 
 #### SDK 辅助函数与工具库
 
-SDK 导出了针对受管进程交互的高阶工具函数：
+SDK 导出了针对受管进程交互与状态键编解码的高阶工具函数：
 
 - `createStreamDecoder()`（别名 `createIncrementalTextDecoder()`）：创建逐流增量 UTF-8 解码器。该解码器针对不同输出流独立缓存多字节字符，防止乱码与跨流污染。
 - `encodeText(text)` 与 `encodeBytes(data)`：将纯文本或二进制数据编码为标准的 Base64 `Bytes` 结构。
 - `decodeText(bytesOrChunks)` 与 `decodeBytes(bytes)`：将 `Bytes` 结构或 `OutputChunk` 数组快速转换为 UTF-8 文本或二进制数组。
+- `encodeStateKey(namespace, key)`：将命名空间与键编码为无歧义的复合状态键（`namespace:key` 形态，特殊字符自动转义）。`namespace` 为空时返回裸键。
+- `decodeStateKey(fullKey)`：严格解析复合状态键。键含多个未转义冒号存在歧义时抛出携带 `AMBIGUOUS_STATE_KEY` 错误码的 `ActionRuntimeError`。
+- `decodeStateKeyLoose(fullKey, onAmbiguous?)`：宽松解析复合状态键。语义与严格版一致，仅在解码失败（多冒号歧义）时不抛错，回退为整串裸键处理（`namespace` 为空、`key` 为原串）。可选 `onAmbiguous` 回调在回退前收到原始键串，供调用方注入告警通道。包运行时、独立命令与 CLI 状态命令的「失败按裸键处理」回退统一由该函数提供。
+- `escapeStateSegment(segment)` 与 `unescapeStateSegment(segment)`：单个键分段的反斜杠与冒号转义、反转义。
 
 #### 使用示例
 

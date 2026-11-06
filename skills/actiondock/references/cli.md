@@ -101,6 +101,8 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
   - 建议赋值样例展示：基于 `inputSchema` 声明类型提供无副作用的赋值示例数据。
   - 输出选择契约说明：展示默认正文字段与通道语义。展示 `--json` 完整信封读取方式与 `--text-field <field>` 显式改选正文方式。说明仅适用于同步执行的边界。普通 CLI 未声明默认正文时解释通用输出规则，不嗅探私有字段。目录型入口如实描述现有 `content`、`text`、`message` 提取规则，不宣传其不支持的 `--text-field` 选项。
 
+  错误分流：查询未命中（动作或包不存在）以退出码 2 退出并提示 `ad list` 探索可用动作；网络不可达、鉴权失败等真实失败透传原始错误码与消息并以退出码 1 退出。目录型入口（`node ./entry.mjs describe`）同样遵循此分流。
+
 - 执行 Action (`ad run` / `ad action run`)：
   ```bash
   ad run <id> [control-options] [-- <assignments...>]

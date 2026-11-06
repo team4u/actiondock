@@ -74,6 +74,8 @@ npx skills remove <skill-name>
   ad run <package-id>/<action-id> -- key=value
   ```
 
+  `describe` 查询未命中（动作或包不存在）时以退出码 2 退出并提示 `ad list` 探索可用动作；网络不可达、鉴权失败等真实失败透传原始错误码与消息并以退出码 1 退出。目录型入口（`node ./entry.mjs describe`）同样遵循此分流。智能体应先以退出码区分「标识写错」与「环境故障」，前者修正标识后重试，后者转向环境排查。
+
 ---
 
 ## 技能包含远端依赖时

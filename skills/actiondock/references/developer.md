@@ -7,6 +7,7 @@
 - [清单契约](#清单契约定义-actiondockjson)
 - [类型生成](#自动生成-typescript-类型声明)
 - [上下文接口](#运行时上下文-api-速查)
+- [状态键编解码](#状态键编解码辅助函数)
 - [级联调用与依赖](#动作级联调用与跨包依赖声明)
 - [本地包执行前准备](#本地包执行前准备)
 - [命名绑定与远端调用](#动作命名绑定与远端调用)
@@ -206,6 +207,15 @@ export default defineAction<Input, Output>(async (input, ctx) => {
 
 - 输入解析复用：核心 `resolveInput` 与 `resolveValueInput` 共用解码能力。这供 `run`、配置、状态及独立入口复用，不由各命令复制扁平规则。`set` 保留完整位置值的 JSON 或字符串解码。扁平赋值仅在 `--` 后生效。原始字段绑定保留全部文本，沿用管道大小上限与取消语义。已知模式冲突、赋值解析与路径错误在读取 stdin 或实际写入前以退出码 2 拒绝。
 - 状态边界：`ad state set` 共用配置写入的输入方式。保留 `-a`、`-n`、`ns:key` 与 `--ttl` 规则。状态仍为整键替换而非合并。`--stdin-field` 只改变输入渠道，不自动加密或脱敏状态。状态读取可能展示原文。不要将配置原值转存到状态并假定其受保护。
+
+### 状态键编解码辅助函数
+
+`@actiondock/sdk` 公开导出状态键编解码函数，供需要自行拆解或重构状态键的工具代码使用：
+
+- `encodeStateKey(namespace, key)`：将命名空间与键编码为无歧义的复合状态键（`namespace:key` 形态，特殊字符自动转义）。`namespace` 为空时返回裸键。
+- `decodeStateKey(fullKey)`：严格解析复合状态键。键含多个未转义冒号存在歧义时抛出携带 `AMBIGUOUS_STATE_KEY` 错误码的 `ActionRuntimeError`。
+- `decodeStateKeyLoose(fullKey, onAmbiguous?)`：宽松解析复合状态键。语义与严格版一致，仅在解码失败（多冒号歧义）时不抛错，回退为整串裸键处理（`namespace` 为空、`key` 为原串）。可选 `onAmbiguous` 回调在回退前收到原始键串，供调用方注入告警通道（如 CLI 的 stderr 提示）。包运行时、独立命令与 CLI 状态命令的「失败按裸键处理」回退统一由该函数提供。
+- `escapeStateSegment(segment)` 与 `unescapeStateSegment(segment)`：单个键分段的反斜杠与冒号转义、反转义。
 
 ---
 
