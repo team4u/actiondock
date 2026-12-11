@@ -402,33 +402,44 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
   }
 
   /**
-   * 准备全局存储：显式注入优先，其次 Host 共享提供函数，最后独立使用平台存储工厂；
-   * 同步固定缓存槽位后等待可选的 ensureInitialized 完成，并发首次访问共享同一实例。
+   * 准备全局存储：显式注入优先，其次 Host 共享提供函数，最后独立使用平台存储工厂。
+   * 同步契约：RuntimeConfig 与 ctx.config.get() 的读取是同步的，故全局库必须同步可得。
+   */
+  private ensureGlobalStorageSync(): RuntimeStorage {
+    if (this.globalStorageRes) {
+      return this.globalStorageRes.storage;
+    }
+    const provider = this.options.globalStorageProvider;
+    if (provider) {
+      // Host 提供函数复用 Host 级缓存，同一 Host 不为每个包重复打开全局库
+      const storage = provider();
+      this.globalStorageRes = { kind: "external", storage };
+      return storage;
+    }
+    if (this.options.inMemory) {
+      // 独立内存包的全局库：包自建自关，交由平台存储工厂决定内存库具体实现
+      const storage = this.platform.storage.createGlobalStorage({ inMemory: true });
+      this.globalStorageRes = { kind: "own", storage };
+      return storage;
+    }
+    const config = this.projectConfig?.config;
+    const storage = this.platform.storage.createGlobalStorage({
+      customHome: this.options.customHome,
+      dataDir: this.options.dataDir,
+      inMemory: this.options.inMemory,
+      recoverOrphans: this.options.recoverOrphans !== false,
+      ...(config && Object.keys(config).length > 0 ? { configDeclarations: [config] } : {}),
+    });
+    this.globalStorageRes = { kind: "own", storage };
+    return storage;
+  }
+
+  /**
+   * 异步准备全局存储：供执行服务装配前调用，保证可选的异步初始化完成。
+   * 同步路径（RuntimeConfig 读取）仍走 ensureGlobalStorageSync 复用同一实例。
    */
   private async ensureGlobalStorage(): Promise<RuntimeStorage> {
-    this.assertOpen();
-    let storage: RuntimeStorage;
-    if (this.globalStorageRes) {
-      storage = this.globalStorageRes.storage;
-    } else if (this.options.globalStorageProvider) {
-      // Host 提供函数复用 Host 级缓存，同一 Host 不为每个包重复打开全局库
-      storage = this.options.globalStorageProvider();
-      this.globalStorageRes = { kind: "external", storage };
-    } else if (this.options.inMemory) {
-      // 独立内存包的全局库：包自建自关，交由平台存储工厂决定内存库具体实现
-      storage = this.platform.storage.createGlobalStorage({ inMemory: true });
-      this.globalStorageRes = { kind: "own", storage };
-    } else {
-      const config = this.projectConfig?.config;
-      storage = this.platform.storage.createGlobalStorage({
-        customHome: this.options.customHome,
-        dataDir: this.options.dataDir,
-        inMemory: this.options.inMemory,
-        recoverOrphans: this.options.recoverOrphans !== false,
-        ...(config && Object.keys(config).length > 0 ? { configDeclarations: [config] } : {}),
-      });
-      this.globalStorageRes = { kind: "own", storage };
-    }
+    const storage = this.ensureGlobalStorageSync();
     if (typeof storage.ensureInitialized === "function") {
       await storage.ensureInitialized();
     }
@@ -436,24 +447,44 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
   }
 
   /**
-   * 准备配置解析器：异步等待包存储与全局存储就绪（复用同一惰性初始化通道与加密迁移），
-   * 五层优先级链既有实现不变。
+   * 准备配置解析器：依赖包存储与全局存储（五层优先级链既有实现不变）。
+   * 保持既有同步打开模式，不触发仅属于异步资源准备路径的 Host 会话回收副作用。
    */
-  private async ensureRuntimeConfig(): Promise<RuntimeConfig> {
+  private ensureRuntimeConfig(): RuntimeConfig {
     if (!this.runtimeConfig) {
-      const storage = await this.prepareStorageAsync();
-      const globalStorage = await this.ensureGlobalStorage();
-      this.assertOpen();
-      if (!this.runtimeConfig) {
-        this.runtimeConfig = new RuntimeConfig(
-          storage,
-          this.options.configOverrides,
-          this.projectConfig,
-          globalStorage
-        );
-      }
+      this.runtimeConfig = new RuntimeConfig(
+        this.getStorageAlreadyPrepared(),
+        this.options.configOverrides,
+        this.projectConfig,
+        this.ensureGlobalStorageSync()
+      );
     }
     return this.runtimeConfig;
+  }
+
+  /**
+   * 获取已就绪的包存储（同步契约专用）：已发布直接复用、异步准备在途时显式拒绝、未准备时同步打开。
+   */
+  private getStorageAlreadyPrepared(): RuntimeStorage {
+    if (this.storageSlot.instance) {
+      return this.storageSlot.instance;
+    }
+    if (this.storageSlot.initPromise) {
+      throw new ActionDockError(
+        SERVICE_CLOSED,
+        `Package storage for '${this.packageId}' is still initializing; retry after initialization settles`
+      );
+    }
+    return this.openStorageSync();
+  }
+
+  /** 同步打开包存储（仅当异步准备从未发起时使用） */
+  private openStorageSync(): RuntimeStorage {
+    this.assertOpen();
+    const storage = this.platform.storage.createStorage(this.packageId, this.buildStorageOptions());
+    this.storageSlot.instance = storage;
+    this.storageSlot.initPromise = Promise.resolve(storage);
+    return storage;
   }
 
   /**
@@ -481,17 +512,6 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
   private async buildExecutionService(): Promise<DefaultExecutionService> {
     const storage = await this.prepareStorageAsync();
     const globalStorage = await this.ensureGlobalStorage();
-    // 委托优先级：最后一次绑定的 pendingInvoker 优先，否则透传显式构造委托；
-    // 单包独立使用保留 INVOCATION_UNSUPPORTED 限制
-    const actionInvoker: ActionInvoker =
-      this.pendingInvoker ??
-      this.options.actionInvoker ??
-      (async () => {
-        throw new ActionDockError(
-          INVOCATION_UNSUPPORTED,
-          "Cascaded action invocation (ctx.actions.invoke) is not supported in standalone PackageRuntime. Actions must be executed within an ActionDock Host."
-        );
-      });
     const service = new DefaultExecutionService({
       identity: this.identity,
       hostSessionId: this.options.hostSessionId,
@@ -516,8 +536,20 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         packageId: this.packageId,
       }),
       moduleLoader: this.platform.modules,
-      actionInvoker,
+      actionInvoker: this.pendingInvoker ?? this.options.actionInvoker,
     });
+    // 服务创建后安装最后一次绑定的委托（含平台 getter 期间触发的 setActionInvoker）；
+    // 单包独立使用保留 INVOCATION_UNSUPPORTED 限制
+    service.setActionInvoker(
+      this.pendingInvoker ??
+        this.options.actionInvoker ??
+        (async () => {
+          throw new ActionDockError(
+            INVOCATION_UNSUPPORTED,
+            "Cascaded action invocation (ctx.actions.invoke) is not supported in standalone PackageRuntime. Actions must be executed within an ActionDock Host."
+          );
+        })
+    );
     this.executionSlot.instance = service;
     return service;
   }
@@ -780,12 +812,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
    */
   public recoverDeadSessionRuns(sessionId?: string): void {
     this.assertOpen();
-    let storage = this.storageSlot.instance;
-    if (!storage) {
-      storage = this.platform.storage.createStorage(this.packageId, this.buildStorageOptions());
-      this.storageSlot.instance = storage;
-      this.storageSlot.initPromise = Promise.resolve(storage);
-    }
+    const storage = this.storageSlot.instance ?? this.openStorageSync();
     if (typeof storage.recoverDeadSessionRuns === "function") {
       const warn = (err: unknown) => {
         console.warn(
@@ -840,7 +867,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
 
     const decl = resolveConfigDeclaration(this.projectConfig.config, key);
     // 委托 RuntimeConfig 五层优先级链单一事实源，取值与历史保护声明同链原子解析
-    const resolved = (await this.ensureRuntimeConfig()).describeWithProtection(key);
+    const resolved = this.ensureRuntimeConfig().describeWithProtection(key);
     // configured 显式判定：仅真实显式来源（override/package/global/env）为 true，
     // default 与整链未命中（source null）均为 false，不得依赖与 "default" 的不等比较
     const configured = resolved.source !== null && resolved.source !== "default";

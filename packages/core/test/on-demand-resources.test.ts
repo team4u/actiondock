@@ -345,7 +345,6 @@ describe("按需装配生命周期边界", () => {
       runtime.setState("k1", 1),
       runtime.setState("k2", 2),
       runtime.setState("k3", 3),
-      runtime.getConfig("k1"),
       runtime.listRuns(),
     ]);
     assert.strictEqual(created, 1, "并发首次状态读取只允许创建一个包存储");
@@ -455,5 +454,42 @@ describe("按需装配生命周期边界", () => {
     }
     assert.throws(() => runtime.events("r"), /is closed/);
     assert.throws(() => runtime.recoverDeadSessionRuns(), /is closed/);
+  });
+
+  it("冷态 getConfig 保持原同步打开模式，不触发 Host 会话级恢复副作用", async () => {
+    const recoveredSessions: Array<string | undefined> = [];
+    const createdStorage = new SqliteRuntimeStorage({ dbPath: ":memory:", packageId: "pkg.cold-config" });
+    createdStorage.recoverDeadSessionRuns = (sid?: string) => {
+      recoveredSessions.push(sid);
+      return 0;
+    };
+    const platform: RuntimePlatform = {
+      ...createNodePlatform(),
+      storage: {
+        createStorage: () => createdStorage,
+        createGlobalStorage: () => new SqliteRuntimeStorage({ dbPath: ":memory:", packageId: "__global__" }),
+      },
+    };
+    const runtime = new DefaultPackageRuntime({
+      projectConfig: {
+        id: "pkg.cold-config",
+        name: "Cold Config",
+        version: "1.0.0",
+        config: { HELLO: { default: "world" } },
+      },
+      hostSessionId: "host-session-1",
+      platform,
+      inMemory: true,
+    });
+
+    const view = await runtime.getConfig("HELLO");
+    assert.strictEqual(view.value, "world");
+    assert.strictEqual(view.source, "default");
+    assert.deepStrictEqual(recoveredSessions, [], "冷态 getConfig 不得触发 Host 会话级运行记录回收");
+    assert.strictEqual((runtime as any).peekExecutionService(), undefined);
+
+    runtime.recoverDeadSessionRuns("explicit-session");
+    assert.deepStrictEqual(recoveredSessions, ["explicit-session"]);
+    await runtime.close();
   });
 });

@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ActionContext, defineAction } from "@actiondock/sdk";
+import { DefaultExecutionService } from "../src/execution/service";
+import { createPackageIdentity } from "../src/runtime/identity";
 import { createPackageRuntime } from "../src/package";
 import { DefaultPackageRuntime } from "../src/package/runtime";
 import { createNodePlatform } from "../src/platform";
@@ -721,5 +723,111 @@ Execute build and then deploy artifact.
     assert.strictEqual(resolverCalled, false);
 
     await app.close();
+  });
+
+  it("runAction 保留直调 execute 语义且不受子类覆写 startAction 影响", async () => {
+    class StartOverridingRuntime extends DefaultPackageRuntime {
+      override async startAction(): Promise<any> {
+        throw new Error("subclass startAction should not be called by runAction");
+      }
+    }
+    const app = new StartOverridingRuntime({
+      projectConfig: {
+        id: "test.subclass.dispatch",
+        name: "Subclass Dispatch",
+        version: "1.0.0",
+        actions: { ping: { entry: "" } },
+      },
+      actions: { ping: defineAction({ run: () => "pong" }) },
+      inMemory: true,
+    });
+
+    const res = await app.runAction("ping", {});
+    assert.strictEqual(res.ok, true);
+    if (res.ok) assert.strictEqual(res.data, "pong");
+    await app.close();
+  });
+
+  it("平台 modules getter 期间通过 setActionInvoker 绑定的最新委托生效", async () => {
+    const basePlatform = createNodePlatform();
+    const invoked: string[] = [];
+    let runtime!: DefaultPackageRuntime;
+    const platform = {
+      ...basePlatform,
+      get modules() {
+        runtime.setActionInvoker(async (child) => {
+          invoked.push(`late:${String(child)}`);
+          return "from-late";
+        });
+        return basePlatform.modules;
+      },
+    };
+    runtime = new DefaultPackageRuntime({
+      projectConfig: {
+        id: "test.late.invoker",
+        name: "Late Invoker",
+        version: "1.0.0",
+        actions: { caller: { entry: "", uses: ["other/target"] } },
+      },
+      actions: {
+        caller: defineAction({
+          uses: ["other/target"],
+          run: async (_input, ctx) => ctx.actions.invoke("other/target", {}),
+        }),
+      },
+      actionInvoker: async () => {
+        invoked.push("initial");
+        return "from-initial";
+      },
+      platform,
+      inMemory: true,
+    });
+
+    const res = await runtime.runAction("caller", {});
+    assert.strictEqual(res.ok, true);
+    if (res.ok) assert.strictEqual(res.data, "from-late");
+    assert.deepStrictEqual(invoked, ["late:other/target"]);
+    await runtime.close();
+  });
+
+  it("缺失动作失败落库保留服务 ownerId、原始 input 与同时间戳 status/finish 事件", async () => {
+    let tick = 0;
+    const tickingClock = {
+      now: () => new Date(1_700_000_000_000 + (++tick)),
+      monotonic: () => tick,
+      sleep: async () => {},
+    };
+    const storage = new SqliteRuntimeStorage({ packageId: "test.missing", dbPath: ":memory:" });
+    const identity = createPackageIdentity({ id: "test.missing" });
+    const service = new DefaultExecutionService({
+      identity,
+      storage,
+      ownerId: "service-owner",
+      clock: tickingClock,
+    });
+    const emitted: any[] = [];
+    const origEmit = service.eventSink.emit.bind(service.eventSink);
+    service.eventSink.emit = (evt) => {
+      emitted.push(evt);
+      origEmit(evt);
+    };
+
+    const res = await service.execute("missing.action", { raw: 1 }, {
+      principalId: "caller-owner",
+      origin: { channel: "http", authenticated: false, viewName: "ops" },
+    });
+    assert.strictEqual(res.ok, false);
+    const rec = await service.get(res.runId);
+    assert.strictEqual(rec?.ownerId, "service-owner");
+    assert.deepStrictEqual(rec?.input, { raw: 1 });
+    assert.deepStrictEqual(rec?.origin, { channel: "http", authenticated: false, viewName: "ops" });
+    assert.strictEqual(emitted.length, 2);
+    assert.strictEqual(emitted[0].sequence, 0);
+    assert.strictEqual(emitted[1].sequence, 1);
+    assert.strictEqual(emitted[0].timestamp, rec?.startedAt);
+    assert.strictEqual(emitted[1].timestamp, rec?.finishedAt);
+    assert.strictEqual(emitted[0].timestamp, emitted[1].timestamp);
+    await service.close();
+    storage.close();
   });
 });
