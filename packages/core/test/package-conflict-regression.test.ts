@@ -1,13 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import {
-  createActionDock,
-  PACKAGE_ID_CONFLICT,
-} from "../src/index";
-import { initProject } from "../src/project/init";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createActionDock, PACKAGE_ID_CONFLICT } from "../src/index";
 import {
   getRegistryFilePath,
   linkPackage,
@@ -19,6 +14,13 @@ import { PackageDiscovery } from "../src/catalog/discovery";
 import { PackageGraphBuilder } from "../src/catalog/graph";
 import { quotePathForCli } from "../src/registry/package-conflict";
 import { runDoctorChecks } from "../src/doctor";
+import {
+  createFixturePackage,
+  createTempDir,
+  removeDir,
+  updatePackageManifest,
+  type DiskPackageSpec,
+} from "./helpers/temp-package";
 
 /**
  * 判断诊断报告文本是否提及指定目录。
@@ -35,33 +37,49 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   let testBaseDir: string;
 
   beforeEach(() => {
-    fakeHome = mkdtempSync(join(tmpdir(), "ad-conflict-home-"));
-    testBaseDir = mkdtempSync(join(tmpdir(), "ad-conflict-test-"));
+    fakeHome = createTempDir("ad-conflict-home-");
+    testBaseDir = createTempDir("ad-conflict-test-");
   });
 
   afterEach(() => {
-    rmSync(fakeHome, { recursive: true, force: true });
-    rmSync(testBaseDir, { recursive: true, force: true });
+    removeDir(fakeHome);
+    removeDir(testBaseDir);
   });
 
-  function createPkg(dir: string, id: string, name?: string): void {
-    initProject(dir, { id, name: name || id });
-    const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-    if (existsSync(rootNodeModules)) {
-      try {
-        symlinkSync(rootNodeModules, join(dir, "node_modules"), "junction");
-      } catch {}
-    }
+  function makePkg(
+    relPath: string,
+    id: string,
+    name?: string,
+    extra: Omit<DiskPackageSpec, "id" | "name"> = {}
+  ): string {
+    return createFixturePackage(join(testBaseDir, relPath), { id, name: name || id, ...extra });
+  }
+
+  function renamePkg(dir: string, newId: string): void {
+    updatePackageManifest(dir, (cfg) => {
+      cfg.id = newId;
+    });
+  }
+
+  function writeHandcraftedRegistry(spec: {
+    packages?: Record<string, { id?: string; name?: string; version?: string; path: string }>;
+    workspaces?: string[];
+  }): void {
+    const linkedAt = new Date().toISOString();
+    const packages = Object.fromEntries(
+      Object.entries(spec.packages ?? {}).map(([key, pkg]) => [
+        key,
+        { id: pkg.id ?? key, name: pkg.name ?? key, version: pkg.version ?? "1.0.0", path: pkg.path, linkedAt },
+      ])
+    );
+    const workspaces = Object.fromEntries((spec.workspaces ?? []).map((wsPath) => [wsPath, { path: wsPath, linkedAt }]));
+    mkdirSync(join(fakeHome, ".actiondock"), { recursive: true });
+    writeFileSync(getRegistryFilePath(fakeHome), JSON.stringify({ version: "2.0.0", packages, workspaces }, null, 2));
   }
 
   it("single package: rejects conflicting link and leaves registry completely intact", async () => {
-    const pkgADir = join(testBaseDir, "pkg-a");
-    const pkgBDir = join(testBaseDir, "pkg-b");
-    mkdirSync(pkgADir, { recursive: true });
-    mkdirSync(pkgBDir, { recursive: true });
-
-    createPkg(pkgADir, "shared.pkg", "Package A");
-    createPkg(pkgBDir, "shared.pkg", "Package B");
+    const pkgADir = makePkg("pkg-a", "shared.pkg", "Package A");
+    const pkgBDir = makePkg("pkg-b", "shared.pkg", "Package B");
 
     // First link succeeds
     const resA = await linkPackage(pkgADir, fakeHome);
@@ -89,13 +107,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   it("workspace: rejects cross-workspace conflict and leaves registry intact", async () => {
     const ws1Dir = join(testBaseDir, "ws1");
     const ws2Dir = join(testBaseDir, "ws2");
-    const sub1 = join(ws1Dir, "tool-x");
-    const sub2 = join(ws2Dir, "tool-x");
-    mkdirSync(sub1, { recursive: true });
-    mkdirSync(sub2, { recursive: true });
-
-    createPkg(sub1, "common.tool", "Tool WS1");
-    createPkg(sub2, "common.tool", "Tool WS2");
+    makePkg("ws1/tool-x", "common.tool", "Tool WS1");
+    makePkg("ws2/tool-x", "common.tool", "Tool WS2");
 
     // Link ws1
     await linkPackage(ws1Dir, fakeHome);
@@ -122,13 +135,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("workspace: rejects duplicate package ID within same workspace during link", async () => {
     const wsDir = join(testBaseDir, "intra-ws");
-    const child1 = join(wsDir, "dir1");
-    const child2 = join(wsDir, "dir2");
-    mkdirSync(child1, { recursive: true });
-    mkdirSync(child2, { recursive: true });
-
-    createPkg(child1, "dupe.id", "Dupe 1");
-    createPkg(child2, "dupe.id", "Dupe 2");
+    makePkg("intra-ws/dir1", "dupe.id", "Dupe 1");
+    makePkg("intra-ws/dir2", "dupe.id", "Dupe 2");
 
     await assert.rejects(
       async () => {
@@ -147,11 +155,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("deduplicates identical realpath and symlinks/junction aliases", async () => {
-    const pkgDir = join(testBaseDir, "pkg-orig");
+    const pkgDir = makePkg("pkg-orig", "alias.tool", "Alias Tool");
     const symlinkDir = join(testBaseDir, "pkg-symlink");
-    mkdirSync(pkgDir, { recursive: true });
-    createPkg(pkgDir, "alias.tool", "Alias Tool");
-
     symlinkSync(pkgDir, symlinkDir, "junction");
 
     // Link original
@@ -166,18 +171,10 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("concurrent conflicting links: at most one succeeds", async () => {
-    const dirA = join(testBaseDir, "race-a");
-    const dirB = join(testBaseDir, "race-b");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
+    const dirA = makePkg("race-a", "race.pkg", "Race A");
+    const dirB = makePkg("race-b", "race.pkg", "Race B");
 
-    createPkg(dirA, "race.pkg", "Race A");
-    createPkg(dirB, "race.pkg", "Race B");
-
-    const results = await Promise.allSettled([
-      linkPackage(dirA, fakeHome),
-      linkPackage(dirB, fakeHome),
-    ]);
+    const results = await Promise.allSettled([linkPackage(dirA, fakeHome), linkPackage(dirB, fakeHome)]);
 
     const fulfilled = results.filter((r) => r.status === "fulfilled");
     const rejected = results.filter((r) => r.status === "rejected");
@@ -190,23 +187,15 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("dynamically added subpackage into workspace causing conflict is detected", async () => {
     const wsDir = join(testBaseDir, "ws-dyn");
-    const standaloneDir = join(testBaseDir, "pkg-dyn");
-    mkdirSync(wsDir, { recursive: true });
-    mkdirSync(standaloneDir, { recursive: true });
-
-    createPkg(standaloneDir, "dyn.tool", "Standalone Tool");
+    const standaloneDir = makePkg("pkg-dyn", "dyn.tool", "Standalone Tool");
     await linkPackage(standaloneDir, fakeHome);
 
     // Link empty workspace first
-    const subInitial = join(wsDir, "sub-initial");
-    mkdirSync(subInitial, { recursive: true });
-    createPkg(subInitial, "initial.tool", "Initial Tool");
+    makePkg("ws-dyn/sub-initial", "initial.tool", "Initial Tool");
     await linkPackage(wsDir, fakeHome);
 
     // Now dynamically add conflicting subproject into workspace
-    const subConflict = join(wsDir, "sub-conflict");
-    mkdirSync(subConflict, { recursive: true });
-    createPkg(subConflict, "dyn.tool", "Conflicting Tool in WS");
+    const subConflict = makePkg("ws-dyn/sub-conflict", "dyn.tool", "Conflicting Tool in WS");
 
     // Dynamic scan via listLinkedPackages must throw PACKAGE_ID_CONFLICT
     assert.throws(
@@ -215,7 +204,7 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
         assert.strictEqual(err.code, PACKAGE_ID_CONFLICT);
         assert.ok(
           (err.details.existingPath === subConflict && err.details.incomingPath === standaloneDir) ||
-          (err.details.existingPath === standaloneDir && err.details.incomingPath === subConflict)
+            (err.details.existingPath === standaloneDir && err.details.incomingPath === subConflict)
         );
         return true;
       }
@@ -225,26 +214,11 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   it("handcrafted historical conflict in registry blocks discovery, Host, and GraphBuilder", async () => {
     const ws1 = join(testBaseDir, "hist-ws1");
     const ws2 = join(testBaseDir, "hist-ws2");
-    const child1 = join(ws1, "sub1");
-    const child2 = join(ws2, "sub2");
-    mkdirSync(child1, { recursive: true });
-    mkdirSync(child2, { recursive: true });
-
-    createPkg(child1, "hist.pkg", "Hist 1");
-    createPkg(child2, "hist.pkg", "Hist 2");
+    const child1 = makePkg("hist-ws1/sub1", "hist.pkg", "Hist 1");
+    makePkg("hist-ws2/sub2", "hist.pkg", "Hist 2");
 
     // Write handcrafted historical conflict with two workspaces containing same ID
-    const regPath = getRegistryFilePath(fakeHome);
-    mkdirSync(join(fakeHome, ".actiondock"), { recursive: true });
-    const regData = {
-      version: "2.0.0",
-      packages: {},
-      workspaces: {
-        [ws1]: { path: ws1, linkedAt: new Date().toISOString() },
-        [ws2]: { path: ws2, linkedAt: new Date().toISOString() },
-      },
-    };
-    writeFileSync(regPath, JSON.stringify(regData, null, 2));
+    writeHandcraftedRegistry({ workspaces: [ws1, ws2] });
 
     // 1. PackageDiscovery discoverSync throws
     const disc = new PackageDiscovery({ customHome: fakeHome });
@@ -253,10 +227,7 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
     // 2. Host creation throws
     await assert.rejects(
       async () => {
-        await createActionDock({
-          type: "local",
-          customHome: fakeHome,
-        });
+        await createActionDock({ type: "local", customHome: fakeHome });
       },
       (err: any) => err.code === PACKAGE_ID_CONFLICT
     );
@@ -278,13 +249,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("scenario: registry links installed B, current project is unlinked dev A with same ID", async () => {
-    const installedB = join(testBaseDir, "installed-b");
-    const devA = join(testBaseDir, "dev-a");
-    mkdirSync(installedB, { recursive: true });
-    mkdirSync(devA, { recursive: true });
-
-    createPkg(installedB, "app.core", "Installed B");
-    createPkg(devA, "app.core", "Dev A");
+    const installedB = makePkg("installed-b", "app.core", "Installed B");
+    const devA = makePkg("dev-a", "app.core", "Dev A");
 
     // Registry only links B (global registry itself has no duplicates!)
     await linkPackage(installedB, fakeHome);
@@ -341,39 +307,14 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("doctor: reports registry.duplicates with status error and allows other checks to complete", async () => {
-    const dir1 = join(testBaseDir, "doc-1");
+    const dir1 = makePkg("doc-1", "doc.tool", "Doc 1");
     const ws2 = join(testBaseDir, "doc-ws2");
-    const child2 = join(ws2, "sub2");
-    mkdirSync(dir1, { recursive: true });
-    mkdirSync(child2, { recursive: true });
+    makePkg("doc-ws2/sub2", "doc.tool", "Doc 2");
 
-    createPkg(dir1, "doc.tool", "Doc 1");
-    createPkg(child2, "doc.tool", "Doc 2");
-
-    const regPath = getRegistryFilePath(fakeHome);
-    mkdirSync(join(fakeHome, ".actiondock"), { recursive: true });
-    writeFileSync(
-      regPath,
-      JSON.stringify(
-        {
-          version: "2.0.0",
-          packages: {
-            "doc.tool": {
-              id: "doc.tool",
-              name: "Doc 1",
-              version: "1.0.0",
-              path: dir1,
-              linkedAt: new Date().toISOString(),
-            },
-          },
-          workspaces: {
-            [ws2]: { path: ws2, linkedAt: new Date().toISOString() },
-          },
-        },
-        null,
-        2
-      )
-    );
+    writeHandcraftedRegistry({
+      packages: { "doc.tool": { name: "Doc 1", path: dir1 } },
+      workspaces: [ws2],
+    });
 
     const report = await runDoctorChecks({ customHome: fakeHome, cwd: fakeHome });
     assert.strictEqual(report.ok, false);
@@ -391,49 +332,18 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("doctor allowlist: does not leak unallowed package paths into report", async () => {
-    const unallowed1 = join(testBaseDir, "unauth-1");
+    const unallowed1 = makePkg("unauth-1", "secret.tool", "Secret 1");
     const unallowedWs = join(testBaseDir, "unauth-ws");
-    const unallowed2 = join(unallowedWs, "sub");
-    const allowedDir = join(testBaseDir, "allowed-pkg");
-    mkdirSync(unallowed1, { recursive: true });
-    mkdirSync(unallowed2, { recursive: true });
-    mkdirSync(allowedDir, { recursive: true });
+    const unallowed2 = makePkg("unauth-ws/sub", "secret.tool", "Secret 2");
+    const allowedDir = makePkg("allowed-pkg", "public.tool", "Public Tool");
 
-    createPkg(unallowed1, "secret.tool", "Secret 1");
-    createPkg(unallowed2, "secret.tool", "Secret 2");
-    createPkg(allowedDir, "public.tool", "Public Tool");
-
-    const regPath = getRegistryFilePath(fakeHome);
-    mkdirSync(join(fakeHome, ".actiondock"), { recursive: true });
-    writeFileSync(
-      regPath,
-      JSON.stringify(
-        {
-          version: "2.0.0",
-          packages: {
-            "public.tool": {
-              id: "public.tool",
-              name: "Public Tool",
-              version: "1.0.0",
-              path: allowedDir,
-              linkedAt: new Date().toISOString(),
-            },
-            "secret.tool": {
-              id: "secret.tool",
-              name: "Secret 1",
-              version: "1.0.0",
-              path: unallowed1,
-              linkedAt: new Date().toISOString(),
-            },
-          },
-          workspaces: {
-            [unallowedWs]: { path: unallowedWs, linkedAt: new Date().toISOString() },
-          },
-        },
-        null,
-        2
-      )
-    );
+    writeHandcraftedRegistry({
+      packages: {
+        "public.tool": { name: "Public Tool", path: allowedDir },
+        "secret.tool": { name: "Secret 1", path: unallowed1 },
+      },
+      workspaces: [unallowedWs],
+    });
 
     // Run doctor with packageAllowlist restricted to 'public.tool'
     const report = await runDoctorChecks({
@@ -454,45 +364,16 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("doctor explicit packageIdOrPath + allowlist does not crash or leak unauthorized paths", async () => {
     const unallowedWs = join(testBaseDir, "secret-ws");
-    const unallowedChild = join(unallowedWs, "sub");
-    const allowedDir = join(testBaseDir, "explicit-allowed");
-    mkdirSync(unallowedChild, { recursive: true });
-    mkdirSync(allowedDir, { recursive: true });
+    makePkg("secret-ws/sub", "secret.conflict", "Secret 1");
+    const allowedDir = makePkg("explicit-allowed", "public.tool", "Public Tool");
 
-    createPkg(unallowedChild, "secret.conflict", "Secret 1");
-    createPkg(allowedDir, "public.tool", "Public Tool");
-
-    const regPath = getRegistryFilePath(fakeHome);
-    mkdirSync(join(fakeHome, ".actiondock"), { recursive: true });
-    writeFileSync(
-      regPath,
-      JSON.stringify(
-        {
-          version: "2.0.0",
-          packages: {
-            "public.tool": {
-              id: "public.tool",
-              name: "Public Tool",
-              version: "1.0.0",
-              path: allowedDir,
-              linkedAt: new Date().toISOString(),
-            },
-            "secret.conflict": {
-              id: "secret.conflict",
-              name: "Secret Dup",
-              version: "1.0.0",
-              path: join(testBaseDir, "secret-dup"),
-              linkedAt: new Date().toISOString(),
-            },
-          },
-          workspaces: {
-            [unallowedWs]: { path: unallowedWs, linkedAt: new Date().toISOString() },
-          },
-        },
-        null,
-        2
-      )
-    );
+    writeHandcraftedRegistry({
+      packages: {
+        "public.tool": { name: "Public Tool", path: allowedDir },
+        "secret.conflict": { name: "Secret Dup", path: join(testBaseDir, "secret-dup") },
+      },
+      workspaces: [unallowedWs],
+    });
 
     // Call runDoctorChecks with explicit packageIdOrPath: 'public.tool' and packageAllowlist
     const report = await runDoctorChecks({
@@ -511,39 +392,14 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("doctor registry conflict failure does not mark dependencies or uses as ok", async () => {
-    const dir1 = join(testBaseDir, "doc-fail-1");
+    const dir1 = makePkg("doc-fail-1", "fail.tool", "Doc 1");
     const ws2 = join(testBaseDir, "doc-fail-ws2");
-    const child2 = join(ws2, "sub2");
-    mkdirSync(dir1, { recursive: true });
-    mkdirSync(child2, { recursive: true });
+    makePkg("doc-fail-ws2/sub2", "fail.tool", "Doc 2");
 
-    createPkg(dir1, "fail.tool", "Doc 1");
-    createPkg(child2, "fail.tool", "Doc 2");
-
-    const regPath = getRegistryFilePath(fakeHome);
-    mkdirSync(join(fakeHome, ".actiondock"), { recursive: true });
-    writeFileSync(
-      regPath,
-      JSON.stringify(
-        {
-          version: "2.0.0",
-          packages: {
-            "fail.tool": {
-              id: "fail.tool",
-              name: "Doc 1",
-              version: "1.0.0",
-              path: dir1,
-              linkedAt: new Date().toISOString(),
-            },
-          },
-          workspaces: {
-            [ws2]: { path: ws2, linkedAt: new Date().toISOString() },
-          },
-        },
-        null,
-        2
-      )
-    );
+    writeHandcraftedRegistry({
+      packages: { "fail.tool": { name: "Doc 1", path: dir1 } },
+      workspaces: [ws2],
+    });
 
     const report = await runDoctorChecks({ customHome: fakeHome, cwd: fakeHome });
     assert.strictEqual(report.ok, false);
@@ -558,33 +414,12 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("host ignores stale/missing linked paths without false package conflict", async () => {
-    const activeDir = join(testBaseDir, "active-host-pkg");
+    const activeDir = makePkg("active-host-pkg", "stale.test", "Active");
     const missingDir = join(testBaseDir, "missing-old-pkg");
-    mkdirSync(activeDir, { recursive: true });
-    createPkg(activeDir, "stale.test", "Active");
 
-    const regPath = getRegistryFilePath(fakeHome);
-    mkdirSync(join(fakeHome, ".actiondock"), { recursive: true });
-    writeFileSync(
-      regPath,
-      JSON.stringify(
-        {
-          version: "2.0.0",
-          packages: {
-            "stale.test": {
-              id: "stale.test",
-              name: "Old Stale",
-              version: "1.0.0",
-              path: missingDir,
-              linkedAt: new Date().toISOString(),
-            },
-          },
-          workspaces: {},
-        },
-        null,
-        2
-      )
-    );
+    writeHandcraftedRegistry({
+      packages: { "stale.test": { name: "Old Stale", path: missingDir } },
+    });
 
     // Starting host with activeDir must NOT falsely throw PACKAGE_ID_CONFLICT against missingDir
     const hostService = await createActionDock({
@@ -604,24 +439,17 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("workspace child package manifest rename does not trigger false conflict on old cached ID", async () => {
     const wsA = join(testBaseDir, "ws-a");
-    const childA = join(wsA, "sub-a");
-    mkdirSync(childA, { recursive: true });
-    createPkg(childA, "review.original", "Original A");
+    const childA = makePkg("ws-a/sub-a", "review.original", "Original A");
 
     // Link workspace A
     await linkPackage(wsA, fakeHome);
 
     // Now rename child A manifest ID to 'review.renamed' (simulating git branch switch or rename)
-    const cfgPathA = join(childA, "actiondock.json");
-    const cfgA = JSON.parse(readFileSync(cfgPathA, "utf-8"));
-    cfgA.id = "review.renamed";
-    writeFileSync(cfgPathA, JSON.stringify(cfgA, null, 2) + "\n");
+    renamePkg(childA, "review.renamed");
 
     // Workspace B contains 'review.original'
     const wsB = join(testBaseDir, "ws-b");
-    const childB = join(wsB, "sub-b");
-    mkdirSync(childB, { recursive: true });
-    createPkg(childB, "review.original", "Original B");
+    makePkg("ws-b/sub-b", "review.original", "Original B");
 
     // Linking workspace B must succeed without false conflict!
     const linkBRes = await linkPackage(wsB, fakeHome);
@@ -635,30 +463,19 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("quotes POSIX repair paths without expanding shell operators or variables", () => {
     const path = "/tmp/Agent tools/Bob's $cache;`tool";
-    assert.strictEqual(
-      quotePathForCli(path, "linux"),
-      "'/tmp/Agent tools/Bob'\\''s $cache;`tool'"
-    );
+    assert.strictEqual(quotePathForCli(path, "linux"), "'/tmp/Agent tools/Bob'\\''s $cache;`tool'");
     assert.strictEqual(quotePathForCli("/tmp/a;b", "linux"), "'/tmp/a;b'");
   });
 
   it("quotes PowerShell repair paths while preserving backslashes and literal special characters", () => {
     const path = "D:\\Agent tools\\Bob's $cache\\`tool";
-    assert.strictEqual(
-      quotePathForCli(path, "win32"),
-      "'D:\\Agent tools\\Bob''s $cache\\`tool'"
-    );
+    assert.strictEqual(quotePathForCli(path, "win32"), "'D:\\Agent tools\\Bob''s $cache\\`tool'");
   });
 
   it("discovery and graph retain workspaceRoot and format quoted path for spaces in conflict hint", async () => {
     const wsWithSpace = join(testBaseDir, "workspace with space");
-    const child = join(wsWithSpace, "child pkg");
-    const devDir = join(testBaseDir, "dev local");
-    mkdirSync(child, { recursive: true });
-    mkdirSync(devDir, { recursive: true });
-
-    createPkg(child, "space.tool", "Child Tool");
-    createPkg(devDir, "space.tool", "Dev Tool");
+    const child = makePkg("workspace with space/child pkg", "space.tool", "Child Tool");
+    const devDir = makePkg("dev local", "space.tool", "Dev Tool");
 
     await linkPackage(wsWithSpace, fakeHome);
 
@@ -689,26 +506,16 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("regression 1: stale entry does not block live candidate; conflicting link fails atomically and leaves registry file intact", async () => {
-    const dirA = join(testBaseDir, "stale-live-a");
-    const dirB = join(testBaseDir, "stale-live-b");
-    const dirC = join(testBaseDir, "stale-live-c");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-    mkdirSync(dirC, { recursive: true });
-
-    createPkg(dirA, "app.x", "App X");
-    createPkg(dirB, "app.y", "App Y");
-    createPkg(dirC, "app.x", "App X Candidate");
+    const dirA = makePkg("stale-live-a", "app.x", "App X");
+    const dirB = makePkg("stale-live-b", "app.y", "App Y");
+    const dirC = makePkg("stale-live-c", "app.x", "App X Candidate");
 
     await linkPackage(dirA, fakeHome);
     await linkPackage(dirB, fakeHome);
 
     // 删除 dirA，将 dirB 的清单 ID 改为 app.x
-    rmSync(dirA, { recursive: true, force: true });
-    const cfgPathB = join(dirB, "actiondock.json");
-    const cfgB = JSON.parse(readFileSync(cfgPathB, "utf-8"));
-    cfgB.id = "app.x";
-    writeFileSync(cfgPathB, JSON.stringify(cfgB, null, 2) + "\n");
+    removeDir(dirA);
+    renamePkg(dirB, "app.x");
 
     // listLinkedPackages 必须返回存活的 dirB，陈旧的 dirA 不得占住有效身份
     const effectiveList = listLinkedPackages(fakeHome);
@@ -734,21 +541,12 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("regression 2: rename-preserves-source, unlink without revival, and unlink by path survives conflict", async () => {
-    const dirA = join(testBaseDir, "rename-pkg-a");
-    const dirB = join(testBaseDir, "rename-pkg-b");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-
-    createPkg(dirA, "old.id", "Package A");
+    const dirA = makePkg("rename-pkg-a", "old.id", "Package A");
     await linkPackage(dirA, fakeHome);
 
     // 改名 A 为 new.id，并链接具有 old.id 的 B
-    const cfgPathA = join(dirA, "actiondock.json");
-    const cfgA = JSON.parse(readFileSync(cfgPathA, "utf-8"));
-    cfgA.id = "new.id";
-    writeFileSync(cfgPathA, JSON.stringify(cfgA, null, 2) + "\n");
-
-    createPkg(dirB, "old.id", "Package B");
+    renamePkg(dirA, "new.id");
+    const dirB = makePkg("rename-pkg-b", "old.id", "Package B");
     await linkPackage(dirB, fakeHome);
 
     // 两个来源均必须保留，不能相互覆盖丢包
@@ -766,9 +564,7 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
     // 冲突场景下仍可通过工作区路径强制解除链接
     const wsDir = join(testBaseDir, "conflict-ws");
-    const wsChild = join(wsDir, "conflict-child");
-    mkdirSync(wsChild, { recursive: true });
-    createPkg(wsChild, "old.id", "Conflict Child");
+    makePkg("conflict-ws/conflict-child", "old.id", "Conflict Child");
     const regFilePath = getRegistryFilePath(fakeHome);
     const regData = JSON.parse(readFileSync(regFilePath, "utf-8"));
     regData.workspaces = regData.workspaces || {};
@@ -785,13 +581,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("regression 3: exact ID match takes priority over slug match without false conflict", async () => {
-    const dirCurrent = join(testBaseDir, "exact-slug-current");
-    const dirLinked = join(testBaseDir, "exact-slug-linked");
-    mkdirSync(dirCurrent, { recursive: true });
-    mkdirSync(dirLinked, { recursive: true });
-
-    createPkg(dirCurrent, "tools", "Current Tools");
-    createPkg(dirLinked, "team.tools", "Team Tools");
+    const dirCurrent = makePkg("exact-slug-current", "tools", "Current Tools");
+    const dirLinked = makePkg("exact-slug-linked", "team.tools", "Team Tools");
     await linkPackage(dirLinked, fakeHome);
 
     // 当前工程完整 ID 为 tools，外部链接包短名亦为 tools；必须准确解析为当前工程，绝不能抛 PACKAGE_ID_CONFLICT
@@ -799,12 +590,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
     assert.strictEqual(resolved, dirCurrent);
 
     // 当两工程均仅命中短名时，当前所在工程优先
-    const dirA = join(testBaseDir, "short-name-a");
-    const dirB = join(testBaseDir, "short-name-b");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-    createPkg(dirA, "team.a.tools", "Tools A");
-    createPkg(dirB, "team.b.tools", "Tools B");
+    const dirA = makePkg("short-name-a", "team.a.tools", "Tools A");
+    const dirB = makePkg("short-name-b", "team.b.tools", "Tools B");
     await linkPackage(dirB, fakeHome);
 
     const resolvedShort = resolvePackageRoot("tools", dirA, fakeHome);
@@ -812,16 +599,11 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("regression 4: deleted / missing linked directory does not trigger false conflict with live project", async () => {
-    const dirLive = join(testBaseDir, "missing-live");
-    const dirStale = join(testBaseDir, "missing-stale");
-    mkdirSync(dirLive, { recursive: true });
-    mkdirSync(dirStale, { recursive: true });
-
-    createPkg(dirLive, "same.id", "Live Pkg");
-    createPkg(dirStale, "same.id", "Stale Pkg");
+    const dirLive = makePkg("missing-live", "same.id", "Live Pkg");
+    const dirStale = makePkg("missing-stale", "same.id", "Stale Pkg");
 
     await linkPackage(dirStale, fakeHome);
-    rmSync(dirStale, { recursive: true, force: true });
+    removeDir(dirStale);
 
     // 外部已链接包已从磁盘删除，当前工程依然可按 ID 正常解析，陈旧来源不抛身份冲突
     const resolved = resolvePackageRoot("same.id", dirLive, fakeHome);
@@ -830,13 +612,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("regression 5: corrupted workspace and standalone sources keep diagnostics, without faking valid identity or leaking unauthorized paths", async () => {
     const wsDir = join(testBaseDir, "corrupt-ws");
-    const validChild = join(wsDir, "valid-child");
-    const brokenChild = join(wsDir, "broken-child");
-    mkdirSync(validChild, { recursive: true });
-    mkdirSync(brokenChild, { recursive: true });
-
-    createPkg(validChild, "valid.pkg", "Valid");
-    createPkg(brokenChild, "broken.pkg", "Broken");
+    makePkg("corrupt-ws/valid-child", "valid.pkg", "Valid");
+    const brokenChild = makePkg("corrupt-ws/broken-child", "broken.pkg", "Broken");
     await linkPackage(wsDir, fakeHome);
 
     // 将 brokenChild 写为损坏的 JSON
@@ -879,12 +656,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
     assert.ok(!reportMentionsPath(reportLimited, brokenChild));
 
     // 4. 损坏的独立包不冒充有效身份触发与存活工程的 PACKAGE_ID_CONFLICT
-    const standaloneBroken = join(testBaseDir, "standalone-broken");
-    const currentLive = join(testBaseDir, "current-live");
-    mkdirSync(standaloneBroken, { recursive: true });
-    mkdirSync(currentLive, { recursive: true });
-    createPkg(standaloneBroken, "shared.identity", "Broken Standalone");
-    createPkg(currentLive, "shared.identity", "Current Live");
+    const standaloneBroken = makePkg("standalone-broken", "shared.identity", "Broken Standalone");
+    const currentLive = makePkg("current-live", "shared.identity", "Current Live");
 
     await linkPackage(standaloneBroken, fakeHome);
     writeFileSync(join(standaloneBroken, "actiondock.json"), "{ corrupt json");
@@ -894,13 +667,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("regression 6: doctor locateProject considers cwd under allowlist and detects conflict with registered package", async () => {
-    const dirA = join(testBaseDir, "doctor-cwd-a");
-    const dirB = join(testBaseDir, "doctor-cwd-b");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-
-    createPkg(dirA, "app.a", "App A");
-    createPkg(dirB, "app.a", "App B");
+    const dirA = makePkg("doctor-cwd-a", "app.a", "App A");
+    const dirB = makePkg("doctor-cwd-b", "app.a", "App B");
 
     // 只有 A，无链接 B：指定 packageIdOrPath='app.a' 且白名单限制为 ['app.a'] 时必须定位到 A
     const reportOwn = await runDoctorChecks({
@@ -926,27 +694,13 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("regression 7: doctor uses closure verifies live cross-package dependency under allowlist without false missing warning or path leakage", async () => {
-    const dirApp = join(testBaseDir, "closure-app");
-    const dirDep = join(testBaseDir, "closure-dep");
-    mkdirSync(dirApp, { recursive: true });
-    mkdirSync(dirDep, { recursive: true });
-
-    createPkg(dirApp, "app.main", "App Main");
-    createPkg(dirDep, "dep.lib", "Dep Lib");
-
     // 在 app.main 中声明 uses: ['dep.lib/ping']
-    const actDir = join(dirApp, "actions");
-    mkdirSync(actDir, { recursive: true });
-    writeFileSync(join(actDir, "call.ts"), "export default { run: () => ({}) };\n");
-    const cfgPath = join(dirApp, "actiondock.json");
-    const cfg = JSON.parse(readFileSync(cfgPath, "utf-8"));
-    cfg.actions = {
-      ping: {
-        entry: "actions/call.ts",
-        uses: ["dep.lib/ping"],
+    const dirApp = makePkg("closure-app", "app.main", "App Main", {
+      actions: {
+        ping: { entry: "actions/call.ts", source: "export default { run: () => ({}) };\n", uses: ["dep.lib/ping"] },
       },
-    };
-    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+    });
+    const dirDep = makePkg("closure-dep", "dep.lib", "Dep Lib");
 
     await linkPackage(dirDep, fakeHome);
 
@@ -962,30 +716,16 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("sequential renaming preserves all sources across multiple packages without dropping records", async () => {
-    const dirA = join(testBaseDir, "rename-a");
-    const dirB = join(testBaseDir, "rename-b");
-    const dirC = join(testBaseDir, "rename-c");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-    mkdirSync(dirC, { recursive: true });
-
-    createPkg(dirA, "old.id", "Pkg A");
-    createPkg(dirB, "new.id", "Pkg B");
-    createPkg(dirC, "extra.id", "Pkg C");
+    const dirA = makePkg("rename-a", "old.id", "Pkg A");
+    const dirB = makePkg("rename-b", "new.id", "Pkg B");
+    const dirC = makePkg("rename-c", "extra.id", "Pkg C");
 
     await linkPackage(dirA, fakeHome);
     await linkPackage(dirB, fakeHome);
 
     // 修改 A -> new.id, B -> other.id
-    const cfgPathA = join(dirA, "actiondock.json");
-    const cfgA = JSON.parse(readFileSync(cfgPathA, "utf-8"));
-    cfgA.id = "new.id";
-    writeFileSync(cfgPathA, JSON.stringify(cfgA, null, 2) + "\n");
-
-    const cfgPathB = join(dirB, "actiondock.json");
-    const cfgB = JSON.parse(readFileSync(cfgPathB, "utf-8"));
-    cfgB.id = "other.id";
-    writeFileSync(cfgPathB, JSON.stringify(cfgB, null, 2) + "\n");
+    renamePkg(dirA, "new.id");
+    renamePkg(dirB, "other.id");
 
     // 链接无关 C
     await linkPackage(dirC, fakeHome);
@@ -1005,30 +745,16 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("swapping package IDs preserves all sources without dropping entries", async () => {
-    const dirA = join(testBaseDir, "swap-a");
-    const dirB = join(testBaseDir, "swap-b");
-    const dirC = join(testBaseDir, "swap-c");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-    mkdirSync(dirC, { recursive: true });
-
-    createPkg(dirA, "one.id", "Pkg A");
-    createPkg(dirB, "two.id", "Pkg B");
-    createPkg(dirC, "c.id", "Pkg C");
+    const dirA = makePkg("swap-a", "one.id", "Pkg A");
+    const dirB = makePkg("swap-b", "two.id", "Pkg B");
+    const dirC = makePkg("swap-c", "c.id", "Pkg C");
 
     await linkPackage(dirA, fakeHome);
     await linkPackage(dirB, fakeHome);
 
     // 交换清单 ID: A -> two.id, B -> one.id
-    const cfgPathA = join(dirA, "actiondock.json");
-    const cfgA = JSON.parse(readFileSync(cfgPathA, "utf-8"));
-    cfgA.id = "two.id";
-    writeFileSync(cfgPathA, JSON.stringify(cfgA, null, 2) + "\n");
-
-    const cfgPathB = join(dirB, "actiondock.json");
-    const cfgB = JSON.parse(readFileSync(cfgPathB, "utf-8"));
-    cfgB.id = "one.id";
-    writeFileSync(cfgPathB, JSON.stringify(cfgB, null, 2) + "\n");
+    renamePkg(dirA, "two.id");
+    renamePkg(dirB, "one.id");
 
     // 链接无关 C 触发锁内索引同步
     await linkPackage(dirC, fakeHome);
@@ -1048,27 +774,15 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("unlink by live renamed ID targets valid source rather than stale raw key", async () => {
-    const dirA = join(testBaseDir, "unlink-a");
-    const dirB = join(testBaseDir, "unlink-b");
-    mkdirSync(dirA, { recursive: true });
-    mkdirSync(dirB, { recursive: true });
-
-    createPkg(dirA, "old.id", "Pkg A");
-    createPkg(dirB, "new.id", "Pkg B");
+    const dirA = makePkg("unlink-a", "old.id", "Pkg A");
+    const dirB = makePkg("unlink-b", "new.id", "Pkg B");
 
     await linkPackage(dirA, fakeHome);
     await linkPackage(dirB, fakeHome);
 
     // 修改 A -> new.id, B -> other.id（不重新 link）
-    const cfgPathA = join(dirA, "actiondock.json");
-    const cfgA = JSON.parse(readFileSync(cfgPathA, "utf-8"));
-    cfgA.id = "new.id";
-    writeFileSync(cfgPathA, JSON.stringify(cfgA, null, 2) + "\n");
-
-    const cfgPathB = join(dirB, "actiondock.json");
-    const cfgB = JSON.parse(readFileSync(cfgPathB, "utf-8"));
-    cfgB.id = "other.id";
-    writeFileSync(cfgPathB, JSON.stringify(cfgB, null, 2) + "\n");
+    renamePkg(dirA, "new.id");
+    renamePkg(dirB, "other.id");
 
     // 不做 relink，按 new.id 执行 unlink
     const removed = await unlinkPackage("new.id", fakeHome);
@@ -1082,26 +796,18 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("reverse insertion order of stale record and valid renamed source resolves correctly", async () => {
-    const dirLive = join(testBaseDir, "rev-live");
-    const dirStale = join(testBaseDir, "rev-stale");
-    mkdirSync(dirLive, { recursive: true });
-    mkdirSync(dirStale, { recursive: true });
-
-    createPkg(dirLive, "y.id", "Live Pkg");
-    createPkg(dirStale, "x.id", "Stale Pkg");
+    const dirLive = makePkg("rev-live", "y.id", "Live Pkg");
+    const dirStale = makePkg("rev-stale", "x.id", "Stale Pkg");
 
     // 先 link Live(y)，后 link Stale(x)
     await linkPackage(dirLive, fakeHome);
     await linkPackage(dirStale, fakeHome);
 
     // 删除 Stale 目录
-    rmSync(dirStale, { recursive: true, force: true });
+    removeDir(dirStale);
 
     // Live 改名为 x.id
-    const cfgPath = join(dirLive, "actiondock.json");
-    const cfg = JSON.parse(readFileSync(cfgPath, "utf-8"));
-    cfg.id = "x.id";
-    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+    renamePkg(dirLive, "x.id");
 
     const list = listLinkedPackages(fakeHome);
     const item = list.find((p) => p.id === "x.id");
@@ -1110,13 +816,8 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("resolving by slug throws PACKAGE_ID_CONFLICT when current project and linked package share identical full ID", async () => {
-    const dirCurrent = join(testBaseDir, "slug-curr");
-    const dirLinked = join(testBaseDir, "slug-link");
-    mkdirSync(dirCurrent, { recursive: true });
-    mkdirSync(dirLinked, { recursive: true });
-
-    createPkg(dirCurrent, "team.tools", "Current Tools");
-    createPkg(dirLinked, "team.tools", "Linked Tools");
+    const dirCurrent = makePkg("slug-curr", "team.tools", "Current Tools");
+    const dirLinked = makePkg("slug-link", "team.tools", "Linked Tools");
 
     await linkPackage(dirLinked, fakeHome);
 
@@ -1133,21 +834,15 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("unrelated global conflicts do not break direct parameterless resolve or explicit path lookup", async () => {
     const wsDir = join(testBaseDir, "unrelated-ws");
-    const child1 = join(wsDir, "child1");
-    mkdirSync(child1, { recursive: true });
-    createPkg(child1, "unrelated.id", "Child 1");
+    makePkg("unrelated-ws/child1", "unrelated.id", "Child 1");
 
     await linkPackage(wsDir, fakeHome);
 
     // 在工作区内新增同 ID 子包引入动态扫描冲突
-    const child2 = join(wsDir, "child2");
-    mkdirSync(child2, { recursive: true });
-    createPkg(child2, "unrelated.id", "Child 2");
+    makePkg("unrelated-ws/child2", "unrelated.id", "Child 2");
 
     // 独立当前包
-    const currentDir = join(testBaseDir, "independent-curr");
-    mkdirSync(currentDir, { recursive: true });
-    createPkg(currentDir, "local.id", "Local Current");
+    const currentDir = makePkg("independent-curr", "local.id", "Local Current");
 
     // 1. 无参数 resolvePackageRoot(undefined, currentDir, fakeHome) 返回 currentDir
     const resolvedSelf = resolvePackageRoot(undefined, currentDir, fakeHome);
@@ -1170,35 +865,18 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("restricted doctor confirms live dependency after rename without false missing alarm or physical path leakage", async () => {
-    const dirApp = join(testBaseDir, "dep-rename-app");
-    const dirDep = join(testBaseDir, "dep-rename-dep");
-    mkdirSync(dirApp, { recursive: true });
-    mkdirSync(dirDep, { recursive: true });
-
-    createPkg(dirApp, "app.main", "App Main");
-    createPkg(dirDep, "dep.before", "Dep Lib");
-
     // app.main 使用 dep.after/ping
-    const actDir = join(dirApp, "actions");
-    mkdirSync(actDir, { recursive: true });
-    writeFileSync(join(actDir, "call.ts"), "export default { run: () => ({}) };\n");
-    const cfgAppPath = join(dirApp, "actiondock.json");
-    const cfgApp = JSON.parse(readFileSync(cfgAppPath, "utf-8"));
-    cfgApp.actions = {
-      ping: {
-        entry: "actions/call.ts",
-        uses: ["dep.after/ping"],
+    const dirApp = makePkg("dep-rename-app", "app.main", "App Main", {
+      actions: {
+        ping: { entry: "actions/call.ts", source: "export default { run: () => ({}) };\n", uses: ["dep.after/ping"] },
       },
-    };
-    writeFileSync(cfgAppPath, JSON.stringify(cfgApp, null, 2) + "\n");
+    });
+    const dirDep = makePkg("dep-rename-dep", "dep.before", "Dep Lib");
 
     await linkPackage(dirDep, fakeHome);
 
     // 将 dep 清单 ID 改为 dep.after（不重新 link）
-    const cfgDepPath = join(dirDep, "actiondock.json");
-    const cfgDep = JSON.parse(readFileSync(cfgDepPath, "utf-8"));
-    cfgDep.id = "dep.after";
-    writeFileSync(cfgDepPath, JSON.stringify(cfgDep, null, 2) + "\n");
+    renamePkg(dirDep, "dep.after");
 
     // 受限体检 app.main，白名单限制为 ['app.main']
     const report = await runDoctorChecks({
@@ -1214,9 +892,7 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("new corrupted workspace child without cache triggers global doctor error while allowlist prevents path leakage", async () => {
     const wsDir = join(testBaseDir, "uncached-broken-ws");
-    const childKnown = join(wsDir, "child-known");
-    mkdirSync(childKnown, { recursive: true });
-    createPkg(childKnown, "known.id", "Known Child");
+    makePkg("uncached-broken-ws/child-known", "known.id", "Known Child");
 
     // 先 link 只有 known.id 的 workspace
     await linkPackage(wsDir, fakeHome);
@@ -1227,10 +903,7 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
     writeFileSync(join(childBroken, "actiondock.json"), "{ invalid manifest json");
 
     // 全局 doctor 必须 ok: false，且包含 registry 类别错误
-    const reportGlobal = await runDoctorChecks({
-      cwd: fakeHome,
-      customHome: fakeHome,
-    });
+    const reportGlobal = await runDoctorChecks({ cwd: fakeHome, customHome: fakeHome });
     assert.strictEqual(reportGlobal.ok, false);
     const errCheck = reportGlobal.checks.find((c) => c.category === "registry" && c.status === "error");
     assert.ok(errCheck);
@@ -1247,27 +920,13 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   it("HTTP doctor route confirms live dependency without false missing warning or path leakage under restricted allowlist", async () => {
     const { handleDoctorRoute } = await import("../src/server/routes/doctor");
 
-    const dirApp = join(testBaseDir, "http-app");
-    const dirDep = join(testBaseDir, "http-dep");
-    mkdirSync(dirApp, { recursive: true });
-    mkdirSync(dirDep, { recursive: true });
-
-    createPkg(dirApp, "app.a", "App A");
-    createPkg(dirDep, "dep.b", "Dep B");
-
     // app.a 动作 ping 声明 uses: ['dep.b/ping']
-    const actDir = join(dirApp, "actions");
-    mkdirSync(actDir, { recursive: true });
-    writeFileSync(join(actDir, "ping.ts"), "export default { run: () => ({}) };\n");
-    const cfgPath = join(dirApp, "actiondock.json");
-    const cfg = JSON.parse(readFileSync(cfgPath, "utf-8"));
-    cfg.actions = {
-      ping: {
-        entry: "actions/ping.ts",
-        uses: ["dep.b/ping"],
+    const dirApp = makePkg("http-app", "app.a", "App A", {
+      actions: {
+        ping: { entry: "actions/ping.ts", source: "export default { run: () => ({}) };\n", uses: ["dep.b/ping"] },
       },
-    };
-    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+    });
+    const dirDep = makePkg("http-dep", "dep.b", "Dep B");
 
     // 挂载已链接依赖 dep.b
     await linkPackage(dirDep, fakeHome);
@@ -1302,15 +961,11 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
   });
 
   it("workspace link relative '.' does not prune unrelated standalone packages with undefined workspaceRoot", async () => {
-    const outsideDir = join(testBaseDir, "outside-pkg");
-    mkdirSync(outsideDir, { recursive: true });
-    createPkg(outsideDir, "unique.id", "Unique Outside Package");
+    const outsideDir = makePkg("outside-pkg", "unique.id", "Unique Outside Package");
     await linkPackage(outsideDir, fakeHome);
 
     const wsDir = join(testBaseDir, "rel-ws");
-    const childDir = join(wsDir, "child-pkg");
-    mkdirSync(childDir, { recursive: true });
-    createPkg(childDir, "child.id", "Child Package");
+    const childDir = makePkg("rel-ws/child-pkg", "child.id", "Child Package");
 
     const savedCwd = process.cwd();
     process.chdir(wsDir);
@@ -1331,9 +986,7 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
 
   it("corrupted workspace child remains in restricted allowlist doctor checks after unrelated standalone link", async () => {
     const wsDir = join(testBaseDir, "ws-with-broken");
-    const childDir = join(wsDir, "child-broken");
-    mkdirSync(childDir, { recursive: true });
-    createPkg(childDir, "broken.id", "Broken Child");
+    const childDir = makePkg("ws-with-broken/child-broken", "broken.id", "Broken Child");
 
     // 先正常 link 该工作区
     await linkPackage(wsDir, fakeHome);
@@ -1351,9 +1004,7 @@ describe("Package ID Conflict Resolution & Identity Uniqueness Regressions", () 
     assert.ok(reportMentionsPath(report1, childDir));
 
     // link 无关 standalone 包
-    const unrelatedDir = join(testBaseDir, "standalone-unrelated");
-    mkdirSync(unrelatedDir, { recursive: true });
-    createPkg(unrelatedDir, "unrelated.id", "Unrelated Standalone");
+    const unrelatedDir = makePkg("standalone-unrelated", "unrelated.id", "Unrelated Standalone");
     await linkPackage(unrelatedDir, fakeHome);
 
     // 再次以同白名单执行 doctor，仍应为 ok: false 且包含损坏子包路径
