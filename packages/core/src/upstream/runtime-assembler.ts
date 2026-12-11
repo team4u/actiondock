@@ -138,21 +138,30 @@ export function buildUpstreamProjectConfig(
  */
 class UpstreamSyntheticPackageRuntime extends DefaultPackageRuntime {
   private readonly upstreamEntry: ResolvedUpstreamEntry;
+  private readonly hasSnapshot: boolean;
   private readonly runMetaMap: Map<string, ActiveRunMeta>;
   private readonly requestTimeoutMap: Map<string, number>;
   private readonly runtimeOpts: PackageRuntimeInternalOptions;
+  private closed = false;
 
   constructor(
     entry: ResolvedUpstreamEntry,
+    hasSnapshot: boolean,
     options: PackageRuntimeInternalOptions,
     runMetaMap: Map<string, ActiveRunMeta>,
     requestTimeoutMap: Map<string, number>
   ) {
     super(options);
     this.upstreamEntry = entry;
+    this.hasSnapshot = hasSnapshot;
     this.runMetaMap = runMetaMap;
     this.requestTimeoutMap = requestTimeoutMap;
     this.runtimeOpts = options;
+  }
+
+  override async close(options?: { graceMs?: number }): Promise<void> {
+    this.closed = true;
+    await super.close(options);
   }
 
   private normalizeLocalActionId(id: string): string {
@@ -217,7 +226,33 @@ class UpstreamSyntheticPackageRuntime extends DefaultPackageRuntime {
     input: JsonValue,
     context: InvocationContext
   ): Promise<ExecutionTicket> {
+    if (this.closed) {
+      return await super.startInvocation(actionId, input, context);
+    }
+
     const effectiveRunId = context.runId || crypto.randomUUID();
+    if (!this.hasSnapshot) {
+      const error = {
+        code: UPSTREAM_SNAPSHOT_MISSING,
+        message: `Tool metadata snapshot for upstream '${this.upstreamEntry.name}' is missing. Run 'ad upstream sync ${this.upstreamEntry.name}' first.`,
+        details: {
+          upstreamName: this.upstreamEntry.name,
+          packageId: this.upstreamEntry.packageId,
+          actionId,
+        },
+      };
+      return {
+        runId: effectiveRunId,
+        status: "failed",
+        result: Promise.resolve({
+          ok: false,
+          runId: effectiveRunId,
+          error,
+        }),
+        cancel: () => false,
+      };
+    }
+
     const effectiveTimeoutMs = context.timeoutMs ?? this.upstreamEntry.config.timeoutMs;
     const enrichedContext: InvocationContext = {
       ...context,
@@ -443,6 +478,7 @@ export function createUpstreamPackageRuntime(
 
   const runtime = new UpstreamSyntheticPackageRuntime(
     entry,
+    Boolean(snapshot),
     internalOptions,
     runMetaMap,
     requestTimeoutMap

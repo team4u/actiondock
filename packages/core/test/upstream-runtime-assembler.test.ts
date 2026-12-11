@@ -268,10 +268,14 @@ describe("Upstream synthetic DefaultPackageRuntime assembler", () => {
 
       const res = await runtime.runAction("any_tool", {});
       assert.equal(res.ok, false);
-      assert.equal(res.error.code, "ACTION_NOT_FOUND");
-      assert.ok(
-        String((res.error.details as any)?.reason || "").includes("snapshot for upstream 'pending-sync' is missing")
-      );
+      assert.equal(res.error.code, UPSTREAM_SNAPSHOT_MISSING);
+      assert.ok(res.error.message.includes("ad upstream sync pending-sync"));
+
+      const ticket = await runtime.startAction("any_tool", {});
+      assert.equal(ticket.status, "failed");
+      const startRes = await ticket.result!;
+      assert.equal(startRes.ok, false);
+      assert.equal(startRes.error.code, UPSTREAM_SNAPSHOT_MISSING);
     } finally {
       await runtime.close();
     }
