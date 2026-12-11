@@ -13,12 +13,11 @@ import type {
   RunStatus,
   RuntimeError,
 } from "@actiondock/sdk";
-import { parseActionRef, parseActionRefLoose } from "../catalog/resolve-action";
+import { parseActionRefLoose } from "../catalog/resolve-action";
 import { computeDigest } from "../project/digest";
 import { createLocalActionLoader, type LocalActionLoader } from "./local-action-loader";
 import type { ProjectConfig } from "../project/types";
 import { type Clock, SystemClock } from "../storage/clock";
-import type { ModuleLoader } from "../platform/module-loader";
 import { type EventSink, InMemoryEventSink } from "../runtime/events";
 import {
   ActionDockError,
@@ -32,7 +31,6 @@ import {
   INVALID_ARGUMENT,
   INVOCATION_UNSUPPORTED,
   OUTPUT_NOT_JSON,
-  RUN_REPOSITORY_UNAVAILABLE,
   SERVICE_CLOSED,
   UNHANDLED_EXECUTION_ERROR,
 } from "../errors";
@@ -81,16 +79,18 @@ import { isActionTimeoutReason } from "../utils/timeout-reason";
 export type { ExecutionServiceOptions };
 export { RUN_HEARTBEAT_INTERVAL_MS } from "./active-run-registry";
 
+type ExecutionEventPayload =
+  | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; data?: JsonValue }
+  | { type: "progress"; current?: number; total?: number; message?: string }
+  | { type: "status"; status: RunStatus }
+  | { type: "finish"; result: ExecutionResult };
+
 /**
  * 执行事件桥：单次执行的事件发射、进度报告器与双写日志适配器集合。
  */
 interface ExecutionEventBridge {
   /** 发射单条执行生命周期事件（自动分配递增序号与时间戳） */
-  emitEvent(payload:
-    | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; data?: JsonValue }
-    | { type: "progress"; current?: number; total?: number; message?: string }
-    | { type: "status"; status: RunStatus }
-    | { type: "finish"; result: ExecutionResult }): void;
+  emitEvent(payload: ExecutionEventPayload): void;
   /** 进度报告器（转发外部进度并发射 progress 事件） */
   progressReporter: ProgressReporter;
   /** 双写日志适配器（同时写入外部 logger 与事件流） */
@@ -111,13 +111,8 @@ function createExecutionEventBridge(deps: {
 }): ExecutionEventBridge {
   const { runId, context, effectiveClock, clock, eventSink, logger } = deps;
   let sequence = 0;
-  type EventPayload =
-    | { type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; data?: JsonValue }
-    | { type: "progress"; current?: number; total?: number; message?: string }
-    | { type: "status"; status: RunStatus }
-    | { type: "finish"; result: ExecutionResult };
 
-  const emitEvent = (payload: EventPayload) => {
+  const emitEvent = (payload: ExecutionEventPayload) => {
     const evt: ExecutionEvent = {
       ...payload,
       runId,
@@ -273,10 +268,6 @@ export class DefaultExecutionService implements ExecutionService {
     return this.registry.getAction(id);
   }
 
-  public listActions(): ActionDefinition[] {
-    return this.registry.listActions();
-  }
-
   public getActiveHandle(runId: string): ExecutionHandle | undefined {
     return this.activeRunRegistry.get(runId)?.ticket;
   }
@@ -291,14 +282,6 @@ export class DefaultExecutionService implements ExecutionService {
       throw new ActionDockError(EXECUTION_FAILED, `Execution ticket for run '${ticket.runId}' has no result Promise`);
     }
     return ticket.result;
-  }
-
-  public async run(
-    ref: ActionDefinition | ActionRef | string,
-    input: unknown = {},
-    contextOrOptions?: InvocationContext | RunOptions | Record<string, unknown>
-  ): Promise<ExecutionResult> {
-    return this.execute(ref, input, contextOrOptions);
   }
 
   public async start(
@@ -357,7 +340,7 @@ export class DefaultExecutionService implements ExecutionService {
 
       const target = targetActionDef
         ? { action: targetActionDef }
-        : await this.resolveExecutionTarget(parsedRef, targetPackageId, targetActionId);
+        : await this.resolveExecutionTarget(targetPackageId, targetActionId);
 
       if (!target.action) {
         return this.failTicketForMissingAction({
@@ -379,7 +362,14 @@ export class DefaultExecutionService implements ExecutionService {
 
       const runId = designatedRunId || context.runId || crypto.randomUUID();
       const rootRunId = context.rootRunId || context.parentRunId || runId;
-      const bridge = this.createEventBridge({ runId, context, effectiveClock });
+      const bridge = createExecutionEventBridge({
+        runId,
+        context,
+        effectiveClock,
+        clock: this.clock,
+        eventSink: this.eventSink,
+        logger: this.logger,
+      });
 
       const persistenceInput = () =>
         this.buildPersistenceInput({
@@ -408,21 +398,7 @@ export class DefaultExecutionService implements ExecutionService {
       }
 
       // 持久化 running 初始记录
-      createRunOrThrow(
-        this.storage,
-        buildInitialRunRecord(
-          this.buildPersistenceInput({
-            runId,
-            rootRunId,
-            context,
-            targetPackageId,
-            targetActionId,
-            input,
-            effectiveClock,
-          }),
-          "running"
-        )
-      );
+      createRunOrThrow(this.storage, buildInitialRunRecord(persistenceInput(), "running"));
       const finalizer = createRunFinalizer(this.storage, runId);
 
       // 调用栈快照跟踪
@@ -575,6 +551,15 @@ export class DefaultExecutionService implements ExecutionService {
     }
   }
 
+  #createFailedTicket(runId: string, error: RuntimeError): ExecutionTicket & ExecutionHandle {
+    return {
+      runId,
+      status: "failed",
+      result: Promise.resolve({ ok: false, runId, error }),
+      cancel: () => false,
+    };
+  }
+
   /**
    * 校验失败快速票据：落库失败记录、发射 status/finish 事件并返回失败票据。
    *
@@ -593,12 +578,7 @@ export class DefaultExecutionService implements ExecutionService {
     );
     bridge.emitEvent({ type: "status", status: "failed" });
     bridge.emitEvent({ type: "finish", result: { ok: false, runId, error } });
-    return {
-      runId,
-      status: "failed",
-      result: Promise.resolve({ ok: false, runId, error }),
-      cancel: () => false,
-    };
+    return this.#createFailedTicket(runId, error);
   }
 
   /**
@@ -951,7 +931,6 @@ export class DefaultExecutionService implements ExecutionService {
   }
 
   private async resolveExecutionTarget(
-    parsedRef: ActionRef,
     targetPackageId: string,
     targetActionId: string
   ): Promise<{ action?: ActionDefinition; resolveError?: RuntimeError }> {
@@ -1028,14 +1007,6 @@ export class DefaultExecutionService implements ExecutionService {
     return loaded;
   }
 
-  public async resolveAction(ref: ActionRef | string): Promise<ActionDefinition | undefined> {
-    const parsedRef = parseActionRefLoose(ref);
-    const targetActionId = parsedRef.actionId;
-    const targetPackageId = parsedRef.packageId || this.packageId;
-    const target = await this.resolveExecutionTarget(parsedRef, targetPackageId, targetActionId);
-    return target.action;
-  }
-
   private failTicketForMissingAction(args: {
     target: { action?: ActionDefinition; resolveError?: RuntimeError };
     input: unknown;
@@ -1054,7 +1025,7 @@ export class DefaultExecutionService implements ExecutionService {
     };
     const rootRunId = context.rootRunId || context.parentRunId || runId;
     const origin = snapshotRunOrigin(context.origin);
-    const initialRun: RunRecord = {
+    createRunOrThrow(this.storage, {
       id: runId,
       ...(origin !== undefined ? { origin } : {}),
       rootRunId,
@@ -1071,48 +1042,12 @@ export class DefaultExecutionService implements ExecutionService {
       error,
       startedAt: now,
       finishedAt: now,
-    };
-    try {
-      this.storage.createRun(initialRun);
-    } catch (err: any) {
-      throw new ActionDockError(
-        RUN_REPOSITORY_UNAVAILABLE,
-        `RUN_REPOSITORY_UNAVAILABLE: Failed to initialize run record in repository: ${err?.message || String(err)}`,
-        { originalError: err?.message }
-      );
-    }
-
-    this.eventSink.emit({
-      runId,
-      rootRunId,
-      sequence: 0,
-      timestamp: now,
-      type: "status",
-      status: "failed",
     });
-    const errEvt: ExecutionEvent = {
-      runId,
-      rootRunId,
-      sequence: 1,
-      timestamp: now,
-      type: "finish",
-      result: {
-        ok: false,
-        runId,
-        error,
-      },
-    };
-    this.eventSink.emit(errEvt);
-    return {
-      runId,
-      status: "failed",
-      result: Promise.resolve({
-        ok: false,
-        runId,
-        error,
-      }),
-      cancel: () => false,
-    };
+
+    const result: ExecutionResult = { ok: false, runId, error };
+    this.eventSink.emit({ runId, rootRunId, sequence: 0, timestamp: now, type: "status", status: "failed" });
+    this.eventSink.emit({ runId, rootRunId, sequence: 1, timestamp: now, type: "finish", result });
+    return this.#createFailedTicket(runId, error);
   }
 
   private buildPersistenceInput(args: {
@@ -1150,21 +1085,6 @@ export class DefaultExecutionService implements ExecutionService {
       runnerGenerationId: this.generationId,
       runnerHostSessionId: this.hostSessionId,
     };
-  }
-
-  private createEventBridge(args: {
-    runId: string;
-    context: InvocationContext;
-    effectiveClock?: Clock;
-  }): ExecutionEventBridge {
-    return createExecutionEventBridge({
-      runId: args.runId,
-      context: args.context,
-      effectiveClock: args.effectiveClock,
-      clock: this.clock,
-      eventSink: this.eventSink,
-      logger: this.logger,
-    });
   }
 
   public async get(runId: string): Promise<RunRecord | undefined> {
@@ -1225,11 +1145,4 @@ export class DefaultExecutionService implements ExecutionService {
 
     this.activeRunRegistry.clear();
   }
-
-  public async dispose(): Promise<void> {
-    await this.close();
-  }
 }
-
-export { DefaultExecutionService as ExecutionService };
-export { DefaultExecutionService as ActionRunner };

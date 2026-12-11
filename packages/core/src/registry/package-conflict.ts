@@ -97,29 +97,21 @@ export function createPackageIdConflictError(
   existing: PackageLocationInfo,
   incoming: PackageLocationInfo
 ): ActionDockError<PackageConflictDetails> {
+  const workspaceRoot = existing.workspaceRoot || incoming.workspaceRoot;
   let unlinkAdvice: string;
-  if (existing.workspaceRoot) {
-    unlinkAdvice = `请先执行 'ad unlink ${quotePathForCli(existing.workspaceRoot)}' 解除所属工作区根目录（注意：解除工作区会连带解除该工作区下的所有其他子包），然后再执行 'ad link'。`;
-  } else if (incoming.workspaceRoot) {
-    unlinkAdvice = `请先执行 'ad unlink ${quotePathForCli(incoming.workspaceRoot)}' 解除所属工作区根目录（注意：解除工作区会连带解除该工作区下的所有其他子包），然后再执行 'ad link'。`;
-  } else if (existing.isCurrentProject) {
-    unlinkAdvice = `当前工作目录为未链接的本地工程，无法通过 unlink 解除；请先执行 'ad unlink ${quotePathForCli(incoming.path)}' 解除另一侧已链接的冲突包，然后再执行 'ad link'。`;
-  } else if (incoming.isCurrentProject) {
-    unlinkAdvice = `当前工作目录为未链接的本地工程，无法通过 unlink 解除；请先执行 'ad unlink ${quotePathForCli(existing.path)}' 解除另一侧已链接的冲突包，然后再执行 'ad link'。`;
+  if (workspaceRoot) {
+    unlinkAdvice = `请先执行 'ad unlink ${quotePathForCli(workspaceRoot)}' 解除所属工作区根目录（注意：解除工作区会连带解除该工作区下的所有其他子包），然后再执行 'ad link'。`;
+  } else if (existing.isCurrentProject || incoming.isCurrentProject) {
+    const linkedPath = existing.isCurrentProject ? incoming.path : existing.path;
+    unlinkAdvice = `当前工作目录为未链接的本地工程，无法通过 unlink 解除；请先执行 'ad unlink ${quotePathForCli(linkedPath)}' 解除另一侧已链接的冲突包，然后再执行 'ad link'。`;
   } else {
     unlinkAdvice = `请根据需要执行 'ad unlink ${quotePathForCli(existing.path)}' 或 'ad unlink ${quotePathForCli(incoming.path)}' 解除冲突来源（若其中一方为未链接的本地工程，请解除另一侧已链接的来源），然后再执行 'ad link'。`;
   }
 
   const hint = `检测到相同的包标识 '${incoming.id}' 存在于不同的物理路径。ActionDock 默认拒绝并要求保持身份唯一性。${unlinkAdvice}`;
-
-  const existingLoc = existing.workspaceRoot
-    ? `'${existing.path}' (workspace: '${existing.workspaceRoot}')`
-    : `'${existing.path}'`;
-  const incomingLoc = incoming.workspaceRoot
-    ? `'${incoming.path}' (workspace: '${incoming.workspaceRoot}')`
-    : `'${incoming.path}'`;
-
-  const message = `PACKAGE_ID_CONFLICT: Package ID '${incoming.id}' is declared by multiple locations: ${existingLoc} and ${incomingLoc}`;
+  const formatLoc = (loc: PackageLocationInfo) =>
+    loc.workspaceRoot ? `'${loc.path}' (workspace: '${loc.workspaceRoot}')` : `'${loc.path}'`;
+  const message = `PACKAGE_ID_CONFLICT: Package ID '${incoming.id}' is declared by multiple locations: ${formatLoc(existing)} and ${formatLoc(incoming)}`;
 
   const details: PackageConflictDetails = {
     packageId: incoming.id,

@@ -24,104 +24,33 @@ export interface StaticActionIndexInput extends StaticIndexInput {
 }
 
 /**
- * 字段级合并覆盖策略：不同来源对同名字段的覆盖语义存在差异。
- *
- * - 常规字段（description 等）：声明值优先，缺省回退既有值；
- * - 数组字段（tags/uses）：声明值存在时可选拷贝新数组，避免与来源对象共享引用；
- * - 派生字段（filePath）：由声明 entry 与包根目录计算，声明缺失时回退既有值。
- */
-interface MergeFieldPolicy {
-  /** 数组字段：声明值存在时拷贝副本（配置清单与内存注入层启用） */
-  arrayCopy?: boolean;
-  /** 数组字段列表 */
-  arrayFields?: Array<"tags" | "uses">;
-  /** 派生字段：是否依据声明 entry 计算物理路径 */
-  deriveFilePath?: boolean;
-  /** 保留既有值：声明无对应字段时保留既有 entry 与 filePath */
-  preserveEntry?: boolean;
-}
-
-/**
- * 将增量声明合并到既有 Action 规范之上（纯函数，单一事实源）。
- *
- * 优先级语义由调用顺序表达：后层调用时以先层结果作为 base，
- * 声明值（patch）存在时覆盖，缺省字段回退 base 既有值。
- */
-function mergeSpec(
-  base: ActionSpec | undefined,
-  id: string,
-  packageId: string,
-  patch: {
-    description?: string;
-    inputSchema?: ActionSpec["inputSchema"];
-    outputSchema?: ActionSpec["outputSchema"];
-    tags?: string[];
-    annotations?: Record<string, unknown>;
-    uses?: string[];
-    entry?: string;
-  },
-  packageRoot: string | undefined,
-  policy: MergeFieldPolicy = {}
-): ActionSpec {
-  const { arrayCopy = true, arrayFields = [], deriveFilePath = false, preserveEntry = false } = policy;
-  const merged: ActionSpec = {
-    id,
-    packageId,
-    description: patch.description ?? base?.description,
-    inputSchema: patch.inputSchema ?? base?.inputSchema,
-    outputSchema: patch.outputSchema ?? base?.outputSchema,
-    annotations: patch.annotations ?? base?.annotations,
-  };
-  for (const field of arrayFields) {
-    merged[field] = patch[field]
-      ? (arrayCopy ? [...patch[field]!] : patch[field])
-      : base?.[field];
-  }
-  if (deriveFilePath) {
-    merged.entry = patch.entry ?? base?.entry;
-    merged.filePath =
-      patch.entry && packageRoot
-        ? resolve(packageRoot, patch.entry)
-        : base?.filePath;
-  } else if (preserveEntry) {
-    merged.entry = base?.entry;
-    merged.filePath = base?.filePath;
-  } else {
-    merged.entry = patch.entry ?? base?.entry;
-    merged.filePath = base?.filePath;
-  }
-  return merged;
-}
-
-/**
  * 静态读取并聚合指定包的 Action 规范索引。
  * 不产生全量模块导入与执行副作用。
  *
  * 聚合优先级（后者覆盖前者同名字段，缺省字段回退前者）：
  * - 项目清单配置快照中声明的 actions（Manifest v2 格式，单一事实源）；
- * - 内存显式注入的 Action 定义。
+ * - 内存显式注入的 Action 定义（保留清单层解析出的 entry 与 filePath）。
  */
 export function buildStaticActionMap(input: StaticActionIndexInput): Map<string, ActionSpec> {
   const { packageRoot, packageId, projectConfig, actionsMap } = input;
   const map = new Map<string, ActionSpec>();
 
   // 读取规范化清单配置快照中声明的 actions (Manifest v2 格式)
-  if (projectConfig && projectConfig.actions) {
-    const rawActions = projectConfig.actions;
-    if (typeof rawActions === "object" && rawActions !== null) {
-      for (const [id, item] of Object.entries(rawActions as Record<string, any>)) {
-        map.set(
-          id,
-          mergeSpec(undefined, id, packageId, {
-            ...item,
-            tags: item.tags ?? [],
-            uses: item.uses ?? [],
-          }, packageRoot, {
-            arrayFields: ["tags", "uses"],
-            deriveFilePath: true,
-          })
-        );
-      }
+  const rawActions = projectConfig?.actions;
+  if (typeof rawActions === "object" && rawActions !== null) {
+    for (const [id, item] of Object.entries(rawActions as Record<string, any>)) {
+      map.set(id, {
+        id,
+        packageId,
+        description: item.description,
+        inputSchema: item.inputSchema,
+        outputSchema: item.outputSchema,
+        annotations: item.annotations,
+        tags: item.tags ? [...item.tags] : [],
+        uses: item.uses ? [...item.uses] : [],
+        entry: item.entry,
+        filePath: item.entry && packageRoot ? resolve(packageRoot, item.entry) : undefined,
+      });
     }
   }
 
@@ -134,14 +63,20 @@ export function buildStaticActionMap(input: StaticActionIndexInput): Map<string,
         continue;
       }
     }
-    // 内存注入层：保留清单层解析出的 entry 与 filePath，仅覆盖动态定义相关字段
-    map.set(
+    const base = map.get(id);
+    const actObj = act as any;
+    map.set(id, {
       id,
-      mergeSpec(map.get(id), id, packageId, act as any, packageRoot, {
-        arrayFields: ["tags", "uses"],
-        preserveEntry: true,
-      })
-    );
+      packageId,
+      description: actObj.description ?? base?.description,
+      inputSchema: actObj.inputSchema ?? base?.inputSchema,
+      outputSchema: actObj.outputSchema ?? base?.outputSchema,
+      annotations: actObj.annotations ?? base?.annotations,
+      tags: actObj.tags ? [...actObj.tags] : base?.tags,
+      uses: actObj.uses ? [...actObj.uses] : base?.uses,
+      entry: base?.entry,
+      filePath: base?.filePath,
+    });
   }
 
   return map;

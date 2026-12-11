@@ -44,7 +44,7 @@ export interface LinkedPackagesCollectionResult {
  * 链接包收集文件系统驱动：同步与异步两个变体共用同一份收集状态机，
  * 仅在外层注入不同的探测、清单加载与工作区扫描实现。
  */
-export interface LinkedPackagesScanDriver {
+interface LinkedPackagesScanDriver {
   pathExists(path: string): boolean | Promise<boolean>;
   loadConfig(path: string): ReturnType<typeof loadProjectConfig> | Promise<ReturnType<typeof loadProjectConfig>>;
   discoverWorkspaceChildren(dir: string): string[] | Promise<string[]>;
@@ -53,7 +53,7 @@ export interface LinkedPackagesScanDriver {
 }
 
 /** 同步驱动：直连既有同步实现（CLI 与诊断路径保持既有行为） */
-export const linkedPackagesSyncDriver: LinkedPackagesScanDriver = {
+const linkedPackagesSyncDriver: LinkedPackagesScanDriver = {
   pathExists: (path) => existsSync(path),
   loadConfig: (path) => loadProjectConfig(path),
   discoverWorkspaceChildren: (dir) => discoverProjects(dir),
@@ -62,7 +62,7 @@ export const linkedPackagesSyncDriver: LinkedPackagesScanDriver = {
 };
 
 /** 异步驱动：探测、清单加载与工作区扫描均走 fs/promises 不阻塞事件循环 */
-export const linkedPackagesAsyncDriver: LinkedPackagesScanDriver = {
+const linkedPackagesAsyncDriver: LinkedPackagesScanDriver = {
   pathExists: (path) => pathExistsAsync(path),
   loadConfig: (path) => loadProjectConfigAsync(path),
   discoverWorkspaceChildren: (dir) => discoverProjectsAsync(dir),
@@ -136,34 +136,21 @@ function* collectLinkedPackageEntriesMachine(
 
           const candidate = buildLinkedPackageEntry(config, root, ws.linkedAt, ws.path);
           const existing = result.get(config.id);
-          if (existing) {
-            if (yield (d: LinkedPackagesScanDriver) => d.pathExists(existing.path)) {
-              if (!(yield (d: LinkedPackagesScanDriver) => d.sameRealPath(existing.path, root))) {
-                throw createPackageIdConflictError(existing, candidate);
-              }
-              result.set(config.id, candidate);
-            } else {
-              // 存活条目覆盖失效陈旧条目
-              result.set(config.id, candidate);
-            }
-          } else {
-            result.set(config.id, candidate);
+          if (
+            existing &&
+            (yield (d: LinkedPackagesScanDriver) => d.pathExists(existing.path)) &&
+            !(yield (d: LinkedPackagesScanDriver) => d.sameRealPath(existing.path, root))
+          ) {
+            throw createPackageIdConflictError(existing, candidate);
           }
+          // 存活条目去重或覆盖失效陈旧条目
+          result.set(config.id, candidate);
         } catch (err: any) {
           if (err?.code === "PACKAGE_ID_CONFLICT") {
             throw err;
           }
           // 清单损坏：不冒充有效身份，但保留为诊断失败记录
-          if (allowlistSet) {
-            if (cachedId && allowlistSet.has(cachedId)) {
-              corrupted.push({
-                path: root,
-                id: cachedId,
-                workspaceRoot: ws.path,
-                error: err,
-              });
-            }
-          } else {
+          if (!allowlistSet || (cachedId && allowlistSet.has(cachedId))) {
             corrupted.push({
               path: root,
               id: cachedId,
@@ -205,20 +192,17 @@ function* collectLinkedPackageEntriesMachine(
       }
 
       // 路径存在时尝试加载最新清单
-      let candidate: LinkedPackageEntry | null = null;
+      let candidate: LinkedPackageEntry;
       try {
         const liveConfig = yield (d: LinkedPackagesScanDriver) => d.loadConfig(entry.path);
         const effectiveId = liveConfig.id;
-        const effectiveVersion = liveConfig.version || entry.version;
-        const effectiveName = liveConfig.name || liveConfig.id;
-
         if (allowlistSet && !allowlistSet.has(effectiveId)) continue;
 
         candidate = {
           ...entry,
           id: effectiveId,
-          name: effectiveName,
-          version: effectiveVersion,
+          name: liveConfig.name || effectiveId,
+          version: liveConfig.version || entry.version,
         };
       } catch (err: any) {
         if (err?.code === "PACKAGE_ID_CONFLICT") {
@@ -236,22 +220,16 @@ function* collectLinkedPackageEntriesMachine(
         continue;
       }
 
-      if (!candidate) continue;
-
       const existing = result.get(candidate.id);
-      if (existing) {
-        if (yield (d: LinkedPackagesScanDriver) => d.pathExists(existing.path)) {
-          if (!(yield (d: LinkedPackagesScanDriver) => d.sameRealPath(existing.path, candidate.path))) {
-            throw createPackageIdConflictError(existing, candidate);
-          }
-          result.set(candidate.id, candidate);
-        } else {
-          // 存活条目覆盖失效陈旧条目
-          result.set(candidate.id, candidate);
-        }
-      } else {
-        result.set(candidate.id, candidate);
+      if (
+        existing &&
+        (yield (d: LinkedPackagesScanDriver) => d.pathExists(existing.path)) &&
+        !(yield (d: LinkedPackagesScanDriver) => d.sameRealPath(existing.path, candidate.path))
+      ) {
+        throw createPackageIdConflictError(existing, candidate);
       }
+      // 存活条目去重或覆盖失效陈旧条目
+      result.set(candidate.id, candidate);
     }
   }
 
@@ -302,14 +280,4 @@ export function getEffectiveLinkedPackages(
   options?: EffectiveLinkedPackagesOptions
 ): LinkedPackageEntry[] {
   return collectLinkedPackageEntries(registry, options).packages;
-}
-
-/**
- * 从已加载的注册表数据中提取有效链接包列表（异步入口，语义与同步版一致）。
- */
-export function getEffectiveLinkedPackagesAsync(
-  registry: GlobalRegistryData,
-  options?: EffectiveLinkedPackagesOptions
-): Promise<LinkedPackageEntry[]> {
-  return collectLinkedPackageEntriesAsync(registry, options).then((r) => r.packages);
 }
