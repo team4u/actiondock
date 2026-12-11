@@ -1,14 +1,18 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { ActionDockError } from "@actiondock/core";
+import { ActionDockError, INVALID_ARGUMENT, NOT_FOUND } from "@actiondock/core";
+import { normalizeServerUrl } from "@actiondock/core/profile";
 import {
+  INSECURE_TRANSPORT,
   SERVICE_CLOSED,
   SERVICE_RESULT_UNKNOWN,
   UPSTREAM_UNAVAILABLE,
 } from "@actiondock/core/upstream";
 import {
+  applyTransportOptions,
   discoverReusableServer,
   ensureServerStartedWithLock,
+  isLoopbackHost,
   LOCAL_SHARED_SERVER_NAME,
   type CheckServerLivenessOptions,
   type ServerRegistryRecord,
@@ -27,21 +31,33 @@ const LIST_CHANGED_NOTIFICATIONS = [
 
 /** 桥接器生命周期事件（供诊断与确定性测试观测） */
 export type McpConnectBridgeEvent =
-  | { type: "connected"; record: ServerRegistryRecord; reused: boolean }
+  | { type: "connected"; record?: ServerRegistryRecord; targetUrl: string; reused: boolean }
   | { type: "stream_opened"; era: "legacy" | "modern"; sessionId?: string }
   | { type: "stream_closed"; reason: string }
-  | { type: "reconnected"; record: ServerRegistryRecord; sessionId?: string }
+  | { type: "reconnected"; record?: ServerRegistryRecord; targetUrl: string; sessionId?: string }
   | { type: "closed" };
 
 /**
- * `startMcpConnectBridge` 配置选项（供 `ad mcp --connect local-shared` 与测试使用）。
+ * `startMcpConnectBridge` 配置选项。
+ *
+ * 支持两种清晰模式：
+ * - 本地共享模式（`serverName`，默认 `"local-shared"`）：通过 `discoverReusableServer` + `ensureServerStartedWithLock` 发现或按需拉起本机共享实例；
+ * - 静态远端目标模式（`serverUrl`）：跳过本地注册表文件与启动锁/自动拉起，直连目标 HTTP/HTTPS 端点（含 `/views/<view>` 虚拟视图路径）。
  */
 export interface McpConnectBridgeOptions {
-  /** 目标共享实例名（默认 `"local-shared"`） */
+  /** 目标共享实例名（本地共享模式，默认 `"local-shared"`；传入 `serverUrl` 时忽略） */
   serverName?: string;
-  /** 自定义家目录（解析 `<customHome>/.actiondock/servers/<name>.json` 与启动锁） */
+  /** 静态远端服务端基础 URL（如 `https://host:5177` 或 `https://host:5177/views/team-a`） */
+  serverUrl?: string;
+  /** 静态远端目标模式下的 Bearer Token 鉴权令牌 */
+  token?: string;
+  /** 静态远端目标模式下是否跳过服务端 TLS 证书校验（仅自签名环境使用） */
+  insecure?: boolean;
+  /** 静态远端目标模式下是否显式允许非回环明文 `http://`（默认 false，未显式允许时抛出 `INSECURE_TRANSPORT`） */
+  allowInsecureHttp?: boolean;
+  /** 自定义家目录（本地共享模式解析 `<customHome>/.actiondock/servers/<name>.json` 与启动锁） */
   customHome?: string;
-  /** 自动拉起共享实例时传递的工具暴露模式（`flat` 或 `gateway`） */
+  /** 目标工具暴露模式（`flat` -> `/mcp/flat`，`gateway` -> `/mcp/gateway`，省略 -> `/mcp`） */
   exposure?: McpExposureMode;
   /** 前端 IDE STDIO 输入流（默认 `process.stdin`，测试可注入内存流） */
   stdin?: NodeJS.ReadableStream;
@@ -50,7 +66,7 @@ export interface McpConnectBridgeOptions {
   /** 诊断日志输出流（默认 `process.stderr`） */
   stderr?: NodeJS.WritableStream;
   /**
-   * 自定义后台启动函数（由 `ensureServerStartedWithLock` 在持锁二次验活失败后调用）。
+   * 自定义后台启动函数（仅本地共享模式由 `ensureServerStartedWithLock` 在持锁二次验活失败后调用）。
    * 未提供时默认通过后台脱离终端方式拉起 `ad serve --shared`。
    */
   startServer?: () => Promise<ServerRegistryRecord>;
@@ -62,9 +78,9 @@ export interface McpConnectBridgeOptions {
   startupTimeoutMs?: number;
   /** 自定义 fetch 实现 */
   fetchImpl?: typeof fetch;
-  /** 自定义验活选项 */
+  /** 自定义验活选项（仅本地共享模式） */
   liveness?: CheckServerLivenessOptions;
-  /** 自定义启动锁选项 */
+  /** 自定义启动锁选项（仅本地共享模式） */
   lockOptions?: Omit<ServerStartupLockOptions, "customHome">;
   /** 是否注册 `SIGINT` / `SIGTERM` 进程退出钩子（默认仅在使用真实 `process.stdin` 时开启） */
   handleProcessSignals?: boolean;
@@ -76,14 +92,23 @@ export interface McpConnectBridgeOptions {
  * 瘦 STDIO 桥接器运行句柄。
  */
 export interface McpConnectBridgeHandle {
-  /** 当前已绑定的共享服务端运行态记录 */
+  /** 当前已绑定的本地共享服务端运行态记录（静态远端模式下为 undefined） */
   getRecord: () => ServerRegistryRecord | undefined;
+  /** 当前目标 MCP 端点完整 URL（含 `/mcp`、`/mcp/flat` 或 `/mcp/gateway`） */
+  getTargetUrl: () => string | undefined;
   /** 当前 2025 会话 ID（若处于 2025 会话模式） */
   getSessionId: () => string | undefined;
   /** 当前持久通知流是否处于打开态 */
   isNotificationStreamOpen: () => boolean;
   /** 主动关闭桥接器、断开通知长流并清理会话 */
   close: () => Promise<void>;
+}
+
+interface BridgeTarget {
+  readonly endpointUrl: string;
+  readonly token?: string;
+  readonly record?: ServerRegistryRecord;
+  readonly label: string;
 }
 
 interface JsonRpcMessage {
@@ -142,16 +167,101 @@ function isBeforeDispatchNetworkError(err: unknown): boolean {
   return code === "ECONNREFUSED" || causeCode === "ECONNREFUSED";
 }
 
-/**
- * HTTP 401（重启换新令牌）与 404（旧 Mcp-Session-Id 在新实例上失效）均在路由与鉴权层前置拒绝，
- * 工具处理器尚未被执行，因此对未送达请求允许安全重连重握手后发送一次。
- */
-function isBeforeDispatchHttpStatus(status: number): boolean {
-  return status === 401 || status === 404;
-}
-
 function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function sanitizeUrlLabel(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+/**
+ * 根据服务端基础 URL 与可选 `exposure` 构造最终 MCP 端点 URL：
+ * - 支持根地址（`https://host:5177`）与虚拟视图地址（`https://host:5177/views/team-a`）；
+ * - 当 `exposure` 为 `"flat"` / `"gateway"` 时输出 `.../mcp/flat` 或 `.../mcp/gateway`；
+ * - 当 `exposure` 省略时输出 `.../mcp`（若原路径已指向 `/mcp` 或 `/mcp/<exposure>` 则避免重复拼接）；
+ * - 正确保留名为 `mcp` 的视图路径（`/views/mcp` -> `/views/mcp/mcp`）。
+ */
+export function buildMcpEndpointUrl(
+  baseUrl: string,
+  exposure?: McpExposureMode
+): string {
+  const parsed = new URL(baseUrl);
+  const rawPath = parsed.pathname.replace(/\/+$/, "");
+  const mcpSuffixPattern = /(?<!\/views)\/mcp(?:\/(?:flat|gateway))?$/i;
+
+  if (exposure) {
+    const stripped = rawPath.replace(mcpSuffixPattern, "");
+    parsed.pathname = `${stripped}/mcp/${exposure}`;
+  } else if (mcpSuffixPattern.test(rawPath)) {
+    parsed.pathname = rawPath;
+  } else {
+    parsed.pathname = `${rawPath}/mcp`;
+  }
+
+  return parsed.toString();
+}
+
+/**
+ * 校验并解析静态远端目标配置：
+ * - 强制要求合法 `http://` 或 `https://` URL；
+ * - 对非回环地址的明文 `http://` 严格抛出 `INSECURE_TRANSPORT`（除非显式设置 `allowInsecureHttp: true`）。
+ */
+function resolveStaticRemoteTarget(options: McpConnectBridgeOptions): BridgeTarget {
+  const raw = options.serverUrl?.trim();
+  if (!raw) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      "Static remote MCP connect bridge requires a non-empty serverUrl"
+    );
+  }
+
+  const normalized = normalizeServerUrl(raw);
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch (err) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Invalid remote MCP serverUrl '${sanitizeUrlLabel(raw)}': ${formatError(err)}`
+    );
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Unsupported remote MCP serverUrl protocol '${parsed.protocol}': only 'https:' and 'http:' are allowed`
+    );
+  }
+
+  if (
+    parsed.protocol === "http:" &&
+    !isLoopbackHost(parsed.hostname) &&
+    options.allowInsecureHttp !== true
+  ) {
+    throw new ActionDockError(
+      INSECURE_TRANSPORT,
+      `Refusing plaintext HTTP connection to non-loopback MCP server '${parsed.hostname}'. Use HTTPS or pass allowInsecureHttp: true (--allow-insecure-http) to override.`,
+      {
+        host: parsed.hostname,
+        protocol: parsed.protocol,
+      }
+    );
+  }
+
+  const endpointUrl = buildMcpEndpointUrl(normalized, options.exposure);
+  const token = options.token?.trim() || undefined;
+
+  return {
+    endpointUrl,
+    token,
+    label: sanitizeUrlLabel(endpointUrl),
+  };
 }
 
 /**
@@ -284,25 +394,28 @@ function createDefaultSharedServerLauncher(
 }
 
 class McpStdioHttpConnectBridge {
+  private readonly staticTarget?: BridgeTarget;
   private readonly serverName: string;
   private readonly customHome?: string;
+  private readonly exposure?: McpExposureMode;
+  private readonly insecure: boolean;
   private readonly stdin: NodeJS.ReadableStream;
   private readonly stdout: NodeJS.WritableStream;
   private readonly stderr: NodeJS.WritableStream;
   private readonly fetchImpl: typeof fetch;
   private readonly liveness?: CheckServerLivenessOptions;
   private readonly lockOptions?: Omit<ServerStartupLockOptions, "customHome">;
-  private readonly startServerFn: () => Promise<ServerRegistryRecord>;
+  private readonly startServerFn?: () => Promise<ServerRegistryRecord>;
   private readonly onEvent?: (event: McpConnectBridgeEvent) => void;
 
-  private record?: ServerRegistryRecord;
+  private target?: BridgeTarget;
   private sessionId?: string;
   private protocolVersion?: string;
   private era: "legacy" | "modern" = "legacy";
   private connectionStale = false;
   private closed = false;
 
-  // 缓存握手与日志级别，供后端重启换端口/令牌后对未发送请求执行透明重连重放
+  // 缓存握手与日志级别，供后端重启换端口/令牌/会话失效后对未发送请求执行透明重连重放
   private cachedInitializeParams?: Record<string, unknown>;
   private hasSentInitialized = false;
   private cachedLoggingLevel?: string;
@@ -327,19 +440,38 @@ class McpStdioHttpConnectBridge {
   private readonly onStdinEndBound: () => void;
 
   constructor(options: McpConnectBridgeOptions) {
+    if (
+      options.exposure !== undefined &&
+      options.exposure !== "flat" &&
+      options.exposure !== "gateway"
+    ) {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `Invalid MCP connect bridge exposure '${String(options.exposure)}': expected 'flat' or 'gateway'`
+      );
+    }
+
+    this.exposure = options.exposure;
+    this.insecure = options.insecure === true;
     this.serverName = options.serverName ?? LOCAL_SHARED_SERVER_NAME;
     this.customHome = options.customHome;
     this.stdin = options.stdin ?? process.stdin;
     this.stdout = options.stdout ?? process.stdout;
     this.stderr = options.stderr ?? process.stderr;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.liveness = options.liveness
-      ? { fetchImpl: this.fetchImpl, ...options.liveness }
-      : { fetchImpl: this.fetchImpl };
-    this.lockOptions = options.lockOptions;
-    this.startServerFn =
-      options.startServer ?? createDefaultSharedServerLauncher(options, this.serverName);
     this.onEvent = options.onEvent;
+
+    if (options.serverUrl !== undefined) {
+      // 静态远端目标模式：立即校验 URL 与 INSECURE_TRANSPORT，不涉及任何本地注册表或启动锁
+      this.staticTarget = resolveStaticRemoteTarget(options);
+    } else {
+      this.liveness = options.liveness
+        ? { fetchImpl: this.fetchImpl, ...options.liveness }
+        : { fetchImpl: this.fetchImpl };
+      this.lockOptions = options.lockOptions;
+      this.startServerFn =
+        options.startServer ?? createDefaultSharedServerLauncher(options, this.serverName);
+    }
 
     this.onStdinDataBound = (chunk) => this.handleStdinChunk(chunk);
     this.onStdinEndBound = () => {
@@ -348,7 +480,11 @@ class McpStdioHttpConnectBridge {
   }
 
   getRecord(): ServerRegistryRecord | undefined {
-    return this.record;
+    return this.target?.record;
+  }
+
+  getTargetUrl(): string | undefined {
+    return this.target?.endpointUrl ?? this.staticTarget?.endpointUrl;
   }
 
   getSessionId(): string | undefined {
@@ -360,12 +496,13 @@ class McpStdioHttpConnectBridge {
   }
 
   async start(): Promise<void> {
-    const resolved = await this.discoverOrStartServer();
-    this.record = resolved.record;
+    const resolved = await this.resolveTarget();
+    this.target = resolved.target;
     this.connectionStale = false;
     this.onEvent?.({
       type: "connected",
-      record: resolved.record,
+      record: resolved.target.record,
+      targetUrl: resolved.target.endpointUrl,
       reused: resolved.reused,
     });
 
@@ -391,11 +528,11 @@ class McpStdioHttpConnectBridge {
     }
     this.activeRequestAborts.clear();
 
-    // 最佳努力向 2025 后端发送 DELETE /mcp 显式释放会话
-    const record = this.record;
+    // 最佳努力向 2025 后端发送 DELETE 显式释放会话
+    const target = this.target;
     const sessionId = this.sessionId;
-    if (record && sessionId && this.era === "legacy") {
-      await this.terminateRemoteSessionBestEffort(record, sessionId);
+    if (target && sessionId && this.era === "legacy") {
+      await this.terminateRemoteSessionBestEffort(target, sessionId);
     }
 
     if (this.notificationStreamTask) {
@@ -405,26 +542,79 @@ class McpStdioHttpConnectBridge {
     this.onEvent?.({ type: "closed" });
   }
 
-  private async discoverOrStartServer(): Promise<{
-    record: ServerRegistryRecord;
+  private targetLabel(target?: BridgeTarget): string {
+    return target?.label ?? this.staticTarget?.label ?? this.serverName;
+  }
+
+  private async resolveTarget(): Promise<{
+    target: BridgeTarget;
     reused: boolean;
   }> {
+    if (this.staticTarget) {
+      return { target: this.staticTarget, reused: true };
+    }
+
     const fast = await discoverReusableServer(this.serverName, {
       customHome: this.customHome,
       liveness: this.liveness,
     });
     if (fast.alive) {
-      return { record: fast.record, reused: true };
+      return {
+        target: this.recordToTarget(fast.record),
+        reused: true,
+      };
     }
 
-    return await ensureServerStartedWithLock({
+    const started = await ensureServerStartedWithLock({
       name: this.serverName,
       customHome: this.customHome,
       requireReusable: true,
       liveness: this.liveness,
       ...this.lockOptions,
-      startServer: this.startServerFn,
+      startServer: this.startServerFn!,
     });
+    return {
+      target: this.recordToTarget(started.record),
+      reused: started.reused,
+    };
+  }
+
+  private recordToTarget(record: ServerRegistryRecord): BridgeTarget {
+    return {
+      endpointUrl: buildMcpEndpointUrl(record.url, this.exposure),
+      token: record.token || undefined,
+      record,
+      label: this.serverName,
+    };
+  }
+
+  /**
+   * 判定 HTTP 状态码是否属于派发前前置拒绝且允许透明重连一次：
+   * - 401：仅本地共享模式允许重连（可能因本机重启轮换随机令牌）；静态远端令牌固定，直接失败；
+   * - 404：仅在请求携带既有 `Mcp-Session-Id` 时代表旧会话失效（允许重握手）；
+   *   未携带会话 ID 时的 404 代表目标端点（如 `/mcp/gateway`）不存在，严禁重试或静默降级！
+   */
+  private isPreDispatchRetryableHttpStatus(
+    status: number,
+    sentSessionId: boolean
+  ): boolean {
+    if (status === 401) {
+      return !this.staticTarget;
+    }
+    if (status === 404) {
+      return sentSessionId;
+    }
+    return false;
+  }
+
+  private formatEndpointNotFoundMessage(target: BridgeTarget, detail?: string): string {
+    const cleanUrl = sanitizeUrlLabel(target.endpointUrl);
+    const trimmedDetail = detail?.trim();
+    const suffix = trimmedDetail ? `: ${trimmedDetail}` : "";
+    if (this.exposure) {
+      return `MCP endpoint '${cleanUrl}' returned HTTP 404 (requested exposure '${this.exposure}' is not supported by target server; refusing to fall back)${suffix}`;
+    }
+    return `MCP endpoint '${cleanUrl}' returned HTTP 404${suffix}`;
   }
 
   private writeToIde(message: JsonRpcMessage): void {
@@ -481,11 +671,11 @@ class McpStdioHttpConnectBridge {
     if (isJsonRpcResponse(msg)) {
       const key = String(msg.id);
       this.pendingServerRequests.delete(key);
-      if (!this.record || this.connectionStale) {
+      if (!this.target || this.connectionStale) {
         return;
       }
       try {
-        await this.postRaw(this.record, msg, { includeSession: true });
+        await this.postRaw(this.target, msg, { includeSession: true });
       } catch (err) {
         this.logDiag(`Failed to forward IDE reverse response: ${formatError(err)}`);
       }
@@ -505,8 +695,8 @@ class McpStdioHttpConnectBridge {
     if (msg.method === "notifications/initialized" && isJsonRpcNotification(msg)) {
       this.hasSentInitialized = true;
       await this.forwardNotificationWithReconnect(msg);
-      if (this.record && this.sessionId && !this.notificationStreamAbort) {
-        this.startLegacyNotificationStream(this.record, this.sessionId);
+      if (this.target && this.sessionId && !this.notificationStreamAbort) {
+        this.startLegacyNotificationStream(this.target, this.sessionId);
       }
       return;
     }
@@ -516,9 +706,9 @@ class McpStdioHttpConnectBridge {
       if (isPlainObject(msg.params?._meta)) {
         this.cachedModernMeta = structuredClone(msg.params!._meta as Record<string, unknown>);
       }
-      await this.forwardRequest(msg);
-      if (this.record && !this.notificationStreamAbort) {
-        this.startModernListenStream(this.record);
+      const ok = await this.forwardRequest(msg);
+      if (ok && this.target && !this.notificationStreamAbort) {
+        this.startModernListenStream(this.target);
       }
       return;
     }
@@ -549,10 +739,10 @@ class McpStdioHttpConnectBridge {
   }
 
   private async handleInitializeRequest(msg: JsonRpcMessage): Promise<void> {
-    if (!this.record || this.connectionStale) {
+    if (!this.target || this.connectionStale) {
       try {
-        const resolved = await this.discoverOrStartServer();
-        this.record = resolved.record;
+        const resolved = await this.resolveTarget();
+        this.target = resolved.target;
         this.connectionStale = false;
       } catch (err) {
         this.writeToIde({
@@ -560,7 +750,7 @@ class McpStdioHttpConnectBridge {
           id: msg.id ?? null,
           error: {
             code: -32000,
-            message: `Failed to connect to shared server '${this.serverName}': ${formatError(err)}`,
+            message: `Failed to connect to MCP server '${this.targetLabel()}': ${formatError(err)}`,
           },
         });
         return;
@@ -568,37 +758,37 @@ class McpStdioHttpConnectBridge {
     }
 
     const sendInit = async (
-      targetRecord: ServerRegistryRecord
+      target: BridgeTarget
     ): Promise<{ res: Response; ok: true } | { retryable: true } | { error: unknown }> => {
       try {
-        const res = await this.postRaw(targetRecord, msg, { includeSession: false });
-        if (isBeforeDispatchHttpStatus(res.status)) {
+        const res = await this.postRaw(target, msg, { includeSession: false });
+        if (this.isPreDispatchRetryableHttpStatus(res.status, false)) {
           await res.body?.cancel().catch(() => {});
           return { retryable: true };
         }
         return { res, ok: true };
       } catch (err) {
-        if (isBeforeDispatchNetworkError(err)) {
+        if (!this.staticTarget && isBeforeDispatchNetworkError(err)) {
           return { retryable: true };
         }
         return { error: err };
       }
     };
 
-    let attempt = await sendInit(this.record);
+    let attempt = await sendInit(this.target);
     if ("retryable" in attempt) {
       try {
-        const refreshed = await this.discoverOrStartServer();
-        this.record = refreshed.record;
+        const refreshed = await this.resolveTarget();
+        this.target = refreshed.target;
         this.connectionStale = false;
-        attempt = await sendInit(this.record);
+        attempt = await sendInit(this.target);
       } catch (err) {
         this.writeToIde({
           jsonrpc: "2.0",
           id: msg.id ?? null,
           error: {
             code: -32000,
-            message: `Failed to reconnect to shared server '${this.serverName}': ${formatError(err)}`,
+            message: `Failed to reconnect to MCP server '${this.targetLabel()}': ${formatError(err)}`,
           },
         });
         return;
@@ -620,6 +810,40 @@ class McpStdioHttpConnectBridge {
     }
 
     const res = attempt.res;
+    if (!res.ok) {
+      const detail = await res.text().catch(() => `HTTP ${res.status}`);
+      if (res.status === 404) {
+        const notFoundMsg = this.formatEndpointNotFoundMessage(this.target, detail);
+        this.logDiag(notFoundMsg);
+        this.writeToIde({
+          jsonrpc: "2.0",
+          id: msg.id ?? null,
+          error: {
+            code: -32000,
+            message: notFoundMsg,
+            data: {
+              code: NOT_FOUND,
+              status: 404,
+              url: sanitizeUrlLabel(this.target.endpointUrl),
+              ...(this.exposure ? { exposure: this.exposure } : {}),
+            },
+          },
+        });
+        return;
+      }
+
+      this.writeToIde({
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: {
+          code: -32000,
+          message: `Initialize failed with HTTP ${res.status}: ${detail}`,
+          data: { status: res.status },
+        },
+      });
+      return;
+    }
+
     const newSessionId = res.headers.get("mcp-session-id") ?? undefined;
     if (newSessionId) {
       this.sessionId = newSessionId;
@@ -640,20 +864,20 @@ class McpStdioHttpConnectBridge {
         id: msg.id ?? null,
         error: {
           code: -32000,
-          message: `Shared server '${this.serverName}' closed connection before completing initialize`,
+          message: `MCP server '${this.targetLabel(this.target)}' closed connection before completing initialize`,
         },
       });
       return;
     }
 
-    // 2025 会话初始化成功后立即建立持久 GET /mcp SSE 通知长流（确保服务端追踪活跃桥接数）
-    if (this.record && this.sessionId) {
-      this.startLegacyNotificationStream(this.record, this.sessionId);
+    // 2025 会话初始化成功后立即建立持久 GET SSE 通知长流（确保服务端追踪活跃桥接数）
+    if (this.target && this.sessionId) {
+      this.startLegacyNotificationStream(this.target, this.sessionId);
     }
   }
 
   private async forwardNotificationWithReconnect(msg: JsonRpcMessage): Promise<void> {
-    if (this.connectionStale || !this.record) {
+    if (this.connectionStale || !this.target) {
       try {
         await this.reconnectBackend();
       } catch (err) {
@@ -664,14 +888,15 @@ class McpStdioHttpConnectBridge {
       }
     }
 
-    if (!this.record) return;
+    if (!this.target) return;
+    const sentSessionId = Boolean(this.sessionId && this.era === "legacy");
     try {
-      const res = await this.postRaw(this.record, msg, { includeSession: true });
-      if (isBeforeDispatchHttpStatus(res.status)) {
+      const res = await this.postRaw(this.target, msg, { includeSession: true });
+      if (this.isPreDispatchRetryableHttpStatus(res.status, sentSessionId)) {
         await res.body?.cancel().catch(() => {});
         await this.reconnectBackend();
-        if (this.record) {
-          const retryRes = await this.postRaw(this.record, msg, { includeSession: true });
+        if (this.target) {
+          const retryRes = await this.postRaw(this.target, msg, { includeSession: true });
           await retryRes.body?.cancel().catch(() => {});
         }
         return;
@@ -681,8 +906,8 @@ class McpStdioHttpConnectBridge {
       if (isBeforeDispatchNetworkError(err)) {
         try {
           await this.reconnectBackend();
-          if (this.record) {
-            const retryRes = await this.postRaw(this.record, msg, { includeSession: true });
+          if (this.target) {
+            const retryRes = await this.postRaw(this.target, msg, { includeSession: true });
             await retryRes.body?.cancel().catch(() => {});
           }
         } catch (reErr) {
@@ -695,49 +920,51 @@ class McpStdioHttpConnectBridge {
   }
 
   /**
-   * 转发 JSON-RPC 请求至 `local-shared`：
+   * 转发 JSON-RPC 请求至目标 MCP 端点：
    * - 未发送前若检测到连接陈旧，先重连、重放 `initialize` + `logging/setLevel` 并向 IDE 补发 `list_changed`，再发送该请求；
-   * - 若因 `ECONNREFUSED` / `401` / `404` 在派发前即被拒绝，允许安全重连一次后发送；
+   * - 若因 `ECONNREFUSED` / 可恢复的 `401`（本地共享令牌轮换）/ 携会话 `404`（旧会话失效）在派发前即被拒绝，允许安全重连一次后发送；
+   * - 若目标路径本身返回 `404`（无会话 ID，例如远端不支持 `/mcp/gateway`），显式报错且永不静默降级至 `flat`；
    * - 副作用红线：一旦 `tools/call` 已发往存活实例并在途中失联，立即返回 `SERVICE_RESULT_UNKNOWN` 工具错误，严禁在新实例上重放！
    */
   private async forwardRequest(
     msg: JsonRpcMessage,
     allowPreDispatchReconnect = true
-  ): Promise<void> {
+  ): Promise<boolean> {
     const isToolCall = msg.method === "tools/call";
 
     // 若在发送前已知后端断连/失效，先对未发送请求执行透明重连与目录刷新通知
-    if (this.connectionStale || !this.record) {
+    if (this.connectionStale || !this.target) {
       try {
         await this.reconnectBackend();
       } catch (err) {
-        this.replyRequestFailure(msg, isToolCall, UPSTREAM_UNAVAILABLE, formatError(err));
-        return;
+        const code = err instanceof ActionDockError ? err.code : UPSTREAM_UNAVAILABLE;
+        this.replyRequestFailure(msg, isToolCall, code, formatError(err));
+        return false;
       }
       // 重连成功后本次请求将在新实例上首次发送，若新实例再次失联不得二次重试
       allowPreDispatchReconnect = false;
     }
 
-    const targetRecord = this.record;
-    if (!targetRecord) {
+    const currentTarget = this.target;
+    if (!currentTarget) {
       this.replyRequestFailure(
         msg,
         isToolCall,
         UPSTREAM_UNAVAILABLE,
-        `No active shared server '${this.serverName}'`
+        `No active MCP server '${this.targetLabel()}'`
       );
-      return;
+      return false;
     }
 
+    const sentSessionId = Boolean(this.sessionId && this.era === "legacy");
     let res: Response;
     try {
-      res = await this.postRaw(targetRecord, msg, { includeSession: true });
+      res = await this.postRaw(currentTarget, msg, { includeSession: true });
     } catch (err) {
       // TCP ECONNREFUSED：目标端口未监听，请求从未送达服务端 -> 属于未发送请求，允许透明重连
       if (allowPreDispatchReconnect && isBeforeDispatchNetworkError(err)) {
         this.markConnectionStale("econnrefused");
-        await this.forwardRequest(msg, false);
-        return;
+        return await this.forwardRequest(msg, false);
       }
 
       // 其余网络/连接重置错误均视为在途失联：严禁重放，立即返回 SERVICE_RESULT_UNKNOWN
@@ -745,26 +972,34 @@ class McpStdioHttpConnectBridge {
       this.replyInFlightUnknown(
         msg,
         isToolCall,
-        `Lost connection to shared server '${this.serverName}' while request '${msg.method}' was in flight: ${formatError(err)}`
+        `Lost connection to MCP server '${this.targetLabel(currentTarget)}' while request '${msg.method}' was in flight: ${formatError(err)}`
       );
-      return;
+      return false;
     }
 
-    // 401/404：令牌轮换或会话过期，在执行前即被前置中间件拦截 -> 允许透明重连后发送一次
-    if (allowPreDispatchReconnect && isBeforeDispatchHttpStatus(res.status)) {
+    // 派发前可恢复拒绝（本地共享 401 令牌轮换或携会话 404 会话过期）-> 允许透明重连后发送一次
+    if (
+      allowPreDispatchReconnect &&
+      this.isPreDispatchRetryableHttpStatus(res.status, sentSessionId)
+    ) {
       await res.body?.cancel().catch(() => {});
       this.markConnectionStale(`http_${res.status}`);
-      await this.forwardRequest(msg, false);
-      return;
+      return await this.forwardRequest(msg, false);
     }
 
     if (!res.ok) {
       const errorText = await res.text().catch(() => `HTTP ${res.status}`);
+      if (res.status === 404) {
+        const notFoundMsg = this.formatEndpointNotFoundMessage(currentTarget, errorText);
+        this.logDiag(notFoundMsg);
+        this.replyRequestFailure(msg, isToolCall, NOT_FOUND, notFoundMsg);
+        return false;
+      }
       if (res.status >= 500) {
         this.replyInFlightUnknown(
           msg,
           isToolCall,
-          `Shared server '${this.serverName}' returned HTTP ${res.status} for '${msg.method}': ${errorText}`
+          `MCP server '${this.targetLabel(currentTarget)}' returned HTTP ${res.status} for '${msg.method}': ${errorText}`
         );
       } else {
         this.writeToIde({
@@ -773,10 +1008,11 @@ class McpStdioHttpConnectBridge {
           error: {
             code: -32000,
             message: `HTTP ${res.status}: ${errorText}`,
+            data: { status: res.status },
           },
         });
       }
-      return;
+      return false;
     }
 
     let delivered = false;
@@ -788,9 +1024,9 @@ class McpStdioHttpConnectBridge {
       this.replyInFlightUnknown(
         msg,
         isToolCall,
-        `Connection dropped mid-response from shared server '${this.serverName}' for '${msg.method}': ${formatError(err)}`
+        `Connection dropped mid-response from MCP server '${this.targetLabel(currentTarget)}' for '${msg.method}': ${formatError(err)}`
       );
-      return;
+      return false;
     }
 
     if (!delivered) {
@@ -799,13 +1035,16 @@ class McpStdioHttpConnectBridge {
       this.replyInFlightUnknown(
         msg,
         isToolCall,
-        `Shared server '${this.serverName}' closed response stream before completing '${msg.method}'`
+        `MCP server '${this.targetLabel(currentTarget)}' closed response stream before completing '${msg.method}'`
       );
+      return false;
     }
+
+    return true;
   }
 
   /**
-   * 消费单次 POST /mcp 的 JSON 或 SSE 响应，将全部中间通知、反向请求与最终应答实时透传给 IDE。
+   * 消费单次 POST 的 JSON 或 SSE 响应，将全部中间通知、反向请求与最终应答实时透传给 IDE。
    * 返回是否已收到并转发匹配 `expectedId` 的最终 JSON-RPC 应答。
    */
   private async consumeHttpResponseToIde(
@@ -953,11 +1192,12 @@ class McpStdioHttpConnectBridge {
   }
 
   /**
-   * 透明重连至新 `local-shared` 实例（仅针对未发送请求）：
-   * 1. 重新读取 `<name>.json` 或按需拉起共享实例（获得新端口与新令牌）；
-   * 2. 重放缓存的 `initialize` 握手参数、`notifications/initialized` 与 `logging/setLevel`；
-   * 3. 重建持久通知长流（`GET /mcp` SSE 或 `subscriptions/listen`）；
-   * 4. 主动向 IDE 补发 `tools` / `resources` / `prompts` 的 `list_changed` 通知。
+   * 透明重连至目标服务端（仅针对未发送请求）：
+   * - 本地共享模式重新读取 `<name>.json` 或按需拉起共享实例（获得新端口与新令牌）；
+   * - 静态远端模式复用既有远端 URL 与令牌，不触碰任何本地注册表或启动锁；
+   * - 重放缓存的 `initialize` 握手参数、`notifications/initialized` 与 `logging/setLevel`；
+   * - 重建持久通知长流（`GET` SSE 或 `subscriptions/listen`）；
+   * - 主动向 IDE 补发 `tools` / `resources` / `prompts` 的 `list_changed` 通知。
    */
   private async reconnectBackend(): Promise<void> {
     if (this.closed) {
@@ -971,16 +1211,16 @@ class McpStdioHttpConnectBridge {
       this.stopNotificationStream("reconnecting");
       this.sessionId = undefined;
 
-      const resolved = await this.discoverOrStartServer();
-      const nextRecord = resolved.record;
-      this.record = nextRecord;
+      const resolved = await this.resolveTarget();
+      const nextTarget = resolved.target;
+      this.target = nextTarget;
 
       if (this.era === "legacy") {
         // 重放缓存的 initialize 握手与 notifications/initialized
         if (this.cachedInitializeParams !== undefined) {
           const replayInitId = `bridge-reinit-${randomUUID()}`;
           const initRes = await this.postRaw(
-            nextRecord,
+            nextTarget,
             {
               jsonrpc: "2.0",
               id: replayInitId,
@@ -991,9 +1231,15 @@ class McpStdioHttpConnectBridge {
           );
           if (!initRes.ok) {
             const detail = await initRes.text().catch(() => `HTTP ${initRes.status}`);
+            if (initRes.status === 404) {
+              throw new ActionDockError(
+                NOT_FOUND,
+                this.formatEndpointNotFoundMessage(nextTarget, detail)
+              );
+            }
             throw new ActionDockError(
               UPSTREAM_UNAVAILABLE,
-              `Failed to replay initialize on reconnected server '${this.serverName}': HTTP ${initRes.status} ${detail}`
+              `Failed to replay initialize on reconnected server '${this.targetLabel(nextTarget)}': HTTP ${initRes.status} ${detail}`
             );
           }
           const nextSessionId = initRes.headers.get("mcp-session-id") ?? undefined;
@@ -1011,7 +1257,7 @@ class McpStdioHttpConnectBridge {
 
           if (this.hasSentInitialized) {
             const initializedRes = await this.postRaw(
-              nextRecord,
+              nextTarget,
               {
                 jsonrpc: "2.0",
                 method: "notifications/initialized",
@@ -1025,7 +1271,7 @@ class McpStdioHttpConnectBridge {
         // 重放缓存的 logging/setLevel
         if (this.cachedLoggingLevel) {
           const logRes = await this.postRaw(
-            nextRecord,
+            nextTarget,
             {
               jsonrpc: "2.0",
               id: `bridge-loglevel-${randomUUID()}`,
@@ -1038,17 +1284,18 @@ class McpStdioHttpConnectBridge {
         }
 
         if (this.sessionId) {
-          this.startLegacyNotificationStream(nextRecord, this.sessionId);
+          this.startLegacyNotificationStream(nextTarget, this.sessionId);
         }
       } else {
         // 2026 modern 协议：重建 subscriptions/listen 通知长流
-        this.startModernListenStream(nextRecord);
+        this.startModernListenStream(nextTarget);
       }
 
       this.connectionStale = false;
       this.onEvent?.({
         type: "reconnected",
-        record: nextRecord,
+        record: nextTarget.record,
+        targetUrl: nextTarget.endpointUrl,
         sessionId: this.sessionId,
       });
 
@@ -1099,12 +1346,23 @@ class McpStdioHttpConnectBridge {
     }
   }
 
+  private fetchWithTransport(
+    url: string,
+    init: RequestInit
+  ): Promise<Response> {
+    const fetchInit: RequestInit & { dispatcher?: unknown } = { ...init };
+    if (this.insecure) {
+      applyTransportOptions(fetchInit, { insecure: true });
+    }
+    return this.fetchImpl(url, fetchInit);
+  }
+
   /**
-   * 维持 2025 协议的持久 `GET /mcp` SSE 通知长流，
-   * 使 `local-shared` 可通过 TCP 长流存活准确感知活跃桥接数量。
+   * 维持 2025 协议的持久 `GET` SSE 通知长流，
+   * 使服务端可通过 TCP 长流存活准确感知活跃桥接数量并实时下发目录变更。
    */
   private startLegacyNotificationStream(
-    record: ServerRegistryRecord,
+    target: BridgeTarget,
     sessionId: string
   ): void {
     this.stopNotificationStream("replacing_stream");
@@ -1113,13 +1371,12 @@ class McpStdioHttpConnectBridge {
     const ac = new AbortController();
     this.notificationStreamAbort = ac;
 
-    const mcpUrl = this.buildMcpUrl(record);
     const headers: Record<string, string> = {
       Accept: "text/event-stream",
       "Mcp-Session-Id": sessionId,
     };
-    if (record.token) {
-      headers.Authorization = `Bearer ${record.token}`;
+    if (target.token) {
+      headers.Authorization = `Bearer ${target.token}`;
     }
     if (this.protocolVersion) {
       headers["MCP-Protocol-Version"] = this.protocolVersion;
@@ -1127,7 +1384,7 @@ class McpStdioHttpConnectBridge {
 
     const task = (async () => {
       try {
-        const res = await this.fetchImpl(mcpUrl, {
+        const res = await this.fetchWithTransport(target.endpointUrl, {
           method: "GET",
           headers,
           signal: ac.signal,
@@ -1182,7 +1439,7 @@ class McpStdioHttpConnectBridge {
   /**
    * 维持 2026 modern 协议的持久 `subscriptions/listen` SSE 通知长流。
    */
-  private startModernListenStream(record: ServerRegistryRecord): void {
+  private startModernListenStream(target: BridgeTarget): void {
     this.stopNotificationStream("replacing_stream");
     if (this.closed) return;
 
@@ -1191,13 +1448,12 @@ class McpStdioHttpConnectBridge {
     const listenId = `bridge-listen-${randomUUID()}`;
     this.activeListenRequestId = listenId;
 
-    const mcpUrl = this.buildMcpUrl(record);
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "text/event-stream, application/json",
     };
-    if (record.token) {
-      headers.Authorization = `Bearer ${record.token}`;
+    if (target.token) {
+      headers.Authorization = `Bearer ${target.token}`;
     }
 
     const params: Record<string, unknown> = {
@@ -1209,7 +1465,7 @@ class McpStdioHttpConnectBridge {
 
     const task = (async () => {
       try {
-        const res = await this.fetchImpl(mcpUrl, {
+        const res = await this.fetchWithTransport(target.endpointUrl, {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -1312,13 +1568,8 @@ class McpStdioHttpConnectBridge {
     }
   }
 
-  private buildMcpUrl(record: ServerRegistryRecord): string {
-    const base = record.url.replace(/\/+$/, "");
-    return base.endsWith("/mcp") ? base : `${base}/mcp`;
-  }
-
   private async postRaw(
-    record: ServerRegistryRecord,
+    target: BridgeTarget,
     message: JsonRpcMessage,
     opts: { includeSession: boolean }
   ): Promise<Response> {
@@ -1329,8 +1580,8 @@ class McpStdioHttpConnectBridge {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     };
-    if (record.token) {
-      headers.Authorization = `Bearer ${record.token}`;
+    if (target.token) {
+      headers.Authorization = `Bearer ${target.token}`;
     }
     if (opts.includeSession && this.sessionId && this.era === "legacy") {
       headers["Mcp-Session-Id"] = this.sessionId;
@@ -1340,7 +1591,7 @@ class McpStdioHttpConnectBridge {
     }
 
     try {
-      return await this.fetchImpl(this.buildMcpUrl(record), {
+      return await this.fetchWithTransport(target.endpointUrl, {
         method: "POST",
         headers,
         body: JSON.stringify(message),
@@ -1352,7 +1603,7 @@ class McpStdioHttpConnectBridge {
   }
 
   private async terminateRemoteSessionBestEffort(
-    record: ServerRegistryRecord,
+    target: BridgeTarget,
     sessionId: string
   ): Promise<void> {
     const ac = new AbortController();
@@ -1362,13 +1613,13 @@ class McpStdioHttpConnectBridge {
       const headers: Record<string, string> = {
         "Mcp-Session-Id": sessionId,
       };
-      if (record.token) {
-        headers.Authorization = `Bearer ${record.token}`;
+      if (target.token) {
+        headers.Authorization = `Bearer ${target.token}`;
       }
       if (this.protocolVersion) {
         headers["MCP-Protocol-Version"] = this.protocolVersion;
       }
-      const res = await this.fetchImpl(this.buildMcpUrl(record), {
+      const res = await this.fetchWithTransport(target.endpointUrl, {
         method: "DELETE",
         headers,
         signal: ac.signal,
@@ -1383,11 +1634,13 @@ class McpStdioHttpConnectBridge {
 }
 
 /**
- * 启动薄 STDIO -> 本机共享 HTTP `/mcp` 桥接器（供 `ad mcp --connect local-shared` 使用）。
+ * 启动薄 STDIO -> HTTP MCP 桥接器（支持本机共享实例与静态远端目标双模式）。
  *
- * - 通过 `discoverReusableServer` / `ensureServerStartedWithLock` 发现或按需拉起共享实例；
- * - 维持持久通知长流（2025 `GET /mcp` SSE 或 2026 `subscriptions/listen`），使服务端按长流存活准确追踪活跃桥接数；
- * - 后端重启换端口/令牌时仅对未发送请求透明重连，重放 `initialize` 与 `logging/setLevel` 并立即补发 `list_changed`；
+ * - 本地共享模式（`serverName`）：通过 `discoverReusableServer` / `ensureServerStartedWithLock` 发现或按需拉起共享实例，
+ *   按 `exposure` 定向访问 `/mcp`、`/mcp/flat` 或 `/mcp/gateway`；
+ * - 静态远端模式（`serverUrl`）：跳过本地注册表与文件锁，强制执行 `INSECURE_TRANSPORT` 校验并支持自签名 `insecure` TLS 调度器，
+ *   支持根地址与 `/views/<view>` 虚拟视图路径，若目标不支持 `/mcp/gateway`（404）显式报错且不静默降级；
+ * - 维持持久通知长流（2025 `GET` SSE 或 2026 `subscriptions/listen`），支持派发前透明重连、重放握手与补发 `list_changed`；
  * - 严格守住副作用红线：在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，永不重放。
  */
 export async function startMcpConnectBridge(
@@ -1434,6 +1687,7 @@ export async function startMcpConnectBridge(
 
   return {
     getRecord: () => bridge.getRecord(),
+    getTargetUrl: () => bridge.getTargetUrl(),
     getSessionId: () => bridge.getSessionId(),
     isNotificationStreamOpen: () => bridge.isNotificationStreamOpen(),
     close: async () => {

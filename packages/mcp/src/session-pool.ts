@@ -10,6 +10,7 @@ import {
   type ServerEventBus,
 } from "@modelcontextprotocol/server";
 import type { ActionDockMcpServer, McpReconcileCategories } from "./adapter";
+import type { McpExposureMode } from "./types";
 
 /** 默认 2025 有状态会话空闲超时：30 分钟 */
 export const DEFAULT_LEGACY_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -20,11 +21,12 @@ export const DEFAULT_LEGACY_KEEP_ALIVE_MS = 15_000;
 
 /**
  * 2025 有状态 MCP 会话记录。
- * 强绑定 viewName，并保留工具/资源/提示词注册句柄引用以支持热变更全量对账。
+ * 强绑定 viewName 与 exposure，并保留工具/资源/提示词注册句柄引用以支持热变更全量对账。
  */
 export interface LegacySessionRecord {
   readonly sessionId: string;
   readonly viewName: string;
+  readonly exposure: McpExposureMode;
   readonly server: ActionDockMcpServer;
   readonly transport: WebStandardStreamableHTTPServerTransport;
   readonly toolHandles: ReadonlyMap<string, RegisteredTool>;
@@ -39,8 +41,10 @@ export interface LegacySessionRecord {
  * 2025 有状态会话池配置选项。
  */
 export interface LegacyMcpSessionPoolOptions {
-  /** 按视图名称构造独立 ActionDockMcpServer 实例的工厂 */
-  serverFactory: (viewName: string) => Promise<ActionDockMcpServer>;
+  /** 按视图名称与暴露模式构造独立 ActionDockMcpServer 实例的工厂 */
+  serverFactory: (viewName: string, exposure: McpExposureMode) => Promise<ActionDockMcpServer>;
+  /** 默认工具暴露模式（当请求上下文未显式指定时回退，默认 "flat"） */
+  defaultExposure?: McpExposureMode;
   /** 共享事件总线，用于接收目录变更并驱动所有活跃会话全量句柄对账 */
   bus: ServerEventBus;
   /** 空闲会话超时毫秒数（默认 30 分钟） */
@@ -63,6 +67,8 @@ export interface LegacyMcpSessionPoolOptions {
 export interface LegacySessionRequestOptions {
   /** 鉴权命中的视图名称（默认 "default"） */
   viewName?: string;
+  /** 路由路径显式指定的工具暴露模式（缺省回退至会话池 defaultExposure） */
+  exposure?: McpExposureMode;
   /** 由前置中间件单次解析得到的 JSON 请求体 */
   parsedBody?: unknown;
   /** 可选认证信息透传 */
@@ -155,7 +161,11 @@ function isInitializePayload(body: unknown): boolean {
  */
 export class LegacyMcpSessionPool {
   private readonly sessions = new Map<string, LegacySessionRecord>();
-  private readonly serverFactory: (viewName: string) => Promise<ActionDockMcpServer>;
+  private readonly serverFactory: (
+    viewName: string,
+    exposure: McpExposureMode
+  ) => Promise<ActionDockMcpServer>;
+  private readonly defaultExposure: McpExposureMode;
   private readonly idleTimeoutMs: number;
   private readonly maxSessions: number;
   private readonly keepAliveMs: number;
@@ -168,6 +178,7 @@ export class LegacyMcpSessionPool {
 
   constructor(options: LegacyMcpSessionPoolOptions) {
     this.serverFactory = options.serverFactory;
+    this.defaultExposure = options.defaultExposure ?? "flat";
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_LEGACY_SESSION_IDLE_TIMEOUT_MS;
     this.maxSessions = options.maxSessions ?? DEFAULT_LEGACY_MAX_SESSIONS;
     this.keepAliveMs = options.keepAliveMs ?? DEFAULT_LEGACY_KEEP_ALIVE_MS;
@@ -250,10 +261,11 @@ export class LegacyMcpSessionPool {
     }
 
     const viewName = options.viewName ?? "default";
+    const exposure: McpExposureMode = options.exposure ?? this.defaultExposure;
     const sessionId = req.headers.get("mcp-session-id")?.trim();
 
     if (sessionId) {
-      return this.handleExistingSessionRequest(req, sessionId, viewName, options);
+      return this.handleExistingSessionRequest(req, sessionId, viewName, exposure, options);
     }
 
     if (req.method !== "POST") {
@@ -274,10 +286,10 @@ export class LegacyMcpSessionPool {
     }
 
     if (isInitializePayload(parsedBody)) {
-      return this.handleInitializeRequest(req, viewName, parsedBody, options.authInfo);
+      return this.handleInitializeRequest(req, viewName, exposure, parsedBody, options.authInfo);
     }
 
-    return this.handleStatelessFallbackPost(req, viewName, parsedBody, options.authInfo);
+    return this.handleStatelessFallbackPost(req, viewName, exposure, parsedBody, options.authInfo);
   }
 
   /**
@@ -300,6 +312,7 @@ export class LegacyMcpSessionPool {
     req: Request,
     sessionId: string,
     viewName: string,
+    exposure: McpExposureMode,
     options: LegacySessionRequestOptions
   ): Promise<Response> {
     const record = this.sessions.get(sessionId);
@@ -307,12 +320,19 @@ export class LegacyMcpSessionPool {
       return createJsonRpcErrorResponse(404, -32001, "Session not found");
     }
 
-    // 视图强绑定检查：严禁携带其他视图令牌跨视图复用或劫持会话
+    // 视图与暴露模式强绑定检查：严禁跨视图或跨暴露模式复用或劫持会话
     if (record.viewName !== viewName) {
       return createJsonRpcErrorResponse(
         403,
         -32003,
         "Forbidden: Mcp-Session-Id does not belong to the authenticated view"
+      );
+    }
+    if (record.exposure !== exposure) {
+      return createJsonRpcErrorResponse(
+        403,
+        -32003,
+        "Forbidden: Mcp-Session-Id does not match the requested exposure mode"
       );
     }
 
@@ -351,6 +371,7 @@ export class LegacyMcpSessionPool {
   private async handleInitializeRequest(
     req: Request,
     viewName: string,
+    exposure: McpExposureMode,
     parsedBody: unknown,
     authInfo?: AuthInfo
   ): Promise<Response> {
@@ -363,7 +384,7 @@ export class LegacyMcpSessionPool {
       );
     }
 
-    const server = await this.serverFactory(viewName);
+    const server = await this.serverFactory(viewName, exposure);
     let record: LegacySessionRecord | undefined;
 
     const transport = new WebStandardStreamableHTTPServerTransport({
@@ -374,6 +395,7 @@ export class LegacyMcpSessionPool {
         record = {
           sessionId: newSessionId,
           viewName,
+          exposure,
           server,
           transport,
           toolHandles: server.toolHandles,
@@ -435,10 +457,11 @@ export class LegacyMcpSessionPool {
   private async handleStatelessFallbackPost(
     req: Request,
     viewName: string,
+    exposure: McpExposureMode,
     parsedBody: unknown,
     authInfo?: AuthInfo
   ): Promise<Response> {
-    const server = await this.serverFactory(viewName);
+    const server = await this.serverFactory(viewName, exposure);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       keepAliveMs: this.keepAliveMs,

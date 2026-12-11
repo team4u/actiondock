@@ -27,6 +27,7 @@ import {
 } from "./security";
 import {
   createMcpEndpointHandler,
+  resolveMcpEndpointPath,
   type McpDelegateContext,
   type McpDelegateHandler,
 } from "./mcp-endpoint";
@@ -745,13 +746,17 @@ function createServerFetchHandler(deps: {
     };
 
     // 2. 健康检查路由（内部处理独立鉴权逻辑，使用 activePolicy.token）
-    const healthResponse = await handleHealthRoute(ctx);
-    if (healthResponse) {
-      return healthResponse;
+    // mcpOnly 模式仅保留 /health，禁用 /api/v2/health
+    if (!(options.mcpOnly && effectivePathname === "/api/v2/health")) {
+      const healthResponse = await handleHealthRoute(ctx);
+      if (healthResponse) {
+        return healthResponse;
+      }
     }
 
-    // 3. MCP 统一网关端点（委托当前视图的端点处理器）
-    if (effectivePathname === "/mcp" || effectivePathname.startsWith("/mcp/")) {
+    // 3. MCP 统一网关端点（精确支持 /mcp、/mcp/flat、/mcp/gateway；其余 /mcp/* 路径交由 404 兜底）
+    const mcpRoute = resolveMcpEndpointPath(effectivePathname);
+    if (mcpRoute.matched) {
       if (activeView.enableMcp === false || options.enableMcp === false) {
         return jsonResponse(
           {
@@ -766,7 +771,10 @@ function createServerFetchHandler(deps: {
         );
       }
       if (activeView.mcpEndpointHandler) {
-        const mcpRes = await activeView.mcpEndpointHandler(effectiveReq);
+        const mcpRes = await activeView.mcpEndpointHandler(
+          effectiveReq,
+          mcpRoute.exposure ? { exposure: mcpRoute.exposure } : undefined
+        );
         if (mcpRes) return mcpRes;
       }
     }
@@ -786,18 +794,20 @@ function createServerFetchHandler(deps: {
       );
     }
 
-    // 5. 业务领域路由分发（完全委托 Service 与 RouteContext 中的 activePolicy）
-    const routeResponse =
-      (await handleInfoRoute(ctx)) ||
-      (await handleDoctorRoute(ctx)) ||
-      (await handleActionsRoutes(ctx)) ||
-      (await handlePlaybooksRoutes(ctx)) ||
-      (await handleRunsRoutes(ctx)) ||
-      (await handleStateRoutes(ctx)) ||
-      (await handleConfigRoutes(ctx));
+    // 5. 业务领域路由分发（mcpOnly 模式下关闭全部 /api/v2/* REST 路由，直接落入 404）
+    if (!options.mcpOnly) {
+      const routeResponse =
+        (await handleInfoRoute(ctx)) ||
+        (await handleDoctorRoute(ctx)) ||
+        (await handleActionsRoutes(ctx)) ||
+        (await handlePlaybooksRoutes(ctx)) ||
+        (await handleRunsRoutes(ctx)) ||
+        (await handleStateRoutes(ctx)) ||
+        (await handleConfigRoutes(ctx));
 
-    if (routeResponse) {
-      return routeResponse;
+      if (routeResponse) {
+        return routeResponse;
+      }
     }
 
     // 6. 404 路由兜底

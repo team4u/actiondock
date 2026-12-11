@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createActionDock } from "@actiondock/core";
+import { createActionDock, startActionDockServer } from "@actiondock/core";
 import { linkPackage } from "@actiondock/core/registry";
 import { decodeText, defineAction } from "@actiondock/sdk";
 import { createActionDockMcpServer, toMcpResult } from "../src/adapter";
-import { startMcpHttpServer } from "../src/http";
+import { createDualEraMcpHttpHandler } from "../src/http";
 import { connectMcpInMemory, waitWithTimeout } from "./helpers/in-memory-client";
 
 function setupTestProject(tmpDir: string) {
@@ -302,23 +302,39 @@ describe("@actiondock/mcp Adapter", () => {
     }
   });
 
-  it("M12, M13: HTTP Transport enforces security defaults and handles MCP requests", async () => {
-    // M13: non-loopback without token throws
-    assert.throws(() => {
-      startMcpHttpServer({
+  it("M12, M13: HTTP Transport via startActionDockServer(mcpOnly) enforces security defaults and handles MCP requests", async () => {
+    // M13: non-loopback without token rejects
+    await assert.rejects(
+      startActionDockServer({
         host: "0.0.0.0",
         port: 6188,
         projectRoot: tmpDir,
-      });
-    }, /Authentication token is required when binding to a non\-loopback address/);
+        mcpOnly: true,
+      }),
+      /Authentication token is required when binding to a non\-loopback address/
+    );
 
-    // Start with loopback default
-    const serverInstance = await startMcpHttpServer({
+    const service = await createActionDock({ projectRoot: tmpDir });
+    const dualEra = createDualEraMcpHttpHandler({
+      serverFactory: ({ era, exposure }) =>
+        createActionDockMcpServer({
+          service,
+          packageAllowlist: ["*"],
+          protocolEra: era,
+          exposure,
+        }),
+      keepAliveMs: 0,
+    });
+
+    // Start with loopback default + mcpOnly: true
+    const serverInstance = await startActionDockServer({
+      service,
       host: "127.0.0.1",
       port: 0,
       token: "mcp-secret-123",
       packageAllowlist: ["*"],
-      projectRoot: tmpDir,
+      mcpOnly: true,
+      mcpHandlerFactory: () => (req, context) => dualEra.fetch(req, context),
     });
 
     try {
@@ -333,9 +349,15 @@ describe("@actiondock/mcp Adapter", () => {
         headers: { Authorization: "Bearer mcp-secret-123" },
       });
       assert.strictEqual(authHealth.status, 200);
-      const healthData = await authHealth.json();
-      assert.strictEqual(healthData.status, "ok");
-      assert.strictEqual(healthData.protocol, "mcp");
+      const healthData: any = await authHealth.json();
+      assert.strictEqual(healthData.ok, true);
+      assert.strictEqual(healthData.status, "healthy");
+
+      // 2b. mcpOnly: true disables /api/v2/* REST routes with 404
+      const restRes = await fetch(`${baseUrl}/api/v2/actions`, {
+        headers: { Authorization: "Bearer mcp-secret-123" },
+      });
+      assert.strictEqual(restRes.status, 404);
 
       // 3. Unauthorized MCP POST
       const unauthMcp = await fetch(`${baseUrl}/mcp`, {
@@ -366,18 +388,32 @@ describe("@actiondock/mcp Adapter", () => {
       });
       assert.strictEqual(authMcp.status, 200);
     } finally {
+      await dualEra.close();
       await serverInstance.stop();
     }
   });
 
   it("HTTP Transport: enforces authentication prior to request body reading and payload size validation", async () => {
-    const serverInstance = await startMcpHttpServer({
+    const service = await createActionDock({ projectRoot: tmpDir });
+    const dualEra = createDualEraMcpHttpHandler({
+      serverFactory: ({ era, exposure }) =>
+        createActionDockMcpServer({
+          service,
+          packageAllowlist: ["*"],
+          protocolEra: era,
+          exposure,
+        }),
+      keepAliveMs: 0,
+    });
+    const serverInstance = await startActionDockServer({
+      service,
       host: "127.0.0.1",
       port: 0,
       token: "mcp-secret-123",
       packageAllowlist: ["*"],
       maxBodyBytes: 1024,
-      projectRoot: tmpDir,
+      mcpOnly: true,
+      mcpHandlerFactory: () => (req, context) => dualEra.fetch(req, context),
     });
 
     try {
@@ -396,8 +432,8 @@ describe("@actiondock/mcp Adapter", () => {
         body: oversizedPayload,
       });
       assert.strictEqual(unauthOversizedRes.status, 401);
-      const unauthData = await unauthOversizedRes.json();
-      assert.strictEqual(unauthData.error?.code, -32000);
+      const unauthData: any = await unauthOversizedRes.json();
+      assert.strictEqual(unauthData.error?.code, "UNAUTHORIZED");
 
       // 验证未认证请求访问健康检查端点携带超大请求体，同样优先被 401 拦截
       const unauthHealthRes = await fetch(`${baseUrl}/health`, {
@@ -417,7 +453,7 @@ describe("@actiondock/mcp Adapter", () => {
         body: oversizedPayload,
       });
       assert.strictEqual(authOversizedRes.status, 413);
-      const authOversizedData = await authOversizedRes.json();
+      const authOversizedData: any = await authOversizedRes.json();
       assert.strictEqual(authOversizedData.error?.code, "REQUEST_TOO_LARGE");
 
       // 验证已认证请求通过流式传输超过 maxBodyBytes 时同样被流式截断并返回 413
@@ -461,6 +497,7 @@ describe("@actiondock/mcp Adapter", () => {
       });
       assert.strictEqual(authNormalRes.status, 200);
     } finally {
+      await dualEra.close();
       await serverInstance.stop();
     }
   });
@@ -828,7 +865,7 @@ describe("@actiondock/mcp Adapter", () => {
     assert.strictEqual(serviceClosed, true);
   });
 
-  it("coordinates service.close() on startMcpHttpServer stop()", async () => {
+  it("coordinates service.close() on startActionDockServer(mcpOnly) stop()", async () => {
     let serviceClosed = false;
     const dummyService = await createActionDock({ projectRoot: tmpDir });
     const originalServiceClose = dummyService.close.bind(dummyService);
@@ -837,13 +874,27 @@ describe("@actiondock/mcp Adapter", () => {
       return originalServiceClose();
     };
 
-    const httpServer = await startMcpHttpServer({
+    const dualEra = createDualEraMcpHttpHandler({
+      serverFactory: ({ era, exposure }) =>
+        createActionDockMcpServer({
+          service: dummyService,
+          packageAllowlist: ["*"],
+          protocolEra: era,
+          exposure,
+        }),
+      keepAliveMs: 0,
+    });
+
+    const httpServer = await startActionDockServer({
       service: dummyService,
       packageAllowlist: ["*"],
       port: 0,
       host: "127.0.0.1",
+      mcpOnly: true,
+      mcpHandlerFactory: () => (req, context) => dualEra.fetch(req, context),
     });
 
+    await dualEra.close();
     await httpServer.stop();
     assert.strictEqual(serviceClosed, true);
   });
@@ -868,7 +919,7 @@ describe("@actiondock/mcp Adapter", () => {
     }
   });
 
-  it("startMcpHttpServer stop() transparently propagates service.close errors", async () => {
+  it("createActionDockMcpServer close() with cascadeServiceClose propagates service.close errors", async () => {
     const dummyService: any = {
       discovery: {
         listPackages: async () => [],
@@ -880,14 +931,13 @@ describe("@actiondock/mcp Adapter", () => {
       },
     };
 
-    const httpServer = await startMcpHttpServer({
+    const mcpServer = await createActionDockMcpServer({
       service: dummyService,
       packageAllowlist: ["*"],
-      port: 0,
-      host: "127.0.0.1",
+      cascadeServiceClose: true,
     });
 
-    await assert.rejects(httpServer.stop(), /Simulated Service Close Failure/);
+    await assert.rejects(mcpServer.close(), /Simulated Service Close Failure/);
   });
 
   it("maps playbooks to read-only MCP Resource and Prompt", async () => {

@@ -13,14 +13,16 @@ import {
   LOCAL_SHARED_SERVER_NAME,
   removeServerRecord,
   ServerIdleTracker,
+  startActionDockServer,
   writeServerRecord,
   type ServerRegistryRecord,
 } from "@actiondock/core/server";
 import { createPackageRuntime } from "@actiondock/core/package";
-import { SERVICE_RESULT_UNKNOWN } from "@actiondock/core/upstream";
+import { INSECURE_TRANSPORT, SERVICE_RESULT_UNKNOWN } from "@actiondock/core/upstream";
 import { InMemoryServerEventBus } from "@modelcontextprotocol/server";
 import { createActionDockMcpServer } from "../src/adapter";
 import {
+  buildMcpEndpointUrl,
   startMcpConnectBridge,
   type McpConnectBridgeEvent,
 } from "../src/connect-bridge";
@@ -204,13 +206,14 @@ async function startMockLocalSharedServer(options: {
   });
 
   const bus = new InMemoryServerEventBus();
-  const dualEra = createDualEraMcpHttpHandler({
+      const dualEra = createDualEraMcpHttpHandler({
     bus,
-    serverFactory: ({ era }) =>
+    serverFactory: ({ era, exposure }) =>
       createActionDockMcpServer({
         service: host,
         packageAllowlist: ["demo"],
         protocolEra: era,
+        exposure,
       }),
   });
 
@@ -243,7 +246,11 @@ async function startMockLocalSharedServer(options: {
       return;
     }
 
-    if (reqUrl.pathname === "/mcp") {
+    if (
+      reqUrl.pathname === "/mcp" ||
+      reqUrl.pathname === "/mcp/flat" ||
+      reqUrl.pathname === "/mcp/gateway"
+    ) {
       const isNotificationStream = req.method === "GET";
       const releaseTracker = isNotificationStream
         ? idleTracker.acquireStream()
@@ -311,8 +318,15 @@ async function startMockLocalSharedServer(options: {
           signal: ac.signal,
         });
 
+        const routeExposure =
+          reqUrl.pathname === "/mcp/flat"
+            ? "flat"
+            : reqUrl.pathname === "/mcp/gateway"
+              ? "gateway"
+              : undefined;
         const webRes = await dualEra.fetch(webReq, {
           viewName: "default",
+          ...(routeExposure ? { exposure: routeExposure } : {}),
           parsedBody,
         });
 
@@ -736,6 +750,572 @@ describe("startMcpConnectBridge (thin STDIO <-> local-shared HTTP /mcp bridge)",
       await bridge.close();
       await server2?.stop();
       await server1.stop().catch(() => {});
+    }
+  });
+
+  it("buildMcpEndpointUrl appends /mcp, /mcp/flat, /mcp/gateway for root & /views/<view> URLs without double /mcp", () => {
+    assert.equal(buildMcpEndpointUrl("https://host:5177"), "https://host:5177/mcp");
+    assert.equal(buildMcpEndpointUrl("https://host:5177/"), "https://host:5177/mcp");
+    assert.equal(buildMcpEndpointUrl("https://host:5177", "flat"), "https://host:5177/mcp/flat");
+    assert.equal(buildMcpEndpointUrl("https://host:5177", "gateway"), "https://host:5177/mcp/gateway");
+    assert.equal(
+      buildMcpEndpointUrl("https://host:5177/views/team-a"),
+      "https://host:5177/views/team-a/mcp"
+    );
+    assert.equal(
+      buildMcpEndpointUrl("https://host:5177/views/team-a/", "gateway"),
+      "https://host:5177/views/team-a/mcp/gateway"
+    );
+    assert.equal(
+      buildMcpEndpointUrl("https://host:5177/views/team-a/mcp"),
+      "https://host:5177/views/team-a/mcp"
+    );
+    assert.equal(
+      buildMcpEndpointUrl("https://host:5177/views/team-a/mcp", "flat"),
+      "https://host:5177/views/team-a/mcp/flat"
+    );
+    assert.equal(
+      buildMcpEndpointUrl("https://host:5177/mcp/flat", "gateway"),
+      "https://host:5177/mcp/gateway"
+    );
+    assert.equal(
+      buildMcpEndpointUrl("https://host:5177/views/mcp"),
+      "https://host:5177/views/mcp/mcp"
+    );
+  });
+
+  it("local shared mode targets /mcp/gateway when exposure='gateway' and /mcp/flat when exposure='flat'", async () => {
+    const home = makeTempDir("bridge-exposure-");
+    const server = await startMockLocalSharedServer({
+      customHome: home,
+      serverTag: "shared-exposure-srv",
+    });
+
+    const ideGw = new FakeIdeStdioClient();
+    const ideFlat = new FakeIdeStdioClient();
+
+    const bridgeGw = await startMcpConnectBridge({
+      customHome: home,
+      exposure: "gateway",
+      stdin: ideGw.stdin,
+      stdout: ideGw.stdout,
+      stderr: ideGw.stderr,
+      handleProcessSignals: false,
+    });
+    const bridgeFlat = await startMcpConnectBridge({
+      customHome: home,
+      exposure: "flat",
+      stdin: ideFlat.stdin,
+      stdout: ideFlat.stdout,
+      stderr: ideFlat.stderr,
+      handleProcessSignals: false,
+    });
+
+    try {
+      assert.equal(bridgeGw.getTargetUrl(), `${server.record.url}/mcp/gateway`);
+      assert.equal(bridgeFlat.getTargetUrl(), `${server.record.url}/mcp/flat`);
+
+      await ideGw.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "gw-ide", version: "1.0.0" },
+      });
+      const gwTools = await ideGw.request("tools/list", {});
+      assert.deepEqual(
+        gwTools.result.tools.map((t: any) => t.name).sort(),
+        ["describe_action", "read_playbook", "run_action", "search_actions"]
+      );
+
+      await ideFlat.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "flat-ide", version: "1.0.0" },
+      });
+      const flatTools = await ideFlat.request("tools/list", {});
+      assert.deepEqual(
+        flatTools.result.tools.map((t: any) => t.name).sort(),
+        ["echo", "side_effect"]
+      );
+    } finally {
+      await bridgeGw.close();
+      await bridgeFlat.close();
+      await server.stop();
+    }
+  });
+
+  it("static remote target mode supports root URL, /views/<view> virtual view URL, and self-signed HTTPS with insecure: true", async () => {
+    const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIC2zCCAcOgAwIBAgIJP/2HuPAHYM5SMA0GCSqGSIb3DQEBCwUAMBQxEjAQBgNV
+BAMTCWxvY2FsaG9zdDAeFw0yNjA5MTcxNjA3NThaFw00MDAxMDEwMDAwMDBaMBQx
+EjAQBgNVBAMTCWxvY2FsaG9zdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoC
+ggEBALoiORr53XBAH+5jG/mI6TF7n6OtLDxBcwWShAnHq2E+cI/gJsuP6HWLGQ+u
++FHftfrOjhOlvnyDpqsGv/0n03lsE48CbmzM1V7foEwAZ5DMeWSw9RB0ZDJVj8Ya
+zfQjp5hD28WzjvagZBveaDUuxsMXl+Kra18VWezotiX82kBXFzVUECxG1Y2KjUlN
+1cxVId/s1CGS8GZjzRK6w97Bx4p9cophec2dicCrC4SvlJNvx9pIs8XBoW9nsFNu
+fZzs3+grVZ4MLrEpaygCV9emmxCZBFmXw2e/0NEuoitImfnJegyfpRlsZ78lT8Ec
+jjRsJIGM/hXhoFQTeFV6WSpgxVMCAwEAAaMwMC4wLAYDVR0RBCUwI4IJbG9jYWxo
+b3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMA0GCSqGSIb3DQEBCwUAA4IBAQBI
+ef6R4hwAm0PbFBcb7YcperhVMVOmPH7uYFv+3lB9F9i78m1JHoPax5qSNaiROkkI
+yS46ZA8rIeaBhp3p91Iw5wpGFr1t4eWdx/RXc4awAtOpG76KATYNpEHyclxTuPC7
+k9Bcoek+79Wnq/PsFUO5v6zyFA0W49SZPVjENZ+291WsIi0oPMntDTW/otIfrpuu
+QmEmZGWNj3DFWOEuJiyGxooZUOWOPLpZcJJa6PtXRpo62hVdIcZQyg4PpP/Nfrcw
+k/fOkUqtT15PfxcCSoVXHOx6o1reLT9fVSVtstnQ2oCdccqnSHPsMhiBwcOaLUuE
+UowP0W4DEVUG6asnyXQO
+-----END CERTIFICATE-----`;
+    const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC6Ijka+d1wQB/u
+Yxv5iOkxe5+jrSw8QXMFkoQJx6thPnCP4CbLj+h1ixkPrvhR37X6zo4Tpb58g6ar
+Br/9J9N5bBOPAm5szNVe36BMAGeQzHlksPUQdGQyVY/GGs30I6eYQ9vFs472oGQb
+3mg1LsbDF5fiq2tfFVns6LYl/NpAVxc1VBAsRtWNio1JTdXMVSHf7NQhkvBmY80S
+usPewceKfXKKYXnNnYnAqwuEr5STb8faSLPFwaFvZ7BTbn2c7N/oK1WeDC6xKWso
+AlfXppsQmQRZl8Nnv9DRLqIrSJn5yXoMn6UZbGe/JU/BHI40bCSBjP4V4aBUE3hV
+elkqYMVTAgMBAAECggEAQIfW5nxUAjOpHlur+jI2LpqeeP9zw5wpRXhLYJyh1P/x
+xF/A83f77qx/zskpfDEkBUURSsx+oup9oPOhIiJplcIbccw0/nFxVAgRqefGABRz
+za3v+Hlxt2Wkh9kJKCgoVYjJK9yZpvVqX6MW28FQ1ZhbZxFpEzjyyUjQxZDJFd7D
+ZH7gjf6RR6h+PGXgdhrj3C4LJx9fdlbtiXCVuHXUCHOE5fUAUU+f2ImEHKUN0F/T
+KK9I4LAsHx8yOpkoE5unNktB/JB4uU34CKZJsRz27pTh+MYWkX0jLxp39CHz05Gq
+gxeFsjoPz5run2uGwrVaAkXSgM0wFeP/OZHb5ts0CQKBgQD1DrcKQ7C9eylNDfyD
+okKs7+olT4nkt2XbA5ZORkn2wU+sEO1Gi9PaSRa7BZixzzs/LfINmrQFWeDaberU
+BMNGIe640ne7N+5dghlcS2m/0Wuit4myhIPropFW6KZDcefFvcGLdAlRztkO3/ac
+3lAaCpfsQlyqq8rHkspGZ58enQKBgQDCcfE12f54LX25XZoqFmJuXjcVHNfQI99h
+F6XQs29wRMXVD1pIY/vyO/MhkS64yqdw7Xra8ZFbsHIlKbiWdyoH5lH4xUmlPi7n
+T3cXP8WPTOFSeKuQpnChBk378b+k6+TtAcQwLt79W4qGMNa7n5ek7gHqqn/StLXs
+fglNsOK4rwKBgBg0ON35q5Y7eOvUatFxkFZWZ/EBdyQw/Q1xwEHA7YNCuqTLEzR5
+kRYpS+Zy+g7t4fMujY7MbeVtaCkK3DvOsJ7XsSVuHEdQkemIdQrJpAs/Gvt6V05b
+ilAWwXYtCmb09ChywpAMiPMclBHFCy2ZQ54e17yNHWv6BdBKblIf3/Z9AoGAOEDe
+l8XJaNtAVDBQOXzgXS3EoccGaKD4Lw64WfiPdNtwoIMgi3DhouLVJBDsg2mdp34M
+3OqmMvCJFVdMn7s53a80Z9QryjKDP0guG/vHG/4R8doXSHHeg7dfOFRoLT5RrH+m
+Uoo82O9y0/+tH/q71GtHAqzw7fR57UFJT8Cs1uECgYBfJcrTR7SlIXUPPwFxVPQ+
+9kyF2RHPiv80M3PhoomlskW1iQt+LKZqlwV1YEBDzfc0KZUh1ZX9ScA7n8qOfsev
+2GXONF+kTP3OWBu2cllCUGhgipjku/R7i7USNUCdYKLb44qHxL/i1b2ar5qO/S8W
+I2cZ4irJUufr8G3jT7aiMQ==
+-----END PRIVATE KEY-----`;
+
+    const pkg = await createPackageRuntime({
+      projectConfig: {
+        id: "remote.pkg",
+        name: "Remote Pkg",
+        version: "1.0.0",
+        actions: {
+          public_ping: { entry: "", description: "Public ping" },
+          admin_only: { entry: "", description: "Admin only" },
+        },
+      },
+      actions: {
+        public_ping: defineAction({ run: () => ({ ok: "public" }) }),
+        admin_only: defineAction({ run: () => ({ ok: "admin" }) }),
+      },
+      inMemory: true,
+    });
+    const host = await createActionDockHost({
+      packages: [pkg],
+      autoLoadCurrentProject: false,
+      scanLinkedPackages: false,
+      inMemory: true,
+    });
+
+    const viewPolicies = new Map<string, { packageAllowlist?: string[]; actionAllowlist?: string[] }>();
+    const dualEra = createDualEraMcpHttpHandler({
+      serverFactory: ({ viewName, era, exposure }) => {
+        const policy = viewPolicies.get(viewName) ?? {};
+        return createActionDockMcpServer({
+          service: host,
+          packageAllowlist: policy.packageAllowlist,
+          actionAllowlist: policy.actionAllowlist,
+          protocolEra: era,
+          exposure,
+        });
+      },
+      keepAliveMs: 0,
+    });
+
+    const server = await startActionDockServer({
+      service: host,
+      hostname: "127.0.0.1",
+      port: 0,
+      token: "root-remote-tok",
+      packageAllowlist: ["*"],
+      mcpOnly: true,
+      tls: { cert: TEST_CERT, key: TEST_KEY },
+      views: {
+        "team-a": {
+          token: "team-a-remote-tok",
+          actionAllowlist: ["remote.pkg/public_ping"],
+        },
+      },
+      mcpHandlerFactory: (view) => {
+        viewPolicies.set(view.viewName ?? "default", {
+          packageAllowlist: view.packageAllowlist,
+          actionAllowlist: view.actionAllowlist,
+        });
+        return (req, context) => dualEra.fetch(req, context);
+      },
+    });
+
+    const rootIde = new FakeIdeStdioClient();
+    const viewIde = new FakeIdeStdioClient();
+
+    // 静态远端模式：不传入 customHome / serverName，完全跳过本地 servers/<name>.json 与文件锁
+    const rootBridge = await startMcpConnectBridge({
+      serverUrl: server.url,
+      token: "root-remote-tok",
+      insecure: true,
+      exposure: "gateway",
+      stdin: rootIde.stdin,
+      stdout: rootIde.stdout,
+      stderr: rootIde.stderr,
+      handleProcessSignals: false,
+      startServer: async () => {
+        throw new Error("Static remote mode must NEVER call startServer");
+      },
+    });
+
+    const viewBridge = await startMcpConnectBridge({
+      serverUrl: `${server.url}/views/team-a`,
+      token: "team-a-remote-tok",
+      insecure: true,
+      exposure: "flat",
+      stdin: viewIde.stdin,
+      stdout: viewIde.stdout,
+      stderr: viewIde.stderr,
+      handleProcessSignals: false,
+      startServer: async () => {
+        throw new Error("Static remote mode must NEVER call startServer");
+      },
+    });
+
+    try {
+      assert.equal(rootBridge.getRecord(), undefined);
+      assert.equal(rootBridge.getTargetUrl(), `${server.url}/mcp/gateway`);
+      assert.equal(viewBridge.getRecord(), undefined);
+      assert.equal(viewBridge.getTargetUrl(), `${server.url}/views/team-a/mcp/flat`);
+
+      // 1. Root HTTPS gateway bridge sees the 4 gateway meta tools
+      await rootIde.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "remote-root-ide", version: "1.0.0" },
+      });
+      rootIde.notify("notifications/initialized");
+      const rootTools = await rootIde.request("tools/list", {});
+      assert.deepEqual(
+        rootTools.result.tools.map((t: any) => t.name).sort(),
+        ["describe_action", "read_playbook", "run_action", "search_actions"]
+      );
+
+      // 2. Virtual view /views/team-a flat bridge sees ONLY public_ping (not admin_only)
+      await viewIde.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "remote-view-ide", version: "1.0.0" },
+      });
+      viewIde.notify("notifications/initialized");
+      const viewTools = await viewIde.request("tools/list", {});
+      assert.deepEqual(
+        viewTools.result.tools.map((t: any) => t.name),
+        ["public_ping"]
+      );
+      const viewCall = await viewIde.request("tools/call", {
+        name: "public_ping",
+        arguments: {},
+      });
+      assert.notEqual(viewCall.result?.isError, true);
+      assert.deepEqual(JSON.parse(viewCall.result.content[0].text).data, { ok: "public" });
+    } finally {
+      await rootBridge.close();
+      await viewBridge.close();
+      await dualEra.close();
+      await server.stop();
+    }
+  });
+
+  it("static remote target mode enforces INSECURE_TRANSPORT on non-loopback plain http:// unless allowInsecureHttp: true", async () => {
+    const ide = new FakeIdeStdioClient();
+
+    // 1. Without token -> still rejected with INSECURE_TRANSPORT
+    await assert.rejects(
+      startMcpConnectBridge({
+        serverUrl: "http://remote.example.com:5177",
+        stdin: ide.stdin,
+        stdout: ide.stdout,
+        stderr: ide.stderr,
+        handleProcessSignals: false,
+      }),
+      (err: any) => err?.code === INSECURE_TRANSPORT
+    );
+
+    // 2. With token -> rejected with INSECURE_TRANSPORT
+    await assert.rejects(
+      startMcpConnectBridge({
+        serverUrl: "http://remote.example.com:5177/views/team-a",
+        token: "secret-tok",
+        stdin: ide.stdin,
+        stdout: ide.stdout,
+        stderr: ide.stderr,
+        handleProcessSignals: false,
+      }),
+      (err: any) => err?.code === INSECURE_TRANSPORT
+    );
+
+    // 3. With allowInsecureHttp: true -> allowed
+    const allowedBridge = await startMcpConnectBridge({
+      serverUrl: "http://remote.example.com:5177/views/team-a",
+      token: "secret-tok",
+      allowInsecureHttp: true,
+      exposure: "gateway",
+      stdin: ide.stdin,
+      stdout: ide.stdout,
+      stderr: ide.stderr,
+      handleProcessSignals: false,
+    });
+    try {
+      assert.equal(
+        allowedBridge.getTargetUrl(),
+        "http://remote.example.com:5177/views/team-a/mcp/gateway"
+      );
+    } finally {
+      await allowedBridge.close();
+    }
+  });
+
+  it("static remote target mode fails loudly on HTTP 404 when /mcp/gateway is unsupported without silently falling back to flat", async () => {
+    const requestedPaths: string[] = [];
+    const legacyOnlyServer = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      requestedPaths.push(`${req.method} ${reqUrl.pathname}`);
+      if (reqUrl.pathname === "/mcp") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: { code: "NOT_FOUND", message: "Route not found" } }));
+    });
+    await new Promise<void>((resolve) => legacyOnlyServer.listen(0, "127.0.0.1", resolve));
+    const port = (legacyOnlyServer.address() as import("node:net").AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const ide25 = new FakeIdeStdioClient();
+    const ide26 = new FakeIdeStdioClient();
+
+    const bridge25 = await startMcpConnectBridge({
+      serverUrl: baseUrl,
+      exposure: "gateway",
+      stdin: ide25.stdin,
+      stdout: ide25.stdout,
+      stderr: ide25.stderr,
+      handleProcessSignals: false,
+    });
+    const bridge26 = await startMcpConnectBridge({
+      serverUrl: baseUrl,
+      exposure: "gateway",
+      stdin: ide26.stdin,
+      stdout: ide26.stdout,
+      stderr: ide26.stderr,
+      handleProcessSignals: false,
+    });
+
+    try {
+      // 1. 2025 initialize hitting 404 on /mcp/gateway -> explicit error, zero fallback
+      const initErr = await ide25.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "gw-404-ide", version: "1.0.0" },
+      });
+      assert.ok(initErr.error, "Expected explicit JSON-RPC error on 404 /mcp/gateway");
+      assert.match(initErr.error.message, /404/);
+      assert.match(initErr.error.message, /gateway/);
+      assert.equal(initErr.error.data?.code, "NOT_FOUND");
+      assert.equal(initErr.error.data?.status, 404);
+
+      // 2. 2026 modern server/discover hitting 404 on /mcp/gateway -> explicit error, zero fallback
+      const discoverErr = await ide26.request("server/discover", {
+        _meta: { "mcp/protocolVersion": "2026-07-28" },
+      });
+      assert.ok(discoverErr.error, "Expected explicit JSON-RPC error on 404 /mcp/gateway");
+      assert.match(discoverErr.error.message, /404/);
+      assert.match(discoverErr.error.message, /gateway/);
+      assert.equal(discoverErr.error.data?.code, "NOT_FOUND");
+
+      // Prove NEVER fell back to /mcp or /mcp/flat
+      assert.ok(requestedPaths.length >= 2);
+      assert.ok(
+        requestedPaths.every((p) => p === "POST /mcp/gateway"),
+        `Expected only POST /mcp/gateway requests (no fallback), saw: ${JSON.stringify(requestedPaths)}`
+      );
+    } finally {
+      await bridge25.close();
+      await bridge26.close();
+      await new Promise<void>((resolve) => legacyOnlyServer.close(() => resolve()));
+    }
+  });
+
+  it("static remote target mode enforces zero-replay SERVICE_RESULT_UNKNOWN on in-flight disconnect and reconnects cleanly on next unsent request", async () => {
+    const home = makeTempDir("bridge-remote-redline-");
+    let dropNextSideEffect = true;
+    let sideEffectExecutions = 0;
+
+    // 复用 startMockLocalSharedServer 样式构建固定端口可重启/可控断链远端服务
+    const pkg = await createPackageRuntime({
+      projectConfig: {
+        id: "rem",
+        name: "rem",
+        version: "1.0.0",
+        actions: {
+          side_effect: {
+            entry: "",
+            description: "Remote side effect",
+            inputSchema: { type: "object", properties: { op: { type: "string" } } },
+          },
+        },
+      },
+      actions: {
+        side_effect: defineAction({
+          run: (input: any) => {
+            sideEffectExecutions += 1;
+            return { op: input?.op ?? "", exec: sideEffectExecutions };
+          },
+        }),
+      },
+      inMemory: true,
+    });
+    const host = await createActionDockHost({
+      packages: [pkg],
+      autoLoadCurrentProject: false,
+      scanLinkedPackages: false,
+      inMemory: true,
+    });
+    const dualEra = createDualEraMcpHttpHandler({
+      serverFactory: ({ era, exposure }) =>
+        createActionDockMcpServer({
+          service: host,
+          packageAllowlist: ["rem"],
+          protocolEra: era,
+          exposure,
+        }),
+      keepAliveMs: 0,
+    });
+
+    const sockets = new Set<import("node:net").Socket>();
+    const rawServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const rawBody = Buffer.concat(chunks);
+      const parsedBody = rawBody.length > 0 ? JSON.parse(rawBody.toString("utf8")) : undefined;
+
+      if (
+        dropNextSideEffect &&
+        parsedBody?.method === "tools/call" &&
+        parsedBody?.params?.name === "side_effect"
+      ) {
+        dropNextSideEffect = false;
+        sideEffectExecutions += 1;
+        req.socket.destroy();
+        return;
+      }
+
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else if (v !== undefined) {
+          headers.set(k, v);
+        }
+      }
+      const webReq = new Request(`http://127.0.0.1${req.url || "/mcp"}`, {
+        method: req.method,
+        headers,
+        body: req.method === "GET" || req.method === "HEAD" || rawBody.length === 0 ? undefined : rawBody,
+      });
+      const webRes = await dualEra.fetch(webReq, { viewName: "default", parsedBody });
+      const outHeaders: Record<string, string> = {};
+      webRes.headers.forEach((v, k) => {
+        outHeaders[k] = v;
+      });
+      res.writeHead(webRes.status, outHeaders);
+      if (!webRes.body) {
+        res.end();
+        return;
+      }
+      const reader = webRes.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) res.write(Buffer.from(value));
+        }
+      } catch {
+        // ignore client abort
+      } finally {
+        reader.releaseLock();
+        if (!res.writableEnded) res.end();
+      }
+    });
+    rawServer.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((resolve) => rawServer.listen(0, "127.0.0.1", resolve));
+    const port = (rawServer.address() as import("node:net").AddressInfo).port;
+
+    const ide = new FakeIdeStdioClient();
+    const events: McpConnectBridgeEvent[] = [];
+    const bridge = await startMcpConnectBridge({
+      serverUrl: `http://127.0.0.1:${port}`,
+      customHome: home,
+      stdin: ide.stdin,
+      stdout: ide.stdout,
+      stderr: ide.stderr,
+      handleProcessSignals: false,
+      onEvent: (ev) => events.push(ev),
+    });
+
+    try {
+      await ide.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "remote-redline-ide", version: "1.0.0" },
+      });
+      ide.notify("notifications/initialized");
+      await delay(50);
+
+      // 1. In-flight disconnect -> immediate SERVICE_RESULT_UNKNOWN, zero replay!
+      const failed = await ide.request("tools/call", {
+        name: "side_effect",
+        arguments: { op: "remote-charge-1" },
+      });
+      assert.equal(failed.result?.isError, true);
+      const errBody = JSON.parse(failed.result.content[0].text);
+      assert.equal(errBody.error.code, SERVICE_RESULT_UNKNOWN);
+      assert.equal(sideEffectExecutions, 1);
+
+      // 2. Subsequent unsent request transparently reconnects, replays initialize, and emits list_changed
+      const cursor = ide.messages.length;
+      const nextCall = await ide.request("tools/call", {
+        name: "side_effect",
+        arguments: { op: "remote-charge-2" },
+      });
+      assert.notEqual(nextCall.result?.isError, true);
+      assert.deepEqual(JSON.parse(nextCall.result.content[0].text).data, {
+        op: "remote-charge-2",
+        exec: 2,
+      });
+      assert.equal(sideEffectExecutions, 2);
+
+      const emitted = ide.messages
+        .slice(cursor)
+        .filter((m) => !m.id && typeof m.method === "string")
+        .map((m) => m.method);
+      assert.ok(emitted.includes("notifications/tools/list_changed"));
+      assert.ok(events.some((e) => e.type === "reconnected"));
+    } finally {
+      await bridge.close();
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+      await dualEra.close();
+      await host.close();
     }
   });
 });

@@ -19,7 +19,7 @@ import {
   BridgeSessionRegistry,
   createActionDockMcpServer,
 } from "../src/adapter";
-import { createDualEraMcpHttpHandler, startMcpHttpServer } from "../src/http";
+import { createDualEraMcpHttpHandler } from "../src/http";
 import { LegacyMcpSessionPool } from "../src/session-pool";
 import { connectMcpInMemory } from "./helpers/in-memory-client";
 
@@ -375,14 +375,26 @@ describe("Dual-era bidirectional MCP base", () => {
       close: async () => {},
     };
 
-    const httpServer = await startMcpHttpServer({
+    const dualEra = createDualEraMcpHttpHandler({
+      serverFactory: ({ era, exposure }) =>
+        createActionDockMcpServer({
+          service: fakeService,
+          packageAllowlist: ["*"],
+          protocolEra: era,
+          exposure,
+        }),
+      keepAliveMs: 0,
+    });
+
+    const httpServer = await startActionDockServer({
       host: "127.0.0.1",
       port: 0,
       token: "dual-tok",
       packageAllowlist: ["*"],
       service: fakeService,
       corsOrigins: ["https://client.example"],
-      keepAliveMs: 0,
+      mcpOnly: true,
+      mcpHandlerFactory: () => (req, context) => dualEra.fetch(req, context),
     });
 
     const baseUrl = httpServer.url;
@@ -391,6 +403,12 @@ describe("Dual-era bidirectional MCP base", () => {
     };
 
     try {
+      // 0. mcpOnly: true disables REST routes with 404 while /health works
+      const healthRes = await fetch(`${baseUrl}/health`, { headers: authHeaders });
+      assert.strictEqual(healthRes.status, 200);
+      const restRes = await fetch(`${baseUrl}/api/v2/actions`, { headers: authHeaders });
+      assert.strictEqual(restRes.status, 404);
+
       // 1. 2025 legacy client: initialize -> Mcp-Session-Id -> GET /mcp SSE stream
       const init25 = await fetch(`${baseUrl}/mcp`, {
         method: "POST",
@@ -478,7 +496,7 @@ describe("Dual-era bidirectional MCP base", () => {
       );
 
       // 3. No-op notify emits ZERO notifications to 2025 session when catalog unchanged
-      httpServer.notify!.toolsChanged();
+      dualEra.notify.toolsChanged();
       await new Promise((r) => setTimeout(r, 80));
       assert.strictEqual(
         sse25.messages.filter((m) => m.method === "notifications/tools/list_changed").length,
@@ -511,9 +529,9 @@ describe("Dual-era bidirectional MCP base", () => {
       ];
       pbContent = "# Guide v2";
 
-      httpServer.notify!.toolsChanged();
-      httpServer.notify!.resourcesChanged();
-      httpServer.notify!.promptsChanged();
+      dualEra.notify.toolsChanged();
+      dualEra.notify.resourcesChanged();
+      dualEra.notify.promptsChanged();
 
       // Both 2025 and 2026 receive all 3 list_changed notifications
       await sse25.waitFor(
@@ -697,7 +715,7 @@ describe("Dual-era bidirectional MCP base", () => {
       });
       assert.strictEqual(afterDelRes.status, 404);
 
-      // 7. Loopback Host/Origin anti-DNS-Rebinding enforced on startMcpHttpServer
+      // 7. Loopback Host/Origin anti-DNS-Rebinding enforced on startActionDockServer(mcpOnly)
       const badHost = await rawHttpRequest({
         port: httpServer.port,
         path: "/mcp",
@@ -725,7 +743,377 @@ describe("Dual-era bidirectional MCP base", () => {
       });
       assert.strictEqual(badOrigin.status, 403);
     } finally {
+      await dualEra.close();
       await httpServer.stop();
+    }
+  });
+
+  it("serves simultaneous /mcp/flat and /mcp/gateway clients over one shared InMemoryServerEventBus with strict (viewName, exposure) session binding", async () => {
+    let actions: any[] = [
+      {
+        id: "combo.pkg/alpha",
+        packageId: "combo.pkg",
+        description: "Alpha v1",
+        inputSchema: { type: "object", properties: { msg: { type: "string" } } },
+      },
+    ];
+    let playbooks: any[] = [
+      { id: "guide.one", packageId: "combo.pkg", description: "Guide v1" },
+    ];
+
+    const fakeService: any = {
+      info: async () => [{ id: "combo.pkg", name: "Combo Pkg", version: "1.0.0" }],
+      discovery: {
+        listPackages: async () => [{ id: "combo.pkg", name: "Combo Pkg", version: "1.0.0" }],
+        listActions: async () => actions,
+        describeAction: async (ref: string) =>
+          actions.find((a) => a.id === ref || a.id.endsWith(`/${ref}`)),
+        listPlaybooks: async () => playbooks,
+        describePlaybook: async (id: string) => ({
+          id,
+          packageId: "combo.pkg",
+          content: `# ${id}`,
+        }),
+      },
+      execution: {
+        run: async (ref: string, input: unknown) => ({
+          ok: true,
+          runId: "run-combo",
+          data: { ref, input },
+        }),
+      },
+      runs: {
+        list: async () => [],
+        get: async () => undefined,
+        cancel: async () => ({ outcome: "not_found" }),
+      },
+      close: async () => {},
+    };
+
+    const sharedBus = new InMemoryServerEventBus();
+    const dualEra = createDualEraMcpHttpHandler({
+      bus: sharedBus,
+      defaultExposure: "flat",
+      serverFactory: ({ era, exposure }) =>
+        createActionDockMcpServer({
+          service: fakeService,
+          packageAllowlist: ["*"],
+          protocolEra: era,
+          exposure,
+        }),
+      keepAliveMs: 0,
+    });
+
+    assert.strictEqual(dualEra.bus, sharedBus);
+
+    const server = await startActionDockServer({
+      service: fakeService,
+      hostname: "127.0.0.1",
+      port: 0,
+      token: "combo-tok",
+      packageAllowlist: ["*"],
+      mcpOnly: true,
+      mcpHandlerFactory: () => (req, context) => dualEra.fetch(req, context),
+    });
+
+    const authHeaders = { Authorization: "Bearer combo-tok" };
+
+    try {
+      // 1. Initialize 2025 flat session on /mcp/flat
+      const initFlat = await fetch(`${server.url}/mcp/flat`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            capabilities: {},
+            clientInfo: { name: "flat-25", version: "1.0" },
+          },
+        }),
+      });
+      assert.strictEqual(initFlat.status, 200);
+      const flatSessionId = initFlat.headers.get("mcp-session-id")!;
+      assert.ok(flatSessionId);
+      assert.strictEqual(dualEra.sessionPool.getSession(flatSessionId)?.exposure, "flat");
+      await initFlat.text();
+
+      await fetch(`${server.url}/mcp/flat`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Session-Id": flatSessionId,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      });
+
+      // 2. Initialize 2025 gateway session on /mcp/gateway
+      const initGw = await fetch(`${server.url}/mcp/gateway`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            capabilities: {},
+            clientInfo: { name: "gw-25", version: "1.0" },
+          },
+        }),
+      });
+      assert.strictEqual(initGw.status, 200);
+      const gwSessionId = initGw.headers.get("mcp-session-id")!;
+      assert.ok(gwSessionId);
+      assert.strictEqual(dualEra.sessionPool.getSession(gwSessionId)?.exposure, "gateway");
+      await initGw.text();
+
+      await fetch(`${server.url}/mcp/gateway`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Session-Id": gwSessionId,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      });
+
+      // 3. Verify /mcp/flat exposes action tools while /mcp/gateway exposes the 4 meta-tools
+      const flatList = await parseMcpHttpResponse(
+        await fetch(`${server.url}/mcp/flat`, {
+          method: "POST",
+          headers: {
+            ...authHeaders,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "Mcp-Session-Id": flatSessionId,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        })
+      );
+      assert.deepStrictEqual(
+        flatList.result.tools.map((t: any) => t.name),
+        ["alpha"]
+      );
+
+      const gwList = await parseMcpHttpResponse(
+        await fetch(`${server.url}/mcp/gateway`, {
+          method: "POST",
+          headers: {
+            ...authHeaders,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "Mcp-Session-Id": gwSessionId,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        })
+      );
+      assert.deepStrictEqual(
+        gwList.result.tools.map((t: any) => t.name).sort(),
+        ["describe_action", "read_playbook", "run_action", "search_actions"]
+      );
+
+      // 4. Cross-exposure Mcp-Session-Id reuse strictly returns 403; unknown returns 404
+      const flatOnGw = await fetch(`${server.url}/mcp/gateway`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Session-Id": flatSessionId,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+      });
+      assert.strictEqual(flatOnGw.status, 403);
+
+      const gwOnFlat = await fetch(`${server.url}/mcp/flat`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Session-Id": gwSessionId,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+      });
+      assert.strictEqual(gwOnFlat.status, 403);
+
+      // Gateway session sent to default /mcp (defaultExposure="flat") is also cross-exposure -> 403
+      const gwOnDefault = await fetch(`${server.url}/mcp`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Session-Id": gwSessionId,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+      });
+      assert.strictEqual(gwOnDefault.status, 403);
+
+      // Unknown session ID returns 404
+      const unknownSess = await fetch(`${server.url}/mcp/gateway`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Session-Id": "does-not-exist",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+      });
+      assert.strictEqual(unknownSess.status, 404);
+
+      // 5. Open SSE streams for both 2025 (flat + gateway) and 2026 (flat + gateway) clients
+      const sseFlat25Ac = new AbortController();
+      const sseFlat25 = new SseStreamCollector(
+        await fetch(`${server.url}/mcp/flat`, {
+          method: "GET",
+          headers: { ...authHeaders, Accept: "text/event-stream", "Mcp-Session-Id": flatSessionId },
+          signal: sseFlat25Ac.signal,
+        }),
+        sseFlat25Ac
+      );
+
+      const sseGw25Ac = new AbortController();
+      const sseGw25 = new SseStreamCollector(
+        await fetch(`${server.url}/mcp/gateway`, {
+          method: "GET",
+          headers: { ...authHeaders, Accept: "text/event-stream", "Mcp-Session-Id": gwSessionId },
+          signal: sseGw25Ac.signal,
+        }),
+        sseGw25Ac
+      );
+
+      const openModernListen = async (path: string, id: string) => {
+        const ac = new AbortController();
+        const res = await fetch(`${server.url}${path}`, {
+          method: "POST",
+          headers: {
+            ...authHeaders,
+            "Content-Type": "application/json",
+            Accept: "text/event-stream, application/json",
+            "MCP-Protocol-Version": "2026-07-28",
+            "Mcp-Method": "subscriptions/listen",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "subscriptions/listen",
+            params: {
+              _meta: {
+                [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+                [CLIENT_CAPABILITIES_META_KEY]: {},
+              },
+              notifications: {
+                toolsListChanged: true,
+                resourcesListChanged: true,
+                promptsListChanged: true,
+              },
+            },
+          }),
+          signal: ac.signal,
+        });
+        assert.strictEqual(res.status, 200);
+        const collector = new SseStreamCollector(res, ac);
+        await collector.waitFor((msgs) =>
+          msgs.some((m) => m.method === "notifications/subscriptions/acknowledged")
+        );
+        return collector;
+      };
+
+      const sseFlat26 = await openModernListen("/mcp/flat", "sub-flat-26");
+      const sseGw26 = await openModernListen("/mcp/gateway", "sub-gw-26");
+
+      try {
+        // 6. Mutate catalog and publish via single shared bus -> all flat & gateway clients receive list_changed
+        actions = [
+          ...actions,
+          {
+            id: "combo.pkg/beta",
+            packageId: "combo.pkg",
+            description: "Beta v1",
+          },
+        ];
+        playbooks = [
+          ...playbooks,
+          { id: "guide.two", packageId: "combo.pkg", description: "Guide v2" },
+        ];
+
+        dualEra.notify.toolsChanged();
+        dualEra.notify.resourcesChanged();
+        dualEra.notify.promptsChanged();
+
+        await sseFlat25.waitFor(
+          (msgs) =>
+            msgs.some((m) => m.method === "notifications/tools/list_changed") &&
+            msgs.some((m) => m.method === "notifications/resources/list_changed") &&
+            msgs.some((m) => m.method === "notifications/prompts/list_changed")
+        );
+        await sseGw25.waitFor(
+          (msgs) =>
+            msgs.some((m) => m.method === "notifications/resources/list_changed") &&
+            msgs.some((m) => m.method === "notifications/prompts/list_changed")
+        );
+        await sseFlat26.waitFor(
+          (msgs) =>
+            msgs.some((m) => m.method === "notifications/tools/list_changed") &&
+            msgs.some((m) => m.method === "notifications/resources/list_changed") &&
+            msgs.some((m) => m.method === "notifications/prompts/list_changed")
+        );
+        await sseGw26.waitFor(
+          (msgs) =>
+            msgs.some((m) => m.method === "notifications/tools/list_changed") &&
+            msgs.some((m) => m.method === "notifications/resources/list_changed") &&
+            msgs.some((m) => m.method === "notifications/prompts/list_changed")
+        );
+
+        // Verify gateway search_actions immediately sees newly added beta action
+        const gwSearch = await parseMcpHttpResponse(
+          await fetch(`${server.url}/mcp/gateway`, {
+            method: "POST",
+            headers: {
+              ...authHeaders,
+              "Content-Type": "application/json",
+              Accept: "application/json, text/event-stream",
+              "Mcp-Session-Id": gwSessionId,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 9,
+              method: "tools/call",
+              params: { name: "search_actions", arguments: { query: "beta" } },
+            }),
+          })
+        );
+        assert.strictEqual(gwSearch.result?.isError, undefined);
+        assert.ok(
+          gwSearch.result?.structuredContent?.actions?.some(
+            (a: any) => a.action === "combo.pkg/beta"
+          )
+        );
+      } finally {
+        await sseFlat25.close();
+        await sseGw25.close();
+        await sseFlat26.close();
+        await sseGw26.close();
+      }
+    } finally {
+      await dualEra.close();
+      await server.stop();
     }
   });
 

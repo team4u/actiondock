@@ -4,13 +4,43 @@ import { DEFAULT_MAX_BODY_BYTES, readBodyWithLimit, RequestTooLargeError } from 
 import { resolveCorsHeaders, validateLoopbackRequest, verifyBearerToken } from "./security";
 
 /**
+ * 由 MCP 端点子路径显式指定的工具暴露模式。
+ */
+export type McpRouteExposure = "flat" | "gateway";
+
+/**
  * 传递给 MCP 委托处理器的请求上下文。
  */
 export interface McpDelegateContext {
   /** 当前请求所属视图名称（多视图服务端传入） */
   viewName?: string;
+  /** 由路由路径（/mcp/flat 或 /mcp/gateway）显式指定的工具暴露模式；/mcp 根端点时省略 */
+  exposure?: McpRouteExposure;
   /** 有界读取阶段单次解析得到的 JSON 请求体（无体或非合法 JSON 时为 undefined） */
   parsedBody?: unknown;
+}
+
+/**
+ * 解析规范化后的 MCP 端点子路径（已剥离 /views/:name 前缀）：
+ * - `/mcp`（或 `/mcp/`）匹配默认暴露模式（exposure 为 undefined）
+ * - `/mcp/flat`（或 `/mcp/flat/`）匹配 flat 暴露模式
+ * - `/mcp/gateway`（或 `/mcp/gateway/`）匹配 gateway 暴露模式
+ * - 其余路径返回未匹配，由外层路由统一回落 404
+ */
+export function resolveMcpEndpointPath(
+  pathname: string
+): { matched: true; exposure?: McpRouteExposure } | { matched: false } {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  if (normalized === "/mcp") {
+    return { matched: true };
+  }
+  if (normalized === "/mcp/flat") {
+    return { matched: true, exposure: "flat" };
+  }
+  if (normalized === "/mcp/gateway") {
+    return { matched: true, exposure: "gateway" };
+  }
+  return { matched: false };
 }
 
 /**
@@ -176,7 +206,10 @@ function applyCorsToResponse(
  * 返回 Response 表示已完整处理；返回 null / undefined 表示委托方未处理，
  * 交回调用方继续后续路由分发。
  */
-export type McpEndpointHandler = (req: Request) => Promise<Response | null | undefined>;
+export type McpEndpointHandler = (
+  req: Request,
+  routeContext?: Pick<McpDelegateContext, "exposure">
+) => Promise<Response | null | undefined>;
 
 /**
  * 构造可复用的 MCP 端点处理器。
@@ -215,7 +248,10 @@ export function createMcpEndpointHandler(
   const maxBytes = maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const verifyOptions = { allowQueryToken: allowQueryToken === true };
 
-  return async (req: Request): Promise<Response | null | undefined> => {
+  return async (
+    req: Request,
+    routeContext?: Pick<McpDelegateContext, "exposure">
+  ): Promise<Response | null | undefined> => {
     const origin = req.headers.get("origin");
     const corsHeaders = resolveCorsHeaders(origin, corsOrigins);
 
@@ -275,8 +311,21 @@ export function createMcpEndpointHandler(
       parsedBody = rebuilt.parsedBody;
     }
 
+    let exposure = routeContext?.exposure;
+    if (exposure === undefined) {
+      try {
+        const parsedRoute = resolveMcpEndpointPath(new URL(req.url).pathname);
+        if (parsedRoute.matched) {
+          exposure = parsedRoute.exposure;
+        }
+      } catch {
+        // 忽略非标准 URL 解析失败，保持 exposure 为 undefined
+      }
+    }
+
     const delegateContext: McpDelegateContext = {
       ...(viewName !== undefined ? { viewName } : {}),
+      ...(exposure !== undefined ? { exposure } : {}),
       ...(parsedBody !== undefined ? { parsedBody } : {}),
     };
     const mcpRes = await delegate(mcpReq, delegateContext);

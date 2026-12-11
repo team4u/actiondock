@@ -1,8 +1,5 @@
 import type { ActionDockService } from "@actiondock/core";
-import type {
-  ActionDockHost,
-  ServerTlsOptions,
-} from "@actiondock/core/server";
+import type { ActionDockHost } from "@actiondock/core/server";
 import type {
   PackageRuntime,
   RuntimePlatform,
@@ -10,11 +7,6 @@ import type {
 } from "@actiondock/core/package";
 import type { UpstreamMcpConnector } from "@actiondock/core/upstream";
 import type { ActionDefinition, RunOrigin } from "@actiondock/sdk";
-import type {
-  PerRequestResponseMode,
-  ServerEventBus,
-  ServerNotifier,
-} from "@modelcontextprotocol/server";
 import type { BridgeProtocolEra, BridgeSessionRegistry } from "./bridge-registry";
 
 /**
@@ -105,53 +97,5 @@ export interface ActionDockMcpOptions {
    * 当 `all: true` 时默认开启；显式通过 `packageId` / `packageIds` / 白名单引用 `mcp.<name>` 时按需自动识别装载。
    */
   loadUpstreams?: boolean;
-}
-
-/**
- * HTTP 传输协议安全配置项。
- */
-export interface HttpSecurityOptions {
-  host?: string;
-  port?: number;
-  token?: string;
-  allowInsecureNoAuth?: boolean;
-  allowQueryToken?: boolean;
-  allowInsecureHttp?: boolean;
-  corsOrigins?: string[];
-  maxBodyBytes?: number;
-  /** 是否启用回环 Host/Origin 防 DNS Rebinding 校验（回环地址默认开启） */
-  enforceLoopbackProtection?: boolean;
-  /** 服务端 TLS/HTTPS 安全传输选项 */
-  tls?: ServerTlsOptions;
-}
-
-export interface ActionDockMcpHttpOptions
-  extends Omit<ActionDockMcpOptions, "host">,
-    Omit<HttpSecurityOptions, "host"> {
-  host?: string | ActionDockHost;
-  /** 可选共享事件总线（未传则内部创建 InMemoryServerEventBus 供双代次共享） */
-  bus?: ServerEventBus;
-  /** 2026 modern 响应模式（默认 auto） */
-  responseMode?: PerRequestResponseMode;
-  /** SSE 保活心跳间隔（默认 15000ms） */
-  keepAliveMs?: number;
-  /** 2025 有状态会话空闲超时（默认 30 分钟 = 1800000ms） */
-  idleTimeoutMs?: number;
-  /** 2025 有状态会话最大并发上限（默认 256） */
-  maxSessions?: number;
-  /** 2026 subscriptions/listen 最大订阅上限 */
-  maxSubscriptions?: number;
-}
-
-export interface ActionDockMcpHttpServerInstance {
-  port: number;
-  host: string;
-  url: string;
-  service: ActionDockService;
-  /** 共享事件总线（同时驱动 2026 订阅与 2025 有状态会话对账） */
-  bus?: ServerEventBus;
-  /** 目录变更广播门面 */
-  notify?: ServerNotifier;
-  stop: () => Promise<void>;
 }
 

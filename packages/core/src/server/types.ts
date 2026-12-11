@@ -110,6 +110,8 @@ export interface ServerOptions {
   exposeDebugInfo?: boolean;
   /** 是否启用一体化 MCP 协议支持（默认开启） */
   enableMcp?: boolean;
+  /** 是否仅保留 MCP 协议、健康检查与运维控制路由（开启时所有 /api/v2/* REST 路由返回 404，默认 false） */
+  mcpOnly?: boolean;
   /** 自定义 MCP 请求处理器钩子（若挂载则 /mcp 路由交由其处理，支持处理函数或接收视图策略的工厂函数） */
   mcpHandler?:
     | ((

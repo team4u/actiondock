@@ -13,6 +13,8 @@ export { serveParentIpc } from "../ipc/host";
 export { IpcActionDockService } from "../ipc/service";
 export type { IpcServiceOptions } from "../ipc/types";
 export { parseDuration } from "../utils";
+export { applyTransportOptions } from "../client/transport";
+export { getInsecureDispatcher } from "../client/dispatcher";
 
 // 宿主容器与服务实现
 export type {
