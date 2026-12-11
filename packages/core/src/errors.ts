@@ -447,6 +447,21 @@ export const INVALID_PLAYBOOK_ID = "INVALID_PLAYBOOK_ID";
 /** 项目根目录未找到或不是合法的 ActionDock 包 */
 export const PROJECT_ROOT_NOT_FOUND = "PROJECT_ROOT_NOT_FOUND";
 
+/** 指定的外部 MCP 上游未登记 */
+export const UPSTREAM_NOT_FOUND = "UPSTREAM_NOT_FOUND";
+
+/** 外部 MCP 上游工具元数据快照缺失或损坏 */
+export const UPSTREAM_SNAPSHOT_MISSING = "UPSTREAM_SNAPSHOT_MISSING";
+
+/** 外部 MCP 上游工具名归一化后发生重名冲突 */
+export const UPSTREAM_TOOL_CONFLICT = "UPSTREAM_TOOL_CONFLICT";
+
+/** 外部 MCP 上游建连、握手或子进程启动失败 */
+export const UPSTREAM_UNAVAILABLE = "UPSTREAM_UNAVAILABLE";
+
+/** 外部 MCP 上游明确返回业务错误（isError: true） */
+export const UPSTREAM_TOOL_ERROR = "UPSTREAM_TOOL_ERROR";
+
 /**
  * ActionDock 统一基础结构化异常类。
  * 全仓各领域异常与跨层透传异常的统一事实源基类。
@@ -670,7 +685,12 @@ export type ErrorCode =
   | typeof CONFIG_DECRYPT_FAILED
   | typeof INVALID_ACTION_ID
   | typeof INVALID_PLAYBOOK_ID
-  | typeof PROJECT_ROOT_NOT_FOUND;
+  | typeof PROJECT_ROOT_NOT_FOUND
+  | typeof UPSTREAM_NOT_FOUND
+  | typeof UPSTREAM_SNAPSHOT_MISSING
+  | typeof UPSTREAM_TOOL_CONFLICT
+  | typeof UPSTREAM_UNAVAILABLE
+  | typeof UPSTREAM_TOOL_ERROR;
 
 /** 全仓统一错误码类型别名 */
 export type ActionDockErrorCode = ErrorCode;

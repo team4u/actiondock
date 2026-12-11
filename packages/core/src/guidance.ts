@@ -15,6 +15,12 @@ import {
   DEPENDENCIES_NOT_READY,
   DEPENDENCY_INSTALL_FAILED,
   INPUT_VALIDATION_FAILED,
+  SERVICE_RESULT_UNKNOWN,
+  UPSTREAM_NOT_FOUND,
+  UPSTREAM_SNAPSHOT_MISSING,
+  UPSTREAM_TOOL_CONFLICT,
+  UPSTREAM_TOOL_ERROR,
+  UPSTREAM_UNAVAILABLE,
   isMissingModuleError,
 } from "./errors";
 
@@ -92,6 +98,48 @@ export function resolveExecutionHint(
   }
   if (error.code === DEPENDENCY_INSTALL_FAILED) {
     return error.hint || (error.details as any)?.hint || "Tip: Check error output above and try running the package manager manually.";
+  }
+  if (error.code === UPSTREAM_NOT_FOUND) {
+    return (
+      error.hint ||
+      (error.details as any)?.hint ||
+      "Tip: Run 'ad upstream add <name> ...' to register the upstream MCP server, or 'ad upstream list' to inspect configured upstreams."
+    );
+  }
+  if (error.code === UPSTREAM_SNAPSHOT_MISSING) {
+    return (
+      error.hint ||
+      (error.details as any)?.hint ||
+      "Tip: Run 'ad upstream sync' (or 'ad upstream sync <name>') to fetch and cache upstream tool metadata."
+    );
+  }
+  if (error.code === UPSTREAM_TOOL_CONFLICT) {
+    return (
+      error.hint ||
+      (error.details as any)?.hint ||
+      "Tip: Adjust 'toolFilter' rules in '~/.actiondock/upstreams.json' to exclude conflicting upstream tool names, then re-run 'ad upstream sync'."
+    );
+  }
+  if (error.code === UPSTREAM_UNAVAILABLE) {
+    return (
+      error.hint ||
+      (error.details as any)?.hint ||
+      "Tip: Check the upstream URL, command, network connectivity, and credentials ('ad upstream list' / 'ad config list -P mcp.<name>'), then retry."
+    );
+  }
+  if (error.code === UPSTREAM_TOOL_ERROR) {
+    return (
+      error.hint ||
+      (error.details as any)?.hint ||
+      "Tip: Inspect the upstream tool error message and input schema ('ad describe <action>'). Do not blindly retry side-effecting calls."
+    );
+  }
+  if (error.code === SERVICE_RESULT_UNKNOWN) {
+    return (
+      error.hint ||
+      (error.details as any)?.hint ||
+      "Tip: The call was already dispatched before disconnection or timeout, so the remote outcome is unknown. Verify remote state before retrying manually; never auto-retry side-effecting calls."
+    );
   }
   if (error.hint && typeof error.hint === "string") {
     return error.hint;

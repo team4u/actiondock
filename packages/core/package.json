@@ -41,6 +41,11 @@
       "types": "./dist/package/index.d.ts",
       "import": "./dist/package/index.js",
       "default": "./dist/package/index.js"
+    },
+    "./upstream": {
+      "types": "./dist/upstream/index.d.ts",
+      "import": "./dist/upstream/index.js",
+      "default": "./dist/upstream/index.js"
     }
   },
   "files": [
