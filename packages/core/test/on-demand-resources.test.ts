@@ -454,5 +454,6 @@ describe("按需装配生命周期边界", () => {
       await assert.rejects(p, (err: any) => err instanceof ActionDockError && err.code === SERVICE_CLOSED);
     }
     assert.throws(() => runtime.events("r"), /is closed/);
+    assert.throws(() => runtime.recoverDeadSessionRuns(), /is closed/);
   });
 });

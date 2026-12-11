@@ -773,6 +773,35 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     await this.recoverForHostSessionOnce(storage);
   }
 
+  /**
+   * 显式触发运行记录恢复（公开兼容入口）。
+   * 延迟装配下恢复已收敛到存储准备路径，本方法确保存储已就绪后按需补一次会话恢复。
+   */
+  public recoverDeadSessionRuns(sessionId?: string): void {
+    this.assertOpen();
+    let storage = this.storageSlot.instance;
+    if (!storage) {
+      storage = this.platform.storage.createStorage(this.packageId, this.buildStorageOptions());
+      this.storageSlot.instance = storage;
+      this.storageSlot.initPromise = Promise.resolve(storage);
+    }
+    if (typeof storage.recoverDeadSessionRuns === "function") {
+      const warn = (err: unknown) => {
+        console.warn(
+          `[actiondock] recoverDeadSessionRuns failed for package '${this.packageId}': ${err instanceof Error ? err.message : String(err)}`
+        );
+      };
+      try {
+        const result = storage.recoverDeadSessionRuns(sessionId ?? this.options.hostSessionId);
+        if (result instanceof Promise) {
+          void result.catch(warn);
+        }
+      } catch (err) {
+        warn(err);
+      }
+    }
+  }
+
   async listConfig(): Promise<ConfigValueView[]> {
     this.assertOpen();
     const packageStorage = await this.prepareStorageAsync();
