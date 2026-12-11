@@ -2,6 +2,8 @@ export * from "./types";
 export * from "./schemas";
 export * from "./execution-mode";
 export * from "./bridge-registry";
+export * from "./upstream-connector";
+export * from "./connect-bridge";
 export * from "./adapter";
 export * from "./session-pool";
 export * from "./stdio";

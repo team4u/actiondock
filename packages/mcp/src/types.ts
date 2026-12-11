@@ -8,6 +8,7 @@ import type {
   RuntimePlatform,
   RuntimeStorage,
 } from "@actiondock/core/package";
+import type { UpstreamMcpConnector } from "@actiondock/core/upstream";
 import type { ActionDefinition, RunOrigin } from "@actiondock/sdk";
 import type {
   PerRequestResponseMode,
@@ -94,6 +95,16 @@ export interface ActionDockMcpOptions {
    * 显式反向桥接会话注册表（默认使用进程单例 bridgeSessionRegistry）。
    */
   bridgeRegistry?: BridgeSessionRegistry;
+  /**
+   * 可选外部 MCP 上游连接器实例；省略时由 service-resolver 原位构造 DefaultUpstreamMcpConnector
+   * （保持 STDIO 双进程物理隔离，避免向 CLI 子进程传入不可序列化内存对象）。
+   */
+  upstreamConnector?: UpstreamMcpConnector;
+  /**
+   * 是否装载 `upstreams.json` 中全部已启用的外部 MCP 上游虚拟包。
+   * 当 `all: true` 时默认开启；显式通过 `packageId` / `packageIds` / 白名单引用 `mcp.<name>` 时按需自动识别装载。
+   */
+  loadUpstreams?: boolean;
 }
 
 /**
