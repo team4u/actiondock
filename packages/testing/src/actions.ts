@@ -30,10 +30,7 @@ import {
  * 安全克隆数据快照，防止测试代码后续变异。
  */
 function cloneSnapshot<T>(value: T): T {
-  if (value === undefined || value === null) {
-    return value;
-  }
-  if (typeof value !== "object") {
+  if (value === null || typeof value !== "object") {
     return value;
   }
   return structuredClone(value);
@@ -46,16 +43,10 @@ function normalizeMockActionRef(
   ref: ActionRef | string,
   defaultPackageId = "my-pkg"
 ): { canonicalRef: string; packageId: string; actionId: string } {
-  if (ref === null || ref === undefined) {
+  if (ref === null || (typeof ref !== "string" && typeof ref !== "object")) {
     throw new ActionDockError(
       INVALID_ACTION_REF,
       `Invalid ActionRef for mock: expected string or ActionRef object, got ${ref === null ? "null" : typeof ref}`
-    );
-  }
-  if (typeof ref !== "string" && typeof ref !== "object") {
-    throw new ActionDockError(
-      INVALID_ACTION_REF,
-      `Invalid ActionRef for mock: expected string or ActionRef object, got ${typeof ref}`
     );
   }
   if (typeof ref === "object") {
@@ -230,47 +221,60 @@ export class MockActionInvoker {
 
     if (newContract) {
       if (existing.contract) {
-        if (
-          existing.contract.inputSchema !== undefined &&
-          newContract.inputSchema !== undefined &&
-          !isDeepStrictEqual(existing.contract.inputSchema, newContract.inputSchema)
-        ) {
-          throw new ActionDockError(
-            INVALID_ARGUMENT,
-            `Conflicting inputSchema registered for action '${canonicalRef}'`
-          );
+        for (const field of ["inputSchema", "outputSchema", "uses"] as const) {
+          if (
+            existing.contract[field] !== undefined &&
+            newContract[field] !== undefined &&
+            !isDeepStrictEqual(existing.contract[field], newContract[field])
+          ) {
+            throw new ActionDockError(
+              INVALID_ARGUMENT,
+              `Conflicting ${field} registered for action '${canonicalRef}'`
+            );
+          }
         }
-        if (
-          existing.contract.outputSchema !== undefined &&
-          newContract.outputSchema !== undefined &&
-          !isDeepStrictEqual(existing.contract.outputSchema, newContract.outputSchema)
-        ) {
-          throw new ActionDockError(
-            INVALID_ARGUMENT,
-            `Conflicting outputSchema registered for action '${canonicalRef}'`
-          );
-        }
-        if (
-          existing.contract.uses !== undefined &&
-          newContract.uses !== undefined &&
-          !isDeepStrictEqual(existing.contract.uses, newContract.uses)
-        ) {
-          throw new ActionDockError(
-            INVALID_ARGUMENT,
-            `Conflicting uses registered for action '${canonicalRef}'`
-          );
-        }
-        existing.contract = {
-          inputSchema: newContract.inputSchema !== undefined ? newContract.inputSchema : existing.contract.inputSchema,
-          outputSchema: newContract.outputSchema !== undefined ? newContract.outputSchema : existing.contract.outputSchema,
-          uses: newContract.uses !== undefined ? newContract.uses : existing.contract.uses,
-          description: newContract.description ?? existing.contract.description,
-          tags: newContract.tags ?? existing.contract.tags,
-        };
+        existing.contract = mergeContracts(newContract, existing.contract);
       } else {
         existing.contract = { ...newContract };
       }
     }
+  }
+
+  #addRule(
+    ref: ActionRef | string,
+    handlerOrJsonResult: unknown,
+    options: MockActionOptions | undefined,
+    once: boolean
+  ): this {
+    const { canonicalRef, packageId, actionId } = normalizeMockActionRef(
+      ref,
+      this.defaultPackageId
+    );
+    const { binding: effectiveBinding, contract } = validateMockOptions(options);
+    const key = `${canonicalRef}#${effectiveBinding}`;
+
+    this.recordActionSpec(canonicalRef, packageId, actionId, contract);
+
+    const handler: MockActionHandler =
+      typeof handlerOrJsonResult === "function"
+        ? (handlerOrJsonResult as MockActionHandler)
+        : () => cloneSnapshot(handlerOrJsonResult);
+    const rule: MockRule = { handler, contract };
+
+    if (once) {
+      let queue = this.onceQueues.get(key);
+      if (!queue) {
+        queue = [];
+        this.onceQueues.set(key, queue);
+      }
+      queue.push(rule);
+    } else {
+      this.persistentRules.set(key, rule);
+    }
+    this.configuredKeys.add(key);
+
+    this._revision++;
+    return this;
   }
 
   /**
@@ -302,28 +306,7 @@ export class MockActionInvoker {
     handlerOrJsonResult: unknown,
     options?: MockActionOptions
   ): this {
-    const { canonicalRef, packageId, actionId } = normalizeMockActionRef(
-      ref,
-      this.defaultPackageId
-    );
-    const { binding: effectiveBinding, contract } = validateMockOptions(options);
-    const key = `${canonicalRef}#${effectiveBinding}`;
-
-    this.recordActionSpec(canonicalRef, packageId, actionId, contract);
-
-    const handler: MockActionHandler =
-      typeof handlerOrJsonResult === "function"
-        ? (handlerOrJsonResult as MockActionHandler)
-        : () => cloneSnapshot(handlerOrJsonResult);
-
-    this.persistentRules.set(key, {
-      handler,
-      contract,
-    });
-    this.configuredKeys.add(key);
-
-    this._revision++;
-    return this;
+    return this.#addRule(ref, handlerOrJsonResult, options, false);
   }
 
   /**
@@ -356,33 +339,7 @@ export class MockActionInvoker {
     handlerOrJsonResult: unknown,
     options?: MockActionOptions
   ): this {
-    const { canonicalRef, packageId, actionId } = normalizeMockActionRef(
-      ref,
-      this.defaultPackageId
-    );
-    const { binding: effectiveBinding, contract } = validateMockOptions(options);
-    const key = `${canonicalRef}#${effectiveBinding}`;
-
-    this.recordActionSpec(canonicalRef, packageId, actionId, contract);
-
-    const handler: MockActionHandler =
-      typeof handlerOrJsonResult === "function"
-        ? (handlerOrJsonResult as MockActionHandler)
-        : () => cloneSnapshot(handlerOrJsonResult);
-
-    let queue = this.onceQueues.get(key);
-    if (!queue) {
-      queue = [];
-      this.onceQueues.set(key, queue);
-    }
-    queue.push({
-      handler,
-      contract,
-    });
-    this.configuredKeys.add(key);
-
-    this._revision++;
-    return this;
+    return this.#addRule(ref, handlerOrJsonResult, options, true);
   }
 
   /**

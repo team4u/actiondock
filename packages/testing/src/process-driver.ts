@@ -178,17 +178,7 @@ export class FakeProcessDriver implements ProcessDriver {
    * 派生启动新进程。
    */
   async spawn(spec: LaunchSpec, observer: ProcessObserver): Promise<ProcessHandle> {
-    return this.spawnStandard(spec, observer, observer.processId);
-  }
-
-  /**
-   * 标准接口实现派生新进程。
-   */
-  private async spawnStandard(
-    spec: LaunchSpec,
-    observer: ProcessObserver,
-    customId?: string
-  ): Promise<ProcessHandle> {
+    const customId = observer.processId;
     if (this.nextSpawnError) {
       const err = this.nextSpawnError;
       this.nextSpawnError = undefined;
@@ -510,8 +500,6 @@ export class FakeProcessDriver implements ProcessDriver {
     this.nextTerminateError = undefined;
     this.onSpawn = undefined;
   }
-
-
 
   /**
    * 内部解析指定句柄或标识。

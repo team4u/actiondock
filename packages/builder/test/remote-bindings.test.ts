@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, beforeEach, afterEach } from "node:test";
+import { after, afterEach, beforeEach, describe, it } from "node:test";
 import { SelectionPlanner } from "../src/planner";
 import { exportSkill } from "../src/exporter";
 import { PlannerError } from "../src/errors";
 import { ActionDockError } from "@actiondock/core";
+import { flushDeferredCleanup, safeCleanDir, writeFixturePackage, writeJson } from "./helpers/fixture-project";
 
 describe("远端动作绑定规划与依赖隔离", () => {
   let tempDir: string;
@@ -17,65 +18,27 @@ describe("远端动作绑定规划与依赖隔离", () => {
     tempDir = mkdtempSync(join(tmpdir(), "actiondock-remote-test-"));
     projectRoot = join(tempDir, "project");
     outDir = join(tempDir, "out");
-    mkdirSync(join(projectRoot, "actions"), { recursive: true });
-    mkdirSync(join(projectRoot, ".actiondock"), { recursive: true });
   });
 
   afterEach(() => {
-    if (existsSync(tempDir)) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      } catch {}
-    }
+    safeCleanDir(tempDir);
+  });
+
+  after(() => {
+    flushDeferredCleanup();
   });
 
   it("仅远端实现的 uses 依赖正常通过规划且记录 remoteActionRefs", async () => {
-    writeFileSync(
-      join(projectRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "pkg.caller",
-          name: "Caller Package",
-          version: "1.0.0",
-          actions: {
-            invoke: {
-              entry: "actions/invoke.js",
-              description: "invoke remote action",
-              uses: ["cloud-pkg/remote-worker"],
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, "actions", "invoke.js"),
-      "export default { run: async () => ({ ok: true }) };",
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, ".actiondock", "bindings.json"),
-      JSON.stringify(
-        {
-          bindings: {
-            "cloud-pkg/remote-worker": {
-              name: {
-                type: "remote",
-                profile: "prod-cloud",
-              },
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
+    writeFixturePackage(projectRoot, {
+      id: "pkg.caller",
+      name: "Caller Package",
+      actions: {
+        invoke: { description: "invoke remote action", uses: ["cloud-pkg/remote-worker"] },
+      },
+      bindings: {
+        "cloud-pkg/remote-worker": { name: { type: "remote", profile: "prod-cloud" } },
+      },
+    });
 
     const plan = SelectionPlanner.plan({ projectRoot });
 
@@ -89,49 +52,16 @@ describe("远端动作绑定规划与依赖隔离", () => {
   });
 
   it("未配置远端绑定的缺失依赖保持抛出错误且不被吞没", async () => {
-    writeFileSync(
-      join(projectRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "pkg.missing",
-          name: "Missing Dependency Package",
-          version: "1.0.0",
-          actions: {
-            invoke: {
-              entry: "actions/invoke.js",
-              description: "invoke missing action",
-              uses: ["unbound-pkg/missing-act"],
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, "actions", "invoke.js"),
-      "export default { run: async () => ({ ok: true }) };",
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, ".actiondock", "bindings.json"),
-      JSON.stringify(
-        {
-          bindings: {
-            "other-pkg/action": {
-              primary: { type: "remote", profile: "dev" },
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
+    writeFixturePackage(projectRoot, {
+      id: "pkg.missing",
+      name: "Missing Dependency Package",
+      actions: {
+        invoke: { description: "invoke missing action", uses: ["unbound-pkg/missing-act"] },
+      },
+      bindings: {
+        "other-pkg/action": { primary: { type: "remote", profile: "dev" } },
+      },
+    });
 
     assert.throws(
       () => SelectionPlanner.plan({ projectRoot }),
@@ -145,87 +75,28 @@ describe("远端动作绑定规划与依赖隔离", () => {
 
   it("本地与远端同名时优先采用本地实现并保留本地源码闭包", async () => {
     // 建立本地已安装依赖包
-    const linkedPkgRoot = join(projectRoot, "node_modules", "linked-pkg");
-    mkdirSync(join(linkedPkgRoot, "actions"), { recursive: true });
-
-    writeFileSync(
-      join(linkedPkgRoot, "package.json"),
-      JSON.stringify({ name: "linked-pkg", version: "1.0.0" }, null, 2),
-      "utf-8"
-    );
-    writeFileSync(
-      join(linkedPkgRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "linked-pkg",
-          name: "Linked Package",
-          version: "1.0.0",
-          actions: {
-            helper: {
-              entry: "actions/helper.js",
-              description: "local helper action",
-            },
-          },
+    const linkedPkgRoot = writeFixturePackage(join(projectRoot, "node_modules", "linked-pkg"), {
+      id: "linked-pkg",
+      name: "Linked Package",
+      packageJson: { name: "linked-pkg", version: "1.0.0" },
+      actions: {
+        helper: {
+          description: "local helper action",
+          source: "export default { run: async () => ({ local: true }) };",
         },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-    writeFileSync(
-      join(linkedPkgRoot, "actions", "helper.js"),
-      "export default { run: async () => ({ local: true }) };",
-      "utf-8"
-    );
+      },
+    });
 
     // 主项目声明 manifest.dependencies 引入 linked-pkg，同时本地 bindings 也配置了 remote
-    writeFileSync(
-      join(projectRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "main-pkg",
-          name: "Main Package",
-          version: "1.0.0",
-          dependencies: {
-            "linked-pkg": "^1.0.0",
-          },
-          actions: {
-            caller: {
-              entry: "actions/caller.js",
-              description: "caller action",
-              uses: ["linked-pkg/helper"],
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, "actions", "caller.js"),
-      "export default { run: async () => ({ ok: true }) };",
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, ".actiondock", "bindings.json"),
-      JSON.stringify(
-        {
-          bindings: {
-            "linked-pkg/helper": {
-              primary: { type: "remote", profile: "remote-cluster" },
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
+    writeFixturePackage(projectRoot, {
+      id: "main-pkg",
+      name: "Main Package",
+      dependencies: { "linked-pkg": "^1.0.0" },
+      actions: { caller: { description: "caller action", uses: ["linked-pkg/helper"] } },
+      bindings: {
+        "linked-pkg/helper": { primary: { type: "remote", profile: "remote-cluster" } },
+      },
+    });
 
     const plan = SelectionPlanner.plan({ projectRoot });
 
@@ -239,55 +110,23 @@ describe("远端动作绑定规划与依赖隔离", () => {
   });
 
   it("导出产物保留 uses 且不夹带 bindings 与 profiles", async () => {
-    writeFileSync(
-      join(projectRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "pkg.export-test",
-          name: "Export Test",
-          version: "1.0.0",
-          actions: {
-            process: {
-              entry: "actions/process.js",
-              description: "process with remote worker",
-              uses: ["remote-svc/compute"],
-            },
-          },
+    writeFixturePackage(projectRoot, {
+      id: "pkg.export-test",
+      name: "Export Test",
+      actions: {
+        process: {
+          description: "process with remote worker",
+          uses: ["remote-svc/compute"],
+          source: "export default { run: async () => ({ result: 42 }) };",
         },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, "actions", "process.js"),
-      "export default { run: async () => ({ result: 42 }) };",
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, ".actiondock", "bindings.json"),
-      JSON.stringify(
-        {
-          bindings: {
-            "remote-svc/compute": {
-              primary: { type: "remote", profile: "gpu-node" },
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, ".actiondock", "profiles.json"),
-      JSON.stringify({ profiles: { "gpu-node": { endpoint: "https://gpu.example.com", token: "secret" } } }),
-      "utf-8"
-    );
+      },
+      bindings: {
+        "remote-svc/compute": { primary: { type: "remote", profile: "gpu-node" } },
+      },
+      profiles: {
+        "gpu-node": { endpoint: "https://gpu.example.com", token: "secret" },
+      },
+    });
 
     const exportRes = await exportSkill({
       projectRoot,
@@ -314,39 +153,13 @@ describe("远端动作绑定规划与依赖隔离", () => {
   });
 
   it("用户显式将运行配置指定为资产或文件时明确报错拦截", () => {
-    writeFileSync(
-      join(projectRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "pkg.leak-attempt",
-          name: "Leak Attempt",
-          version: "1.0.0",
-          actions: {
-            noop: {
-              entry: "actions/noop.js",
-              description: "noop action",
-            },
-          },
-          files: [".actiondock/bindings.json"],
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, "actions", "noop.js"),
-      "export default { run: async () => ({}) };",
-      "utf-8"
-    );
-
-    writeFileSync(
-      join(projectRoot, ".actiondock", "bindings.json"),
-      JSON.stringify({ bindings: {} }),
-      "utf-8"
-    );
+    writeFixturePackage(projectRoot, {
+      id: "pkg.leak-attempt",
+      name: "Leak Attempt",
+      actions: { noop: { description: "noop action" } },
+      files: [".actiondock/bindings.json"],
+      bindings: {},
+    });
 
     assert.throws(
       () => SelectionPlanner.plan({ projectRoot }),
@@ -359,87 +172,23 @@ describe("远端动作绑定规划与依赖隔离", () => {
   });
 
   it("外部依赖包独立读取其自身 bindings 配置且不继承主工程全局路由", async () => {
-    const extPkgRoot = join(projectRoot, "node_modules", "ext-sub-pkg");
-    mkdirSync(join(extPkgRoot, "actions"), { recursive: true });
-    mkdirSync(join(extPkgRoot, ".actiondock"), { recursive: true });
-
-    writeFileSync(
-      join(extPkgRoot, "package.json"),
-      JSON.stringify({ name: "ext-sub-pkg", version: "1.0.0" }, null, 2),
-      "utf-8"
-    );
-    writeFileSync(
-      join(extPkgRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "ext-sub-pkg",
-          name: "External Sub Package",
-          version: "1.0.0",
-          actions: {
-            worker: {
-              entry: "actions/worker.js",
-              description: "sub worker",
-              uses: ["special-cloud/tool"],
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-    writeFileSync(
-      join(extPkgRoot, "actions", "worker.js"),
-      "export default { run: async () => ({}) };",
-      "utf-8"
-    );
+    const extPkgRoot = writeFixturePackage(join(projectRoot, "node_modules", "ext-sub-pkg"), {
+      id: "ext-sub-pkg",
+      name: "External Sub Package",
+      packageJson: { name: "ext-sub-pkg", version: "1.0.0" },
+      actions: { worker: { description: "sub worker", uses: ["special-cloud/tool"] } },
+    });
 
     // 主工程依赖 ext-sub-pkg/worker，且主工程在自己的 bindings 中配置了 special-cloud/tool
-    writeFileSync(
-      join(projectRoot, "actiondock.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: "root-app",
-          name: "Root App",
-          version: "1.0.0",
-          dependencies: {
-            "ext-sub-pkg": "^1.0.0",
-          },
-          actions: {
-            main: {
-              entry: "actions/main.js",
-              description: "main action",
-              uses: ["ext-sub-pkg/worker"],
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-    writeFileSync(
-      join(projectRoot, "actions", "main.js"),
-      "export default { run: async () => ({}) };",
-      "utf-8"
-    );
-    writeFileSync(
-      join(projectRoot, ".actiondock", "bindings.json"),
-      JSON.stringify(
-        {
-          bindings: {
-            "special-cloud/tool": {
-              primary: { type: "remote", profile: "root-cloud" },
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
+    writeFixturePackage(projectRoot, {
+      id: "root-app",
+      name: "Root App",
+      dependencies: { "ext-sub-pkg": "^1.0.0" },
+      actions: { main: { description: "main action", uses: ["ext-sub-pkg/worker"] } },
+      bindings: {
+        "special-cloud/tool": { primary: { type: "remote", profile: "root-cloud" } },
+      },
+    });
 
     // 此时 ext-sub-pkg 自身并无 .actiondock/bindings.json 配置，不得继承主工程配置，必须报错
     assert.throws(
@@ -452,36 +201,26 @@ describe("远端动作绑定规划与依赖隔离", () => {
     );
 
     // 当 ext-sub-pkg 在其自身项目根目录下配置了 bindings.json 时，规划成功通过
-    writeFileSync(
-      join(extPkgRoot, ".actiondock", "bindings.json"),
-      JSON.stringify(
-        {
-          bindings: {
-            "special-cloud/tool": {
-              primary: { type: "remote", profile: "sub-cloud" },
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
+    writeJson(join(extPkgRoot, ".actiondock", "bindings.json"), {
+      bindings: {
+        "special-cloud/tool": { primary: { type: "remote", profile: "sub-cloud" } },
+      },
+    });
 
     const plan = SelectionPlanner.plan({ projectRoot });
     assert.deepStrictEqual(plan.remoteActionRefs, ["special-cloud/tool"]);
   });
 
   it("普通业务 bindings.json 仍可分发，私有运行目录与凭据文件被排除", () => {
-    writeFileSync(join(projectRoot, "actiondock.json"), JSON.stringify({
-      schemaVersion: 2, id: "pkg.assets", version: "1.0.0",
-      actions: { noop: { entry: "actions/noop.js" } }, assets: ["data"],
-    }));
-    writeFileSync(join(projectRoot, "actions/noop.js"), "export default { run: () => ({}) };");
+    writeFixturePackage(projectRoot, {
+      id: "pkg.assets",
+      actions: { noop: {} },
+      assets: ["data"],
+    });
     mkdirSync(join(projectRoot, "data/.actiondock"), { recursive: true });
-    writeFileSync(join(projectRoot, "data/bindings.json"), "{\"business\":true}");
-    writeFileSync(join(projectRoot, "data/profiles.json"), "{\"token\":\"private\"}");
-    writeFileSync(join(projectRoot, "data/.actiondock/bindings.json"), "{\"private\":true}");
+    writeFileSync(join(projectRoot, "data/bindings.json"), '{"business":true}');
+    writeFileSync(join(projectRoot, "data/profiles.json"), '{"token":"private"}');
+    writeFileSync(join(projectRoot, "data/.actiondock/bindings.json"), '{"private":true}');
     const plan = SelectionPlanner.plan({ projectRoot });
     const paths = plan.dependencies.modulesAndAssets.map((item) => item.path);
     assert.ok(paths.includes("data/bindings.json"));
@@ -489,28 +228,21 @@ describe("远端动作绑定规划与依赖隔离", () => {
   });
 
   it("多个调用方依赖同一远端引用时分别校验绑定，不能因去重跳过未绑定调用方", () => {
-    writeFileSync(join(projectRoot, "actiondock.json"), JSON.stringify({
-      schemaVersion: 2, id: "pkg.root", version: "1.0.0",
+    writeFixturePackage(projectRoot, {
+      id: "pkg.root",
       dependencies: { "pkg.a": "^1.0.0", "pkg.b": "^1.0.0" },
-      actions: { run: { entry: "actions/run.js", uses: ["pkg.a/work", "pkg.b/work"] } },
-    }));
-    writeFileSync(join(projectRoot, "actions/run.js"), "export default { run: () => ({}) };");
+      actions: { run: { uses: ["pkg.a/work", "pkg.b/work"] } },
+    });
     for (const id of ["pkg.a", "pkg.b"]) {
-      const root = join(projectRoot, "node_modules", id);
-      mkdirSync(join(root, "actions"), { recursive: true });
-      writeFileSync(join(root, "actiondock.json"), JSON.stringify({
-        schemaVersion: 2, id, version: "1.0.0",
-        actions: { work: { entry: "actions/work.js", uses: ["cloud-x/call"] } },
-      }));
-      writeFileSync(join(root, "actions/work.js"), "export default { run: () => ({}) };");
+      writeFixturePackage(join(projectRoot, "node_modules", id), {
+        id,
+        actions: { work: { uses: ["cloud-x/call"] } },
+      });
     }
-    const bind = (id: string) => {
-      const root = join(projectRoot, "node_modules", id, ".actiondock");
-      mkdirSync(root, { recursive: true });
-      writeFileSync(join(root, "bindings.json"), JSON.stringify({
+    const bind = (id: string) =>
+      writeJson(join(projectRoot, "node_modules", id, ".actiondock", "bindings.json"), {
         bindings: { "cloud-x/call": { primary: { type: "remote", profile: "office" } } },
-      }));
-    };
+      });
     bind("pkg.a");
     assert.throws(() => SelectionPlanner.plan({ projectRoot }), (error: any) => {
       assert.equal(error.code, "PACKAGE_NOT_FOUND");

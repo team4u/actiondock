@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,10 +10,7 @@ import {
   type CompositeSkillPackageInfo,
 } from "../src/skill";
 import { exportCompositeSkill } from "../src/exporter";
-
-function writeJson(filePath: string, value: unknown): void {
-  writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n", "utf-8");
-}
+import { removeDir, writeFixturePackage } from "./helpers/fixture-project";
 
 function createFixturePackage(
   workspaceDir: string,
@@ -22,11 +19,7 @@ function createFixturePackage(
   actionId: string,
   options?: { playbookId?: string }
 ): void {
-  const pkgDir = join(workspaceDir, dirName);
-  mkdirSync(join(pkgDir, "actions"), { recursive: true });
-  writeJson(join(pkgDir, "actiondock.json"), {
-    $schema: "https://actiondock.dev/schema/v2/actiondock.json",
-    schemaVersion: 2,
+  writeFixturePackage(join(workspaceDir, dirName), {
     id: pkgId,
     name: dirName,
     version: "0.1.0",
@@ -36,28 +29,13 @@ function createFixturePackage(
         entry: "actions/echo.ts",
         description: `${actionId} description`,
         inputSchema: { type: "object", properties: {} },
+        source: "export default async () => ({});\n",
       },
     },
     ...(options?.playbookId
-      ? {
-          playbooks: {
-            [options.playbookId]: {
-              entry: `playbooks/${options.playbookId}.md`,
-              description: `${options.playbookId} description`,
-            },
-          },
-        }
+      ? { playbooks: { [options.playbookId]: { description: `${options.playbookId} description` } } }
       : {}),
   });
-  writeFileSync(join(pkgDir, "actions", "echo.ts"), "export default async () => ({});\n", "utf-8");
-  if (options?.playbookId) {
-    mkdirSync(join(pkgDir, "playbooks"), { recursive: true });
-    writeFileSync(
-      join(pkgDir, "playbooks", `${options.playbookId}.md`),
-      `# ${options.playbookId}\n`,
-      "utf-8"
-    );
-  }
 }
 
 const CUSTOM_DECLARATION = `---
@@ -86,9 +64,7 @@ describe("Composite SKILL.md custom declaration", () => {
   });
 
   afterEach(() => {
-    if (existsSync(tempDir)) {
-      rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
+    removeDir(tempDir, { maxRetries: 10, retryDelay: 100 });
   });
 
   it("parses slot markers and routes leading content to append", () => {

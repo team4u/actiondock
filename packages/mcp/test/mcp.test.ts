@@ -6,9 +6,9 @@ import { join, resolve } from "node:path";
 import { createActionDock } from "@actiondock/core";
 import { linkPackage } from "@actiondock/core/registry";
 import { decodeText, defineAction } from "@actiondock/sdk";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createActionDockMcpServer, toMcpResult } from "../src/adapter";
 import { startMcpHttpServer } from "../src/http";
+import { connectMcpInMemory, waitWithTimeout } from "./helpers/in-memory-client";
 
 function setupTestProject(tmpDir: string) {
   mkdirSync(tmpDir, { recursive: true });
@@ -164,42 +164,8 @@ describe("@actiondock/mcp Adapter", () => {
 
   it("M01-M05: tools/list discovers all actions and maps schemas correctly", async () => {
     const server = await createActionDockMcpServer({ projectRoot: tmpDir, packageAllowlist: ["*"] });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let toolsListResult: any = null;
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        // Initialized
-        clientTransport.send({
-          jsonrpc: "2.0",
-          method: "notifications/initialized",
-        });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/list",
-          params: {},
-        });
-      } else if (msg.id === 2) {
-        toolsListResult = msg.result;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "test-client", version: "1.0.0" },
-      },
-    });
-
-    // Wait for response
-    await new Promise((r) => setTimeout(r, 100));
+    const { request } = await connectMcpInMemory(server);
+    const toolsListResult = (await request("tools/list")).result;
 
     assert.notStrictEqual(toolsListResult, undefined);
     assert.strictEqual(Array.isArray(toolsListResult.tools), true);
@@ -231,46 +197,13 @@ describe("@actiondock/mcp Adapter", () => {
 
   it("M06, M09: tools/call executes through ActionRunner and writes run record", async () => {
     const server = await createActionDockMcpServer({ projectRoot: tmpDir, packageAllowlist: ["*"] });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let callResult: any = null;
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({
-          jsonrpc: "2.0",
-          method: "notifications/initialized",
-        });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "calc.multiply",
-            arguments: { a: 6, b: 7 },
-          },
-        });
-      } else if (msg.id === 2) {
-        callResult = msg.result;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "test-client", version: "1.0.0" },
-      },
-    });
-
-    const startWait = Date.now();
-    while (!callResult && Date.now() - startWait < 2000) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    const { request } = await connectMcpInMemory(server);
+    const callResult = (
+      await request("tools/call", {
+        name: "calc.multiply",
+        arguments: { a: 6, b: 7 },
+      })
+    ).result;
 
     assert.notStrictEqual(callResult, undefined);
     assert.deepStrictEqual(callResult.structuredContent, { result: 42 });
@@ -284,90 +217,26 @@ describe("@actiondock/mcp Adapter", () => {
 
   it("M07: input validation fails gracefully in MCP tool call", async () => {
     const server = await createActionDockMcpServer({ projectRoot: tmpDir, packageAllowlist: ["*"] });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let callResult: any = null;
-    let callError: any = null;
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({
-          jsonrpc: "2.0",
-          method: "notifications/initialized",
-        });
-        // Missing required 'b'
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "calc.multiply",
-            arguments: { a: 5 },
-          },
-        });
-      } else if (msg.id === 2) {
-        callResult = msg.result;
-        callError = msg.error;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "test-client", version: "1.0.0" },
-      },
+    const { request } = await connectMcpInMemory(server);
+    // Missing required 'b'
+    const res = await request("tools/call", {
+      name: "calc.multiply",
+      arguments: { a: 5 },
     });
 
-    await new Promise((r) => setTimeout(r, 100));
-
     // SDK validates schema and either rejects param or returns isError
-    assert.ok(callResult?.isError || callError);
+    assert.ok(res.result?.isError || res.error);
   });
 
   it("M10: action error maps to MCP isError=true", async () => {
     const server = await createActionDockMcpServer({ projectRoot: tmpDir, packageAllowlist: ["*"] });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let callResult: any = null;
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({
-          jsonrpc: "2.0",
-          method: "notifications/initialized",
-        });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "task.fail",
-            arguments: {},
-          },
-        });
-      } else if (msg.id === 2) {
-        callResult = msg.result;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "test-client", version: "1.0.0" },
-      },
-    });
-
-    await new Promise((r) => setTimeout(r, 100));
+    const { request } = await connectMcpInMemory(server);
+    const callResult = (
+      await request("tools/call", {
+        name: "task.fail",
+        arguments: {},
+      })
+    ).result;
 
     assert.notStrictEqual(callResult, undefined);
     assert.strictEqual(callResult.isError, true);
@@ -378,13 +247,30 @@ describe("@actiondock/mcp Adapter", () => {
 
   it("M14: MCP client cancellation propagates to ActionRunner signal", async () => {
     let actionSignalAborted = false;
+    let actionTimer: ReturnType<typeof setTimeout> | undefined;
+    let markStarted!: () => void;
+    let markAborted!: () => void;
+    const actionStarted = new Promise<void>((r) => {
+      markStarted = r;
+    });
+    const actionAborted = new Promise<void>((r) => {
+      markAborted = r;
+    });
     const testCancelAction = defineAction({
       async run(_input, ctx) {
         return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => resolve({ done: true }), 2000);
+          markStarted();
+          actionTimer = setTimeout(() => {
+            actionTimer = undefined;
+            resolve({ done: true });
+          }, 2000);
           ctx.signal.addEventListener("abort", () => {
             actionSignalAborted = true;
-            clearTimeout(timer);
+            if (actionTimer !== undefined) {
+              clearTimeout(actionTimer);
+              actionTimer = undefined;
+            }
+            markAborted();
             reject(new Error("Action execution was cancelled"));
           });
         });
@@ -396,50 +282,24 @@ describe("@actiondock/mcp Adapter", () => {
       packageAllowlist: ["*"],
       actions: new Map([["task.test-cancel", testCancelAction]]),
     });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({
-          jsonrpc: "2.0",
-          method: "notifications/initialized",
-        });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "task.test-cancel",
-            arguments: {},
-          },
-        });
-
-        // Cancel after 40ms
-        setTimeout(() => {
-          clientTransport.send({
-            jsonrpc: "2.0",
-            method: "notifications/cancelled",
-            params: { requestId: 2, reason: "user aborted" },
-          });
-        }, 40);
+    try {
+      const { startRequest } = await connectMcpInMemory(server);
+      const cancelCall = await startRequest("tools/call", {
+        name: "task.test-cancel",
+        arguments: {},
+      });
+      try {
+        await cancelCall.waitForStart(actionStarted, 2000);
+        await cancelCall.cancel("user aborted");
+        await waitWithTimeout(actionAborted, 1500, "task.test-cancel abort signal");
+        assert.strictEqual(actionSignalAborted, true);
+      } finally {
+        cancelCall.dispose();
       }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "test-client", version: "1.0.0" },
-      },
-    });
-
-    await new Promise((r) => setTimeout(r, 200));
-
-    assert.strictEqual(actionSignalAborted, true);
+    } finally {
+      if (actionTimer !== undefined) clearTimeout(actionTimer);
+      await server.close();
+    }
   });
 
   it("M12, M13: HTTP Transport enforces security defaults and handles MCP requests", async () => {
@@ -696,48 +556,15 @@ describe("@actiondock/mcp Adapter", () => {
       packageAllowlist: ["*"],
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let toolsList: any = null;
-    let callResult1: any = null;
-    let callResult2: any = null;
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-      } else if (msg.id === 2) {
-        toolsList = msg.result.tools;
-        // Call namespaced conflicting tool from pkg1
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 3,
-          method: "tools/call",
-          params: { name: "pkg-one_echo", arguments: { msg: "hello" } },
-        });
-        // Call unique tool from pkg2
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 4,
-          method: "tools/call",
-          params: { name: "unique2", arguments: {} },
-        });
-      } else if (msg.id === 3) {
-        callResult1 = msg.result;
-      } else if (msg.id === 4) {
-        callResult2 = msg.result;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "client", version: "1.0" } },
-    });
-
-    await new Promise((r) => setTimeout(r, 150));
+    const { request } = await connectMcpInMemory(server, { clientName: "client", clientVersion: "1.0" });
+    const toolsList = (await request("tools/list")).result.tools;
+    // Concurrently call namespaced conflicting tool from pkg1 and unique tool from pkg2
+    const [callResult1, callResult2] = (
+      await Promise.all([
+        request("tools/call", { name: "pkg-one_echo", arguments: { msg: "hello" } }),
+        request("tools/call", { name: "unique2", arguments: {} }),
+      ])
+    ).map((res) => res.result);
 
     assert.notStrictEqual(toolsList, undefined);
     const toolNames = toolsList.map((t: any) => t.name);
@@ -766,27 +593,8 @@ describe("@actiondock/mcp Adapter", () => {
       customHome,
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let toolsList: any = null;
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-      } else if (msg.id === 2) {
-        toolsList = msg.result.tools;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "client", version: "1.0" } },
-    });
-
-    await new Promise((r) => setTimeout(r, 150));
+    const { request } = await connectMcpInMemory(server, { clientName: "client", clientVersion: "1.0" });
+    const toolsList = (await request("tools/list")).result.tools;
 
     assert.notStrictEqual(toolsList, undefined);
     assert.ok((toolsList.length) >= 4);
@@ -941,27 +749,8 @@ describe("@actiondock/mcp Adapter", () => {
       packageAllowlist: ["*"],
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let toolsList: any = null;
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-      } else if (msg.id === 2) {
-        toolsList = msg.result.tools;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "client", version: "1.0" } },
-    });
-
-    await new Promise((r) => setTimeout(r, 150));
+    const { request } = await connectMcpInMemory(server, { clientName: "client", clientVersion: "1.0" });
+    const toolsList = (await request("tools/list")).result.tools;
 
     assert.notStrictEqual(toolsList, undefined);
     const toolNames = toolsList.map((t: any) => t.name);
@@ -1001,38 +790,16 @@ describe("@actiondock/mcp Adapter", () => {
       } as any,
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let callResult: any = null;
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "strict-action",
-            arguments: {
-              query: "test",
-              filter: { active: true },
-            },
-          },
-        });
-      } else if (msg.id === 2) {
-        callResult = msg.result;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "client", version: "1.0" } },
-    });
-
-    await new Promise((r) => setTimeout(r, 150));
+    const { request } = await connectMcpInMemory(server, { clientName: "client", clientVersion: "1.0" });
+    const callResult = (
+      await request("tools/call", {
+        name: "strict-action",
+        arguments: {
+          query: "test",
+          filter: { active: true },
+        },
+      })
+    ).result;
 
     assert.notStrictEqual(callResult, undefined);
     assert.ok(!(callResult.isError));
@@ -1141,46 +908,12 @@ describe("@actiondock/mcp Adapter", () => {
     );
 
     const server = await createActionDockMcpServer({ projectRoot: tmpDir, packageAllowlist: ["*"] });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
+    const { request } = await connectMcpInMemory(server, { clientName: "test", clientVersion: "1.0" });
 
-    let resourcesList: any = null;
-    let resourceRead: any = null;
-    let promptsList: any = null;
-    let promptGet: any = null;
-
-    let resolvePb: () => void;
-    const pbPromise = new Promise<void>((r) => {
-      resolvePb = r;
-    });
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({ jsonrpc: "2.0", id: 2, method: "resources/list", params: {} });
-      } else if (msg.id === 2) {
-        resourcesList = msg.result;
-        clientTransport.send({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "playbook://test.guide" } });
-      } else if (msg.id === 3) {
-        resourceRead = msg.result;
-        clientTransport.send({ jsonrpc: "2.0", id: 4, method: "prompts/list", params: {} });
-      } else if (msg.id === 4) {
-        promptsList = msg.result;
-        clientTransport.send({ jsonrpc: "2.0", id: 5, method: "prompts/get", params: { name: "test.guide" } });
-      } else if (msg.id === 5) {
-        promptGet = msg.result;
-        resolvePb();
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
-    });
-
-    await pbPromise;
+    const resourcesList = (await request("resources/list")).result;
+    const resourceRead = (await request("resources/read", { uri: "playbook://test.guide" })).result;
+    const promptsList = (await request("prompts/list")).result;
+    const promptGet = (await request("prompts/get", { name: "test.guide" })).result;
 
     assert.strictEqual(resourcesList.resources.some((r: any) => r.uri === "playbook://test.guide"), true);
     assert.ok((resourceRead.contents[0].text).includes("Step 1"));
@@ -1211,41 +944,13 @@ describe("@actiondock/mcp Adapter", () => {
       packageAllowlist: ["*"],
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let callResult: any = null;
-    let resolveCall: () => void;
-    const callPromise = new Promise<void>((r) => {
-      resolveCall = r;
-    });
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "proc.echo",
-            arguments: {},
-          },
-        });
-      } else if (msg.id === 2) {
-        callResult = msg.result;
-        resolveCall();
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
-    });
-
-    await callPromise;
+    const { request } = await connectMcpInMemory(server, { clientName: "test", clientVersion: "1.0" });
+    const callResult = (
+      await request("tools/call", {
+        name: "proc.echo",
+        arguments: {},
+      })
+    ).result;
 
     assert.ok(!(callResult.isError));
     const parsed = JSON.parse(callResult.content[0].text);

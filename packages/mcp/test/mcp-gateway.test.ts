@@ -3,55 +3,12 @@ import { describe, it } from "node:test";
 import { defineAction } from "@actiondock/sdk";
 import { createActionDockHost } from "@actiondock/core/server";
 import { createPackageRuntime } from "@actiondock/core/package";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
 import {
   createActionDockMcpServer,
   toMcpResult,
   UPSTREAM_MCP_RESULT_MARKER,
 } from "../src/adapter";
-
-async function connectInMemory(
-  server: Awaited<ReturnType<typeof createActionDockMcpServer>>
-) {
-  const [client, transport] = InMemoryTransport.createLinkedPair();
-  let seq = 0;
-  const pending = new Map<number, (msg: any) => void>();
-  const notifications: any[] = [];
-
-  client.onmessage = (msg: any) => {
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      pending.get(msg.id)!(msg);
-    } else if (msg.method) {
-      notifications.push(msg);
-    }
-  };
-
-  await server.connect(transport);
-
-  const request = (method: string, params: Record<string, unknown> = {}) =>
-    new Promise<any>((resolve, reject) => {
-      const id = ++seq;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`Timeout waiting for ${method}`));
-      }, 3000);
-      pending.set(id, (msg) => {
-        clearTimeout(timer);
-        pending.delete(id);
-        resolve(msg);
-      });
-      void client.send({ jsonrpc: "2.0", id, method, params });
-    });
-
-  await request("initialize", {
-    protocolVersion: "2025-11-25",
-    capabilities: {},
-    clientInfo: { name: "gateway-test", version: "1.0.0" },
-  });
-  await client.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-
-  return { request, notifications };
-}
+import { connectMcpInMemory } from "./helpers/in-memory-client";
 
 describe("MCP --exposure gateway mode", () => {
   it("exposes exactly 4 orthogonal meta-tools with cursor pagination (default 20 / max 50), policy isolation, progress/log streaming, and native multimodal content passthrough", async () => {
@@ -166,7 +123,10 @@ describe("MCP --exposure gateway mode", () => {
     });
 
     try {
-      const { request, notifications } = await connectInMemory(server);
+      const { request, notifications } = await connectMcpInMemory(server, {
+        protocolVersion: "2025-11-25",
+        clientName: "gateway-test",
+      });
 
       // 1. tools/list has strictly 4 orthogonal meta-tools
       const toolsRes = await request("tools/list");

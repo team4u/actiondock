@@ -11,7 +11,6 @@ import { createPackageRuntime } from "@actiondock/core/package";
 import {
   CLIENT_CAPABILITIES_META_KEY,
   InMemoryServerEventBus,
-  InMemoryTransport,
   LOG_LEVEL_META_KEY,
   PROTOCOL_VERSION_META_KEY,
 } from "@modelcontextprotocol/server";
@@ -22,6 +21,7 @@ import {
 } from "../src/adapter";
 import { createDualEraMcpHttpHandler, startMcpHttpServer } from "../src/http";
 import { LegacyMcpSessionPool } from "../src/session-pool";
+import { connectMcpInMemory } from "./helpers/in-memory-client";
 
 function parseSseMessages(rawText: string): any[] {
   const messages: any[] = [];
@@ -216,45 +216,14 @@ describe("Dual-era bidirectional MCP base", () => {
       cascadeServiceClose: true,
     });
 
-    const [client, transport] = InMemoryTransport.createLinkedPair();
-    const notifications: any[] = [];
-    const pending = new Map<number, (msg: any) => void>();
-    let seq = 0;
-
-    client.onmessage = (msg: any) => {
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        pending.get(msg.id)!(msg);
-      } else if (msg.method) {
-        notifications.push(msg);
-      }
-    };
-
-    const request = (method: string, params: Record<string, unknown> = {}) =>
-      new Promise<any>((resolve, reject) => {
-        const id = ++seq;
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`Timeout waiting for ${method}`));
-        }, 3000);
-        pending.set(id, (msg) => {
-          clearTimeout(timer);
-          pending.delete(id);
-          resolve(msg);
-        });
-        void client.send({ jsonrpc: "2.0", id, method, params });
-      });
-
-    await server.connect(transport);
+    const { initResult: initRes, notifications, request } = await connectMcpInMemory(server, {
+      protocolVersion: "2025-11-25",
+      capabilities: { sampling: {}, elicitation: {}, roots: { listChanged: true } },
+      clientName: "bidi-client",
+    });
 
     try {
       // 1. Verify declared capabilities
-      const initRes = await request("initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: { sampling: {}, elicitation: {}, roots: { listChanged: true } },
-        clientInfo: { name: "bidi-client", version: "1.0.0" },
-      });
-      await client.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-
       assert.deepStrictEqual(initRes.result.capabilities.tools, { listChanged: true });
       assert.deepStrictEqual(initRes.result.capabilities.resources, { listChanged: true });
       assert.deepStrictEqual(initRes.result.capabilities.prompts, { listChanged: true });

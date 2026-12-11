@@ -1,36 +1,18 @@
 import { runCommandSync } from "../../../scripts/lib/spawn-helper.mjs";
 import assert from "node:assert/strict";
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildProject, buildProjectWithPlan } from "../src/build";
 import { exportSkill } from "../src/exporter";
 import { SelectionPlanner } from "../src/planner";
 import { initProject } from "@actiondock/core";
-
-const deferredCleanupDirs = new Set<string>();
-
-/** 快速非阻塞清理目录，遇到 Windows 短暂句柄占用时安全捕获并推迟回收，杜绝用例生命周期中的阻塞延迟 */
-function safeCleanDir(targetDir?: string): void {
-  if (!targetDir || !existsSync(targetDir)) return;
-  try {
-    rmSync(targetDir, { recursive: true, force: true, maxRetries: 1, retryDelay: 10 });
-  } catch {
-    deferredCleanupDirs.add(targetDir);
-  }
-}
-
-function flushDeferredCleanup(): void {
-  for (const dir of deferredCleanupDirs) {
-    if (existsSync(dir)) {
-      try {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 1, retryDelay: 10 });
-      } catch {}
-    }
-  }
-  deferredCleanupDirs.clear();
-}
+import {
+  flushDeferredCleanup,
+  linkRootNodeModules,
+  safeCleanDir,
+} from "./helpers/fixture-project";
 
 describe("Build & Skill Export Contract", () => {
   let suiteBaseDir: string;
@@ -70,13 +52,7 @@ describe("Build & Skill Export Contract", () => {
     mkdirSync(tempHome, { recursive: true });
     customDataDir = join(tempDir, ".custom-data");
 
-    // Link root node_modules so @actiondock/sdk is resolvable during build
-    const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-    if (existsSync(rootNodeModules)) {
-      try {
-        symlinkSync(rootNodeModules, join(tempDir, "node_modules"), "junction");
-      } catch {}
-    }
+    linkRootNodeModules(tempDir, { ignoreErrors: true });
     initProject(tempDir, {
       id: "test.sample-tools",
       name: "Sample Tools",

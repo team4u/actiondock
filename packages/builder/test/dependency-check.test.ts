@@ -4,12 +4,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative } from "node:path";
 import { initProject } from "@actiondock/core";
 import { saveManifest } from "@actiondock/core/project";
 import {
@@ -18,10 +16,17 @@ import {
   BuilderError,
 } from "../src";
 import {
-  assertRelativeDependenciesIntegrity,
   extractRelativeSpecifiers,
   resolveRelativeModule,
 } from "../src/dependency-check";
+import { linkRootNodeModules, removeDir } from "./helpers/fixture-project";
+
+function writeGreetImportAction(projectDir: string, symbol: string, specifier: string): void {
+  writeFileSync(
+    join(projectDir, "actions", "greet.ts"),
+    `import { defineAction } from "@actiondock/sdk";\nimport { ${symbol} } from "${specifier}";\n\nexport default defineAction(async () => ({ ${symbol} }));\n`
+  );
+}
 
 describe("本地相对路径依赖完整性校验", () => {
   describe("extractRelativeSpecifiers 提取相对导入说明符", () => {
@@ -69,9 +74,7 @@ describe("本地相对路径依赖完整性校验", () => {
     });
 
     afterEach(() => {
-      if (existsSync(tempDir)) {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
+      removeDir(tempDir);
     });
 
     it("正确支持 .js 到 .ts 的 ESM 映射以及无扩展名与 index 解析", () => {
@@ -107,12 +110,7 @@ describe("本地相对路径依赖完整性校验", () => {
 
     beforeEach(() => {
       tempDir = mkdtempSync(join(tmpdir(), "ad-integrity-test-"));
-
-      const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-      if (existsSync(rootNodeModules)) {
-        symlinkSync(rootNodeModules, join(tempDir, "node_modules"), "junction");
-      }
-
+      linkRootNodeModules(tempDir);
       initProject(tempDir, {
         id: "test.integrity",
         name: "Integrity Test Package",
@@ -120,56 +118,26 @@ describe("本地相对路径依赖完整性校验", () => {
     });
 
     afterEach(() => {
-      if (existsSync(tempDir)) {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
+      removeDir(tempDir);
     });
 
     it("当 Action 引用未在 files 中声明的本地 src 模块时直接报错阻断", () => {
-      // 1. 创建 src/utils.ts
-      const srcDir = join(tempDir, "src");
-      mkdirSync(srcDir, { recursive: true });
-      writeFileSync(join(srcDir, "utils.ts"), "export const magic = 42;\n");
+      mkdirSync(join(tempDir, "src"), { recursive: true });
+      writeFileSync(join(tempDir, "src", "utils.ts"), "export const magic = 42;\n");
+      writeGreetImportAction(tempDir, "magic", "../src/utils.js");
 
-      // 2. 修改 actions/greet.ts 引入 ../src/utils.js
-      const actionFile = join(tempDir, "actions", "greet.ts");
-      writeFileSync(
-        actionFile,
-        `import { defineAction } from "@actiondock/sdk";
-import { magic } from "../src/utils.js";
-
-export default defineAction(async () => {
-  return { magic };
-});
-`
-      );
-
-      // 3. 规划构建：因未声明 files，必须直接报错抛出 UNMET_LOCAL_DEPENDENCY
+      // 规划构建：因未声明 files，必须直接报错抛出 UNMET_LOCAL_DEPENDENCY
       assert.throws(() => {
         SelectionPlanner.plan({ projectRoot: tempDir });
       }, BuilderError);
     });
 
     it("在 actiondock.json 中声明 files 后校验顺利通过", async () => {
-      // 1. 创建 src/utils.ts
-      const srcDir = join(tempDir, "src");
-      mkdirSync(srcDir, { recursive: true });
-      writeFileSync(join(srcDir, "utils.ts"), "export const magic = 42;\n");
+      mkdirSync(join(tempDir, "src"), { recursive: true });
+      writeFileSync(join(tempDir, "src", "utils.ts"), "export const magic = 42;\n");
+      writeGreetImportAction(tempDir, "magic", "../src/utils.js");
 
-      // 2. 修改 actions/greet.ts 引入 ../src/utils.js
-      const actionFile = join(tempDir, "actions", "greet.ts");
-      writeFileSync(
-        actionFile,
-        `import { defineAction } from "@actiondock/sdk";
-import { magic } from "../src/utils.js";
-
-export default defineAction(async () => {
-  return { magic };
-});
-`
-      );
-
-      // 3. 在清单中显式声明 files
+      // 在清单中显式声明 files
       saveManifest(tempDir, {
         id: "test.integrity",
         actions: {
@@ -181,12 +149,12 @@ export default defineAction(async () => {
         files: ["src"],
       });
 
-      // 4. 重新规划构建，校验通过
+      // 重新规划构建，校验通过
       const plan = SelectionPlanner.plan({ projectRoot: tempDir });
       assert.notStrictEqual(plan, undefined);
       assert.strictEqual(plan.dependencies.modulesAndAssets.some((m) => m.path.includes("utils.ts")), true);
 
-      // 5. 导出 Skill 也应顺利通过并将 src/utils.ts 包含在产物中
+      // 导出 Skill 也应顺利通过并将 src/utils.ts 包含在产物中
       const outDir = join(tempDir, "dist", "skill");
       const exportRes = await exportSkill({
         projectRoot: tempDir,
@@ -198,17 +166,7 @@ export default defineAction(async () => {
     });
 
     it("当 Action 引用不存在的相对路径文件时报错 FILE_NOT_FOUND", () => {
-      const actionFile = join(tempDir, "actions", "greet.ts");
-      writeFileSync(
-        actionFile,
-        `import { defineAction } from "@actiondock/sdk";
-import { missing } from "./not-exist.js";
-
-export default defineAction(async () => {
-  return { missing };
-});
-`
-      );
+      writeGreetImportAction(tempDir, "missing", "./not-exist.js");
 
       assert.throws(() => {
         SelectionPlanner.plan({ projectRoot: tempDir });
@@ -216,17 +174,7 @@ export default defineAction(async () => {
     });
 
     it("通过 skipDependencyValidation 选项可按需跳过校验", () => {
-      const actionFile = join(tempDir, "actions", "greet.ts");
-      writeFileSync(
-        actionFile,
-        `import { defineAction } from "@actiondock/sdk";
-import { missing } from "./not-exist.js";
-
-export default defineAction(async () => {
-  return { missing };
-});
-`
-      );
+      writeGreetImportAction(tempDir, "missing", "./not-exist.js");
 
       const plan = SelectionPlanner.plan({
         projectRoot: tempDir,
@@ -241,26 +189,14 @@ export default defineAction(async () => {
         const outsideModule = join(outsideDir, "outside.ts");
         writeFileSync(outsideModule, "export const outsideVal = 42;\n");
 
-        const actionFile = join(tempDir, "actions", "greet.ts");
         const relToOutside = relative(join(tempDir, "actions"), outsideModule).replace(/\\/g, "/");
-        writeFileSync(
-          actionFile,
-          `import { defineAction } from "@actiondock/sdk";
-import { outsideVal } from "${relToOutside}";
-
-export default defineAction(async () => {
-  return { outsideVal };
-});
-`
-        );
+        writeGreetImportAction(tempDir, "outsideVal", relToOutside);
 
         assert.throws(() => {
           SelectionPlanner.plan({ projectRoot: tempDir });
         }, BuilderError);
       } finally {
-        if (existsSync(outsideDir)) {
-          rmSync(outsideDir, { recursive: true, force: true });
-        }
+        removeDir(outsideDir);
       }
     });
 
@@ -271,37 +207,20 @@ export default defineAction(async () => {
       const otherTree = mkdtempSync(join(tmpdir(), "ad-outside-deep-other-"));
       try {
         initProject(projectDir, { id: "test.deep-outside", name: "Deep Outside" });
-        const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-        if (existsSync(rootNodeModules)) {
-          symlinkSync(rootNodeModules, join(projectDir, "node_modules"), "junction");
-        }
+        linkRootNodeModules(projectDir);
 
         const outsideModule = join(otherTree, "helper.ts");
         writeFileSync(outsideModule, "export const deepVal = 7;\n");
 
-        const actionFile = join(projectDir, "actions", "greet.ts");
         const relToOutside = relative(join(projectDir, "actions"), outsideModule).replace(/\\/g, "/");
-        writeFileSync(
-          actionFile,
-          `import { defineAction } from "@actiondock/sdk";
-import { deepVal } from "${relToOutside}";
-
-export default defineAction(async () => {
-  return { deepVal };
-});
-`
-        );
+        writeGreetImportAction(projectDir, "deepVal", relToOutside);
 
         assert.throws(() => {
           SelectionPlanner.plan({ projectRoot: projectDir });
         }, BuilderError);
       } finally {
-        if (existsSync(nestedBase)) {
-          rmSync(nestedBase, { recursive: true, force: true });
-        }
-        if (existsSync(otherTree)) {
-          rmSync(otherTree, { recursive: true, force: true });
-        }
+        removeDir(nestedBase);
+        removeDir(otherTree);
       }
     });
 
@@ -309,18 +228,7 @@ export default defineAction(async () => {
       const cacheDir = join(tempDir, "..cache");
       mkdirSync(cacheDir, { recursive: true });
       writeFileSync(join(cacheDir, "helper.ts"), "export const helperVal = 99;\n");
-
-      const actionFile = join(tempDir, "actions", "greet.ts");
-      writeFileSync(
-        actionFile,
-        `import { defineAction } from "@actiondock/sdk";
-import { helperVal } from "../..cache/helper.js";
-
-export default defineAction(async () => {
-  return { helperVal };
-});
-`
-      );
+      writeGreetImportAction(tempDir, "helperVal", "../..cache/helper.js");
 
       saveManifest(tempDir, {
         id: "test.integrity",
