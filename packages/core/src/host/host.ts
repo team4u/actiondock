@@ -202,6 +202,11 @@ export class DefaultActionDockHost implements ActionDockHost {
     state: StatePort;
   };
 
+  /** 自引用 host 属性，向后兼容服务实例字段访问 */
+  public get host(): ActionDockHost {
+    return this;
+  }
+
   /**
    * @deprecated 直接使用 new DefaultActionDockHost() 构造已弃用，请迁移至 createActionDockHost() 异步工厂函数以完成完整的生命周期初始化。
    */
@@ -254,13 +259,11 @@ export class DefaultActionDockHost implements ActionDockHost {
       failedLinkedPackages: this.failedLinkedPackages,
     });
 
+    const ensureReady = () => this.ensureInitialized();
     this.discovery = createDiscoveryPort(this);
-    this.execution = createExecutionPort(this);
-    this.runs = createRunsPort(this);
-    this.events = createEventsPort(
-      () => this.ensureInitialized(),
-      (runId, opts) => this.subscribeEvents(runId, opts)
-    );
+    this.execution = createExecutionPort(this, ensureReady);
+    this.runs = createRunsPort(this, ensureReady);
+    this.events = createEventsPort(ensureReady, (runId, opts) => this.subscribeEvents(runId, opts));
 
     if (options.enableManagement !== false) {
       this.management = createManagementPort(this);

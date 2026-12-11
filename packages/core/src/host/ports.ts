@@ -35,32 +35,38 @@ export function createDiscoveryPort(host: ActionDockHost): DiscoveryPort {
   };
 }
 
-/** 构造受信任的执行参数：在首个 await 前快照来源、按白名单清洗 RunOptions 并解析引用。 */
-function prepareExecution(
+/** 构造受信任的执行参数：在首个 await 前快照来源、等待就绪、解析引用并按白名单清洗 RunOptions。 */
+async function prepareExecution(
+  ensureReady: () => Promise<void>,
   ref: ActionRef | string,
   input: unknown,
   opts?: RunOptions
-): [ActionRef, JsonValue, RunOptions] {
+): Promise<[ActionRef, JsonValue, RunOptions]> {
+  const origin = snapshotRunOrigin(opts?.origin);
+  await ensureReady();
+  const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
   const cleanOpts: RunOptions = {
     signal: opts?.signal,
     timeoutMs: opts?.timeoutMs,
     config: opts?.config,
     requestId: opts?.requestId,
-    origin: snapshotRunOrigin(opts?.origin),
+    origin,
   };
-  const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
   return [actionRef, (input ?? {}) as JsonValue, cleanOpts];
 }
 
-/** 构造执行端口（同步执行与异步票据启动，统一做来源快照、白名单清洗与引用解析）。 */
-export function createExecutionPort(host: ActionDockHost): ExecutionPort {
+/** 构造执行端口（同步执行与异步票据启动，统一做来源快照、就绪等待、引用解析与白名单清洗）。 */
+export function createExecutionPort(
+  host: ActionDockHost,
+  ensureReady: () => Promise<void>
+): ExecutionPort {
   return {
     async run(
       ref: ActionRef | string,
       input?: unknown,
       opts?: RunOptions
     ): Promise<ExecutionResult> {
-      return host.runAction(...prepareExecution(ref, input, opts));
+      return host.runAction(...(await prepareExecution(ensureReady, ref, input, opts)));
     },
 
     async start(
@@ -68,25 +74,31 @@ export function createExecutionPort(host: ActionDockHost): ExecutionPort {
       input?: unknown,
       opts?: RunOptions
     ): Promise<ExecutionTicket> {
-      return host.startAction(...prepareExecution(ref, input, opts));
+      return host.startAction(...(await prepareExecution(ensureReady, ref, input, opts)));
     },
   };
 }
 
-/** 构造运行记录端口（查询与统计统一响应 AbortSignal）。 */
-export function createRunsPort(host: ActionDockHost): RunsPort {
+/** 构造运行记录端口（查询与统计先等待就绪再统一响应 AbortSignal）。 */
+export function createRunsPort(
+  host: ActionDockHost,
+  ensureReady: () => Promise<void>
+): RunsPort {
   return {
-    list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
+    async list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
+      await ensureReady();
       const effectiveSignal = options?.signal ?? query?.signal;
       return withAbortSignal(() => host.listRuns(query, effectiveSignal), effectiveSignal);
     },
 
-    count(query?: ListRunsOptions, options?: RunReadOptions): Promise<number> {
+    async count(query?: ListRunsOptions, options?: RunReadOptions): Promise<number> {
+      await ensureReady();
       const effectiveSignal = options?.signal ?? query?.signal;
       return withAbortSignal(() => host.countRuns(query, effectiveSignal), effectiveSignal);
     },
 
-    get(runId: string, options?: RunReadOptions): Promise<RunRecord | undefined> {
+    async get(runId: string, options?: RunReadOptions): Promise<RunRecord | undefined> {
+      await ensureReady();
       const effectiveSignal = options?.signal;
       return withAbortSignal(() => host.getRun(runId, effectiveSignal), effectiveSignal);
     },

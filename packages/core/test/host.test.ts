@@ -10,7 +10,7 @@ import { createPackageIdentity } from "../src/runtime/identity";
 import { createActionDockHost, DefaultActionDockHost } from "../src/host";
 import { createNodePlatform } from "../src/platform";
 import { MemoryProcessDriver } from "../src/process/driver";
-import { PROJECT_RECOVERY_REQUIRED } from "../src/errors";
+import { INVALID_ACTION_REF, PROJECT_RECOVERY_REQUIRED, SERVICE_CLOSED } from "../src/errors";
 
 describe("ActionDockHost 多包宿主容器", () => {
   it("初始化并支持 PackageRuntime 实例与 PackageRuntimeOptions 配置混合注册", async () => {
@@ -1661,6 +1661,38 @@ actions:
     assert.strictEqual(spec?.description, "格式转换");
     assert.deepStrictEqual(spec?.tags, ["format"]);
     assert.deepStrictEqual(spec?.uses, []);
+  });
+
+  it("execution 与 runs 端口严格保持就绪优先于引用解析和预中止信号的错误优先级", async () => {
+    const aborted = new AbortController();
+    aborted.abort("pre-aborted");
+
+    const closedHost = new DefaultActionDockHost({
+      autoLoadCurrentProject: false,
+      inMemory: true,
+      logger: { warn: () => {} } as any,
+    });
+    await closedHost.close();
+
+    await assert.rejects(closedHost.execution.run("invalid:ref", {}), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.execution.start("invalid:ref", {}), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.runs.list(undefined, { signal: aborted.signal }), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.runs.count!(undefined, { signal: aborted.signal }), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.runs.get("r1", { signal: aborted.signal }), { code: SERVICE_CLOSED });
+
+    const readyHost = await createActionDockHost({
+      autoLoadCurrentProject: false,
+      inMemory: true,
+    });
+    try {
+      await assert.rejects(readyHost.execution.run("invalid:ref", {}), { code: INVALID_ACTION_REF });
+      await assert.rejects(readyHost.execution.start("invalid:ref", {}), { code: INVALID_ACTION_REF });
+      await assert.rejects(readyHost.runs.list(undefined, { signal: aborted.signal }), { name: "AbortError" });
+      await assert.rejects(readyHost.runs.count!(undefined, { signal: aborted.signal }), { name: "AbortError" });
+      await assert.rejects(readyHost.runs.get("r1", { signal: aborted.signal }), { name: "AbortError" });
+    } finally {
+      await readyHost.close();
+    }
   });
 });
 
