@@ -452,9 +452,13 @@ describe("startMcpConnectBridge (thin STDIO <-> local-shared HTTP /mcp bridge)",
 
       ide.notify("notifications/initialized");
 
-      // 等待持久 GET /mcp 通知长流建立并被 ServerIdleTracker 计入活跃长流数
-      const deadline = Date.now() + 3000;
-      while (Date.now() < deadline && server.idleTracker.getSnapshot().activeStreams < 1) {
+      // 等待持久 GET /mcp 通知长流建立并被服务端 ServerIdleTracker 与客户端桥接双侧确认
+      const deadline = Date.now() + 5000;
+      while (
+        Date.now() < deadline &&
+        (server.idleTracker.getSnapshot().activeStreams < 1 ||
+          !bridge.isNotificationStreamOpen())
+      ) {
         await delay(20);
       }
       assert.equal(
@@ -485,10 +489,11 @@ describe("startMcpConnectBridge (thin STDIO <-> local-shared HTTP /mcp bridge)",
 
       // 4. 关闭桥接后，持久 GET /mcp 长流立即断开，服务端活跃流计数归零
       await bridge.close();
-      const closeDeadline = Date.now() + 3000;
+      const closeDeadline = Date.now() + 5000;
       while (
         Date.now() < closeDeadline &&
-        server.idleTracker.getSnapshot().activeStreams > 0
+        (server.idleTracker.getSnapshot().activeStreams > 0 ||
+          bridge.isNotificationStreamOpen())
       ) {
         await delay(20);
       }

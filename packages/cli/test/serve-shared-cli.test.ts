@@ -19,23 +19,49 @@ import {
   resolveServerLogPath,
   resolveServerRecordPath,
 } from "@actiondock/core/server";
-import { runCommandSync } from "../../../scripts/lib/spawn-helper.mjs";
-
 const cliPath = resolve(import.meta.dirname, "../bin/ad.js");
 
 function runCli(
   args: string[],
   options: { cwd: string; customHome: string; env?: Record<string, string> }
-) {
-  return runCommandSync([process.execPath, cliPath, ...args], {
-    cwd: options.cwd,
-    env: {
-      ...process.env,
-      ACTIONDOCK_HOME: options.customHome,
-      ...(options.env || {}),
-    },
-    stdout: "pipe",
-    stderr: "pipe",
+): Promise<{
+  exitCode: number;
+  stdout: Buffer;
+  stderr: Buffer;
+  signalCode: NodeJS.Signals | null;
+}> {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      cwd: options.cwd,
+      env: {
+        ...process.env,
+        ACTIONDOCK_HOME: options.customHome,
+        ...(options.env || {}),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+    const finish = (exitCode: number, signalCode: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      resolveRun({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks),
+        signalCode,
+      });
+    };
+    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on("error", (err) => {
+      stderrChunks.push(Buffer.from(`\n[spawn Error]: ${err.stack || err.message}\n`));
+      finish(1, null);
+    });
+    child.on("close", (code, signal) => {
+      finish(code ?? (signal ? 1 : 0), signal);
+    });
   });
 }
 
@@ -178,7 +204,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     try {
       const rec = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: fakeHome });
       if (rec) {
-        runCli(["serve", "stop", LOCAL_SHARED_SERVER_NAME], {
+        await runCli(["serve", "stop", LOCAL_SHARED_SERVER_NAME], {
           cwd: tempDir,
           customHome: fakeHome,
         });
@@ -196,12 +222,12 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("rejects missing or empty explicit -d directories loudly without upward fallback", () => {
+  it("rejects missing or empty explicit -d directories loudly without upward fallback", async () => {
     // Parent directory has a valid package to prove zero upward fallback
     writeSamplePackage(tempDir, { id: "parent.pkg", version: "1.0.0", returnValue: "parent" });
 
     const missingDir = join(tempDir, "does-not-exist");
-    const missingRes = runCli(["serve", "-d", missingDir, "--port", "0"], {
+    const missingRes = await runCli(["serve", "-d", missingDir, "--port", "0"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -210,7 +236,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
 
     const emptyChild = join(tempDir, "empty-subdir");
     mkdirSync(emptyChild, { recursive: true });
-    const emptyRes = runCli(["serve", "-d", emptyChild, "--port", "0"], {
+    const emptyRes = await runCli(["serve", "-d", emptyChild, "--port", "0"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -226,7 +252,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     writeSamplePackage(pkgBDir, { id: "ws.pkg-b", version: "1.0.0", returnValue: "b-v1" });
 
     const counterMcpScript = createCounterStdioMcpServerScript(tempDir);
-    const addUpRes = runCli(
+    const addUpRes = await runCli(
       [
         "upstream",
         "add",
@@ -273,11 +299,14 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     }
 
     // Verify allowQueryToken is strictly disabled in --shared mode
-    const queryTokenRes = await fetch(`${record.url}/api/v2/health?token=${record.token}`);
+    const queryTokenRes = await fetch(`${record.url}/api/v2/health?token=${record.token}`, {
+      headers: { Connection: "close" },
+    });
     assert.equal(queryTokenRes.status, 401);
+    await queryTokenRes.arrayBuffer();
 
     // 1. ad serve ps --json shows alive local-shared without leaking token
-    const psRes = runCli(["serve", "ps", "--json"], { cwd: tempDir, customHome: fakeHome });
+    const psRes = await runCli(["serve", "ps", "--json"], { cwd: tempDir, customHome: fakeHome });
     assert.equal(psRes.exitCode, 0, psRes.stderr.toString());
     const psOut = psRes.stdout.toString();
     assert.ok(!psOut.includes(record.token), "ad serve ps must not leak bearer token");
@@ -293,6 +322,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
       headers: {
         Authorization: `Bearer ${record.token}`,
         "Content-Type": "application/json",
+        Connection: "close",
       },
       body: JSON.stringify({ input: {} }),
     });
@@ -302,7 +332,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
 
     // 3. Hot reload workspace package via ad serve reload local-shared (same PID & port!)
     writeSamplePackage(pkgADir, { id: "ws.pkg-a", version: "1.1.0", returnValue: "a-v2" });
-    const reloadRes = runCli(["serve", "reload", "local-shared", "--json"], {
+    const reloadRes = await runCli(["serve", "reload", "local-shared", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -316,6 +346,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
       headers: {
         Authorization: `Bearer ${record.token}`,
         "Content-Type": "application/json",
+        Connection: "close",
       },
       body: JSON.stringify({ input: {} }),
     });
@@ -325,7 +356,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     assert.equal(callA2Json.data.version, "1.1.0");
 
     // 4. Foreground ad run mcp.counter/tick opportunistically reuses alive local-shared warm pool!
-    const run1 = runCli(["run", "mcp.counter/tick", "--json"], {
+    const run1 = await runCli(["run", "mcp.counter/tick", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -333,7 +364,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     const run1Data = JSON.parse(run1.stdout.toString()).data;
     assert.equal(run1Data.count, 1);
 
-    const run2 = runCli(["run", "mcp.counter/tick", "--json"], {
+    const run2 = await runCli(["run", "mcp.counter/tick", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -371,7 +402,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
       `export default { id: "invoke_tick", async run(_input, ctx) { return await ctx.actions.invoke("mcp.counter/tick", {}); } };\n`,
       "utf8"
     );
-    const nestedRun = runCli(["run", "invoke_tick", "--json"], {
+    const nestedRun = await runCli(["run", "invoke_tick", "--json"], {
       cwd: callerPkgDir,
       customHome: fakeHome,
     });
@@ -381,7 +412,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     assert.equal(nestedData.serverPid, run1Data.serverPid, "Nested ctx.actions.invoke('mcp.*') must reuse alive local-shared warm pool");
 
     // 4c. Adding a new upstream while local-shared is running notifies local-shared via POST /_control/reload
-    const addSecondRes = runCli(
+    const addSecondRes = await runCli(
       [
         "upstream",
         "add",
@@ -403,6 +434,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
       headers: {
         Authorization: `Bearer ${record.token}`,
         "Content-Type": "application/json",
+        Connection: "close",
       },
       body: JSON.stringify({ input: {} }),
     });
@@ -411,7 +443,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     assert.equal(callNewJson.data.count, 1);
 
     // 5. ad serve logs reads bounded rotating logs
-    const logsRes = runCli(["serve", "logs", "local-shared", "-n", "10", "--json"], {
+    const logsRes = await runCli(["serve", "logs", "local-shared", "-n", "10", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -422,7 +454,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     assert.match(logsJson.content, /Started ActionDock server|Reload completed/);
 
     // 6. ad serve stop local-shared drains, removes local-shared.json, and exits cleanly
-    const stopRes = runCli(["serve", "stop", "local-shared", "--json"], {
+    const stopRes = await runCli(["serve", "stop", "local-shared", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -453,7 +485,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     assert.match(stdout, /Shared Local Aggregator/);
     assert.equal(existsSync(resolveServerLogPath(LOCAL_SHARED_SERVER_NAME, fakeHome)), false);
 
-    const stopRes = runCli(["serve", "stop", "local-shared", "--json"], {
+    const stopRes = await runCli(["serve", "stop", "local-shared", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -464,7 +496,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     // Pre-link a package so auto-started local-shared exposes it
     const pkgDir = join(tempDir, "linked-skill");
     writeSamplePackage(pkgDir, { id: "team.linked-skill", version: "1.0.0", returnValue: "linked-pong" });
-    const linkRes = runCli(["link", pkgDir], { cwd: tempDir, customHome: fakeHome });
+    const linkRes = await runCli(["link", pkgDir], { cwd: tempDir, customHome: fakeHome });
     assert.equal(linkRes.exitCode, 0, linkRes.stderr.toString());
 
     // Start ad mcp --connect local-shared --exposure gateway (local-shared is NOT running yet!)
@@ -582,7 +614,7 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     assert.equal(existsSync(logPath), true);
 
     // Cleanly stop local-shared via ad serve stop
-    const stopRes = runCli(["serve", "stop", "local-shared", "--json"], {
+    const stopRes = await runCli(["serve", "stop", "local-shared", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
