@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type {
   ActionInvokeOptions,
   ActionRef,
@@ -23,7 +25,9 @@ import type {
   ActionInvoker,
   CancelResult,
   ExecutionTicket,
+  LocalActionResolver,
 } from "../execution/types";
+import { WorkerGenerationRunner } from "../execution/worker-executor";
 import {
   createRootInvocationContext,
   type InvocationContext,
@@ -31,7 +35,7 @@ import {
   type RunOptions,
 } from "../invocation/types";
 import { InMemoryEventSink, type EventSink } from "../runtime/events";
-import type { PackageIdentity } from "../runtime/identity";
+import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import {
   ActionDockError,
@@ -50,6 +54,7 @@ import {
   loadActionBindings,
   loadActionBindingsAsync,
   validateActionBindings,
+  type ActionBindings,
 } from "../invocation/bindings";
 import { RemoteInvocationExecutor } from "../invocation/remote";
 import { DataDirLock } from "../storage/data-dir-lock";
@@ -67,10 +72,14 @@ import {
   packageNotFoundMessage,
   parseRefLoose,
 } from "./routing";
-import type { ActionDockHost, ActionDockHostOptions, HostEventsPort } from "./types";
+import type { ActionDockHost, ActionDockHostOptions, HostEventsPort, ReloadUpstreamsResult } from "./types";
 import { HostRuntimeRegistry } from "./runtime-registry";
 import { HostProjectLoader, type HostProjectLoaderOptions } from "./project-loader";
 import { HostInvocationAuthorizer } from "./invocation-authorizer";
+import { resolveDirectoryPackagesAsync } from "./packages-reloader";
+import { loadUpstreamPackageRuntimes, parseUpstreamNameFromPackageId } from "../upstream";
+import { loadProjectConfig } from "../project/loader";
+import { computeDigest } from "../project/digest";
 import {
   createDiscoveryPort,
   createEventsPort,
@@ -108,6 +117,14 @@ function isPackageRuntime(item: unknown): item is PackageRuntime {
     "runAction" in item &&
     typeof (item as PackageRuntime).runAction === "function"
   );
+}
+
+function hasProgrammaticActions(actions: unknown): boolean {
+  if (!actions) return false;
+  if (actions instanceof Map) return actions.size > 0;
+  if (Array.isArray(actions)) return actions.length > 0;
+  if (typeof actions === "object") return Object.keys(actions as Record<string, unknown>).length > 0;
+  return false;
 }
 
 /** 并发解析运行记录归属包（公共端口查询，不新建执行服务） */
@@ -203,6 +220,9 @@ export class DefaultActionDockHost implements ActionDockHost {
   private dataDirLock?: DataDirLock;
   private failedLinkedPackages = new Map<string, { path: string; error: string }>();
   private failedAutoLoad?: { projectRoot: string; error: string };
+  private readonly managedUpstreamPackageIds = new Set<string>();
+  private readonly managedUpstreamConfigDigests = new Map<string, string>();
+  private readonly workerManagedPackageIds = new Set<string>();
   /** 透传给内部创建 Runtime 的存储收割开关（Host 默认持有者身份，显式可关） */
   private recoverOrphans: boolean;
   private globalStorage?: RuntimeStorage;
@@ -383,9 +403,19 @@ export class DefaultActionDockHost implements ActionDockHost {
         await this.projectLoader.loadCurrentProject();
       }
 
+      // 阶段二乙：展开并注册显式 projectDirs（单包或工作区多目录）
+      if (this.options.projectDirs && this.options.projectDirs.length > 0) {
+        await this.loadProjectDirsInternal(this.options.projectDirs);
+      }
+
       // 阶段三：扫描已软链接的外部包并注册至 Host（仅建立身份与路由）
       if (this.options.scanLinkedPackages) {
         await this.projectLoader.registerLinkedPackages();
+      }
+
+      // 阶段三乙：加载启用的外部 MCP 上游虚拟包（mcp.<name>）
+      if (this.shouldLoadUpstreams()) {
+        await this.loadUpstreamsInternal();
       }
 
       // 图目录重建走异步委托收集（fs/promises），与初始化链路的非阻塞语义保持一致
@@ -446,6 +476,8 @@ export class DefaultActionDockHost implements ActionDockHost {
   private async teardownResources(options?: { timeoutMs?: number; graceMs?: number }): Promise<void> {
     // 单次清理注册表：获取待关闭集合后立即清空登记，防止清理期间新装配残留
     const { extraRuntimes, allRuntimes } = this.registry.drainForTeardown();
+    this.managedUpstreamPackageIds.clear();
+    this.managedUpstreamConfigDigests.clear();
     await Promise.all(
       allRuntimes.map(async (runtime) => {
         try {
@@ -455,6 +487,15 @@ export class DefaultActionDockHost implements ActionDockHost {
         }
       })
     );
+    if (this.options.workerExecutor && this.workerManagedPackageIds.size > 0) {
+      const workerPkgIds = Array.from(this.workerManagedPackageIds);
+      this.workerManagedPackageIds.clear();
+      await Promise.allSettled(
+        workerPkgIds.map((pkgId) =>
+          this.options.workerExecutor!.removePackage(pkgId, { graceMs: options?.graceMs })
+        )
+      );
+    }
     const invocationCloseErrors = await this.closeInvocationTargets(extraRuntimes);
     await this.remoteInvoker.close();
 
@@ -501,10 +542,72 @@ export class DefaultActionDockHost implements ActionDockHost {
     logger?: any;
     overrides?: Record<string, unknown>;
   }): DefaultPackageRuntime {
+    const overrides = args.overrides || {};
+    let resolvedProjectConfig = args.projectConfig ?? (overrides as any).projectConfig;
+    let resolvedIdentity = args.identity ?? (overrides as any).identity;
+    let workerActionResolver: LocalActionResolver | undefined;
+
+    const workerExecutor = this.options.workerExecutor;
+    const isDiskLocalPackage =
+      Boolean(workerExecutor) &&
+      Boolean(args.packageRoot) &&
+      !hasProgrammaticActions((overrides as any).actions) &&
+      !(overrides as any).actionResolver;
+
+    if (isDiskLocalPackage && workerExecutor) {
+      if (!resolvedProjectConfig && existsSync(join(args.packageRoot, "actiondock.json"))) {
+        resolvedProjectConfig = loadProjectConfig(args.packageRoot);
+      }
+      if (resolvedProjectConfig?.id) {
+        const pkgId: string = resolvedProjectConfig.id;
+        resolvedIdentity =
+          resolvedIdentity ||
+          createPackageIdentity({
+            id: pkgId,
+            instanceId:
+              (overrides as any).packageInstanceId || (resolvedProjectConfig as any).packageInstanceId,
+            generation:
+              (overrides as any).generationId || (resolvedProjectConfig as any).generationId,
+          });
+        const existingGen = workerExecutor.getGeneration(pkgId);
+        if (
+          !existingGen ||
+          existingGen.packageRoot !== args.packageRoot ||
+          existingGen.generationId !== resolvedIdentity.generation
+        ) {
+          const generation = new WorkerGenerationRunner({
+            packageId: pkgId,
+            packageRoot: args.packageRoot,
+            generationId: resolvedIdentity.generation,
+            projectConfig: resolvedProjectConfig,
+          });
+          workerExecutor.commitGeneration(generation);
+        }
+        this.workerManagedPackageIds.add(pkgId);
+        const workerLoader = workerExecutor.createLocalActionLoader(pkgId);
+        workerActionResolver = async (actionId: string) => {
+          const loaded = await workerLoader(pkgId, actionId);
+          if (loaded.action) {
+            return loaded.action;
+          }
+          if (loaded.resolveError && loaded.resolveError.code !== ACTION_NOT_FOUND) {
+            throw new ActionDockError(
+              loaded.resolveError.code as ErrorCode,
+              loaded.resolveError.message,
+              loaded.resolveError.details,
+              undefined,
+              loaded.resolveError.hint
+            );
+          }
+          return undefined;
+        };
+      }
+    }
+
     return new DefaultPackageRuntime({
       packageRoot: args.packageRoot,
-      projectConfig: args.projectConfig,
-      identity: args.identity,
+      projectConfig: resolvedProjectConfig,
+      identity: resolvedIdentity,
       hostSessionId: this.hostSessionId,
       globalStorageProvider: () => this.getGlobalStorage(),
       platform: args.platform as any,
@@ -518,8 +621,99 @@ export class DefaultActionDockHost implements ActionDockHost {
       maxCallDepth: this.maxCallDepth,
       maxSubRuns: this.maxSubRuns,
       recoverOrphans: this.recoverOrphans,
-      ...(args.overrides || {}),
+      ...overrides,
+      ...(resolvedProjectConfig ? { projectConfig: resolvedProjectConfig } : {}),
+      ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+      ...(workerActionResolver ? { actionResolver: workerActionResolver } : {}),
     } as any);
+  }
+
+  private shouldLoadUpstreams(): boolean {
+    if (this.options.loadUpstreams !== undefined) {
+      return this.options.loadUpstreams;
+    }
+    return Boolean(this.options.upstreamConnector);
+  }
+
+  private buildUpstreamRuntimeOptions() {
+    return {
+      hostSessionId: this.hostSessionId,
+      globalStorageProvider: () => this.getGlobalStorage(),
+      platform: this.options.platform,
+      inMemory: this.options.inMemory,
+      clock: this.options.clock,
+      process: this.options.process,
+      logger: this.options.logger,
+      eventSink: this.eventSink,
+      maxCallDepth: this.maxCallDepth,
+      maxSubRuns: this.maxSubRuns,
+      recoverOrphans: this.recoverOrphans,
+    };
+  }
+
+  private async loadProjectDirsInternal(dirs: readonly string[]): Promise<void> {
+    const existingPackagePaths = new Map<string, string>();
+    for (const rt of this.registry.listRuntimes()) {
+      existingPackagePaths.set(rt.packageId, rt.packageRoot || `<runtime:${rt.packageId}>`);
+    }
+
+    const result = await resolveDirectoryPackagesAsync(dirs, {
+      onConflict: "throw",
+      existingPackagePaths,
+      clock: this.options.clock,
+    });
+
+    for (const diag of result.diagnostics) {
+      const key = diag.packageId || diag.path;
+      this.failedLinkedPackages.set(key, { path: diag.path, error: diag.message });
+      this.options.logger?.warn?.(
+        `[Host] Failed to load package from projectDirs '${diag.path}': ${diag.message}`
+      );
+    }
+
+    for (const pkg of result.packages) {
+      if (this.registry.hasRuntime(pkg.packageId)) {
+        continue;
+      }
+      const runtime = this.createHostRuntime({
+        packageRoot: pkg.packageRoot,
+        projectConfig: pkg.projectConfig,
+        platform: this.options.platform,
+        inMemory: this.options.inMemory,
+        customHome: this.options.customHome,
+        dataDir: this.options.dataDir,
+        clock: this.options.clock,
+        process: this.options.process,
+        logger: this.options.logger,
+      });
+      await this.registerRuntimeInternalAsync(runtime, true);
+    }
+  }
+
+  private async loadUpstreamsInternal(): Promise<void> {
+    const existingPackages = new Map<string, string>();
+    for (const rt of this.registry.listRuntimes()) {
+      existingPackages.set(rt.packageId, rt.packageRoot || `<runtime:${rt.packageId}>`);
+    }
+
+    const loaded = loadUpstreamPackageRuntimes({
+      customHome: this.options.customHome,
+      dataDir: this.options.dataDir,
+      connector: this.options.upstreamConnector,
+      existingPackages,
+      runtimeOptions: this.buildUpstreamRuntimeOptions(),
+    });
+
+    const entryByPkgId = new Map(loaded.entries.map((entry) => [entry.packageId, entry]));
+
+    for (const runtime of loaded.runtimes) {
+      await this.registerRuntimeInternalAsync(runtime, true);
+      this.managedUpstreamPackageIds.add(runtime.packageId);
+      const entry = entryByPkgId.get(runtime.packageId);
+      if (entry) {
+        this.managedUpstreamConfigDigests.set(runtime.packageId, computeDigest(entry.config));
+      }
+    }
   }
 
   /**
@@ -716,6 +910,157 @@ export class DefaultActionDockHost implements ActionDockHost {
   async registerRuntimeAsync(runtime: PackageRuntime): Promise<void> {
     // 异步公共端口：复用异步注册链，绑定文件读取与图重建走异步 IO 不阻塞事件循环
     await this.registerRuntimeInternalAsync(runtime, true);
+  }
+
+  /**
+   * 原子替换或注册指定包的运行时并异步重建包依赖图与动作目录。
+   * 返回被替换的旧运行时实例供调用方排水关闭。
+   */
+  async replaceRuntimeAsync(
+    packageId: string,
+    nextRuntime: PackageRuntime,
+    isPublic = true,
+    bindings?: ActionBindings
+  ): Promise<PackageRuntime | undefined> {
+    await this.ensureInitialized();
+    if (this.isClosed) {
+      throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed");
+    }
+    const explicitBindings = this.options.actionBindings;
+    const resolvedBindings =
+      bindings !== undefined
+        ? validateActionBindings(bindings)
+        : explicitBindings && Object.hasOwn(explicitBindings, packageId)
+        ? validateActionBindings(explicitBindings[packageId])
+        : nextRuntime.packageRoot
+        ? await loadActionBindingsAsync(nextRuntime.packageRoot)
+        : validateActionBindings({});
+    return this.registry.replaceRuntimeAsync(packageId, nextRuntime, isPublic, resolvedBindings);
+  }
+
+  /**
+   * 原子注销指定包的运行时并异步重建包依赖图与动作目录。
+   * 返回被卸载的运行时实例供调用方排水关闭。
+   */
+  async unregisterRuntimeAsync(packageId: string): Promise<PackageRuntime | undefined> {
+    await this.ensureInitialized();
+    if (this.isClosed) {
+      throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed");
+    }
+    const removed = await this.registry.unregisterRuntimeAsync(packageId);
+    if (removed) {
+      this.managedUpstreamPackageIds.delete(packageId);
+      this.managedUpstreamConfigDigests.delete(packageId);
+    }
+    return removed;
+  }
+
+  /**
+   * 热重载 ~/.actiondock/upstreams.json 与工具快照对应的全部 mcp.* 虚拟包运行时，
+   * 原子更新注册表与包图/动作目录，并对移除或配置变更的上游驱逐旧连接。
+   */
+  async reloadUpstreamsAsync(): Promise<ReloadUpstreamsResult> {
+    await this.ensureInitialized();
+    if (this.isClosed) {
+      throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed");
+    }
+
+    const existingNonUpstreamPackages = new Map<string, string>();
+    for (const rt of this.registry.listRuntimes()) {
+      if (this.managedUpstreamPackageIds.has(rt.packageId)) {
+        continue;
+      }
+      existingNonUpstreamPackages.set(rt.packageId, rt.packageRoot || `<runtime:${rt.packageId}>`);
+    }
+
+    const loaded = loadUpstreamPackageRuntimes({
+      customHome: this.options.customHome,
+      dataDir: this.options.dataDir,
+      connector: this.options.upstreamConnector,
+      existingPackages: existingNonUpstreamPackages,
+      runtimeOptions: this.buildUpstreamRuntimeOptions(),
+    });
+
+    const nextById = new Map<string, DefaultPackageRuntime>();
+    for (const rt of loaded.runtimes) {
+      nextById.set(rt.packageId, rt);
+    }
+    const entryByPkgId = new Map(loaded.entries.map((entry) => [entry.packageId, entry]));
+
+    const added: string[] = [];
+    const reloaded: string[] = [];
+    const removed: string[] = [];
+
+    // 1. 注销已移除或已停用的上游虚拟包
+    for (const prevPkgId of Array.from(this.managedUpstreamPackageIds)) {
+      if (nextById.has(prevPkgId)) {
+        continue;
+      }
+      const oldRuntime = await this.registry.unregisterRuntimeAsync(prevPkgId);
+      this.managedUpstreamPackageIds.delete(prevPkgId);
+      this.managedUpstreamConfigDigests.delete(prevPkgId);
+      removed.push(prevPkgId);
+
+      if (oldRuntime) {
+        void oldRuntime.close().catch(() => {});
+      }
+      const upstreamName = parseUpstreamNameFromPackageId(prevPkgId);
+      if (upstreamName && this.options.upstreamConnector?.evict) {
+        try {
+          await this.options.upstreamConnector.evict(upstreamName);
+        } catch {
+          // 驱逐旧连接异常不阻断上游重载流程
+        }
+      }
+    }
+
+    // 2. 新增或原子替换已启用的上游虚拟包
+    const explicitBindings = this.options.actionBindings;
+    for (const [pkgId, nextRuntime] of nextById) {
+      const wasManaged = this.managedUpstreamPackageIds.has(pkgId);
+      const bindings =
+        explicitBindings && Object.hasOwn(explicitBindings, pkgId)
+          ? validateActionBindings(explicitBindings[pkgId])
+          : validateActionBindings({});
+
+      const previousRuntime = await this.registry.replaceRuntimeAsync(pkgId, nextRuntime, true, bindings);
+      this.managedUpstreamPackageIds.add(pkgId);
+
+      const entry = entryByPkgId.get(pkgId);
+      const nextDigest = entry ? computeDigest(entry.config) : undefined;
+      const prevDigest = this.managedUpstreamConfigDigests.get(pkgId);
+      if (nextDigest !== undefined) {
+        this.managedUpstreamConfigDigests.set(pkgId, nextDigest);
+      }
+
+      if (wasManaged) {
+        reloaded.push(pkgId);
+        if (previousRuntime && previousRuntime !== nextRuntime) {
+          void previousRuntime.close().catch(() => {});
+        }
+        if (entry && prevDigest !== undefined && prevDigest !== nextDigest && this.options.upstreamConnector?.evict) {
+          try {
+            await this.options.upstreamConnector.evict(entry.name);
+          } catch {
+            // 驱逐旧连接异常不阻断上游重载流程
+          }
+        }
+      } else {
+        added.push(pkgId);
+      }
+    }
+
+    const changedPackageIds = [...added, ...reloaded, ...removed];
+    return {
+      added,
+      reloaded,
+      removed,
+      missingSnapshots: loaded.missingSnapshots,
+      tools: changedPackageIds.length > 0,
+      resources: false,
+      prompts: false,
+      packageIds: changedPackageIds,
+    };
   }
 
   async info(): Promise<PackageInfo[]> {

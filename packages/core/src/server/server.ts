@@ -2,6 +2,7 @@ import { posix, resolve } from "node:path";
 import { NodeHttpServer } from "./http-server";
 import { createActionDock } from "../service/factory";
 import { ActionDockError, ACCESS_DENIED, NOT_FOUND, SERVICE_ERROR, UNAUTHORIZED } from "../errors";
+import { readOptionalJsonBody, RequestTooLargeError } from "./body";
 import { parseActionRef } from "../catalog/resolve-action";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
 import { resolvePackageRoot } from "../registry/registry";
@@ -240,6 +241,7 @@ export async function startActionDockServer(
 
   const fetchHandler = createServerFetchHandler({
     options,
+    host,
     views,
     defaultView,
     projectRoot,
@@ -328,10 +330,254 @@ function resolveViewMcpDelegate(
 }
 
 /**
+ * 判定响应是否为 SSE 长连接流（用于移交 idleTracker 长流计数）。
+ */
+function isStreamingResponse(response: Response): boolean {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  return Boolean(response.body) && contentType.includes("text/event-stream");
+}
+
+/**
+ * 包装 SSE 响应流，确保流结束、出错、取消或客户端断开连接时幂等释放 idleTracker 长流计数。
+ */
+function trackStreamingResponse(
+  response: Response,
+  req: Request,
+  releaseStream: () => void
+): Response {
+  const sourceBody = response.body;
+  if (!sourceBody) {
+    releaseStream();
+    return response;
+  }
+
+  const reader = sourceBody.getReader();
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    req.signal?.removeEventListener("abort", onAbort);
+    releaseStream();
+  };
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+    finish();
+  };
+  if (req.signal?.aborted) {
+    onAbort();
+  } else {
+    req.signal?.addEventListener("abort", onAbort, { once: true });
+  }
+
+  const trackedStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          finish();
+          controller.close();
+          return;
+        }
+        if (value !== undefined) {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        finish();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        finish();
+      }
+    },
+  });
+
+  return new Response(trackedStream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+/**
+ * 处理受保护的本机运维控制路由（POST /_control/reload 与 POST /_control/stop）。
+ * 强制校验回环请求来源与服务端根令牌（禁用 query token，拒绝非回环或未鉴权控制调用）。
+ */
+async function handleControlRoutes(args: {
+  req: Request;
+  rawPathname: string;
+  host: string;
+  corsHeaders: Record<string, string>;
+  options: ServerOptions;
+  defaultView: NormalizedServerView;
+  views: Map<string, NormalizedServerView>;
+  stopState: { scheduled: boolean };
+}): Promise<Response | null> {
+  const { req, rawPathname, host, corsHeaders, options, defaultView, views, stopState } = args;
+  if (rawPathname !== "/_control/reload" && rawPathname !== "/_control/stop") {
+    return null;
+  }
+
+  if (req.method !== "POST") {
+    return jsonResponse(
+      {
+        ok: false,
+        error: {
+          code: NOT_FOUND,
+          message: `Method ${req.method} not allowed for control route ${rawPathname}`,
+        },
+      },
+      405,
+      { ...corsHeaders, Allow: "POST" }
+    );
+  }
+
+  // 控制路由始终要求回环 Host / Origin，防范非回环远程接管常驻服务控制面
+  const loopbackCheck = validateLoopbackRequest(req, {
+    corsOrigins: options.corsOrigins,
+  });
+  if (!loopbackCheck.ok) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: {
+          code: ACCESS_DENIED,
+          message: loopbackCheck.message,
+        },
+      },
+      403,
+      corsHeaders
+    );
+  }
+
+  const controlToken = options.token || defaultView.policy.token;
+  if (controlToken) {
+    if (!verifyBearerToken(req, controlToken, { allowQueryToken: false })) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: UNAUTHORIZED,
+            message: "Invalid or missing Bearer token",
+          },
+        },
+        401,
+        corsHeaders
+      );
+    }
+  } else {
+    const hasScopedViewToken = Array.from(views.values()).some((v) => Boolean(v.policy.token));
+    if (!isLoopbackHost(host) || hasScopedViewToken) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: ACCESS_DENIED,
+            message: "Unauthenticated control requests are disallowed for this server configuration",
+          },
+        },
+        403,
+        corsHeaders
+      );
+    }
+  }
+
+  if (rawPathname === "/_control/reload") {
+    if (!options.onReload) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: NOT_FOUND,
+            message: "Reload control endpoint is not enabled on this server",
+          },
+        },
+        404,
+        corsHeaders
+      );
+    }
+
+    const parsedBody = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+    if (!parsedBody.ok) {
+      const status = parsedBody.error instanceof RequestTooLargeError ? 413 : 400;
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: parsedBody.error.code,
+            message: parsedBody.error.message,
+          },
+        },
+        status,
+        corsHeaders
+      );
+    }
+
+    try {
+      const payload =
+        parsedBody.body && typeof parsedBody.body === "object" && !Array.isArray(parsedBody.body)
+          ? (parsedBody.body as Record<string, unknown>)
+          : undefined;
+      const result = await options.onReload(payload);
+      if (result && typeof result === "object" && !Array.isArray(result)) {
+        return jsonResponse({ ok: true, ...result }, 200, corsHeaders);
+      }
+      return jsonResponse({ ok: true }, 200, corsHeaders);
+    } catch (err: any) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: {
+            code: err?.code || SERVICE_ERROR,
+            message: err?.message || String(err),
+            ...(err?.details !== undefined ? { details: err.details } : {}),
+          },
+        },
+        500,
+        corsHeaders
+      );
+    }
+  }
+
+  // POST /_control/stop
+  if (!options.onStop) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: {
+          code: NOT_FOUND,
+          message: "Stop control endpoint is not enabled on this server",
+        },
+      },
+      404,
+      corsHeaders
+    );
+  }
+
+  if (!stopState.scheduled) {
+    stopState.scheduled = true;
+    const stopTimer = setTimeout(() => {
+      void Promise.resolve(options.onStop!()).catch((err) => {
+        console.warn(
+          `[ActionDockServer] Control stop callback failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      });
+    }, 15);
+    stopTimer.unref?.();
+  }
+
+  return jsonResponse({ ok: true, stopping: true }, 200, corsHeaders);
+}
+
+/**
  * 组装服务端请求处理器：视图路由匹配、MCP 网关委托、鉴权拦截与业务路由分发。
  */
 function createServerFetchHandler(deps: {
   options: ServerOptions;
+  host: string;
   views: Map<string, NormalizedServerView>;
   defaultView: NormalizedServerView;
   projectRoot: string | null;
@@ -341,6 +587,7 @@ function createServerFetchHandler(deps: {
 }): (req: Request) => Promise<Response> {
   const {
     options,
+    host,
     views,
     defaultView,
     projectRoot,
@@ -348,7 +595,9 @@ function createServerFetchHandler(deps: {
     service: serviceInstance,
     enforceLoopbackProtection,
   } = deps;
-  return async (req: Request): Promise<Response> => {
+  const stopState = { scheduled: false };
+
+  const handleInnerRequest = async (req: Request): Promise<Response> => {
     const origin = req.headers.get("origin");
     const corsHeaders = resolveCorsHeaders(origin, options.corsOrigins);
 
@@ -381,6 +630,21 @@ function createServerFetchHandler(deps: {
 
     const url = new URL(req.url);
     const rawPathname = url.pathname;
+
+    // 0. 本机常驻服务运维控制路由（仅限根路径，不向 /views/:name 暴露）
+    const controlResponse = await handleControlRoutes({
+      req,
+      rawPathname,
+      host,
+      corsHeaders,
+      options,
+      defaultView,
+      views,
+      stopState,
+    });
+    if (controlResponse) {
+      return controlResponse;
+    }
 
     let activeView: NormalizedServerView;
     let effectivePathname: string;
@@ -549,6 +813,29 @@ function createServerFetchHandler(deps: {
       corsHeaders
     );
   };
+
+  return async (req: Request): Promise<Response> => {
+    const idleTracker = options.idleTracker;
+    if (!idleTracker) {
+      return handleInnerRequest(req);
+    }
+    const releaseRequest = idleTracker.acquireRequest();
+    let handedOffToStream = false;
+    try {
+      const response = await handleInnerRequest(req);
+      if (isStreamingResponse(response)) {
+        const releaseStream = idleTracker.acquireStream();
+        handedOffToStream = true;
+        releaseRequest();
+        return trackStreamingResponse(response, req, releaseStream);
+      }
+      return response;
+    } finally {
+      if (!handedOffToStream) {
+        releaseRequest();
+      }
+    }
+  };
 }
 
 /**
@@ -601,6 +888,7 @@ async function assembleServerInstance(deps: {
         clearInterval(runsCleanupTimer);
         runsCleanupTimer = undefined;
       }
+      options.idleTracker?.dispose();
       await server.stop(true);
       if (serviceInstance) {
         try {

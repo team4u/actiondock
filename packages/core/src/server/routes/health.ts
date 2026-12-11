@@ -38,6 +38,10 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
     uptime: process.uptime(),
   };
 
+  if (options.instanceId) {
+    healthData.instanceId = options.instanceId;
+  }
+
   if (options.exposeDebugInfo && projectRoot) {
     healthData.projectRoot = projectRoot;
   }

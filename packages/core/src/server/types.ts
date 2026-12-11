@@ -1,5 +1,6 @@
 import type { ActionDockService } from "../service/types";
 import type { McpDelegateContext } from "./mcp-endpoint";
+import type { ServerIdleTracker } from "./registry";
 
 export interface CoreHttpServerInstance {
   port: number;
@@ -137,6 +138,16 @@ export interface ServerOptions {
   scanLinkedPackages?: boolean;
   /** 服务端 TLS/HTTPS 安全传输选项 */
   tls?: ServerTlsOptions;
+  /** 服务实例唯一标识（透传至 /health 响应供 PID + instanceId 验活防 PID 复用误判） */
+  instanceId?: string;
+  /** 活跃 HTTP 请求与 SSE 长流空闲追踪器（按需拉起共享实例空闲自退） */
+  idleTracker?: ServerIdleTracker;
+  /** 控制路由 POST /_control/reload 触发的热重载回调 */
+  onReload?: (
+    payload?: Record<string, unknown>
+  ) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
+  /** 控制路由 POST /_control/stop 触发的优雅停机回调 */
+  onStop?: () => Promise<void> | void;
   /**
    * 虚拟投影视图配置。
    * 支持对象字典形式 Record<string, ServerViewOptions> 或数组形式 ServerViewOptions[]。

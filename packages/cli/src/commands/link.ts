@@ -12,15 +12,19 @@ export function registerLinkCommands(program: Command): void {
   program
     .command("link [path]")
     .option("-r, --recursive", "Recursively discover and link packages in subdirectories")
+    .option("-w, --workspace", "Register target directory as a workspace even if it currently contains no packages")
     .description("Link local Action package(s) or workspace directory into global registry for instant cross-directory execution")
     .action(async (targetPath, options) => {
       try {
         const result = await linkPackage(targetPath || process.cwd(), undefined, {
           recursive: options.recursive,
+          workspace: Boolean(options.workspace),
         });
 
         if (result.isWorkspace) {
-          writeStdout(`[OK] Linked workspace '${result.path}' (${result.entries.length} package${result.entries.length > 1 ? "s" : ""}):`);
+          const pkgWord = result.entries.length === 1 ? "package" : "packages";
+          const suffix = result.entries.length > 0 ? ":" : "";
+          writeStdout(`[OK] Linked workspace '${result.path}' (${result.entries.length} ${pkgWord})${suffix}`);
           for (const e of result.entries) {
             writeStdout(`  - ${e.id} (v${e.version}) -> ${e.path}`);
           }

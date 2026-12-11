@@ -34,6 +34,22 @@ import type {
 } from "../service/types";
 import type { StateEntry } from "../storage/types";
 import type { ActionBindings } from "../invocation/bindings";
+import type { UpstreamMcpConnector } from "../upstream/types";
+import type { WorkerPackageExecutor } from "../execution/worker-executor";
+
+/**
+ * 宿主外部 MCP 上游热重载结果（同时兼容 PackagesReloader CatalogChangeFlags）。
+ */
+export interface ReloadUpstreamsResult {
+  added: string[];
+  reloaded: string[];
+  removed: string[];
+  missingSnapshots: string[];
+  tools: boolean;
+  resources: boolean;
+  prompts: boolean;
+  packageIds: string[];
+}
 
 /**
  * 宿主事件服务端口（既作为独立方法调用，又满足 EventsPort 规范）。
@@ -94,6 +110,14 @@ export interface ActionDockHostOptions {
   allowInstall?: boolean;
   /** 本地包准备协调器回调，在 Action 执行前准备本地包环境 */
   prepareLocalPackage?: LocalPackagePreparer;
+  /** 外部 MCP 连接器端口实例（传入时默认加载 ~/.actiondock/upstreams.json 中启用的 mcp.<name> 虚拟包） */
+  upstreamConnector?: UpstreamMcpConnector;
+  /** 是否加载外部 MCP 上游虚拟包（缺省在传入 upstreamConnector 时为 true） */
+  loadUpstreams?: boolean;
+  /** Worker 线程包代次隔离执行器（传入时磁盘加载的本地包自动切入 Worker 沙箱，内存 options.actions 保持主线程执行） */
+  workerExecutor?: WorkerPackageExecutor;
+  /** 显式工程或工作区目录列表（经 resolveDirectoryPackagesAsync 展开并校验 PACKAGE_ID_CONFLICT） */
+  projectDirs?: string[];
 }
 
 /**
@@ -232,6 +256,20 @@ export interface ActionDockHost extends ActionDockService {
 
   /** 注册新的 Runtime 实例至当前宿主容器（异步变体，绑定文件读取与图重建走异步 IO 不阻塞事件循环） */
   registerRuntimeAsync(runtime: PackageRuntime): Promise<void>;
+
+  /** 原子替换或注册指定包的运行时并异步重建包依赖图与动作目录，返回被替换的旧运行时供排水关闭 */
+  replaceRuntimeAsync(
+    packageId: string,
+    nextRuntime: PackageRuntime,
+    isPublic?: boolean,
+    bindings?: ActionBindings
+  ): Promise<PackageRuntime | undefined>;
+
+  /** 原子注销指定包的运行时并异步重建包依赖图与动作目录，返回被卸载的运行时供排水关闭 */
+  unregisterRuntimeAsync(packageId: string): Promise<PackageRuntime | undefined>;
+
+  /** 热重载 ~/.actiondock/upstreams.json 与工具快照对应的全部 mcp.* 虚拟包运行时并重建图目录 */
+  reloadUpstreamsAsync(): Promise<ReloadUpstreamsResult>;
 
   /** 优雅关闭宿主容器。统一完整关闭所管理的所有 Runtime 实例并安全释放底层资源。 */
   close(options?: { timeoutMs?: number; graceMs?: number }): Promise<void>;

@@ -856,6 +856,7 @@ export class DefaultExecutionService implements ExecutionService {
       deadline: context.deadline,
       maxCallDepth: context.maxCallDepth,
       config: context.config,
+      requestId: context.requestId,
       tenantId: effectiveOwner.tenantId,
       principalId: effectiveOwner.principalId,
       hostSessionId: context.hostSessionId || this.hostSessionId,
@@ -874,7 +875,9 @@ export class DefaultExecutionService implements ExecutionService {
     actionRef: string,
     effectiveClock?: Clock
   ): Promise<{ ticket?: ExecutionTicket; designatedRunId?: string }> {
-    if (!context.requestId) {
+    // 幂等去重仅适用于顶层根调用；嵌套子调用携带根 requestId 仅用于跨链路关联（如外部 MCP 反向请求桥接），
+    // 禁止对同一次根调用内多次发起的子调用误触发 IDEMPOTENCY_CONFLICT 或错误复用前次子调用结果。
+    if (!context.requestId || context.caller) {
       return {};
     }
 
@@ -982,6 +985,17 @@ export class DefaultExecutionService implements ExecutionService {
           return { action: customResolved };
         }
       } catch (err: any) {
+        if (err instanceof ActionDockError) {
+          return {
+            action: undefined,
+            resolveError: {
+              code: err.code,
+              message: err.message,
+              ...(err.details !== undefined ? { details: err.details } : {}),
+              ...(err.hint !== undefined ? { hint: err.hint } : {}),
+            },
+          };
+        }
         return {
           action: undefined,
           resolveError: {
