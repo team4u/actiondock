@@ -1,0 +1,1482 @@
+import { createHash, randomUUID } from "node:crypto";
+import { watch, type FSWatcher } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { basename, join, relative, resolve } from "node:path";
+import type { ActionBindings } from "../invocation/bindings";
+import { loadActionBindingsAsync } from "../invocation/bindings";
+import { DefaultPackageRuntime } from "../package/runtime";
+import type { PackageRuntime } from "../package/types";
+import type { LocalActionLoader } from "../execution/local-action-loader";
+import type { LocalActionResolver } from "../execution/types";
+import { WorkerPackageExecutor, type WorkerGenerationRunner } from "../execution/worker-executor";
+import { computeManifestDigest } from "../project/digest";
+import { loadProjectConfigAsync } from "../project/loader";
+import type { ProjectConfig } from "../project/types";
+import { createPackageIdentity } from "../runtime/identity";
+import { collectLinkedPackageEntriesAsync } from "../registry/linked-packages";
+import { createPackageIdConflictError, isSameRealPathAsync, safeRealPathAsync } from "../registry/package-conflict";
+import { loadRegistryAsync } from "../registry/registry";
+import { discoverProjectsAsync } from "../registry/scan";
+import { type Clock, SystemClock } from "../storage/clock";
+import {
+  ActionDockError,
+  MANIFEST_NOT_FOUND,
+  PACKAGE_ID_CONFLICT,
+  PROJECT_ROOT_NOT_FOUND,
+  SERVICE_CLOSED,
+} from "../errors";
+import { getActionDockHome, pathExistsAsync } from "../utils";
+import type { HostRuntimeRegistry } from "./runtime-registry";
+
+/** 支持的热换代触发模式。 */
+export type ReloadMode = "dev" | "version" | "off";
+
+/** `dev` 模式与上游监听的默认防抖时长（毫秒）。 */
+export const DEFAULT_RELOAD_DEBOUNCE_MS = 300;
+
+/** `version` 模式清单巡检的最小节流间隔（毫秒，设计基线不低于 2 秒）。 */
+export const MIN_VERSION_CHECK_THROTTLE_MS = 2000;
+
+/** 单个被解析发现的合法 Action Package 目录描述。 */
+export interface DiscoveredPackageDir {
+  packageId: string;
+  packageRoot: string;
+  realPath: string;
+  sourceDir: string;
+  sourceKind: "dir" | "linked";
+  projectConfig: ProjectConfig;
+  version: string;
+  manifestDigest: string;
+  actionsDigest: string;
+  playbooksDigest: string;
+  hasActions: boolean;
+  hasPlaybooks: boolean;
+}
+
+/** 单包故障隔离诊断条目。 */
+export interface PackageDiagnostic {
+  /** 包标识（若清单尚未解析出合法 id 则可能缺省） */
+  packageId?: string;
+  /** 出错包目录物理路径 */
+  path: string;
+  /** 失败阶段 */
+  stage: "manifest" | "preflight" | "load" | "conflict";
+  /** 结构化错误码 */
+  code: string;
+  /** 人类可读错误详情 */
+  message: string;
+  /** 诊断记录时间（ISO 8601） */
+  timestamp: string;
+}
+
+/** 目录包解析结果。 */
+export interface DirectoryPackagesResult {
+  packages: DiscoveredPackageDir[];
+  diagnostics: PackageDiagnostic[];
+  conflicts: ActionDockError[];
+}
+
+/** 显式目录解析选项。 */
+export interface ResolveDirectoryPackagesOptions {
+  /**
+   * 重复 packageId 指向不同物理路径时的处理策略：
+   * - `"throw"`（默认）：立即抛出 `PACKAGE_ID_CONFLICT`；
+   * - `"record"`：记录冲突错误并保留首个/已有位置，禁止静默覆盖。
+   */
+  onConflict?: "throw" | "record";
+  /**
+   * 宿主内已由其他来源注册的 `packageId -> realPath` 映射，
+   * 用于检测跨源同名冲突。
+   */
+  existingPackagePaths?: ReadonlyMap<string, string>;
+  /** 可选时钟源（便于确定性测试）。 */
+  clock?: Clock;
+}
+
+/** 面向 MCP 事件总线的结构化目录变更通知。 */
+export interface CatalogChangeEvent {
+  tools: boolean;
+  resources: boolean;
+  prompts: boolean;
+  reason: "package-added" | "package-reloaded" | "package-removed" | "upstream-changed";
+  packageIds: string[];
+  timestamp: string;
+}
+
+/** 上游变更回调返回的可选目录变更标记。 */
+export interface CatalogChangeFlags {
+  tools?: boolean;
+  resources?: boolean;
+  prompts?: boolean;
+  packageIds?: string[];
+}
+
+/** 自定义运行时工厂参数。 */
+export interface ReloaderRuntimeFactoryArgs {
+  packageId: string;
+  packageRoot: string;
+  projectConfig: ProjectConfig;
+  generationId: string;
+  generation: WorkerGenerationRunner;
+  actionResolver: LocalActionResolver;
+  localActionLoader: LocalActionLoader;
+}
+
+/** 多包热换代器配置选项。 */
+export interface PackagesReloaderOptions {
+  /** 显式临时目录列表（对应 `-d, --dir <path>`，可重复传入）。 */
+  dirs?: string[];
+  /** 是否自动扫描与监听 `registry.workspaces` 与已链接包（`local-shared` 模式默认开启）。 */
+  scanLinkedPackages?: boolean;
+  /** 自定义主目录（用于定位 `registry.json`、`upstreams.json` 与 `upstream-snapshots/`）。 */
+  customHome?: string;
+  /** 宿主运行时注册表。 */
+  registry: HostRuntimeRegistry;
+  /** Worker 代次隔离执行管理器。 */
+  workerExecutor: WorkerPackageExecutor;
+  /** 运行时实例构造器（缺省使用 DefaultPackageRuntime + Worker actionResolver）。 */
+  createRuntime?: (args: ReloaderRuntimeFactoryArgs) => PackageRuntime;
+  /** 绑定声明异步读取器（缺省经 loadActionBindingsAsync 读取）。 */
+  loadBindings?: (runtime: PackageRuntime) => Promise<ActionBindings> | ActionBindings;
+  /** 触发模式：`"dev"` | `"version"` | `"off"`（默认 `"version"`）。 */
+  reloadMode?: ReloadMode;
+  /** `dev` 与上游监听防抖时长（毫秒，默认 300）。 */
+  debounceMs?: number;
+  /** `version` 模式节流巡检最小间隔（毫秒，默认 2000，强制不低于 2000）。 */
+  versionCheckThrottleMs?: number;
+  /** 旧代次 Worker 排水宽限期（毫秒）。 */
+  drainGraceMs?: number;
+  /** 换代前是否在独立 Worker 中预检入口语法（默认 true）。 */
+  preflight?: boolean;
+  /** 启动及显式重载遇到重复 packageId 冲突时的策略（默认 `"throw"`）。 */
+  conflictPolicy?: "throw" | "isolate";
+  /** 是否开启对 `upstreams.json` 与 `upstream-snapshots/` 的防抖监听。 */
+  watchUpstreams?: boolean;
+  /** 上游文件变动回调（由宿主/MCP 刷新 `mcp.*` 运行时与连接池）。 */
+  onUpstreamsChanged?: () => Promise<CatalogChangeFlags | void> | CatalogChangeFlags | void;
+  /** 目录变更事件回调（供 MCP 层转发至 InMemoryServerEventBus）。 */
+  onCatalogChange?: (event: CatalogChangeEvent) => void;
+  /** 异步错误观测回调（后台监听路径不静默吞错也不抛出未捕获拒绝）。 */
+  onError?: (error: Error, context?: { packageId?: string; path?: string }) => void;
+  /** 自定义时钟源（测试用）。 */
+  clock?: Clock;
+  /** 透传给默认 DefaultPackageRuntime 的存储选项。 */
+  dataDir?: string;
+  inMemory?: boolean;
+}
+
+/** 单次重载汇总结果。 */
+export interface ReloadSummary {
+  added: string[];
+  reloaded: string[];
+  removed: string[];
+  unchanged: string[];
+  failed: PackageDiagnostic[];
+  skippedByThrottle?: boolean;
+}
+
+interface ManagedPackageState {
+  packageId: string;
+  packageRoot: string;
+  realPath: string;
+  generationId: string;
+  version: string;
+  manifestDigest: string;
+  actionsDigest: string;
+  playbooksDigest: string;
+  hasActions: boolean;
+  hasPlaybooks: boolean;
+  actionsDir: string;
+  playbooksDir: string;
+  watchers: FSWatcher[];
+}
+
+function isIgnoredDirName(name: string): boolean {
+  return name === "node_modules" || name.startsWith(".");
+}
+
+/**
+ * 计算包内 Playbook 集合的轻量内容摘要（文件名、排序与正文哈希），
+ * 用于精准判定 `resources` / `prompts` 是否真实变化。
+ */
+async function computePlaybooksDigest(
+  packageRoot: string,
+  playbooksDir = "playbooks"
+): Promise<{ digest: string; hasPlaybooks: boolean }> {
+  const fullDir = resolve(packageRoot, playbooksDir);
+  if (!(await pathExistsAsync(fullDir))) {
+    return { digest: "empty", hasPlaybooks: false };
+  }
+
+  const files: string[] = [];
+  const visited = new Set<string>();
+
+  async function walk(dir: string): Promise<void> {
+    const real = await safeRealPathAsync(dir);
+    if (visited.has(real)) return;
+    visited.add(real);
+
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (isIgnoredDirName(entry.name)) continue;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        files.push(fullPath);
+      }
+    }
+  }
+
+  await walk(fullDir);
+  if (files.length === 0) {
+    return { digest: "empty", hasPlaybooks: false };
+  }
+
+  const hash = createHash("sha256");
+  for (const file of files) {
+    const rel = relative(fullDir, file).split("\\").join("/");
+    hash.update(`file:${rel}\n`);
+    try {
+      const content = await readFile(file);
+      hash.update(content);
+      hash.update("\n");
+    } catch {
+      // 文件并发删除时按空内容处理，下次巡检会捕获
+    }
+  }
+  return {
+    digest: `sha256-${hash.digest("hex")}`,
+    hasPlaybooks: true,
+  };
+}
+
+/**
+ * 构建单个已发现包目录的元数据快照（清单摘要、动作摘要与规程摘要）。
+ */
+async function buildDiscoveredPackageDir(args: {
+  packageRoot: string;
+  sourceDir: string;
+  sourceKind: "dir" | "linked";
+  projectConfig: ProjectConfig;
+}): Promise<DiscoveredPackageDir> {
+  const { packageRoot, sourceDir, sourceKind, projectConfig } = args;
+  const realPath = await safeRealPathAsync(packageRoot);
+  const manifestDigest = computeManifestDigest(projectConfig);
+  const actionsObj = projectConfig.actions ?? {};
+  const actionsDigest = computeManifestDigest(actionsObj);
+  const hasActions = Object.keys(actionsObj).length > 0;
+  const playbooksInfo = await computePlaybooksDigest(
+    packageRoot,
+    projectConfig.playbooksDir || "playbooks"
+  );
+
+  return {
+    packageId: projectConfig.id,
+    packageRoot: resolve(packageRoot),
+    realPath,
+    sourceDir,
+    sourceKind,
+    projectConfig,
+    version: projectConfig.version || "0.1.0",
+    manifestDigest,
+    actionsDigest,
+    playbooksDigest: playbooksInfo.digest,
+    hasActions,
+    hasPlaybooks: playbooksInfo.hasPlaybooks,
+  };
+}
+
+/**
+ * 解析显式临时目录列表（`-d, --dir <path>`）对应的 Action Package 集合：
+ * - 复用 `registry/scan.ts` 的 `discoverProjectsAsync` 作为唯一目录扫描事实源；
+ * - 若 `<dir>/actiondock.json` 存在，则将该目录视为单包根目录；
+ * - 否则调用 `discoverProjectsAsync(<dir>)` 发现子包（自动在包根止步、跳过 `node_modules`/`dist`/`.git`，同时支持源码型 Skill 与普通 Action Package）；
+ * - 若 `<dir>` 不存在或非目录，立即抛出 `PROJECT_ROOT_NOT_FOUND`；若既无 `actiondock.json` 也未发现任何子包，立即抛出 `MANIFEST_NOT_FOUND`（严禁向上回退 `findProjectRoot` 或静默加载 0 个包）；
+ * - 若不同物理路径声明相同 `packageId`，严格拒绝并抛出 `PACKAGE_ID_CONFLICT`。
+ */
+export async function resolveDirectoryPackagesAsync(
+  dirs: readonly string[],
+  options: ResolveDirectoryPackagesOptions = {}
+): Promise<DirectoryPackagesResult> {
+  const onConflict = options.onConflict ?? "throw";
+  const clock = options.clock ?? new SystemClock();
+
+  const candidateRoots: Array<{ root: string; sourceDir: string }> = [];
+
+  for (const rawDir of dirs) {
+    const absDir = resolve(rawDir);
+    let dirStat;
+    try {
+      dirStat = await stat(absDir);
+    } catch {
+      throw new ActionDockError(
+        PROJECT_ROOT_NOT_FOUND,
+        `Directory does not exist: '${absDir}'`
+      );
+    }
+    if (!dirStat.isDirectory()) {
+      throw new ActionDockError(
+        PROJECT_ROOT_NOT_FOUND,
+        `Path is not a directory: '${absDir}'`
+      );
+    }
+
+    if (await pathExistsAsync(join(absDir, "actiondock.json"))) {
+      candidateRoots.push({ root: absDir, sourceDir: absDir });
+    } else {
+      const discovered = await discoverProjectsAsync(absDir);
+      if (discovered.length === 0) {
+        throw new ActionDockError(
+          MANIFEST_NOT_FOUND,
+          `No ActionDock package found in directory '${absDir}' (actiondock.json not found in directory or its subdirectories)`
+        );
+      }
+      discovered.sort();
+      for (const root of discovered) {
+        candidateRoots.push({ root: resolve(root), sourceDir: absDir });
+      }
+    }
+  }
+
+  return parseAndValidatePackageRoots(
+    candidateRoots.map((c) => ({ ...c, sourceKind: "dir" as const })),
+    { onConflict, existingPackagePaths: options.existingPackagePaths, clock }
+  );
+}
+
+/**
+ * 解析并校验候选包根目录列表：处理单包故障隔离与 `PACKAGE_ID_CONFLICT` 唯一性约束。
+ */
+async function parseAndValidatePackageRoots(
+  candidates: ReadonlyArray<{ root: string; sourceDir: string; sourceKind: "dir" | "linked" }>,
+  options: {
+    onConflict: "throw" | "record";
+    existingPackagePaths?: ReadonlyMap<string, string>;
+    clock: Clock;
+  }
+): Promise<DirectoryPackagesResult> {
+  const { onConflict, existingPackagePaths, clock } = options;
+  const packages: DiscoveredPackageDir[] = [];
+  const diagnostics: PackageDiagnostic[] = [];
+  const conflicts: ActionDockError[] = [];
+
+  const seenById = new Map<string, { path: string; realPath: string }>();
+  if (existingPackagePaths) {
+    for (const [pkgId, existingPath] of existingPackagePaths) {
+      if (!existingPath) continue;
+      seenById.set(pkgId, {
+        path: existingPath,
+        realPath: await safeRealPathAsync(existingPath),
+      });
+    }
+  }
+
+  for (const candidate of candidates) {
+    let projectConfig: ProjectConfig;
+    try {
+      projectConfig = await loadProjectConfigAsync(candidate.root);
+    } catch (err: any) {
+      diagnostics.push({
+        path: candidate.root,
+        stage: "manifest",
+        code: err?.code || "MANIFEST_LOAD_FAILED",
+        message: err?.message || String(err),
+        timestamp: clock.now().toISOString(),
+      });
+      continue;
+    }
+
+    const packageId = projectConfig.id;
+    const realPath = await safeRealPathAsync(candidate.root);
+    const existing = seenById.get(packageId);
+
+    if (existing) {
+      const sameLocation =
+        existing.realPath === realPath ||
+        (await isSameRealPathAsync(existing.path, candidate.root));
+      if (sameLocation) {
+        continue;
+      }
+
+      const conflictError = createPackageIdConflictError(
+        { id: packageId, path: existing.path },
+        { id: packageId, path: candidate.root }
+      );
+      if (onConflict === "throw") {
+        throw conflictError;
+      }
+      conflicts.push(conflictError);
+      diagnostics.push({
+        packageId,
+        path: candidate.root,
+        stage: "conflict",
+        code: PACKAGE_ID_CONFLICT,
+        message: conflictError.message,
+        timestamp: clock.now().toISOString(),
+      });
+      continue;
+    }
+
+    seenById.set(packageId, { path: candidate.root, realPath });
+    packages.push(
+      await buildDiscoveredPackageDir({
+        packageRoot: candidate.root,
+        sourceDir: candidate.sourceDir,
+        sourceKind: candidate.sourceKind,
+        projectConfig,
+      })
+    );
+  }
+
+  return { packages, diagnostics, conflicts };
+}
+
+/**
+ * 单宿主多包热换代协调器。
+ *
+ * 复用仓内既有单一事实源：
+ * - 持久化多包目录与链接包复用 `registry.workspaces` + `collectLinkedPackageEntriesAsync`（`scanLinkedPackages: true`）；
+ * - 显式临时目录（`-d, --dir <path>`）复用 `resolveDirectoryPackagesAsync` + `discoverProjectsAsync`；
+ * - 单包故障隔离：损坏 `actiondock.json` 或入口语法错误只记入诊断表，不影响其余健康包，且换代失败保留旧代次继续服务；
+ * - 支持三类触发器：`dev` 防抖监听（默认 300ms）、`version` 节流巡检（>=2s）+ 显式 `reload()`、`upstreams.json` / `upstream-snapshots/` 防抖监听；
+ * - 发射结构化 `CatalogChangeEvent`（`tools` / `resources` / `prompts`）供 MCP 层推送 `list_changed`。
+ */
+export class PackagesReloader {
+  private readonly dirs: string[];
+  private readonly scanLinkedPackages: boolean;
+  private readonly registry: HostRuntimeRegistry;
+  private readonly workerExecutor: WorkerPackageExecutor;
+  private readonly reloadMode: ReloadMode;
+  private readonly debounceMs: number;
+  private readonly versionCheckThrottleMs: number;
+  private readonly drainGraceMs?: number;
+  private readonly preflight: boolean;
+  private readonly conflictPolicy: "throw" | "isolate";
+  private readonly customHome?: string;
+  private readonly watchUpstreams: boolean;
+  private readonly clock: Clock;
+  private readonly options: PackagesReloaderOptions;
+
+  private readonly managed = new Map<string, ManagedPackageState>();
+  private readonly diagnostics = new Map<string, PackageDiagnostic>();
+  private readonly listeners = new Set<(event: CatalogChangeEvent) => void>();
+
+  private readonly dirWatchers: FSWatcher[] = [];
+  private readonly linkedWorkspaceWatchers = new Map<string, FSWatcher>();
+  private readonly registryWatchers: FSWatcher[] = [];
+  private readonly upstreamWatchers: FSWatcher[] = [];
+  private readonly packageDebounceTimers = new Map<string, NodeJS.Timeout>();
+  private dirScanDebounceTimer?: NodeJS.Timeout;
+  private upstreamDebounceTimer?: NodeJS.Timeout;
+
+  private lastVersionCheckMonotonic = -Infinity;
+  private opQueue: Promise<void> = Promise.resolve();
+  private started = false;
+  private closed = false;
+
+  constructor(options: PackagesReloaderOptions) {
+    this.options = options;
+    this.dirs = (options.dirs ?? []).map((dir) => resolve(dir));
+    this.scanLinkedPackages = Boolean(options.scanLinkedPackages);
+    this.registry = options.registry;
+    this.workerExecutor = options.workerExecutor;
+    this.reloadMode = options.reloadMode ?? "version";
+    this.debounceMs = options.debounceMs ?? DEFAULT_RELOAD_DEBOUNCE_MS;
+    this.versionCheckThrottleMs = Math.max(
+      MIN_VERSION_CHECK_THROTTLE_MS,
+      options.versionCheckThrottleMs ?? MIN_VERSION_CHECK_THROTTLE_MS
+    );
+    this.drainGraceMs = options.drainGraceMs;
+    this.preflight = options.preflight !== false;
+    this.conflictPolicy = options.conflictPolicy ?? "throw";
+    this.customHome = options.customHome;
+    this.watchUpstreams = Boolean(options.watchUpstreams || options.onUpstreamsChanged);
+    this.clock = options.clock ?? new SystemClock();
+
+    if (options.onCatalogChange) {
+      this.listeners.add(options.onCatalogChange);
+    }
+  }
+
+  /** 注册目录变更订阅，返回取消订阅函数。 */
+  onCatalogChange(listener: (event: CatalogChangeEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** 获取当前全部单包故障诊断快照。 */
+  getDiagnostics(): PackageDiagnostic[] {
+    return Array.from(this.diagnostics.values());
+  }
+
+  /** 获取指定包标识或路径的诊断信息。 */
+  getDiagnostic(key: string): PackageDiagnostic | undefined {
+    return this.diagnostics.get(key);
+  }
+
+  /** 列出当前已受管加载的包标识。 */
+  listManagedPackageIds(): string[] {
+    return Array.from(this.managed.keys());
+  }
+
+  /** 获取指定受管包的当前代次标识。 */
+  getGenerationId(packageId: string): string | undefined {
+    return this.managed.get(packageId)?.generationId;
+  }
+
+  /**
+   * 启动热换代器：执行首次扫描加载并按模式建立文件监听。
+   */
+  async start(): Promise<ReloadSummary> {
+    if (this.closed) {
+      throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is already closed");
+    }
+    if (this.started) {
+      return {
+        added: [],
+        reloaded: [],
+        removed: [],
+        unchanged: this.listManagedPackageIds(),
+        failed: this.getDiagnostics(),
+      };
+    }
+    this.started = true;
+
+    const summary = await this.enqueueOp(() =>
+      this.syncAllPackages({
+        forceReload: false,
+        conflictPolicy: this.conflictPolicy,
+        onlyIfManifestChanged: false,
+        strictExplicitDirs: true,
+      })
+    );
+
+    if (this.reloadMode === "dev") {
+      this.setupExplicitDirWatchers();
+      for (const state of this.managed.values()) {
+        this.setupPackageWatchers(state);
+      }
+      if (this.scanLinkedPackages) {
+        this.setupRegistryWatcher();
+        await this.syncLinkedWorkspaceWatchers();
+      }
+    }
+
+    if (this.watchUpstreams) {
+      this.setupUpstreamWatchers();
+    }
+
+    return summary;
+  }
+
+  /**
+   * `version` 模式节流巡检入口（供请求入口按需调用，两次真实巡检间隔不少于 `versionCheckThrottleMs`，默认 2000ms）。
+   * 若在节流窗口内调用直接返回 `skippedByThrottle: true`，零磁盘 IO 开销。
+   */
+  async checkForUpdates(): Promise<ReloadSummary> {
+    if (this.closed) {
+      return {
+        added: [],
+        reloaded: [],
+        removed: [],
+        unchanged: [],
+        failed: [],
+        skippedByThrottle: true,
+      };
+    }
+    const now = this.clock.monotonic();
+    if (now - this.lastVersionCheckMonotonic < this.versionCheckThrottleMs) {
+      return {
+        added: [],
+        reloaded: [],
+        removed: [],
+        unchanged: this.listManagedPackageIds(),
+        failed: this.getDiagnostics(),
+        skippedByThrottle: true,
+      };
+    }
+    this.lastVersionCheckMonotonic = now;
+
+    return this.enqueueOp(() =>
+      this.syncAllPackages({
+        forceReload: false,
+        conflictPolicy: "isolate",
+        onlyIfManifestChanged: true,
+        strictExplicitDirs: false,
+      })
+    );
+  }
+
+  /**
+   * 显式重载入口（供 `ad serve reload` 调用，绕过 `version` 节流，支持单包或全量重载）。
+   */
+  async reload(packageId?: string): Promise<ReloadSummary> {
+    if (this.closed) {
+      throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is already closed");
+    }
+    this.lastVersionCheckMonotonic = this.clock.monotonic();
+
+    if (packageId) {
+      return this.enqueueOp(() => this.reloadSinglePackageInternal(packageId, true));
+    }
+
+    return this.enqueueOp(() =>
+      this.syncAllPackages({
+        forceReload: true,
+        conflictPolicy: this.conflictPolicy,
+        onlyIfManifestChanged: false,
+        strictExplicitDirs: true,
+      })
+    );
+  }
+
+  /**
+   * 显式触发一次上游变更刷新（同时供外部命令回调或防抖监听器复用）。
+   */
+  async triggerUpstreamReload(): Promise<void> {
+    if (this.closed || !this.options.onUpstreamsChanged) {
+      return;
+    }
+    try {
+      const flags = await this.options.onUpstreamsChanged();
+      const tools = flags?.tools ?? true;
+      const resources = flags?.resources ?? false;
+      const prompts = flags?.prompts ?? false;
+      if (tools || resources || prompts) {
+        this.emitCatalogChange({
+          tools,
+          resources,
+          prompts,
+          reason: "upstream-changed",
+          packageIds: flags?.packageIds ?? [],
+          timestamp: this.clock.now().toISOString(),
+        });
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.options.onError?.(error);
+    }
+  }
+
+  /**
+   * 停止全部文件监听、清空防抖定时器并释放状态（不强制关闭外部注入的 registry/workerExecutor）。
+   */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+
+    if (this.dirScanDebounceTimer) {
+      clearTimeout(this.dirScanDebounceTimer);
+      this.dirScanDebounceTimer = undefined;
+    }
+    if (this.upstreamDebounceTimer) {
+      clearTimeout(this.upstreamDebounceTimer);
+      this.upstreamDebounceTimer = undefined;
+    }
+    for (const timer of this.packageDebounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.packageDebounceTimers.clear();
+
+    for (const watcher of this.dirWatchers) {
+      try {
+        watcher.close();
+      } catch {}
+    }
+    this.dirWatchers.length = 0;
+
+    for (const watcher of this.linkedWorkspaceWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {}
+    }
+    this.linkedWorkspaceWatchers.clear();
+
+    for (const watcher of this.registryWatchers) {
+      try {
+        watcher.close();
+      } catch {}
+    }
+    this.registryWatchers.length = 0;
+
+    for (const watcher of this.upstreamWatchers) {
+      try {
+        watcher.close();
+      } catch {}
+    }
+    this.upstreamWatchers.length = 0;
+
+    for (const state of this.managed.values()) {
+      this.closePackageWatchers(state);
+    }
+
+    await this.opQueue.catch(() => {});
+  }
+
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(fn, fn);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private collectExternalPackagePaths(): Map<string, string> {
+    const external = new Map<string, string>();
+    for (const rt of this.registry.listRuntimes()) {
+      if (this.managed.has(rt.packageId)) continue;
+      if (rt.packageRoot) {
+        external.set(rt.packageId, rt.packageRoot);
+      }
+    }
+    return external;
+  }
+
+  /**
+   * 从显式 `dirs` 与（可选）全局注册表 `registry.workspaces` / 独立链接包聚合最新包集合。
+   */
+  private async discoverAllConfiguredPackages(args: {
+    conflictPolicy: "throw" | "isolate";
+    strictExplicitDirs: boolean;
+  }): Promise<DirectoryPackagesResult> {
+    const onConflict = args.conflictPolicy === "throw" ? "throw" : "record";
+    const externalPaths = this.collectExternalPackagePaths();
+
+    const combinedPackages: DiscoveredPackageDir[] = [];
+    const combinedDiagnostics: PackageDiagnostic[] = [];
+    const combinedConflicts: ActionDockError[] = [];
+
+    const claimedPaths = new Map<string, string>(externalPaths);
+
+    // 1. 显式临时目录（-d, --dir）
+    if (this.dirs.length > 0) {
+      try {
+        const dirResult = await resolveDirectoryPackagesAsync(this.dirs, {
+          onConflict,
+          existingPackagePaths: claimedPaths,
+          clock: this.clock,
+        });
+        for (const pkg of dirResult.packages) {
+          combinedPackages.push(pkg);
+          claimedPaths.set(pkg.packageId, pkg.packageRoot);
+        }
+        combinedDiagnostics.push(...dirResult.diagnostics);
+        combinedConflicts.push(...dirResult.conflicts);
+      } catch (err: any) {
+        if (args.strictExplicitDirs || err?.code === PACKAGE_ID_CONFLICT) {
+          throw err;
+        }
+        const diag: PackageDiagnostic = {
+          path: this.dirs[0],
+          stage: "manifest",
+          code: err?.code || MANIFEST_NOT_FOUND,
+          message: err?.message || String(err),
+          timestamp: this.clock.now().toISOString(),
+        };
+        combinedDiagnostics.push(diag);
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+
+    // 2. 全局注册表工作区与已链接独立包（reuse registry.workspaces + collectLinkedPackageEntriesAsync）
+    if (this.scanLinkedPackages) {
+      const regData = await loadRegistryAsync(this.customHome);
+      let linkedResult;
+      try {
+        linkedResult = await collectLinkedPackageEntriesAsync(regData);
+      } catch (err: any) {
+        if (err?.code === PACKAGE_ID_CONFLICT && onConflict === "record") {
+          const conflictErr = err instanceof ActionDockError
+            ? err
+            : new ActionDockError(PACKAGE_ID_CONFLICT, err?.message || String(err));
+          combinedConflicts.push(conflictErr);
+          combinedDiagnostics.push({
+            packageId: err?.details?.packageId,
+            path: err?.details?.incomingPath || "",
+            stage: "conflict",
+            code: PACKAGE_ID_CONFLICT,
+            message: conflictErr.message,
+            timestamp: this.clock.now().toISOString(),
+          });
+          return {
+            packages: combinedPackages,
+            diagnostics: combinedDiagnostics,
+            conflicts: combinedConflicts,
+          };
+        }
+        throw err;
+      }
+
+      for (const corrupted of linkedResult.corrupted) {
+        const errObj = corrupted.error;
+        combinedDiagnostics.push({
+          packageId: corrupted.id,
+          path: corrupted.path,
+          stage: "manifest",
+          code: errObj?.code || "MANIFEST_LOAD_FAILED",
+          message: errObj instanceof Error ? errObj.message : String(errObj),
+          timestamp: this.clock.now().toISOString(),
+        });
+      }
+
+      const liveLinkedRoots: Array<{ root: string; sourceDir: string; sourceKind: "linked" }> = [];
+      for (const entry of linkedResult.packages) {
+        if (!entry.path || !(await pathExistsAsync(entry.path))) {
+          continue;
+        }
+        liveLinkedRoots.push({
+          root: resolve(entry.path),
+          sourceDir: entry.workspaceRoot ? resolve(entry.workspaceRoot) : resolve(entry.path),
+          sourceKind: "linked",
+        });
+      }
+
+      const parsedLinked = await parseAndValidatePackageRoots(liveLinkedRoots, {
+        onConflict,
+        existingPackagePaths: claimedPaths,
+        clock: this.clock,
+      });
+
+      combinedPackages.push(...parsedLinked.packages);
+      combinedDiagnostics.push(...parsedLinked.diagnostics);
+      combinedConflicts.push(...parsedLinked.conflicts);
+    }
+
+    return {
+      packages: combinedPackages,
+      diagnostics: combinedDiagnostics,
+      conflicts: combinedConflicts,
+    };
+  }
+
+  private async syncAllPackages(args: {
+    forceReload: boolean;
+    conflictPolicy: "throw" | "isolate";
+    onlyIfManifestChanged: boolean;
+    strictExplicitDirs: boolean;
+  }): Promise<ReloadSummary> {
+    const summary: ReloadSummary = {
+      added: [],
+      reloaded: [],
+      removed: [],
+      unchanged: [],
+      failed: [],
+    };
+
+    const scan = await this.discoverAllConfiguredPackages({
+      conflictPolicy: args.conflictPolicy,
+      strictExplicitDirs: args.strictExplicitDirs,
+    });
+
+    const failedPaths = new Set<string>();
+    const failedIds = new Set<string>();
+    for (const diag of scan.diagnostics) {
+      const key = diag.packageId || diag.path;
+      this.diagnostics.set(key, diag);
+      failedPaths.add(diag.path);
+      if (diag.packageId) failedIds.add(diag.packageId);
+      summary.failed.push(diag);
+      if (diag.stage === "conflict") {
+        const conflictErr = scan.conflicts.find((c) => c.message === diag.message);
+        if (conflictErr) {
+          this.options.onError?.(conflictErr, { packageId: diag.packageId, path: diag.path });
+        }
+      }
+    }
+
+    const discoveredById = new Map<string, DiscoveredPackageDir>();
+    for (const pkg of scan.packages) {
+      discoveredById.set(pkg.packageId, pkg);
+    }
+
+    // 清理已被修正或物理移除的历史诊断
+    for (const [diagKey, diag] of Array.from(this.diagnostics.entries())) {
+      if (failedPaths.has(diag.path) || (diag.packageId && failedIds.has(diag.packageId))) {
+        continue;
+      }
+      if (!discoveredById.has(diagKey) && !(await pathExistsAsync(diag.path))) {
+        this.diagnostics.delete(diagKey);
+      }
+    }
+
+    // 1. 移除已消失的受管包（若目录仍存在但清单损坏，则保留旧代次做故障隔离）
+    for (const [pkgId, prev] of Array.from(this.managed.entries())) {
+      if (discoveredById.has(pkgId)) continue;
+      if (failedPaths.has(prev.packageRoot) || failedIds.has(pkgId)) {
+        summary.unchanged.push(pkgId);
+        continue;
+      }
+
+      this.closePackageWatchers(prev);
+      this.managed.delete(pkgId);
+      const removedRuntime = await this.registry.unregisterRuntimeAsync(pkgId);
+      await this.workerExecutor.removePackage(pkgId, { graceMs: this.drainGraceMs });
+      if (removedRuntime) {
+        void removedRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+      }
+      this.diagnostics.delete(pkgId);
+      this.diagnostics.delete(prev.packageRoot);
+      summary.removed.push(pkgId);
+
+      if (prev.hasActions || prev.hasPlaybooks) {
+        this.emitCatalogChange({
+          tools: prev.hasActions,
+          resources: prev.hasPlaybooks,
+          prompts: prev.hasPlaybooks,
+          reason: "package-removed",
+          packageIds: [pkgId],
+          timestamp: this.clock.now().toISOString(),
+        });
+      }
+    }
+
+    // 2. 新增或换代已发现的健康包
+    for (const pkg of scan.packages) {
+      const prev = this.managed.get(pkg.packageId);
+      if (!prev) {
+        const result = await this.activateAndSwapPackage(pkg, undefined);
+        if (result.ok) {
+          summary.added.push(pkg.packageId);
+        } else {
+          summary.failed.push(result.diagnostic);
+        }
+        continue;
+      }
+
+      const manifestOrPlaybookChanged =
+        prev.version !== pkg.version ||
+        prev.manifestDigest !== pkg.manifestDigest ||
+        prev.playbooksDigest !== pkg.playbooksDigest ||
+        prev.realPath !== pkg.realPath;
+
+      const shouldReload =
+        args.forceReload ||
+        !args.onlyIfManifestChanged ||
+        manifestOrPlaybookChanged;
+
+      if (!shouldReload) {
+        summary.unchanged.push(pkg.packageId);
+        continue;
+      }
+
+      const result = await this.activateAndSwapPackage(pkg, prev);
+      if (result.ok) {
+        summary.reloaded.push(pkg.packageId);
+      } else {
+        summary.failed.push(result.diagnostic);
+        summary.unchanged.push(pkg.packageId);
+      }
+    }
+
+    if (this.reloadMode === "dev" && this.scanLinkedPackages && !this.closed) {
+      await this.syncLinkedWorkspaceWatchers();
+    }
+
+    return summary;
+  }
+
+  private async reloadSinglePackageInternal(
+    packageId: string,
+    forceReload: boolean
+  ): Promise<ReloadSummary> {
+    const summary: ReloadSummary = {
+      added: [],
+      reloaded: [],
+      removed: [],
+      unchanged: [],
+      failed: [],
+    };
+
+    const prev = this.managed.get(packageId);
+    if (!prev) {
+      return this.syncAllPackages({
+        forceReload,
+        conflictPolicy: this.conflictPolicy,
+        onlyIfManifestChanged: false,
+        strictExplicitDirs: false,
+      });
+    }
+
+    if (!(await pathExistsAsync(join(prev.packageRoot, "actiondock.json")))) {
+      this.closePackageWatchers(prev);
+      this.managed.delete(packageId);
+      const removedRuntime = await this.registry.unregisterRuntimeAsync(packageId);
+      await this.workerExecutor.removePackage(packageId, { graceMs: this.drainGraceMs });
+      if (removedRuntime) {
+        void removedRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+      }
+      summary.removed.push(packageId);
+      if (prev.hasActions || prev.hasPlaybooks) {
+        this.emitCatalogChange({
+          tools: prev.hasActions,
+          resources: prev.hasPlaybooks,
+          prompts: prev.hasPlaybooks,
+          reason: "package-removed",
+          packageIds: [packageId],
+          timestamp: this.clock.now().toISOString(),
+        });
+      }
+      return summary;
+    }
+
+    let projectConfig: ProjectConfig;
+    try {
+      projectConfig = await loadProjectConfigAsync(prev.packageRoot);
+    } catch (err: any) {
+      const diag: PackageDiagnostic = {
+        packageId,
+        path: prev.packageRoot,
+        stage: "manifest",
+        code: err?.code || "MANIFEST_LOAD_FAILED",
+        message: err?.message || String(err),
+        timestamp: this.clock.now().toISOString(),
+      };
+      this.diagnostics.set(packageId, diag);
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)), {
+        packageId,
+        path: prev.packageRoot,
+      });
+      summary.failed.push(diag);
+      summary.unchanged.push(packageId);
+      return summary;
+    }
+
+    if (projectConfig.id !== packageId) {
+      return this.syncAllPackages({
+        forceReload,
+        conflictPolicy: "isolate",
+        onlyIfManifestChanged: false,
+        strictExplicitDirs: false,
+      });
+    }
+
+    const pkg = await buildDiscoveredPackageDir({
+      packageRoot: prev.packageRoot,
+      sourceDir: prev.packageRoot,
+      sourceKind: "dir",
+      projectConfig,
+    });
+
+    const result = await this.activateAndSwapPackage(pkg, prev);
+    if (result.ok) {
+      summary.reloaded.push(packageId);
+    } else {
+      summary.failed.push(result.diagnostic);
+      summary.unchanged.push(packageId);
+    }
+    return summary;
+  }
+
+  private async activateAndSwapPackage(
+    pkg: DiscoveredPackageDir,
+    prev: ManagedPackageState | undefined
+  ): Promise<{ ok: true } | { ok: false; diagnostic: PackageDiagnostic }> {
+    const generationId = `gen-${randomUUID().slice(0, 8)}`;
+
+    let activated;
+    try {
+      activated = await this.workerExecutor.activateGeneration({
+        packageId: pkg.packageId,
+        packageRoot: pkg.packageRoot,
+        generationId,
+        projectConfig: pkg.projectConfig,
+        preflight: this.preflight,
+        drainGraceMs: this.drainGraceMs,
+      });
+    } catch (err: any) {
+      const diag: PackageDiagnostic = {
+        packageId: pkg.packageId,
+        path: pkg.packageRoot,
+        stage: "preflight",
+        code: err?.code || "ACTION_LOAD_FAILED",
+        message: err?.message || String(err),
+        timestamp: this.clock.now().toISOString(),
+      };
+      this.diagnostics.set(pkg.packageId, diag);
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)), {
+        packageId: pkg.packageId,
+        path: pkg.packageRoot,
+      });
+      return { ok: false, diagnostic: diag };
+    }
+
+    const nextGeneration = activated.generation;
+    const actionResolver = nextGeneration.createActionResolver();
+    const localActionLoader = nextGeneration.createLocalActionLoader();
+
+    let nextRuntime: PackageRuntime;
+    try {
+      nextRuntime = this.options.createRuntime
+        ? this.options.createRuntime({
+            packageId: pkg.packageId,
+            packageRoot: pkg.packageRoot,
+            projectConfig: pkg.projectConfig,
+            generationId,
+            generation: nextGeneration,
+            actionResolver,
+            localActionLoader,
+          })
+        : new DefaultPackageRuntime({
+            packageRoot: pkg.packageRoot,
+            projectConfig: pkg.projectConfig,
+            identity: createPackageIdentity({
+              id: pkg.packageId,
+              generation: generationId,
+            }),
+            actionResolver,
+            customHome: this.customHome,
+            dataDir: this.options.dataDir,
+            inMemory: this.options.inMemory,
+          });
+
+      const bindings = this.options.loadBindings
+        ? await this.options.loadBindings(nextRuntime)
+        : await loadActionBindingsAsync(pkg.packageRoot);
+
+      const previousRuntime = await this.registry.replaceRuntimeAsync(
+        pkg.packageId,
+        nextRuntime,
+        true,
+        bindings
+      );
+
+      if (previousRuntime && previousRuntime !== nextRuntime) {
+        void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+      }
+    } catch (err: any) {
+      await nextGeneration.terminateNow();
+      const diag: PackageDiagnostic = {
+        packageId: pkg.packageId,
+        path: pkg.packageRoot,
+        stage: "load",
+        code: err?.code || "ACTION_LOAD_FAILED",
+        message: err?.message || String(err),
+        timestamp: this.clock.now().toISOString(),
+      };
+      this.diagnostics.set(pkg.packageId, diag);
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)), {
+        packageId: pkg.packageId,
+        path: pkg.packageRoot,
+      });
+      return { ok: false, diagnostic: diag };
+    }
+
+    this.diagnostics.delete(pkg.packageId);
+    this.diagnostics.delete(pkg.packageRoot);
+
+    const actionsDir = pkg.projectConfig.actionsDir || "actions";
+    const playbooksDir = pkg.projectConfig.playbooksDir || "playbooks";
+    const watchersReused =
+      prev &&
+      prev.packageRoot === pkg.packageRoot &&
+      prev.actionsDir === actionsDir &&
+      prev.playbooksDir === playbooksDir;
+
+    if (prev && !watchersReused) {
+      this.closePackageWatchers(prev);
+    }
+
+    const nextState: ManagedPackageState = {
+      packageId: pkg.packageId,
+      packageRoot: pkg.packageRoot,
+      realPath: pkg.realPath,
+      generationId,
+      version: pkg.version,
+      manifestDigest: pkg.manifestDigest,
+      actionsDigest: pkg.actionsDigest,
+      playbooksDigest: pkg.playbooksDigest,
+      hasActions: pkg.hasActions,
+      hasPlaybooks: pkg.hasPlaybooks,
+      actionsDir,
+      playbooksDir,
+      watchers: watchersReused ? prev.watchers : [],
+    };
+    this.managed.set(pkg.packageId, nextState);
+
+    if (this.reloadMode === "dev" && !watchersReused && !this.closed) {
+      this.setupPackageWatchers(nextState);
+    }
+
+    const toolsChanged = prev
+      ? prev.actionsDigest !== pkg.actionsDigest
+      : pkg.hasActions;
+    const playbooksChanged = prev
+      ? prev.playbooksDigest !== pkg.playbooksDigest
+      : pkg.hasPlaybooks;
+
+    if (toolsChanged || playbooksChanged) {
+      this.emitCatalogChange({
+        tools: toolsChanged,
+        resources: playbooksChanged,
+        prompts: playbooksChanged,
+        reason: prev ? "package-reloaded" : "package-added",
+        packageIds: [pkg.packageId],
+        timestamp: this.clock.now().toISOString(),
+      });
+    }
+
+    return { ok: true };
+  }
+
+  private emitCatalogChange(event: CatalogChangeEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  }
+
+  private setupExplicitDirWatchers(): void {
+    for (const dir of this.dirs) {
+      this.tryWatchDir(
+        dir,
+        false,
+        (_eventType, filename) => {
+          if (filename && isIgnoredDirName(basename(String(filename)))) {
+            return;
+          }
+          this.scheduleDirectoryRescan();
+        },
+        this.dirWatchers
+      );
+    }
+  }
+
+  private setupRegistryWatcher(): void {
+    const actiondockDir = join(getActionDockHome(this.customHome), ".actiondock");
+    this.tryWatchDir(
+      actiondockDir,
+      false,
+      (_eventType, filename) => {
+        if (!filename || String(filename) === "registry.json") {
+          this.scheduleDirectoryRescan();
+        }
+      },
+      this.registryWatchers
+    );
+  }
+
+  private async syncLinkedWorkspaceWatchers(): Promise<void> {
+    let reg;
+    try {
+      reg = await loadRegistryAsync(this.customHome);
+    } catch {
+      return;
+    }
+
+    const activeWorkspacePaths = new Set<string>();
+    for (const ws of Object.values(reg.workspaces || {})) {
+      if (ws?.path && (await pathExistsAsync(ws.path))) {
+        activeWorkspacePaths.add(resolve(ws.path));
+      }
+    }
+
+    // 清理已移除的工作区监听
+    for (const [wsPath, watcher] of Array.from(this.linkedWorkspaceWatchers.entries())) {
+      if (!activeWorkspacePaths.has(wsPath)) {
+        try {
+          watcher.close();
+        } catch {}
+        this.linkedWorkspaceWatchers.delete(wsPath);
+      }
+    }
+
+    // 为新增工作区（含预链接空目录）建立监听，落入新包时自动触发发现与热加载
+    for (const wsPath of activeWorkspacePaths) {
+      if (this.linkedWorkspaceWatchers.has(wsPath)) continue;
+      const bucket: FSWatcher[] = [];
+      this.tryWatchDir(
+        wsPath,
+        false,
+        (_eventType, filename) => {
+          if (filename && isIgnoredDirName(basename(String(filename)))) {
+            return;
+          }
+          this.scheduleDirectoryRescan();
+        },
+        bucket
+      );
+      if (bucket[0]) {
+        this.linkedWorkspaceWatchers.set(wsPath, bucket[0]);
+      }
+    }
+  }
+
+  private setupPackageWatchers(state: ManagedPackageState): void {
+    // 1. 监听包根目录，精准响应 actiondock.json 与 package.json（含原子 rename 替换）
+    this.tryWatchDir(
+      state.packageRoot,
+      false,
+      (_eventType, filename) => {
+        if (!filename) {
+          this.schedulePackageReload(state.packageId);
+          return;
+        }
+        const name = String(filename);
+        if (
+          name === "actiondock.json" ||
+          name === "package.json" ||
+          name === state.actionsDir ||
+          name === state.playbooksDir
+        ) {
+          this.schedulePackageReload(state.packageId);
+        }
+      },
+      state.watchers
+    );
+
+    // 2. 监听 actions/ 与 playbooks/ 子目录
+    const actionsPath = resolve(state.packageRoot, state.actionsDir);
+    this.tryWatchDir(
+      actionsPath,
+      true,
+      () => this.schedulePackageReload(state.packageId),
+      state.watchers
+    );
+
+    const playbooksPath = resolve(state.packageRoot, state.playbooksDir);
+    this.tryWatchDir(
+      playbooksPath,
+      true,
+      () => this.schedulePackageReload(state.packageId),
+      state.watchers
+    );
+  }
+
+  private setupUpstreamWatchers(): void {
+    const actiondockDir = join(getActionDockHome(this.customHome), ".actiondock");
+    const snapshotsDir = join(actiondockDir, "upstream-snapshots");
+
+    this.tryWatchDir(
+      actiondockDir,
+      false,
+      (_eventType, filename) => {
+        if (!filename) {
+          this.scheduleUpstreamReload();
+          return;
+        }
+        const name = String(filename);
+        if (name === "upstreams.json" || name === "upstream-snapshots") {
+          this.scheduleUpstreamReload();
+        }
+      },
+      this.upstreamWatchers
+    );
+
+    this.tryWatchDir(
+      snapshotsDir,
+      false,
+      (_eventType, filename) => {
+        if (filename && String(filename).includes(".tmp.")) {
+          return;
+        }
+        this.scheduleUpstreamReload();
+      },
+      this.upstreamWatchers
+    );
+  }
+
+  private tryWatchDir(
+    dirPath: string,
+    recursive: boolean,
+    handler: (eventType: string, filename: string | Buffer | null) => void,
+    bucket: FSWatcher[]
+  ): void {
+    try {
+      const watcher = watch(dirPath, { recursive, persistent: false }, (eventType, filename) => {
+        if (this.closed) return;
+        handler(eventType, filename);
+      });
+      watcher.on("error", () => {
+        // 目录被移除或平台监听报错时不崩溃主进程
+      });
+      bucket.push(watcher);
+    } catch {
+      if (recursive) {
+        try {
+          const fallback = watch(dirPath, { persistent: false }, (eventType, filename) => {
+            if (this.closed) return;
+            handler(eventType, filename);
+          });
+          fallback.on("error", () => {});
+          bucket.push(fallback);
+        } catch {
+          // 目录尚未创建时静默跳过，待父目录事件触发重建
+        }
+      }
+    }
+  }
+
+  private closePackageWatchers(state: ManagedPackageState): void {
+    for (const watcher of state.watchers) {
+      try {
+        watcher.close();
+      } catch {}
+    }
+    state.watchers.length = 0;
+  }
+
+  private schedulePackageReload(packageId: string): void {
+    if (this.closed) return;
+    const existing = this.packageDebounceTimers.get(packageId);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      this.packageDebounceTimers.delete(packageId);
+      if (this.closed) return;
+      void this.enqueueOp(() => this.reloadSinglePackageInternal(packageId, true)).catch((err) => {
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)), { packageId });
+      });
+    }, this.debounceMs);
+    timer.unref?.();
+    this.packageDebounceTimers.set(packageId, timer);
+  }
+
+  private scheduleDirectoryRescan(): void {
+    if (this.closed) return;
+    if (this.dirScanDebounceTimer) {
+      clearTimeout(this.dirScanDebounceTimer);
+    }
+    this.dirScanDebounceTimer = setTimeout(() => {
+      this.dirScanDebounceTimer = undefined;
+      if (this.closed) return;
+      void this.enqueueOp(() =>
+        this.syncAllPackages({
+          forceReload: false,
+          conflictPolicy: "isolate",
+          onlyIfManifestChanged: true,
+          strictExplicitDirs: false,
+        })
+      ).catch((err) => {
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      });
+    }, this.debounceMs);
+    this.dirScanDebounceTimer.unref?.();
+  }
+
+  private scheduleUpstreamReload(): void {
+    if (this.closed) return;
+    if (this.upstreamDebounceTimer) {
+      clearTimeout(this.upstreamDebounceTimer);
+    }
+    this.upstreamDebounceTimer = setTimeout(() => {
+      this.upstreamDebounceTimer = undefined;
+      if (this.closed) return;
+      void this.triggerUpstreamReload();
+    }, this.debounceMs);
+    this.upstreamDebounceTimer.unref?.();
+  }
+}

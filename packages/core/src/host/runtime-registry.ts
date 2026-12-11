@@ -19,7 +19,7 @@ import {
 } from "../catalog";
 import type { PackageRuntime, HostManagedPackageRuntime } from "../package/types";
 import { resolveTarget } from "../profile/manager";
-import { ActionDockError, INVALID_ACTION_REF, PACKAGE_ID_CONFLICT } from "../errors";
+import { ActionDockError, INVALID_ACTION_REF, INVALID_ARGUMENT, PACKAGE_ID_CONFLICT } from "../errors";
 import type { RemoteServiceOptions } from "../service/types";
 
 /** 注册表构造选项：宿主注入的装配依赖。 */
@@ -54,6 +54,8 @@ export class HostRuntimeRegistry {
   private graph: PackageGraph;
   private catalog: ActionCatalog;
   private readonly options: HostRuntimeRegistryOptions;
+  /** 串行化异步动态替换与卸载队列，避免并发图重建覆写最新快照。 */
+  private mutationQueue: Promise<void> = Promise.resolve();
 
   constructor(options: HostRuntimeRegistryOptions) {
     this.options = options;
@@ -161,6 +163,150 @@ export class HostRuntimeRegistry {
     // 旁观 Host 注册不触碰其他进程的在途记录
   }
 
+  /** 串行执行异步注册表变更，防止并发替换导致包图与目录回退。 */
+  private runSerializedMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.mutationQueue.then(fn, fn);
+    this.mutationQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  /**
+   * 原子替换或注册指定包的运行时并异步重建包依赖图与动作目录。
+   *
+   * 若远程绑定校验或图重建失败，自动回滚至替换前的健康状态，确保注册表不落入半更新态。
+   * 返回被替换的旧运行时实例（若原不存在或为同一实例则返回 undefined），供调用方排水收尾。
+   */
+  async replaceRuntimeAsync(
+    packageId: string,
+    nextRuntime: PackageRuntime,
+    isPublic: boolean,
+    bindings: ActionBindings
+  ): Promise<PackageRuntime | undefined> {
+    if (!packageId || nextRuntime.packageId !== packageId) {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `Cannot replace runtime: target packageId '${packageId}' does not match runtime.packageId '${nextRuntime.packageId}'`
+      );
+    }
+
+    return this.runSerializedMutation(async () => {
+      const resolvedNewTargets = this.resolveMissingRemoteTargets(bindings);
+
+      const previousRuntime = this.runtimes.get(packageId);
+      const previousBindings = this.actionBindings.get(packageId);
+      const hadPreviousBindings = this.actionBindings.has(packageId);
+      const wasPublic = this.hostPublicPackageIds.has(packageId);
+
+      for (const [profile, target] of resolvedNewTargets) {
+        this.remoteTargets.set(profile, target);
+      }
+      this.actionBindings.set(packageId, bindings);
+      this.runtimes.set(packageId, nextRuntime);
+      if (isPublic) {
+        this.hostPublicPackageIds.add(packageId);
+      } else {
+        this.hostPublicPackageIds.delete(packageId);
+      }
+      if (previousRuntime !== nextRuntime) {
+        this.bindRuntime(nextRuntime);
+      }
+
+      try {
+        await this.rebuildGraphAndCatalogAsync();
+      } catch (err) {
+        // 图重建失败时完整回滚至替换前快照，保留旧健康代次继续服务
+        for (const profile of resolvedNewTargets.keys()) {
+          this.remoteTargets.delete(profile);
+        }
+        if (previousRuntime !== undefined) {
+          this.runtimes.set(packageId, previousRuntime);
+        } else {
+          this.runtimes.delete(packageId);
+        }
+        if (hadPreviousBindings && previousBindings !== undefined) {
+          this.actionBindings.set(packageId, previousBindings);
+        } else {
+          this.actionBindings.delete(packageId);
+        }
+        if (wasPublic) {
+          this.hostPublicPackageIds.add(packageId);
+        } else {
+          this.hostPublicPackageIds.delete(packageId);
+        }
+        throw err;
+      }
+
+      return previousRuntime === nextRuntime ? undefined : previousRuntime;
+    });
+  }
+
+  /**
+   * 原子注销指定包的运行时并异步重建包依赖图与动作目录。
+   *
+   * 若包未登记则返回 undefined；若图重建失败则回滚注销。
+   * 返回被卸载的运行时实例供调用方排水关闭。
+   */
+  async unregisterRuntimeAsync(packageId: string): Promise<PackageRuntime | undefined> {
+    return this.runSerializedMutation(async () => {
+      const existing = this.runtimes.get(packageId);
+      if (!existing) {
+        return undefined;
+      }
+
+      const previousBindings = this.actionBindings.get(packageId);
+      const hadPreviousBindings = this.actionBindings.has(packageId);
+      const wasPublic = this.hostPublicPackageIds.has(packageId);
+
+      this.runtimes.delete(packageId);
+      this.actionBindings.delete(packageId);
+      this.hostPublicPackageIds.delete(packageId);
+
+      try {
+        await this.rebuildGraphAndCatalogAsync();
+      } catch (err) {
+        this.runtimes.set(packageId, existing);
+        if (hadPreviousBindings && previousBindings !== undefined) {
+          this.actionBindings.set(packageId, previousBindings);
+        }
+        if (wasPublic) {
+          this.hostPublicPackageIds.add(packageId);
+        }
+        throw err;
+      }
+
+      return existing;
+    });
+  }
+
+  /** 预解析并校验绑定中尚未缓存的远程目标 Profile（不直接写入缓存，便于原子提交与回滚）。 */
+  private resolveMissingRemoteTargets(bindings: ActionBindings): Map<string, RemoteServiceOptions> {
+    const newlyResolved = new Map<string, RemoteServiceOptions>();
+    for (const group of Object.values(bindings)) {
+      for (const target of Object.values(group)) {
+        if (target.type !== "remote" || this.remoteTargets.has(target.profile) || newlyResolved.has(target.profile)) {
+          continue;
+        }
+        const resolved = resolveTarget({ profile: target.profile }, this.options.customHome);
+        if (resolved.type !== "remote" || !resolved.serverUrl) {
+          throw new ActionDockError(INVALID_ACTION_REF, `Binding profile '${target.profile}' must identify a remote service`);
+        }
+        newlyResolved.set(
+          target.profile,
+          Object.freeze({
+            serverUrl: resolved.serverUrl,
+            token: resolved.token,
+            insecure: resolved.insecure,
+            allowInsecureHttp: resolved.allowInsecureHttp,
+          })
+        );
+      }
+    }
+    return newlyResolved;
+  }
+
   /** 绑定校验、登记与远程目标解析（同步与异步注册共用，不含图重建）。 */
   private adoptRegistration(runtime: PackageRuntime, isPublic: boolean, bindings: ActionBindings): void {
     if (this.runtimes.has(runtime.packageId)) {
@@ -173,20 +319,9 @@ export class HostRuntimeRegistry {
         `Package ID conflict: package '${runtime.packageId}' is already registered in host`
       );
     }
-    for (const group of Object.values(bindings)) {
-      for (const target of Object.values(group)) {
-        if (target.type !== "remote" || this.remoteTargets.has(target.profile)) continue;
-        const resolved = resolveTarget({ profile: target.profile }, this.options.customHome);
-        if (resolved.type !== "remote" || !resolved.serverUrl) {
-          throw new ActionDockError(INVALID_ACTION_REF, `Binding profile '${target.profile}' must identify a remote service`);
-        }
-        this.remoteTargets.set(target.profile, Object.freeze({
-          serverUrl: resolved.serverUrl,
-          token: resolved.token,
-          insecure: resolved.insecure,
-          allowInsecureHttp: resolved.allowInsecureHttp,
-        }));
-      }
+    const newlyResolved = this.resolveMissingRemoteTargets(bindings);
+    for (const [profile, target] of newlyResolved) {
+      this.remoteTargets.set(profile, target);
     }
     this.actionBindings.set(runtime.packageId, bindings);
     this.runtimes.set(runtime.packageId, runtime);
