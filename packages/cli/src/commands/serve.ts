@@ -1,26 +1,57 @@
-import { readFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  createActionDock,
+  ActionDockError,
   createNodePlatform,
   findProjectRoot,
   loadProjectConfig,
+  NOT_FOUND,
+  parseDuration,
   startActionDockServer,
-  type ActionDockService,
 } from "@actiondock/core";
-import { resolvePackageRoot } from "@actiondock/core/registry";
 import { parseActionRef } from "@actiondock/core/graph";
+import { DefaultPackageRuntime, InMemoryEventSink } from "@actiondock/core/package";
 import type { ActionDockManifest } from "@actiondock/core/project";
+import { resolvePackageRoot } from "@actiondock/core/registry";
 import {
-  formatHostForUrl,
+  assertValidServerName,
+  checkServerLiveness,
+  createActionDockHost,
+  createServerRegistryRecord,
   createServerRunOrigin,
+  DEFAULT_SERVER_IDLE_GRACE_MS,
+  DefaultActionDockHost,
+  formatHostForUrl,
+  isLoopbackHost,
+  listServerRecords,
+  LOCAL_SHARED_SERVER_NAME,
+  PackagesReloader,
+  readRotatingServerLogs,
+  readServerRecord,
+  removeServerRecord,
+  resolveDirectoryPackagesAsync,
+  resolveServerLogPath,
+  RotatingFileLogWriter,
+  ServerIdleTracker,
+  WorkerPackageExecutor,
+  writeServerRecord,
+  type ActionDockHost,
+  type ActionDockServerInstance,
   type EffectiveServerPolicy,
+  type McpDelegateContext,
+  type ReloadMode,
   type ServerTlsOptions,
   type ServerViewOptions,
 } from "@actiondock/core/server";
+import {
+  getUpstreamEntry,
+  isUpstreamPackageId,
+  parseUpstreamNameFromPackageId,
+} from "@actiondock/core/upstream";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, packageNotFoundError } from "../errors";
-import { writeStderr, writeStdout } from "../renderer";
+import { renderResult, writeStderr, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
 import {
   ensureSelfSignedCertificate,
@@ -28,24 +59,77 @@ import {
   loadViewsFromFile,
   mergeServerViews,
   normalizeCorsOrigins,
-  registerStopSignalHandler,
+  parseListOption,
   printServerBanner,
   resolveMaxBodyBytes,
   resolveServerHost,
   resolveServerPort,
   resolveServerToken,
-  parseListOption,
 } from "../utils";
+
+type McpExposureMode = "flat" | "gateway";
+
+function parseReloadMode(raw: unknown, isShared: boolean): ReloadMode {
+  if (raw === undefined || raw === null || raw === "") {
+    return isShared ? "version" : "off";
+  }
+  const value = String(raw).trim().toLowerCase();
+  if (value === "dev" || value === "version" || value === "off") {
+    return value;
+  }
+  throw new ArgumentError(
+    `Invalid --reload mode '${String(raw)}': expected one of 'dev', 'version', or 'off'`
+  );
+}
+
+function parseExposureMode(raw: unknown): McpExposureMode {
+  if (raw === undefined || raw === null || raw === "") {
+    return "flat";
+  }
+  const value = String(raw).trim().toLowerCase();
+  if (value === "flat" || value === "gateway") {
+    return value;
+  }
+  throw new ArgumentError(
+    `Invalid --exposure mode '${String(raw)}': expected 'flat' or 'gateway'`
+  );
+}
+
+function parseAutoIdleGraceMs(raw: unknown): { enabled: boolean; graceMs: number } {
+  const autoStartedEnv = process.env.ACTIONDOCK_SHARED_AUTO_STARTED === "1";
+  if (raw === undefined || raw === false) {
+    return {
+      enabled: autoStartedEnv,
+      graceMs: DEFAULT_SERVER_IDLE_GRACE_MS,
+    };
+  }
+  if (raw === true || raw === "") {
+    return {
+      enabled: true,
+      graceMs: DEFAULT_SERVER_IDLE_GRACE_MS,
+    };
+  }
+  const trimmed = String(raw).trim();
+  if (/^\d+$/.test(trimmed)) {
+    const ms = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(ms) || ms < 0) {
+      throw new ArgumentError(`Invalid --auto-idle value '${trimmed}': must be a non-negative duration`);
+    }
+    return { enabled: true, graceMs: ms };
+  }
+  try {
+    const ms = parseDuration(trimmed);
+    if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
+      throw new ArgumentError(`Invalid --auto-idle value '${trimmed}': must be a non-negative duration`);
+    }
+    return { enabled: true, graceMs: ms };
+  } catch (err: any) {
+    throw new ArgumentError(`Invalid --auto-idle value '${trimmed}': ${err?.message || String(err)}`);
+  }
+}
 
 /**
  * 解析 serve 命令的 TLS 传输配置（证书读取与自签降级的单一事实源）。
- *
- * 显式提供证书与私钥路径时读取证书文件；仅提供其一则报错；
- * 均未提供但启用 HTTPS 时自动生成自签证书降级。
- *
- * @param options 命令行生效选项
- * @param host 监听主机（自签证书生成使用）
- * @returns TLS 配置；未启用 HTTPS 时为 undefined
  */
 async function resolveServeTls(
   options: any,
@@ -102,53 +186,108 @@ async function resolveServeTls(
 }
 
 /**
- * 解析 serve 命令的目标工程（配置加载失败时降级为全局注册表模式）。
- *
- * @param options 命令行生效选项
- * @param context 命令行上下文（降级告警输出通道）
- * @returns 工程根目录、工程配置与展示名（无工程时配置为 undefined、展示名为全局模式）
+ * 解析 serve 命令的目标目录与工程上下文：
+ * - 显式传入一个或多个 `-d, --dir <path>` 时经 `resolveDirectoryPackagesAsync` 展开单包或工作区，
+ *   目录不存在或无任何包时立即报错退出，严禁向上回退；
+ * - 未传 `-d` 且开启 `--shared` 时进入共享注册表聚合模式（消费已链接工作区与外部上游）；
+ * - 未传 `-d` 且为普通隔离模式时保持原有当前目录工程探测行为。
  */
-function resolveServeProject(
+async function resolveServeDirectoriesAndProject(
   options: any,
+  isShared: boolean,
   context?: CliContext
-): {
+): Promise<{
+  explicitDirs: string[];
   projectRoot: string | undefined;
   projectConfig: ActionDockManifest | undefined;
   projectName: string;
-} {
-  const projectRoot = options.dir
-    ? resolve(options.dir)
-    : findProjectRoot(process.cwd());
+}> {
+  const rawDirs: string[] = Array.isArray(options.dir)
+    ? options.dir.filter((d: unknown): d is string => typeof d === "string" && d.trim().length > 0)
+    : typeof options.dir === "string" && options.dir.trim().length > 0
+      ? [options.dir]
+      : [];
+
+  if (rawDirs.length > 0) {
+    const explicitDirs = rawDirs.map((d) => resolve(d));
+    const resolved = await resolveDirectoryPackagesAsync(explicitDirs, {
+      onConflict: "throw",
+    });
+
+    if (resolved.packages.length === 0 && resolved.diagnostics.length > 0) {
+      const first = resolved.diagnostics[0];
+      throw new ExecutionError(
+        `Failed to load package in '${first.path}': ${first.message}`,
+        first,
+        first.code
+      );
+    }
+
+    if (
+      explicitDirs.length === 1 &&
+      resolved.packages.length === 1 &&
+      resolve(resolved.packages[0].packageRoot) === explicitDirs[0]
+    ) {
+      const single = resolved.packages[0];
+      return {
+        explicitDirs,
+        projectRoot: single.packageRoot,
+        projectConfig: single.projectConfig as ActionDockManifest,
+        projectName: `${single.projectConfig.name} (${single.projectConfig.id})`,
+      };
+    }
+
+    return {
+      explicitDirs,
+      projectRoot: undefined,
+      projectConfig: undefined,
+      projectName: `${resolved.packages.length} package(s) from ${explicitDirs.length} dir(s)`,
+    };
+  }
+
+  if (isShared) {
+    return {
+      explicitDirs: [],
+      projectRoot: undefined,
+      projectConfig: undefined,
+      projectName: "Shared Local Aggregator (local-shared)",
+    };
+  }
+
+  const projectRoot = findProjectRoot(process.cwd());
   if (!projectRoot) {
-    return { projectRoot: undefined, projectConfig: undefined, projectName: "Global Registry Mode" };
+    return {
+      explicitDirs: [],
+      projectRoot: undefined,
+      projectConfig: undefined,
+      projectName: "Global Registry Mode",
+    };
   }
   try {
     const projectConfig = loadProjectConfig(projectRoot);
     return {
+      explicitDirs: [],
       projectRoot,
       projectConfig,
       projectName: `${projectConfig.name} (${projectConfig.id})`,
     };
   } catch (err: unknown) {
-    // 降级保留但必须可见：清单解析失败会导致清单内 server.views 视图配置一并失效
     const reason = err instanceof Error ? err.message : String(err);
     writeStderr(
       `Warning: Failed to load project manifest at '${projectRoot}' (${reason}); falling back to Global Registry Mode and ignoring manifest server.views config.`,
       context
     );
-    return { projectRoot, projectConfig: undefined, projectName: "Global Registry Mode" };
+    return {
+      explicitDirs: [],
+      projectRoot,
+      projectConfig: undefined,
+      projectName: "Global Registry Mode",
+    };
   }
 }
 
 /**
  * 解析 serve 命令的虚拟视图配置（工程配置、--views-file、--views 三源合并）。
- *
- * 优先级：命令行 --views 覆盖 --views-file 覆盖工程配置 server.views；
- * 任一来源格式非法时抛 ArgumentError。
- *
- * @param options 命令行生效选项
- * @param projectConfig 当前工程配置（提供基准 views）
- * @returns 合并后的视图配置；三源均未提供时为 undefined
  */
 function resolveServeViews(
   options: any,
@@ -169,8 +308,9 @@ function resolveServeViews(
         "views" in parsed &&
         (typeof (parsed as Record<string, unknown>).views === "object" ||
           Array.isArray((parsed as Record<string, unknown>).views))
-          ? (parsed as Record<string, unknown>).views as
-              Record<string, ServerViewOptions> | ServerViewOptions[]
+          ? ((parsed as Record<string, unknown>).views as
+              | Record<string, ServerViewOptions>
+              | ServerViewOptions[])
           : (parsed as Record<string, ServerViewOptions> | ServerViewOptions[]);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -182,39 +322,34 @@ function resolveServeViews(
   return mergeServerViews(mergeServerViews(configViews, fileViews), cliViews);
 }
 
-/**
- * serve 命令白名单与显式包装配结果。
- */
 interface ServeAllowlistSetup {
-  /** 整包授权白名单（未指定 -P 时为 undefined，表示不限制） */
   packageAllowlist: string[] | undefined;
-  /** 动作授权白名单（未指定 -A 时为 undefined） */
   actionAllowlist: string[] | undefined;
-  /** 需显式装载的外部包根目录列表（按路径去重） */
   explicitPackages: Array<{ packageRoot: string }>;
-  /** 解析出实际包标识后的 -P 展示列表 */
   resolvedPackageIds: string[];
-  /** 是否通过 -P/-A 显式指定了选择范围 */
   hasSelection: boolean;
 }
 
+function isRegisteredUpstreamPackage(pkgId: string, customHome?: string): boolean {
+  if (!isUpstreamPackageId(pkgId)) {
+    return false;
+  }
+  const upstreamName = parseUpstreamNameFromPackageId(pkgId);
+  if (!upstreamName) {
+    return false;
+  }
+  const entry = getUpstreamEntry(upstreamName, customHome);
+  return Boolean(entry && entry.enabled);
+}
+
 /**
- * 装配 serve 命令的三路授权白名单与显式包装载列表。
- *
- * 依次扫描 -P 整包参数（含 * 全授权标记）、-A 动作引用参数
- * 与虚拟视图配置中的两份白名单，将解析到的外部包根目录统一
- * 登记进 explicitPackages（按路径去重，当前工程根不进显式装载）。
- *
- * @param options 命令行生效选项
- * @param projectRoot 当前工程根目录
- * @param viewsConfig 合并后的虚拟视图配置
- * @param context 命令行上下文
- * @returns 白名单与显式包装配结果
+ * 装配 serve 命令的三路授权白名单与显式包装载列表（支持磁盘包与 `mcp.<name>` 外部上游虚拟包）。
  */
 function resolveServeAllowlists(
   options: any,
   projectRoot: string | undefined,
   viewsConfig: Record<string, ServerViewOptions> | ServerViewOptions[] | undefined,
+  isShared: boolean,
   context?: CliContext
 ): ServeAllowlistSetup {
   const rawPackages: string[] = options.package || [];
@@ -236,10 +371,18 @@ function resolveServeAllowlists(
   };
 
   for (const pkgId of rawPackages) {
-    // * 是全授权标记而非真实包：不解析路径、不进 registry，直接透传至 packageAllowlist
     if (pkgId === "*") {
       if (!packageAllowlist!.includes("*")) {
         packageAllowlist!.push("*");
+      }
+      continue;
+    }
+    if (isRegisteredUpstreamPackage(pkgId, context?.customHome)) {
+      if (!packageAllowlist!.includes(pkgId)) {
+        packageAllowlist!.push(pkgId);
+      }
+      if (!resolvedPackageIds.includes(pkgId)) {
+        resolvedPackageIds.push(pkgId);
       }
       continue;
     }
@@ -258,7 +401,6 @@ function resolveServeAllowlists(
         }
       }
     } catch (err: unknown) {
-      // 降级使用原始标识符但必须可见：清单损坏时无法解析出规范包 ID
       const reason = err instanceof Error ? err.message : String(err);
       writeStderr(
         `Warning: Failed to load manifest for package '${pkgId}' (${reason}); using the raw identifier for allowlist resolution.`,
@@ -277,6 +419,9 @@ function resolveServeAllowlists(
     try {
       const parsed = parseActionRef(actRef);
       if (parsed.packageId) {
+        if (isRegisteredUpstreamPackage(parsed.packageId, context?.customHome)) {
+          continue;
+        }
         const root = resolvePackageRoot(parsed.packageId, projectRoot || undefined, context?.customHome);
         if (root) {
           registerExplicitPackage(root);
@@ -299,6 +444,9 @@ function resolveServeAllowlists(
       if (Array.isArray(item.packageAllowlist)) {
         for (const pkgId of item.packageAllowlist) {
           if (typeof pkgId === "string" && pkgId !== "*") {
+            if (isRegisteredUpstreamPackage(pkgId, context?.customHome)) {
+              continue;
+            }
             const root = resolvePackageRoot(pkgId, projectRoot || undefined, context?.customHome);
             if (root) {
               registerExplicitPackage(root);
@@ -312,13 +460,15 @@ function resolveServeAllowlists(
             try {
               const parsed = parseActionRef(actRef);
               if (parsed.packageId) {
+                if (isRegisteredUpstreamPackage(parsed.packageId, context?.customHome)) {
+                  continue;
+                }
                 const root = resolvePackageRoot(parsed.packageId, projectRoot || undefined, context?.customHome);
                 if (root) {
                   registerExplicitPackage(root);
                 }
               }
             } catch (err: unknown) {
-              // 防御与透明：解析动作白名单引用失败时输出警告，不中断服务启动但确保配置异常可观测
               const reason = err instanceof Error ? err.message : String(err);
               writeStderr(
                 `Warning: Invalid action reference '${actRef}' in action allowlist: ${reason}`,
@@ -331,83 +481,21 @@ function resolveServeAllowlists(
     }
   }
 
+  const hasSelection = rawPackages.length > 0 || rawActions.length > 0;
+  // 本机共享聚合服务（--shared）未显式缩窄白名单时默认授权全部已加载包与上游虚拟包；
+  // 普通隔离服务保持 fail-closed 默认拒绝语义，与公网安全基线完全一致。
+  const effectivePackageAllowlist =
+    packageAllowlist ?? (isShared && !hasSelection && !viewsConfig ? ["*"] : undefined);
+
   return {
-    packageAllowlist,
+    packageAllowlist: effectivePackageAllowlist,
     actionAllowlist,
     explicitPackages,
     resolvedPackageIds,
-    hasSelection: rawPackages.length > 0 || rawActions.length > 0,
+    hasSelection,
   };
 }
 
-/**
- * MCP 请求处理器工厂类型（按生效视图创建 /mcp 端点处理器）。
- */
-type ServeMcpHandlerFactory = (
-  view: EffectiveServerPolicy
-) => (req: Request) => Promise<Response | null | undefined>;
-
-/**
- * 装配 MCP 端点处理器工厂（动态导入 MCP 适配器）。
- *
- * 适配器初始化失败时先关闭服务再抛出 ExecutionError，
- * 避免横幅宣称不存在的端点；--no-mcp 时返回 undefined。
- *
- * @param service 已创建的 ActionDock 服务实例
- * @param options 命令行生效选项
- * @param context 命令行上下文
- * @returns MCP 处理器工厂；禁用 MCP 时为 undefined
- */
-async function wireMcpHandlerFactory(
-  service: ActionDockService,
-  options: any,
-  context?: CliContext
-): Promise<ServeMcpHandlerFactory | undefined> {
-  const enableMcp = options.mcp !== false;
-  if (!enableMcp) {
-    return undefined;
-  }
-  try {
-    const [{ createActionDockMcpServer }, { createMcpHandler }] = await Promise.all([
-      import("@actiondock/mcp"),
-      import("@modelcontextprotocol/server"),
-    ]);
-    return (view: EffectiveServerPolicy) => {
-      const handler = createMcpHandler(
-        () => {
-          // MCP 适配器必须复用实际视图的两份白名单，不默认授全量：
-          // packageAllowlist 同时作为装载选择与整包授权，动作授权仅按全限定并集收敛
-          return createActionDockMcpServer({
-            service,
-            packageAllowlist: view.packageAllowlist,
-            actionAllowlist: view.actionAllowlist,
-            origin: createServerRunOrigin(view, "mcp"),
-          });
-        },
-        {
-          onerror: (err) => {
-            writeStderr(`[MCP HTTP Error] ${err?.message || String(err)}`, context);
-          },
-        }
-      );
-      return async (req: Request) => {
-        return handler.fetch(req);
-      };
-    };
-  } catch (err: any) {
-    await service.close().catch(() => {});
-    throw new ExecutionError(
-      `Failed to initialize MCP endpoint: ${err?.message || String(err)}`,
-      err
-    );
-  }
-}
-
-/**
- * 打印 serve 服务就绪横幅（逐行渲染服务能力与端点信息）。
- *
- * @param args 横幅渲染所需的服务配置与运行参数
- */
 function printServeReadyBanner(args: {
   server: { port: number };
   host: string;
@@ -424,6 +512,10 @@ function printServeReadyBanner(args: {
   actionAllowlist?: string[];
   viewsConfig?: Record<string, ServerViewOptions> | ServerViewOptions[];
   maxBodyOption?: string;
+  reloadMode: ReloadMode;
+  exposure: McpExposureMode;
+  isShared: boolean;
+  serverName?: string;
   context?: CliContext;
 }): void {
   const {
@@ -442,6 +534,10 @@ function printServeReadyBanner(args: {
     actionAllowlist,
     viewsConfig,
     maxBodyOption,
+    reloadMode,
+    exposure,
+    isShared,
+    serverName,
     context,
   } = args;
 
@@ -461,6 +557,9 @@ function printServeReadyBanner(args: {
       enableMcp,
     }
   );
+  if (isShared) {
+    writeStdout(`  * Mode:            Shared Local Aggregator (${serverName || LOCAL_SHARED_SERVER_NAME}, reusable=true)`, context);
+  }
   if (resolvedPackageIds.length > 0) {
     writeStdout(`  * Packages:        ${resolvedPackageIds.join(", ")}`, context);
   } else {
@@ -472,14 +571,18 @@ function printServeReadyBanner(args: {
   if (projectRoot && exposeDebugInfo) {
     writeStdout(`  * Root Path:       ${projectRoot}`, context);
   }
+  writeStdout(`  * Reload Mode:     ${reloadMode}`, context);
+  if (enableMcp) {
+    writeStdout(`  * MCP Exposure:    ${exposure}`, context);
+  }
   if (tls) {
     const tlsDesc = tls.certPath ? `Enabled (${tls.certPath})` : "Enabled (Self-Signed)";
     writeStdout(`  * TLS / HTTPS:     ${tlsDesc}`, context);
   }
   const authDesc = token
-    ? (allowQueryToken
-        ? "Bearer Token / Query Token Enabled"
-        : "Bearer Token Enabled (Query Token Disabled)")
+    ? allowQueryToken
+      ? "Bearer Token / Query Token Enabled"
+      : "Bearer Token Enabled (Query Token Disabled)"
     : "Disabled (Public/Local)";
   writeStdout(`  * Authentication:  ${authDesc}`, context);
   writeStdout(`  * Management APIs: ${enableManagement ? "Enabled" : "Disabled (Default)"}`, context);
@@ -500,21 +603,41 @@ function printServeReadyBanner(args: {
   writeStdout(`Press Ctrl+C to terminate.\n`, context);
 }
 
+async function waitForServerExit(
+  record: { pid: number; url: string; token: string; instanceId: string; name: string },
+  timeoutMs = 5_000
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const live = await checkServerLiveness(
+      {
+        version: "1",
+        name: record.name,
+        instanceId: record.instanceId,
+        pid: record.pid,
+        url: record.url,
+        token: record.token,
+        reusable: true,
+        startedAt: new Date().toISOString(),
+      },
+      { timeoutMs: 400 }
+    );
+    if (!live.alive) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  return false;
+}
+
 /**
- * 注册 serve HTTP 服务启动命令。
- *
- * action 回调仅保留编排顺序与错误传播：
- * 选项解析 → TLS/工程/视图/白名单装配 → 服务创建 → MCP 装配 →
- * 启动监听 → 横幅渲染 → 停止信号注册。
- *
- * @param program Commander 实例
- * @param context 命令行上下文
+ * 注册 `ad serve` 命令及其运维控制子命令（ps / reload / stop / logs）。
  */
 export function registerServeCommand(program: Command, context?: CliContext): void {
-  program
+  const serveCommand = program
     .command("serve")
     .description("Start the ActionDock lightweight HTTP Runner server for remote execution")
-    .option("-p, --port <port>", "Port to listen on (default: 5177)", "5177")
+    .option("-p, --port <port>", "Port to listen on (default: 5177, or 0 when --shared)")
     .option("-H, --host <host>", "Host address to bind to (default: 127.0.0.1)", "127.0.0.1")
     .option("-t, --token <token>", "Authentication token for securing the endpoint (or set ACTIONDOCK_TOKEN)")
     .option("--allow-insecure-no-auth", "Allow non-loopback host binding without authentication token (INSECURE)")
@@ -534,7 +657,12 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     .option("--tls-key <path>", "Path to TLS private key file (or set ACTIONDOCK_TLS_KEY)")
     .option("--tls-ca <path>", "Path to TLS CA certificate file (or set ACTIONDOCK_TLS_CA)")
     .option("--tls-passphrase <passphrase>", "Passphrase for TLS private key (or set ACTIONDOCK_TLS_PASSPHRASE)")
-    .option("-d, --dir <path>", "Project root directory (default: current working directory)")
+    .option(
+      "-d, --dir <path>",
+      "Project root or workspace directory to serve (repeatable or comma-separated)",
+      parseListOption,
+      []
+    )
     .option(
       "-P, --package <package-id>",
       "Specific package ID(s) to serve (can be specified multiple times or comma-separated)",
@@ -549,47 +677,383 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     )
     .option("--views-file <path>", "Path to JSON file configuring virtual projection views")
     .option("--views <json>", "JSON string configuring virtual projection views")
+    .option("--reload <mode>", "Hot reload mode: dev, version, or off (default: version when --shared, else off)")
+    .option("--shared", "Run as local reusable shared aggregator server (127.0.0.1, ephemeral port, high-entropy token, reusable=true)")
+    .option("--name <name>", "Server registry instance name (default: local-shared when --shared)")
+    .option("--exposure <mode>", "MCP tool exposure mode: flat or gateway (default: flat)", "flat")
+    .option("--auto-idle [ms]", "Gracefully exit after idle grace period when zero clients are connected (default 60000ms)")
+    .option("--log-file <path>", "Write bounded rotating logs (5 MiB dual-file cap) to the specified path")
     .option("--data-dir <path>", "Custom database storage directory")
     .action(async (rawOptions: any, cmd: any) => {
       const options = getEffectiveOptions(rawOptions, cmd);
-      const port = resolveServerPort(options.port, 5177);
+      const isShared = Boolean(options.shared);
+      const serverName = options.name
+        ? assertValidServerName(String(options.name).trim())
+        : isShared
+          ? LOCAL_SHARED_SERVER_NAME
+          : undefined;
+
       const host = resolveServerHost(options.host);
-      const token = resolveServerToken(options.token);
+      if (isShared && !isLoopbackHost(host)) {
+        throw new ArgumentError(
+          `--shared mode requires a loopback host (127.0.0.1, localhost, or ::1); received '${host}'`
+        );
+      }
+
+      if (isShared && options.allowQueryToken) {
+        throw new ArgumentError("--allow-query-token is disallowed in --shared mode");
+      }
+
+      const port =
+        options.port !== undefined
+          ? resolveServerPort(String(options.port), isShared ? 0 : 5177)
+          : isShared
+            ? 0
+            : 5177;
+
+      const resolvedToken = resolveServerToken(options.token);
+      const token = isShared && !resolvedToken
+        ? randomBytes(32).toString("hex")
+        : resolvedToken;
+
       const allowInsecureNoAuth = Boolean(options.allowInsecureNoAuth);
-      const allowQueryToken = Boolean(options.allowQueryToken);
+      const allowQueryToken = isShared ? false : Boolean(options.allowQueryToken);
       const enableManagement = Boolean(options.management);
       const corsOrigins = normalizeCorsOrigins(options.corsOrigin);
       const exposeDebugInfo = Boolean(options.exposeDebugInfo);
       const enableMcp = options.mcp !== false;
+      const reloadMode = parseReloadMode(options.reload, isShared);
+      const exposure = parseExposureMode(options.exposure);
+      const autoIdle = parseAutoIdleGraceMs(options.autoIdle);
+
+      const isDetachedAutoStart = process.env.ACTIONDOCK_SHARED_AUTO_STARTED === "1";
+      const logFilePath =
+        typeof options.logFile === "string" && options.logFile.trim()
+          ? resolve(options.logFile.trim())
+          : isShared && isDetachedAutoStart
+            ? resolveServerLogPath(serverName || LOCAL_SHARED_SERVER_NAME, context?.customHome)
+            : undefined;
+
+      // 仅后台脱离终端或显式指定 --log-file 时启用 5 MiB 有界双文件轮转日志；
+      // 前台 ad serve 严守 UNIX 惯例仅写 stdout / stderr，绝不生成日志文件。
+      const rotatingLogWriter = logFilePath
+        ? new RotatingFileLogWriter({ filePath: logFilePath })
+        : undefined;
+
+      const logInfo = (msg: string): void => {
+        if (rotatingLogWriter) {
+          void rotatingLogWriter.writeLine(`[${new Date().toISOString()}] [INFO] ${msg}`).catch(() => {});
+        } else {
+          writeStdout(msg, context);
+        }
+      };
+
+      const logErr = (msg: string): void => {
+        if (rotatingLogWriter) {
+          void rotatingLogWriter.writeLine(`[${new Date().toISOString()}] [ERROR] ${msg}`).catch(() => {});
+        } else {
+          writeStderr(msg, context);
+        }
+      };
 
       const tls = await resolveServeTls(options, host);
       const maxBodyBytes = resolveMaxBodyBytes(options.maxBody);
 
-      const { projectRoot, projectConfig, projectName } = resolveServeProject(options, context);
+      const { explicitDirs, projectRoot, projectConfig, projectName } =
+        await resolveServeDirectoriesAndProject(options, isShared, context);
       const viewsConfig = resolveServeViews(options, projectConfig);
-      const allowlists = resolveServeAllowlists(options, projectRoot, viewsConfig, context);
+      const allowlists = resolveServeAllowlists(
+        options,
+        projectRoot,
+        viewsConfig,
+        isShared,
+        context
+      );
 
+      const effectiveDataDir = options.dataDir || context?.dataDir;
+      const sharedEventSink = new InMemoryEventSink();
       const platform = createNodePlatform({
         customHome: context?.customHome,
-        dataDir: options.dataDir || context?.dataDir,
+        dataDir: effectiveDataDir,
+        eventSink: sharedEventSink,
       });
 
-      const service = await createActionDock({
-        type: "local",
-        projectRoot: projectRoot || undefined,
-        packages:
-          allowlists.explicitPackages.length > 0 ? allowlists.explicitPackages : undefined,
+      const { DefaultUpstreamMcpConnector, createActionDockMcpServer, createDualEraMcpHttpHandler } =
+        await import("@actiondock/mcp");
+      const { InMemoryServerEventBus } = await import("@modelcontextprotocol/server");
+
+      const upstreamConnector = new DefaultUpstreamMcpConnector({
         customHome: context?.customHome,
-        dataDir: options.dataDir || context?.dataDir,
-        platform,
-        scanLinkedPackages:
-          !projectRoot || allowlists.hasSelection || Boolean(viewsConfig),
+        onStdioStderr: (upstreamName, chunk) => {
+          const trimmed = chunk.trim();
+          if (trimmed) {
+            logErr(`[Upstream:${upstreamName}] ${trimmed}`);
+          }
+        },
       });
 
-      const mcpHandlerFactory = await wireMcpHandlerFactory(service, options, context);
+      const workerExecutor = reloadMode !== "off" ? new WorkerPackageExecutor() : undefined;
+      const hasExplicitDirs = explicitDirs.length > 0;
+      const shouldScanLinked =
+        isShared || (!hasExplicitDirs && !projectRoot) || allowlists.hasSelection || Boolean(viewsConfig);
+
+      let hostInstance: ActionDockHost | undefined;
+      let reloader: PackagesReloader | undefined;
+      let dualEra: ReturnType<typeof createDualEraMcpHttpHandler> | undefined;
+      let serverInstance: ActionDockServerInstance | undefined;
+      let idleTracker: ServerIdleTracker | undefined;
+
+      const instanceId = randomUUID();
+      let registryWritten = false;
+      let shutdownPromise: Promise<void> | undefined;
+
+      const shutdown = async (reason: string, exitProcess = false): Promise<void> => {
+        if (shutdownPromise) {
+          return shutdownPromise;
+        }
+        shutdownPromise = (async () => {
+          logInfo(`Stopping ActionDock server (${reason})...`);
+          let hadError = false;
+
+          // 优雅停机前先移除运行态文件，避免残留失效地址供客户端误连
+          if (registryWritten && serverName) {
+            registryWritten = false;
+            try {
+              await removeServerRecord(serverName, {
+                customHome: context?.customHome,
+                expectedInstanceId: instanceId,
+              });
+            } catch (err: any) {
+              hadError = true;
+              logErr(`[ERROR] Failed to remove server registry record: ${err?.message || String(err)}`);
+            }
+          }
+
+          if (reloader) {
+            try {
+              await reloader.close();
+            } catch (err: any) {
+              hadError = true;
+              logErr(`[ERROR] Failed to close packages reloader: ${err?.message || String(err)}`);
+            }
+          }
+
+          if (dualEra) {
+            try {
+              await dualEra.close();
+            } catch (err: any) {
+              hadError = true;
+              logErr(`[ERROR] Failed to close MCP HTTP handler: ${err?.message || String(err)}`);
+            }
+          }
+
+          if (serverInstance) {
+            try {
+              await serverInstance.stop();
+            } catch (err: any) {
+              hadError = true;
+              logErr(`[ERROR] Failed to stop HTTP server: ${err?.message || String(err)}`);
+            }
+          } else if (hostInstance) {
+            try {
+              await hostInstance.close();
+            } catch (err: any) {
+              hadError = true;
+              logErr(`[ERROR] Failed to close ActionDockHost: ${err?.message || String(err)}`);
+            }
+          }
+
+          if (workerExecutor) {
+            try {
+              await workerExecutor.close();
+            } catch (err: any) {
+              hadError = true;
+              logErr(`[ERROR] Failed to close worker executor: ${err?.message || String(err)}`);
+            }
+          }
+
+          try {
+            await upstreamConnector.close();
+          } catch (err: any) {
+            hadError = true;
+            logErr(`[ERROR] Failed to close upstream connector: ${err?.message || String(err)}`);
+          }
+
+          if (rotatingLogWriter) {
+            await rotatingLogWriter.close().catch(() => {});
+          }
+
+          if (exitProcess) {
+            process.exit(hadError ? 1 : 0);
+          }
+        })();
+        return shutdownPromise;
+      };
 
       try {
-        const server = await startActionDockServer({
+        if (reloadMode !== "off") {
+          const reloaderDirs = hasExplicitDirs
+            ? explicitDirs
+            : !isShared && projectRoot
+              ? [projectRoot]
+              : [];
+
+          // 先创建宿主承载全局存储、DataDirLock、EventSink 与外部上游；
+          // 本地源码包统一交由 PackagesReloader 按代次 Worker 沙箱装载与热换代。
+          const extraDirSet = new Set(reloaderDirs.map((d) => resolve(d)));
+          const extraExplicitPackages = shouldScanLinked
+            ? []
+            : allowlists.explicitPackages.filter((p) => !extraDirSet.has(resolve(p.packageRoot)));
+
+          hostInstance = await createActionDockHost({
+            autoLoadCurrentProject: false,
+            scanLinkedPackages: false,
+            packages: extraExplicitPackages.length > 0 ? extraExplicitPackages : undefined,
+            customHome: context?.customHome,
+            dataDir: effectiveDataDir,
+            platform,
+            eventSink: sharedEventSink,
+            workerExecutor,
+            upstreamConnector,
+            loadUpstreams: true,
+          });
+        } else {
+          hostInstance = await createActionDockHost({
+            projectRoot: hasExplicitDirs ? undefined : projectRoot || undefined,
+            projectDirs: hasExplicitDirs ? explicitDirs : undefined,
+            autoLoadCurrentProject: !isShared && !hasExplicitDirs,
+            scanLinkedPackages: shouldScanLinked,
+            packages:
+              allowlists.explicitPackages.length > 0 ? allowlists.explicitPackages : undefined,
+            customHome: context?.customHome,
+            dataDir: effectiveDataDir,
+            platform,
+            eventSink: sharedEventSink,
+            upstreamConnector,
+            loadUpstreams: true,
+          });
+        }
+
+        const viewPolicies = new Map<string, EffectiveServerPolicy>();
+
+        if (enableMcp) {
+          const eventBus = new InMemoryServerEventBus((err) => {
+            logErr(`[MCP Bus Error] ${err?.message || String(err)}`);
+          });
+
+          dualEra = createDualEraMcpHttpHandler({
+            bus: eventBus,
+            serverFactory: async ({ viewName, era }) => {
+              const view = viewPolicies.get(viewName) ?? { viewName };
+              return createActionDockMcpServer({
+                service: hostInstance!,
+                packageAllowlist: view.packageAllowlist,
+                actionAllowlist: view.actionAllowlist,
+                exposure,
+                protocolEra: era,
+                origin: createServerRunOrigin(view, "mcp"),
+              });
+            },
+            onerror: (err) => {
+              logErr(`[MCP HTTP Error] ${err?.message || String(err)}`);
+            },
+          });
+        }
+
+        if (reloadMode !== "off" && workerExecutor) {
+          const reloaderDirs = hasExplicitDirs
+            ? explicitDirs
+            : !isShared && projectRoot
+              ? [projectRoot]
+              : [];
+
+          reloader = new PackagesReloader({
+            dirs: reloaderDirs,
+            scanLinkedPackages: shouldScanLinked,
+            customHome: context?.customHome,
+            dataDir: effectiveDataDir,
+            registry: hostInstance as any,
+            workerExecutor,
+            reloadMode,
+            watchUpstreams: true,
+            onUpstreamsChanged: async () => {
+              const res = await hostInstance!.reloadUpstreamsAsync();
+              return {
+                tools: res.tools,
+                resources: res.resources,
+                prompts: res.prompts,
+                packageIds: res.packageIds,
+              };
+            },
+            onCatalogChange: (event) => {
+              if (!dualEra) return;
+              if (event.tools) {
+                dualEra.notify.toolsChanged();
+              }
+              if (event.resources) {
+                dualEra.notify.resourcesChanged();
+              }
+              if (event.prompts) {
+                dualEra.notify.promptsChanged();
+              }
+            },
+            onError: (err, ctxInfo) => {
+              const scope = ctxInfo?.packageId || ctxInfo?.path || "reloader";
+              logErr(`[Reloader:${scope}] ${err.message}`);
+            },
+            createRuntime: ({ packageRoot, projectConfig: pkgCfg, generationId, actionResolver }) =>
+              new DefaultPackageRuntime({
+                packageRoot,
+                projectConfig: pkgCfg,
+                generationId,
+                hostSessionId: (hostInstance as DefaultActionDockHost).hostSessionId,
+                actionResolver,
+                platform,
+                customHome: context?.customHome,
+                dataDir: effectiveDataDir,
+                eventSink: sharedEventSink,
+                recoverOrphans: true,
+              } as any),
+          });
+
+          await reloader.start();
+        }
+
+        const mcpHandlerFactory =
+          enableMcp && dualEra
+            ? (view: EffectiveServerPolicy) => {
+                const viewName = view.viewName ?? "default";
+                viewPolicies.set(viewName, view);
+                return async (req: Request, delegateCtx?: McpDelegateContext) => {
+                  if (reloader && reloadMode === "version") {
+                    await reloader.checkForUpdates().catch((err) => {
+                      logErr(
+                        `[Reloader] Version check failed: ${err instanceof Error ? err.message : String(err)}`
+                      );
+                    });
+                  }
+                  return dualEra!.fetch(req, {
+                    ...delegateCtx,
+                    viewName: delegateCtx?.viewName ?? viewName,
+                  });
+                };
+              }
+            : undefined;
+
+        if (autoIdle.enabled) {
+          idleTracker = new ServerIdleTracker({
+            enabled: true,
+            graceMs: autoIdle.graceMs,
+            onIdleTimeout: async () => {
+              logInfo(
+                `Idle timeout (${autoIdle.graceMs}ms) reached with zero active clients; shutting down gracefully.`
+              );
+              await shutdown("idle", true);
+            },
+          });
+        }
+
+        serverInstance = await startActionDockServer({
           port,
           host,
           token,
@@ -603,35 +1067,368 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           mcpHandlerFactory,
           tls,
           projectRoot: projectRoot || undefined,
-          service,
+          customHome: context?.customHome,
+          service: hostInstance,
           packageAllowlist: allowlists.packageAllowlist,
           actionAllowlist: allowlists.actionAllowlist,
           views: viewsConfig,
+          instanceId,
+          idleTracker,
+          onReload: async (payload) => {
+            const source = typeof payload?.source === "string" ? payload.source : undefined;
+            const packageId = typeof payload?.packageId === "string" ? payload.packageId : undefined;
+            if (source === "upstream") {
+              const upstreamResult = await hostInstance!.reloadUpstreamsAsync();
+              if (upstreamResult.tools && dualEra) {
+                dualEra.notify.toolsChanged();
+              }
+              logInfo(
+                `Reloaded upstreams: +${upstreamResult.added.length} ~${upstreamResult.reloaded.length} -${upstreamResult.removed.length}`
+              );
+              return { upstreams: upstreamResult };
+            }
+
+            const pkgSummary = reloader ? await reloader.reload(packageId) : undefined;
+            const upstreamResult = await hostInstance!.reloadUpstreamsAsync();
+            if (upstreamResult.tools && dualEra) {
+              dualEra.notify.toolsChanged();
+            }
+            logInfo(
+              `Reload completed (packages: ${pkgSummary ? `+${pkgSummary.added.length} ~${pkgSummary.reloaded.length} -${pkgSummary.removed.length}` : "static"}, upstreams: +${upstreamResult.added.length} ~${upstreamResult.reloaded.length} -${upstreamResult.removed.length})`
+            );
+            return {
+              ...(pkgSummary ? { packages: pkgSummary } : {}),
+              upstreams: upstreamResult,
+            };
+          },
+          onStop: async () => {
+            logInfo(`Received /_control/stop request; initiating graceful shutdown.`);
+            await shutdown("control-stop", true);
+          },
         });
 
-        printServeReadyBanner({
-          server,
-          host,
-          tls,
-          token,
-          allowQueryToken,
-          enableManagement,
-          enableMcp,
-          corsOrigins,
-          exposeDebugInfo,
-          projectRoot,
-          projectName,
-          resolvedPackageIds: allowlists.resolvedPackageIds,
-          actionAllowlist: allowlists.actionAllowlist,
-          viewsConfig,
-          maxBodyOption: options.maxBody,
-          context,
-        });
+        if (serverName) {
+          const record = createServerRegistryRecord({
+            name: serverName,
+            instanceId,
+            pid: process.pid,
+            url: serverInstance.url,
+            token: token ?? "",
+            reusable: isShared,
+          });
+          await writeServerRecord(record, { customHome: context?.customHome });
+          registryWritten = true;
+        }
 
-        registerStopSignalHandler(server, `ActionDock server`, context);
+        if (idleTracker) {
+          idleTracker.arm();
+        }
+
+        if (rotatingLogWriter) {
+          logInfo(
+            `Started ActionDock server '${serverName || "default"}' (${instanceId}) at ${serverInstance.url} [shared=${isShared}, reload=${reloadMode}, exposure=${exposure}]`
+          );
+        } else {
+          printServeReadyBanner({
+            server: serverInstance,
+            host,
+            tls,
+            token,
+            allowQueryToken,
+            enableManagement,
+            enableMcp,
+            corsOrigins,
+            exposeDebugInfo,
+            projectRoot,
+            projectName,
+            resolvedPackageIds: allowlists.resolvedPackageIds,
+            actionAllowlist: allowlists.actionAllowlist,
+            viewsConfig,
+            maxBodyOption: options.maxBody,
+            reloadMode,
+            exposure,
+            isShared,
+            serverName,
+            context,
+          });
+        }
+
+        process.once("SIGINT", () => {
+          void shutdown("SIGINT", true);
+        });
+        process.once("SIGTERM", () => {
+          void shutdown("SIGTERM", true);
+        });
       } catch (err: any) {
-        await service.close().catch(() => {});
+        await shutdown("startup-error", false).catch(() => {});
         throw new ExecutionError(`Failed to start ActionDock server: ${err.message}`, err);
       }
+    });
+
+  // -------------------------------------------------------------------------
+  // ad serve ps [--json]
+  // -------------------------------------------------------------------------
+  serveCommand
+    .command("ps")
+    .description("List registered local ActionDock servers and their live status")
+    .option("--json", "Output as JSON")
+    .action(async (rawOptions: any, cmd: Command) => {
+      const options = getEffectiveOptions(rawOptions, cmd);
+      const records = await listServerRecords({ customHome: context?.customHome });
+
+      const items = await Promise.all(
+        records.map(async (record) => {
+          const live = await checkServerLiveness(record);
+          return {
+            name: record.name,
+            status: live.alive ? "alive" : "stale",
+            pid: record.pid,
+            url: record.url,
+            instanceId: record.instanceId,
+            reusable: record.reusable,
+            startedAt: record.startedAt,
+            ...(live.alive && typeof live.health?.uptime === "number"
+              ? { uptimeSeconds: Math.round(live.health.uptime) }
+              : {}),
+            ...(!live.alive ? { reason: live.reason } : {}),
+          };
+        })
+      );
+
+      renderResult(
+        { servers: items },
+        {
+          json: options.json,
+          humanFormatter: () => {
+            if (items.length === 0) {
+              return "No registered ActionDock servers found.";
+            }
+            const lines: string[] = [`Registered ActionDock Servers (${items.length}):`];
+            for (const item of items) {
+              const extra = item.status === "alive"
+                ? `reusable=${item.reusable}`
+                : `reusable=${item.reusable}, reason=${item.reason}`;
+              lines.push(
+                `  - ${item.name} [${item.status}] pid=${item.pid} ${item.url} (${extra})`
+              );
+            }
+            return lines.join("\n");
+          },
+          context,
+        }
+      );
+    });
+
+  // -------------------------------------------------------------------------
+  // ad serve reload [name]
+  // -------------------------------------------------------------------------
+  serveCommand
+    .command("reload [name]")
+    .description("Trigger hot reload on a running ActionDock server (default: local-shared)")
+    .option("-P, --package <package-id>", "Reload a specific package ID")
+    .option("--json", "Output as JSON")
+    .action(async (name: string | undefined, rawOptions: any, cmd: Command) => {
+      const options = getEffectiveOptions(rawOptions, cmd);
+      const serverName = assertValidServerName(name || LOCAL_SHARED_SERVER_NAME);
+
+      const record = await readServerRecord(serverName, { customHome: context?.customHome });
+      if (!record) {
+        throw new ActionDockError(
+          NOT_FOUND,
+          `Server '${serverName}' is not registered in servers directory`
+        );
+      }
+
+      const live = await checkServerLiveness(record);
+      if (!live.alive) {
+        throw new ExecutionError(
+          `Server '${serverName}' is not running (${live.reason}: ${live.detail || "unreachable"})`
+        );
+      }
+
+      const baseUrl = record.url.replace(/\/+$/, "");
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      };
+      if (record.token) {
+        headers.Authorization = `Bearer ${record.token}`;
+      }
+
+      const bodyPayload = options.package ? { packageId: String(options.package) } : {};
+      const res = await fetch(`${baseUrl}/_control/reload`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(bodyPayload),
+      });
+
+      const responseJson: any = await res.json().catch(() => ({}));
+      if (!res.ok || responseJson?.ok === false) {
+        const errMsg =
+          responseJson?.error?.message || `HTTP ${res.status} while reloading '${serverName}'`;
+        throw new ExecutionError(`Failed to reload server '${serverName}': ${errMsg}`, responseJson);
+      }
+
+      const payload = {
+        ok: true,
+        name: serverName,
+        url: record.url,
+        ...responseJson,
+      };
+
+      renderResult(payload, {
+        json: options.json,
+        humanFormatter: () => {
+          const lines: string[] = [`[OK] Reloaded server '${serverName}' (${record.url})`];
+          if (responseJson?.packages) {
+            const p = responseJson.packages;
+            lines.push(
+              `  Packages:  +${p.added?.length ?? 0} added, ~${p.reloaded?.length ?? 0} reloaded, -${p.removed?.length ?? 0} removed`
+            );
+          }
+          if (responseJson?.upstreams) {
+            const u = responseJson.upstreams;
+            lines.push(
+              `  Upstreams: +${u.added?.length ?? 0} added, ~${u.reloaded?.length ?? 0} reloaded, -${u.removed?.length ?? 0} removed`
+            );
+          }
+          return lines.join("\n");
+        },
+        context,
+      });
+    });
+
+  // -------------------------------------------------------------------------
+  // ad serve stop [name]
+  // -------------------------------------------------------------------------
+  serveCommand
+    .command("stop [name]")
+    .description("Gracefully drain and stop a running ActionDock server (default: local-shared)")
+    .option("--json", "Output as JSON")
+    .action(async (name: string | undefined, rawOptions: any, cmd: Command) => {
+      const options = getEffectiveOptions(rawOptions, cmd);
+      const serverName = assertValidServerName(name || LOCAL_SHARED_SERVER_NAME);
+
+      const record = await readServerRecord(serverName, { customHome: context?.customHome });
+      if (!record) {
+        throw new ActionDockError(
+          NOT_FOUND,
+          `Server '${serverName}' is not registered in servers directory`
+        );
+      }
+
+      const live = await checkServerLiveness(record);
+      if (!live.alive) {
+        await removeServerRecord(serverName, {
+          customHome: context?.customHome,
+          expectedInstanceId: record.instanceId,
+        });
+        const stalePayload = {
+          ok: true,
+          name: serverName,
+          stopped: true,
+          wasStale: true,
+          reason: live.reason,
+        };
+        renderResult(stalePayload, {
+          json: options.json,
+          humanFormatter: () =>
+            `[OK] Cleaned up stale registry entry for '${serverName}' (reason: ${live.reason}).`,
+          context,
+        });
+        return;
+      }
+
+      const baseUrl = record.url.replace(/\/+$/, "");
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+      if (record.token) {
+        headers.Authorization = `Bearer ${record.token}`;
+      }
+
+      const res = await fetch(`${baseUrl}/_control/stop`, {
+        method: "POST",
+        headers,
+      });
+      const responseJson: any = await res.json().catch(() => ({}));
+      if (!res.ok || responseJson?.ok === false) {
+        const errMsg =
+          responseJson?.error?.message || `HTTP ${res.status} while stopping '${serverName}'`;
+        throw new ExecutionError(`Failed to stop server '${serverName}': ${errMsg}`, responseJson);
+      }
+
+      const exited = await waitForServerExit(record, 5_000);
+      const payload = {
+        ok: true,
+        name: serverName,
+        pid: record.pid,
+        stopped: exited,
+        stopping: !exited,
+      };
+
+      renderResult(payload, {
+        json: options.json,
+        humanFormatter: () =>
+          exited
+            ? `[OK] Stopped server '${serverName}' (pid=${record.pid}).`
+            : `[OK] Stop signal acknowledged by server '${serverName}' (pid=${record.pid}, draining).`,
+        context,
+      });
+    });
+
+  // -------------------------------------------------------------------------
+  // ad serve logs [name] [-n, --lines <count>]
+  // -------------------------------------------------------------------------
+  serveCommand
+    .command("logs [name]")
+    .description("View bounded rotating logs for a detached ActionDock server (default: local-shared)")
+    .option("-n, --lines <count>", "Number of trailing log lines to display")
+    .option("--json", "Output as JSON")
+    .action(async (name: string | undefined, rawOptions: any, cmd: Command) => {
+      const options = getEffectiveOptions(rawOptions, cmd);
+      const serverName = assertValidServerName(name || LOCAL_SHARED_SERVER_NAME);
+
+      let maxLines: number | undefined;
+      if (options.lines !== undefined) {
+        const parsed = Number.parseInt(String(options.lines), 10);
+        if (!Number.isFinite(parsed) || parsed < 0 || !/^\d+$/.test(String(options.lines).trim())) {
+          throw new ArgumentError(`Invalid --lines value '${options.lines}': expected a non-negative integer`);
+        }
+        maxLines = parsed;
+      }
+
+      const logPath = resolveServerLogPath(serverName, context?.customHome);
+      const backupPath = `${logPath}.1`;
+      const hasLogFile = existsSync(logPath) || existsSync(backupPath);
+      const content = hasLogFile
+        ? await readRotatingServerLogs(logPath, { maxLines })
+        : "";
+
+      const lines = content
+        ? (content.endsWith("\n") ? content.slice(0, -1) : content).split("\n")
+        : [];
+
+      const payload = {
+        name: serverName,
+        logPath,
+        exists: hasLogFile,
+        lineCount: lines.length,
+        content,
+      };
+
+      renderResult(payload, {
+        json: options.json,
+        humanFormatter: () => {
+          if (!hasLogFile) {
+            return `No rotating log file found for server '${serverName}' at ${logPath}.\nForeground 'ad serve' writes logs strictly to stdout/stderr.`;
+          }
+          if (!content) {
+            return `(Log file '${logPath}' is empty)`;
+          }
+          return content.endsWith("\n") ? content.slice(0, -1) : content;
+        },
+        context,
+      });
     });
 }

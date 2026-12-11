@@ -11,7 +11,7 @@ import type { Command } from "commander";
 import { ArgumentError, packageNotFoundError } from "../../errors";
 import { writeStdout } from "../../renderer";
 import type { CliContext } from "../../types";
-import { applyTargetOptions, getEffectiveOptions, withService } from "../../utils";
+import { applyTargetOptions, getEffectiveOptions, resolveUpstreamPackageEntry, withService } from "../../utils";
 import { resolveRemoteConfigScope } from "./remote-helper";
 
 /**
@@ -37,7 +37,11 @@ export function registerConfigDeleteCommand(configCmd: Command, context?: CliCon
       }
       assertConcreteConfigKey(key);
 
-      const root = resolvePackageRoot(options.package);
+      const root = resolvePackageRoot(options.package, undefined, context?.customHome);
+      const upstreamEntry =
+        !options.global && !root && options.package
+          ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+          : undefined;
 
       await withService(
         options,
@@ -52,6 +56,12 @@ export function registerConfigDeleteCommand(configCmd: Command, context?: CliCon
           if (options.global) {
             await service.management?.config.delete("global", key);
             writeStdout(`[OK] Global configuration '${key}' deleted`, context);
+            return;
+          }
+
+          if (upstreamEntry) {
+            await service.management?.config.delete(upstreamEntry.packageId, key);
+            writeStdout(`[OK] Configuration '${key}' deleted for package '${upstreamEntry.packageId}'`, context);
             return;
           }
 

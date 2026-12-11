@@ -235,6 +235,13 @@ const COMMAND_DECLARATIONS: CommandDeclaration[] = [
     loader: "./mcp",
     registerFn: "registerMcpCommands",
   },
+  {
+    name: "upstream",
+    spec: "upstream",
+    description: "Manage external MCP upstreams (add, import, sync, list, remove)",
+    loader: "./upstream",
+    registerFn: "registerUpstreamCommands",
+  },
 ];
 
 const RUNTIME_EXECUTABLES = new Set(["node", "bun", "tsx", "deno"]);
@@ -473,5 +480,7 @@ export const registerStateCommands = (program: Command, context?: CliContext) =>
   importCommandModule("./state").then((m) => m.registerStateCommands(program, context));
 export const registerTestCommand = (program: Command) =>
   importCommandModule("./test").then((m) => m.registerTestCommand(program));
+export const registerUpstreamCommands = (program: Command, context?: CliContext) =>
+  importCommandModule("./upstream").then((m) => m.registerUpstreamCommands(program, context));
 export const registerValidateCommand = (program: Command, context?: CliContext) =>
   importCommandModule("./validate").then((m) => m.registerValidateCommand(program, context));

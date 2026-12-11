@@ -11,7 +11,79 @@ import {
   loadManifest,
   loadPlaybooks,
 } from "@actiondock/core/project";
+import {
+  buildUpstreamProjectConfig,
+  getUpstreamsConfigPath,
+  listUpstreamEntries,
+  loadUpstreamSnapshot,
+  type ResolvedUpstreamEntry,
+  type UpstreamSnapshot,
+} from "@actiondock/core/upstream";
 import type { AggregatedPackage, CliContext, ProjectDetailInfo } from "../types";
+
+/**
+ * 依据静态上游配置与工具快照构造离线 `ProjectDetailInfo`（零网络、零子进程）。
+ */
+export function getUpstreamPackageDetailInfo(
+  entry: ResolvedUpstreamEntry,
+  customHome?: string
+): ProjectDetailInfo {
+  let snapshot: UpstreamSnapshot | undefined;
+  try {
+    snapshot = loadUpstreamSnapshot(entry.name, customHome);
+  } catch {
+    snapshot = undefined;
+  }
+  const config = buildUpstreamProjectConfig(entry, snapshot);
+  const actionsMap = new Map<string, { id: string; description?: string }>();
+  if (config.actions) {
+    for (const [id, item] of Object.entries(config.actions)) {
+      actionsMap.set(id, {
+        id,
+        description: item.description,
+      });
+    }
+  }
+  return {
+    id: config.id,
+    name: config.name || config.id,
+    version: config.version || "0.0.0",
+    description: config.description,
+    projectRoot: `${getUpstreamsConfigPath(customHome)}#${entry.name}`,
+    actionsDir: "upstream",
+    playbooksDir: "upstream",
+    actionsCount: actionsMap.size,
+    playbooksCount: 0,
+    actions: Array.from(actionsMap.keys()),
+    playbooks: [],
+    configDeclared: config.config ? Object.keys(config.config) : [],
+    configDef: config.config,
+    actionsMap,
+    playbooksMap: new Map(),
+  };
+}
+
+/**
+ * 依据静态上游配置与工具快照构造离线 `AggregatedPackage` 摘要。
+ */
+export function getUpstreamPackageSummary(
+  entry: ResolvedUpstreamEntry,
+  customHome?: string
+): AggregatedPackage {
+  const detail = getUpstreamPackageDetailInfo(entry, customHome);
+  return {
+    id: detail.id,
+    name: detail.name,
+    version: detail.version,
+    description: detail.description,
+    path: detail.projectRoot,
+    actionsCount: detail.actionsCount,
+    playbooksCount: 0,
+    actions: detail.actions,
+    playbooks: [],
+    configDeclared: detail.configDeclared,
+  };
+}
 
 /**
  * 装配单个工程的详情自省信息（清单、动作映射与 Playbook 映射）。
@@ -128,6 +200,23 @@ export function scanLocalAggregatedPackages(context?: CliContext): {
         `[actiondock] Warning: Skipped linked package at '${pkg.path}' while aggregating packages: ${err?.message || String(err)}\n`
       );
     }
+  }
+
+  // 合并已启用的外部 MCP 上游虚拟包（纯静态读取 upstreams.json + upstream-snapshots，零网络零子进程）
+  try {
+    const seenIds = new Set(aggregated.map((p) => p.id));
+    const upstreams = listUpstreamEntries(context?.customHome, { includeDisabled: false });
+    for (const entry of upstreams) {
+      if (seenIds.has(entry.packageId)) {
+        continue;
+      }
+      aggregated.push(getUpstreamPackageSummary(entry, context?.customHome));
+      seenIds.add(entry.packageId);
+    }
+  } catch (err: any) {
+    process.stderr.write(
+      `[actiondock] Warning: Skipped external MCP upstreams while aggregating packages: ${err?.message || String(err)}\n`
+    );
   }
 
   return { currentRoot, aggregated };

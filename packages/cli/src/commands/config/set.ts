@@ -5,7 +5,13 @@ import type { Command } from "commander";
 import { ArgumentError, ExecutionError, notInProjectError, packageNotFoundError } from "../../errors";
 import { writeStdout } from "../../renderer";
 import type { CliContext } from "../../types";
-import { applyTargetOptions, getEffectiveOptions, resolveTargetFromOptions, withService } from "../../utils";
+import {
+  applyTargetOptions,
+  getEffectiveOptions,
+  resolveTargetFromOptions,
+  resolveUpstreamPackageEntry,
+  withService,
+} from "../../utils";
 import { addStoredValueOptions, splitStoredValueArgs } from "../../utils/value-input";
 import { hasStoredValueInput, resolveStoredValue } from "../../services/value-input";
 import { promptBrowserSecret } from "../../services/browser-secret-input";
@@ -65,17 +71,25 @@ export function registerConfigSetCommand(
         const root = !isGlobal
           ? resolvePackageRoot(options.package, undefined, context?.customHome)
           : null;
+        const upstreamEntry =
+          !isGlobal && !root && options.package
+            ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+            : undefined;
 
         if (!isGlobal) {
-          if (options.package && !root) {
+          if (options.package && !root && !upstreamEntry) {
             throw packageNotFoundError(options.package);
           }
-          if (!root) {
+          if (!root && !upstreamEntry) {
             throw notInProjectError("Please specify -P, --package <id> or cd into a package directory.");
           }
         }
 
-        const scopeId = root ? loadProjectConfig(root).id : "global";
+        const scopeId = upstreamEntry
+          ? upstreamEntry.packageId
+          : root
+            ? loadProjectConfig(root).id
+            : "global";
         const targetLabel = isGlobal
           ? "全局配置（可能影响多个包，同名包级配置优先）"
           : `包：${scopeId}`;
@@ -137,14 +151,23 @@ export function registerConfigSetCommand(
       const explicit = hasStoredValueInput(input);
       const decoded = explicit ? await resolveStoredValue(input, context) : undefined;
       const root = !options.global && !options.profile && !options.server
-        ? resolvePackageRoot(options.package) : null;
+        ? resolvePackageRoot(options.package, undefined, context?.customHome) : null;
+      const upstreamEntry = !options.global && !options.profile && !options.server && !root && options.package
+        ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+        : undefined;
       await withService(options, context, async (service, target) => {
-        if (target.type !== "remote" && !options.global && options.package && !root) {
+        if (target.type !== "remote" && !options.global && options.package && !root && !upstreamEntry) {
           throw packageNotFoundError(options.package);
         }
         const packageId = target.type === "remote"
           ? resolveRemoteConfigScope(options).packageId || ""
-          : options.global || !root ? "global" : loadProjectConfig(root).id;
+          : options.global
+            ? "global"
+            : upstreamEntry
+              ? upstreamEntry.packageId
+              : !root
+                ? "global"
+                : loadProjectConfig(root).id;
         let value = decoded;
         if (!explicit) {
           value = await resolveStoredValue(input, context, async () => {

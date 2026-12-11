@@ -13,6 +13,13 @@ import {
   resolveTarget,
   type ResolvedTarget,
 } from "@actiondock/core/profile";
+import {
+  getUpstreamEntry,
+  isUpstreamPackageId,
+  parseUpstreamNameFromPackageId,
+  type ResolvedUpstreamEntry,
+  type UpstreamMcpConnector,
+} from "@actiondock/core/upstream";
 import type { Command } from "commander";
 import { ArgumentError } from "../errors";
 import type { CliContext } from "../types";
@@ -125,6 +132,10 @@ export async function withService(
     allowInstall?: boolean;
     /** 本地包按需准备拦截器（仅 local 分支使用，首次 import 前按需触发） */
     prepareLocalPackage?: LocalPackagePreparer;
+    /** 可选外部 MCP 上游连接器（用于本地 ad run 在进程内或顺路复用共享池执行 mcp.*） */
+    upstreamConnector?: UpstreamMcpConnector;
+    /** 是否从静态快照加载已启用的外部 MCP 上游虚拟包（本地分支默认 true，零网络零子进程） */
+    loadUpstreams?: boolean;
   }
 ): Promise<void> {
   const resolved = resolveTargetFromOptions(options, context);
@@ -171,6 +182,12 @@ export async function withService(
           ...(localOptions?.prepareLocalPackage !== undefined
             ? { prepareLocalPackage: localOptions.prepareLocalPackage }
             : undefined),
+          hostOptions: {
+            loadUpstreams: localOptions?.loadUpstreams ?? true,
+            ...(localOptions?.upstreamConnector
+              ? { upstreamConnector: localOptions.upstreamConnector }
+              : undefined),
+          },
         });
 
   try {
@@ -182,11 +199,29 @@ export async function withService(
 
 /**
  * 目标包根目录解析（含 -P 显式寻址与当前工程回退）。
- * 供命令在创建 Target 前统一完成包寻址，返回 null 表示当前目录无工程。
+ * 供命令在创建 Target 前统一完成包寻址，返回 null 表示当前目录无工程或目标非磁盘包。
  */
-export function resolveLocalPackageRoot(pkgId?: string): string | null {
+export function resolveLocalPackageRoot(pkgId?: string, customHome?: string): string | null {
   if (pkgId) {
-    return resolvePackageRoot(pkgId);
+    return resolvePackageRoot(pkgId, undefined, customHome);
   }
   return findProjectRoot();
+}
+
+/**
+ * 解析外部 MCP 上游虚拟包条目（形如 `mcp.<name>`）。
+ * 非上游包标识或未登记时返回 undefined（不触发任何网络或子进程操作）。
+ */
+export function resolveUpstreamPackageEntry(
+  pkgId?: string,
+  customHome?: string
+): ResolvedUpstreamEntry | undefined {
+  if (!pkgId || !isUpstreamPackageId(pkgId)) {
+    return undefined;
+  }
+  const upstreamName = parseUpstreamNameFromPackageId(pkgId);
+  if (!upstreamName) {
+    return undefined;
+  }
+  return getUpstreamEntry(upstreamName, customHome);
 }
