@@ -33,7 +33,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 ### 远程连接与目标通用选项
 
-所有支持连接远程服务端的命令均挂载如下选项：
+所有支持连接远程服务端的命令（包括 `run`、`runs`、`state`、`config`、`doctor`、`info`、`list`、`describe`、`playbook` 与 `mcp`）均挂载如下选项：
 
 - `-p, --profile <name>`：指定已注册的环境配置名称。
 - `-s, --server <url>`：指定远程服务基础 URL。支持 HTTP 与 HTTPS。
@@ -469,27 +469,31 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
 
 ### 协议集成与微服务
 
-- 启动 MCP 服务 (`ad mcp`)：
+- 启动 MCP STDIO 入口 (`ad mcp`)：
   ```bash
-  # 瘦 STDIO 桥接接入本机共享聚合服务（多 IDE 推荐）
-  ad mcp --connect local-shared [--exposure flat|gateway]
-  # STDIO 传输模式（默认，-d 可重复指定单包或工作区目录）
-  ad mcp [-d, --dir <path>] [--package <package-id>] [--all] [--exposure flat|gateway] [--timeout <duration>] [--allow-insecure-http]
-  # HTTP 传输微服务模式
-  ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [--token-env <env>] [--allow-insecure-no-auth] [--allow-insecure-http] [--allow-query-token] [--cors-origin <origin>] [--max-body <size>] [-d, --dir <path>] [--package <package-id>] [--all] [--exposure flat|gateway] [--timeout <duration>]
+  # 默认本机共享桥接（无论当前工作目录为何，始终连接或按需拉起 local-shared）
+  ad mcp [--exposure flat|gateway]
+  # 远端服务桥接（支持 /views/<view> 虚拟视图地址）
+  ad mcp -p <profile> [--exposure flat|gateway]
+  ad mcp -s <url> [-t <token>] [-k, --insecure] [--allow-insecure-http] [--exposure flat|gateway]
+  # 本地独立隔离 STDIO 进程（不接入 local-shared）
+  ad mcp [-d, --dir <path>] [-P, --package <package-id>] [--all] [--standalone] [--exposure flat|gateway] [--timeout <duration>] [--data-dir <path>]
   ```
-  - 瘦 STDIO 桥接（`--connect local-shared`）：自动发现或持异步锁按需拉起 `local-shared`，维持持久通知长流（按需拉起时活跃数归零经默认 60 秒宽限期自动退出；该宽限期在桥接路径固定为默认值，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）。后端意外重启换端口时，仅对尚未发出的新请求重连并补发 `list_changed`；在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  `ad mcp` 是全仓唯一的 STDIO 入口命令，采用全仓统一目标选项并实施严格三分支分发：
+  - 默认本机共享桥接（未传入 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone`）：无论 `process.cwd()` 为何，始终作为瘦 STDIO 桥接自动发现或持异步锁按需拉起 `local-shared`，并在 STDIO 与 `/mcp`、`/mcp/flat` 或 `/mcp/gateway` 之间维持持久通知长流。多个 IDE 可在同一 `local-shared` 上并发使用 `flat` 与 `gateway` 暴露模式。按需拉起时活跃数归零经默认 60 秒宽限期自动退出（需要调整宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）。后端意外重启换端口时，仅对尚未发出的新请求重连、重放缓存握手并补发 `list_changed`；在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  - 远端服务桥接（传入 `-p, --profile` 或 `-s, --server`）：跳过本机运行态文件与启动锁，将任意远端 `ad serve`（含 `/views/<view>` 虚拟视图 URL）桥接为本机 STDIO。严禁与 `-d`/`-P`/`--all`/`--standalone`/`--data-dir` 混用；非回环明文 `http://` 默认抛出 `INSECURE_TRANSPORT`（仅 `--allow-insecure-http` 豁免）；支持 `-k, --insecure` 忽略内网自签名证书；若目标不支持 `/mcp/gateway` 返回 404，立即显式报错绝不静默降级至 `flat`；在途 `tools/call` 断链同样返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
+  - 本地独立隔离 STDIO（传入 `-d, --dir`、`-P, --package`、`--all` 或 `--standalone`）：启动生命周期与当前客户端绑定的独立隔离进程，不接入 `local-shared`。严禁与 `-p`/`-s`/`-t`/`-k`/`--allow-insecure-http` 混用。
   - 暴露模式（`--exposure flat|gateway`）：默认 `flat` 平铺全部授权工具；`gateway` 仅注册 `search_actions`（分页默认 20 / 上限 50）、`describe_action`、`run_action` 与 `read_playbook` 四个受策略约束的元工具。
-  - 命令入口即授权边界：命令入口显式授权执行环境。`--package` 声明整包授权白名单。`--all` 显式授权全部包。未指定 `--package` 时，命令入口显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主的实际边界，不是代码沙箱。显式 `-d` 指向不存在或空目录时立即报错退出。
+  - 命令入口即授权边界：本地独立 STDIO 模式由命令入口显式授权执行环境。`-P, --package` 声明整包授权白名单，`--all` 显式授权全部包，`-d` / `--standalone` 显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主的实际边界，不是代码沙箱。显式 `-d` 指向不存在或空目录时立即报错退出。HTTP 形态的 MCP 服务端统一由 `ad serve`（含 `--mcp-only`）提供。
 
-- 启动远程调度 HTTP/HTTPS 微服务 (`ad serve`)：
+- 启动远程调度 HTTP/HTTPS 与 MCP 微服务 (`ad serve`)：
   ```bash
-  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--mcp-only] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
   ```
-  服务支持 HTTPS 模式、双代次双向 MCP（2026 与 2025）、回环 `Host`/`Origin` 防 DNS Rebinding 保护与单宿主 Worker 线程热换代。传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产证书。
+  `ad serve` 是全仓唯一的 HTTP 与 MCP 服务端（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`）。服务支持 HTTPS 模式、双代次双向 MCP（2026 与 2025）、根路径与视图路径多暴露端点（`/mcp`、`/mcp/flat`、`/mcp/gateway` 及 `/views/<view>/mcp*`，共享同一 `InMemoryServerEventBus` 且 2025 会话严格绑定 `(viewName, exposure)`）、回环 `Host`/`Origin` 防 DNS Rebinding 保护与单宿主 Worker 线程热换代。传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产证书。
   - 参数说明：
     - `-P, --package <package-id>`：限制服务对外暴露的包白名单。授予所列整包全部动作。可多次指定或使用逗号分隔。未授权的包级访问返回 403 `PACKAGE_NOT_ALLOWED`。`-P '*'` 显式允许全量访问，但不开启管理端点。
-    - `-A, --action <action-ref>`：限制服务对外暴露的动作白名单。仅接受 `packageId/actionId` 全限定精确引用。可多次指定或使用逗号分隔。未授权动作的详情与执行均返回 403 错误（`ACTION_FORBIDDEN`）。执行记录列表与取消同样受授权限制。内嵌 `/mcp` 端点同步过滤工具列表。
+    - `-A, --action <action-ref>`：限制服务对外暴露的动作白名单。仅接受 `packageId/actionId` 全限定精确引用。可多次指定或使用逗号分隔。未授权动作的详情与执行均返回 403 错误（`ACTION_FORBIDDEN`）。执行记录列表与取消同样受授权限制。内嵌 `/mcp*` 端点同步过滤工具列表。
     - `--views-file <path>`：指定虚拟投影视图配置文件的路径。单个服务端口可划分多个具备独立令牌与权限的视图。文件支持对象、数组或包裹形态。同名视图按字段覆盖合并。系统不会静默移除安全字段。
     - `--views <json>`：以内联 JSON 字符串形式指定视图配置。优先级高于 `--views-file`。
     - 视图授权策略：视图以 `packageAllowlist` 与 `actionAllowlist` 声明范围。两份白名单取并集。`actionAllowlist` 仅接受全限定引用。若两份白名单均无授权，清单为空，系统拒绝执行请求。`packageAllowlist: ["*"]` 显式允许全量访问。
@@ -502,10 +506,11 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
     - `--tls-cert <path>`、`--tls-key <path>`：指定生产 TLS 证书与私钥路径。
     - `--allow-query-token`：允许通过 URL 查询参数 `?token=...` 传递令牌。
     - `--allow-insecure-no-auth`：允许在非回环地址下不启用令牌鉴权启动。
-    - `--no-mcp`：禁用服务内嵌的 `/mcp` 协议端点。
+    - `--no-mcp`：禁用服务内嵌的 `/mcp*` 协议端点。
+    - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*` 路由，所有 `/api/v2/*` 路由返回 404。与 `--shared` 严格互斥（混用报参数错误）。
     - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代（`dev` | `version` | `off`；`--shared` 默认 `version`，普通服务默认 `off`）。
-    - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。
-    - `--exposure <mode>`：切换内嵌 MCP 端点的暴露模式（`flat` | `gateway`，默认 `flat`）。
+    - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。与 `--mcp-only` 严格互斥。
+    - `--exposure <mode>`：配置 `/mcp` 与 `/views/<view>/mcp` 的默认暴露模式（`flat` | `gateway`，默认 `flat`）；显式路径 `/mcp/flat` 与 `/mcp/gateway`（及视图对应子路径）始终同时可用。
     - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，期间再来任何连接或请求即取消计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
     - `-d, --dir <path>`：指定单包目录或包含多个子包的工作区目录，可多次传入（同时支持源码型 Skill 与普通 Action 包）。显式路径不存在或未发现任何包时立即报错退出。
     - `--data-dir <path>`：指定运行时 SQLite 数据库存储目录。

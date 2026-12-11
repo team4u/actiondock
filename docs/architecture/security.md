@@ -28,7 +28,7 @@ Action 运行系统命令时可调起外部操作系统进程。
 
 ## 远程网络服务安全体系
 
-通过 `ad serve` 启动 HTTP 服务或通过 `ad mcp serve --port <port>` 暴露服务时，引擎实施安全防护：
+通过 `ad serve`（含 `--mcp-only` 纯协议服务模式）暴露 HTTP 与 MCP 服务时，引擎实施统一安全防护：
 
 - 非回环地址强制 Token 认证：
   - 服务端绑定至非回环地址（如 `0.0.0.0` 或公网 IP）时，强制要求显式配置访问 Token。
@@ -57,14 +57,15 @@ Action 运行系统命令时可调起外部操作系统进程。
   - 自动枚举自签名证书：开发模式传入 `--https` 时，在本地资产目录签发 X.509 证书。系统自动聚合 `localhost`、`127.0.0.1`、`::1`、系统主机名与网卡 IP 作为主题备用名称（SAN），避免握手失败。
   - 原子写入与权限保护：私钥文件创建时配置权限 `0o600`（仅当前用户读写），证书目录配置 `0o700`。写入过程配合原子重命名操作，防止并发竞争损坏私钥。
   - 临期自动轮换：加载本地缓存证书时解析过期时间与备用名称。剩余有效期小于 7 天或当前主机未包含在证书中时，系统自动重新签发并更新缓存。
-  - 客户端传输断言防御：请求携带鉴权令牌且目标为非回环明文 HTTP 时，客户端默认阻断并返回错误。调用方须启用 HTTPS 或传入豁免选项（`-k, --insecure` 或 `--allow-insecure-http`）。
+  - 客户端传输断言防御：请求携带鉴权令牌且目标为非回环明文 HTTP 时（含 `ad mcp -p` / `-s` 远端桥接模式），客户端默认阻断并返回 `INSECURE_TRANSPORT` 错误。调用方须启用 HTTPS 或传入豁免选项（`-k, --insecure` 或 `--allow-insecure-http`）。
 - CORS 严格白名单与回环防 DNS Rebinding 机制：
   - 系统默认关闭跨域资源共享，仅当启动参数显式配置来源白名单时返回跨域响应头。
   - CORS 响应头自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version`，并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。
-  - 监听回环地址（`localhost`、`127.0.0.1`、`[::1]`）时，服务端对 REST 路由与 `/mcp` 端点强制执行零依赖 `Host` 与 `Origin` 校验，拒绝非回环 `Host`、畸形来源与 `null` 来源，防范 DNS Rebinding 攻击。
-  - 2025 有状态 MCP 会话严格将 `Mcp-Session-Id` 绑定至创建时的 `viewName`，跨视图复用会话直接返回 403 或 404。
-- 公网默认隔离与本机共享实例边界：
-  - 普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用；仅 `ad serve --shared` 与 `ad mcp --connect local-shared` 注册 `local-shared`（`reusable: true`），强制绑定 `127.0.0.1:0`、自动启用高熵令牌鉴权并强制关闭查询参数令牌（`allowQueryToken: false`）。
+  - 监听回环地址（`localhost`、`127.0.0.1`、`[::1]`）时，服务端对 REST 路由与 `/mcp*` 端点强制执行零依赖 `Host` 与 `Origin` 校验，拒绝非回环 `Host`、畸形来源与 `null` 来源，防范 DNS Rebinding 攻击。
+  - 2025 有状态 MCP 会话严格将 `Mcp-Session-Id` 绑定至创建时的 `(viewName, exposure)`，跨视图或跨暴露模式（例如将 `/mcp/flat` 会话复用于 `/mcp/gateway`）复用会话直接返回 403，未知或过期会话返回 404。
+- 公网默认隔离、纯 MCP 模式与本机共享实例边界：
+  - 普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用；传入 `--mcp-only` 时仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*`（根路径及视图子路径），并令所有 `/api/v2/*` 返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托）。
+  - 仅 `ad serve --shared` 与默认 `ad mcp` 注册 `local-shared`（`reusable: true`），强制绑定 `127.0.0.1:0`、自动启用高熵令牌鉴权并强制关闭查询参数令牌（`allowQueryToken: false`）。
   - 本机共享运行态文件 `~/.actiondock/servers/local-shared.json` 在 Unix 平台以 `0600` 权限原子写入，后台轮转日志严格限制为双文件 5 MiB 上限；控制端点 `POST /_control/reload` 与 `POST /_control/stop` 仅接受回环来源与管理级 Bearer 令牌。
 - 访问白名单机制：
   - 支持通过全局参数（`-P, --package` 与 `-A, --action`）声明授权。支持通过虚拟视图配置（`packageAllowlist` 与 `actionAllowlist`）声明授权。
@@ -79,7 +80,7 @@ Action 运行系统命令时可调起外部操作系统进程。
   - 管理端点门禁机制：系统配置与持久化状态端点（`/api/v2/config` 与 `/api/v2/state`）默认关闭。仅在生效策略显式开启 `enableManagement: true` 时放行，否则统一返回 403 `CAPABILITY_UNAVAILABLE`。全量访问不自动开启管理能力。未指定包时仅从整包授权中解析目标。单动作授权不推导管理权限。
   - 破坏性历史维护门禁：受限授权下，历史清理必须限定至整包授权或已授权单动作。系统禁止无范围清理，禁止对单动作授权包整包清理。全局 `runs/clean-expired` 仅全量授权可调用。白名单无授权时不可触发清理操作。
   - 规程与诊断边界：规程与环境诊断仅对整包授权的包开放。单动作授权不开放目标包规程与诊断。受限授权下系统拒绝全局 doctor 请求。`packageAllowlist: ["*"]` 保留全局诊断能力。
-  - 模型上下文协议隔离：根端点（`/mcp`）与视图端点（`/views/:viewName/mcp`）绑定策略守卫。工具列表与调用同步受授权约束。单动作授权包的规程不得通过 MCP 资源与提示泄露。视图配置 `enableMcp: false` 时，该视图关闭 MCP 入口并返回 404。
+  - 模型上下文协议隔离：根端点（`/mcp`、`/mcp/flat`、`/mcp/gateway`）与视图端点（`/views/:viewName/mcp`、`/views/:viewName/mcp/flat`、`/views/:viewName/mcp/gateway`）绑定策略守卫并共享同一 `InMemoryServerEventBus`。工具列表与调用同步受授权约束。单动作授权包的规程不得通过 MCP 资源与提示泄露。视图配置 `enableMcp: false` 时，该视图关闭 MCP 入口并返回 404。
 
 ---
 

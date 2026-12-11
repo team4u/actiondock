@@ -29,8 +29,8 @@ ad test
 ad run greet -- name=World
 
 # Multi-target instant delivery
-ad mcp          # MCP server (for Cursor, Windsurf, Claude Desktop)
-ad serve        # RESTful HTTP microservice (:8080)
+ad mcp          # Unified MCP STDIO bridge (local-shared, remote -p/-s, or isolated -d .)
+ad serve        # Unified HTTP & bidirectional MCP server (--mcp-only / --shared / --reload)
 ad export skill # Agent skill bundle (for Claude Code, Codex, Antigravity)
 ```
 
@@ -41,7 +41,8 @@ ad export skill # Agent skill bundle (for Claude Code, Codex, Antigravity)
 - **Contract-Driven Development**: Treats Action as the sole product atom. Scaffolds typed contracts automatically without manual JSON Schema authoring.
 - **Deterministic Testing Sandbox**: In-memory testing sandboxes and virtual clocks allow full test execution without spinning up external dependencies.
 - **Write Once, Deliver Anywhere**: Author business logic once, and instantly ship as CLI, MCP protocol server, RESTful HTTP microservice, or Agent Skill asset.
-- **Modern Native Runtime**: Built natively on Node.js 24+ type stripping, `node:sqlite` embedded storage, and `node:http` microservice engine with zero transpilation overhead.
+- **Modern Native Runtime**: Built natively on Node.js 24+ type stripping, `node:sqlite` embedded storage, `node:http` microservice engine, and `node:worker_threads` generation-isolated hot-reload with zero transpilation overhead.
+- **Unified MCP Gateway & External Takeover**: Take over external HTTP/STDIO MCP servers as `mcp.*` virtual packages via `ad upstream` with encrypted credentials; serve dual-era bidirectional MCP (`/mcp`, `/mcp/flat`, `/mcp/gateway`) from unified `ad serve` (or `--mcp-only`), and bridge locally or remotely via `ad mcp` with `--exposure gateway` to prevent context bloat.
 - **Human Playbooks & Guardrails**: Pairs plain Markdown operational SOPs with atomic Actions to define workflows and enforce strict safety boundaries.
 
 ---
@@ -95,10 +96,10 @@ ad export skill # Agent skill bundle (for Claude Code, Codex, Antigravity)
 
 - Multi-target instant delivery:
   ```bash
-  # Standard MCP protocol server
+  # Unified MCP STDIO entrypoint (bridges local-shared by default; supports -p/-s or -d .)
   ad mcp
 
-  # Production RESTful HTTP microservice
+  # Unified HTTP & bidirectional MCP server (supports --mcp-only, --shared, --reload)
   ad serve
 
   # Self-contained Agent Skill bundle
@@ -116,7 +117,7 @@ ActionDock is structured as a modular monorepo:
 | `@actiondock/sdk` | Minimal core SDK and types (`defineAction`, `ActionContext`) with zero dependencies |
 | `@actiondock/core` | Native runtime drivers, unified facade, standard port models, and storage |
 | `@actiondock/cli` | CLI toolchain, dispatcher, flat argument parser, and execution facade |
-| `@actiondock/mcp` | Model Context Protocol adapter, tool exposure, and cancellation pipeline |
+| `@actiondock/mcp` | Dual-era bidirectional MCP adapter, gateway exposure, upstream connector, and STDIO bridge |
 | `@actiondock/builder` | Dependency planning, directory build, npm packaging, and Agent Skill exporter |
 | `@actiondock/testing` | Deterministic in-memory sandbox, fake clocks, and testing runtime |
 

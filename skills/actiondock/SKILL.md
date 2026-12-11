@@ -79,7 +79,7 @@ Action 业务继续使用 `ctx.process`。
 | **管理持久化状态** | `ad state list`、`ad state get`、`ad state set` | 跨执行生命周期读写状态键。清理命名空间。 | [cli.md](references/cli.md) |
 | **配置远端执行环境** | `ad profile list`、`ad profile add`、`ad profile use`、`ad profile update` | 管理远端 Runner 连接凭证与内网证书忽略。切换当前目标。 | [cli.md](references/cli.md) |
 | **统一接管外部 MCP** | `ad upstream add`、`import`、`sync`、`list`、`remove` | 声明式 `upstreams.json` 与快照缓存分离。凭据经 `ad config set -P mcp.<name>` 加密。默认仅放行 `progress` 桥接。 | [cli.md](references/cli.md) |
-| **启动微服务或协议** | `ad serve`（`--shared` / `--reload` / `--exposure`）与 `ad mcp`（`--connect local-shared`） | 支持双代次双向 MCP、四元工具检索网关、单宿主 Worker 线程热换代与 `ad serve ps/reload/stop/logs` 控制面。普通 `ad serve` 默认隔离。 | [cli.md](references/cli.md) |
+| **启动微服务或协议** | `ad serve`（`--shared` / `--mcp-only` / `--reload` / `--exposure`）与 `ad mcp`（默认共享桥接 / `-p`/`-s` 远端桥接 / `-d`/`-P`/`--all`/`--standalone` 独立 STDIO） | `ad serve` 为唯一 HTTP 与 MCP 服务端，同时暴露 `/mcp`、`/mcp/flat`、`/mcp/gateway` 及视图子路径；`ad mcp` 为唯一 STDIO 入口。普通 `ad serve` 默认隔离。 | [cli.md](references/cli.md) |
 | **本地注册与开发挂载** | `ad link [path] [-w, --workspace]`、`ad unlink [id\|path]` | 登记本机源码或预登记空工作区目录供共享服务热换代。不注册远端 Profile，不替代正式依赖。拒绝同 ID 不同目录。 | [cli.md](references/cli.md) |
 | **排查错误并自愈** | 遇到错误时按错误码检索决策表并自愈 | 仅在错误时查阅。严禁在执行前盲目体检。 | [troubleshooting.md](references/troubleshooting.md) |
 
@@ -128,10 +128,10 @@ Action 业务继续使用 `ctx.process`。
   - `ad list`、`ad describe mcp.<name>/<tool>`、`ad info` 与 `ad config -P mcp.<name>` 均基于静态快照离线运行，不触发网络握手或子进程拉起。
   - `ad run` 严守前台零后台残留承诺：本地源码包始终原地直跑；目标或 `ctx.actions.invoke` 指向 `mcp.*` 时，仅在本机 `local-shared` 已在线时顺路复用其热连接池，未在线则原地直连并在命令退出时关闭，绝不隐式拉起后台守护进程。
 - 集成工具 MCP 服务挂载：
-  - 多 IDE 与多客户端本机推荐统一配置 `"command": "ad"`，参数为 `["mcp", "--connect", "local-shared"]`。
-  - 瘦 STDIO 桥接自动发现或按需拉起本机共享聚合服务 `local-shared`，维持持久通知长流（按需拉起时在全部连接与任务归零后经默认 60 秒宽限期优雅退出；需调整宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例）。
-  - 接管大量 Skill 与外部 MCP 时，可附加 `["--exposure", "gateway"]` 启用四元工具检索网关（`search_actions`、`describe_action`、`run_action`、`read_playbook`）替代默认 `flat` 平铺模式，防止上下文膨胀。
-  - 独立单项目挂载可使用 `["mcp"]`，全局挂载全部链接包可使用 `["mcp", "--all"]`，临时挂载单包或多包工作区目录可重复传入 `-d <dir>`。
+  - 本机多 IDE 与多客户端统一默认配置 `"command": "ad"`，参数为 `["mcp"]`（或 `["mcp", "--exposure", "gateway"]`）。无论当前工作目录为何，未传入 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone` 时均作为瘦 STDIO 桥接自动发现或按需拉起本机共享聚合服务 `local-shared`，维持持久通知长流（按需拉起时在全部连接与任务归零后经默认 60 秒宽限期优雅退出；需调整宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例）。
+  - 接管大量 Skill 与外部 MCP 时，可附加 `["--exposure", "gateway"]` 启用四元工具检索网关（`search_actions`、`describe_action`、`run_action`、`read_playbook`）替代默认 `flat` 平铺模式，防止上下文膨胀；多个 IDE 可通过 `/mcp/flat` 与 `/mcp/gateway` 同时复用同一 `local-shared` 实例而互不冲突。
+  - 远端服务或虚拟视图桥接可使用 `["mcp", "-p", "<profile>"]` 或 `["mcp", "-s", "<url>"]`（可选 `-t`、`-k`、`--allow-insecure-http`、`--exposure flat|gateway`），支持 `/views/<view>` 虚拟视图地址，严禁与 `-d`/`-P`/`--all`/`--standalone`/`--data-dir` 混用。
+  - 需要与当前客户端同生共死的本地独立隔离 STDIO 进程时，显式使用 `["mcp", "-d", "<dir>"]`（如 `["mcp", "-d", "."]`）、`["mcp", "-P", "<pkg>"]`、`["mcp", "--all"]` 或 `["mcp", "--standalone"]`，不接入 `local-shared`。
 
 ### 作业流二：作为开发者生成与扩展 Action
 
@@ -324,8 +324,9 @@ Action 业务继续使用 `ctx.process`。
 - 外部 MCP、双代次双向网关与本机共享实例安全边界：
   - 声明式配置 `~/.actiondock/upstreams.json` 严禁保存明文密钥或同步缓存状态；HTTP 上游对非回环明文地址默认拒绝并抛出 `INSECURE_TRANSPORT`（仅显式 `allowInsecureHttp: true` 豁免）；STDIO 上游仅传递最小基础系统路径与显式 `env` 或解密后的 `secretEnv`，不透传宿主全量环境变量。
   - 反向请求桥接白名单 `allowBridge` 默认仅放行 `["progress"]`，严禁默认放行 `elicitation`、`sampling`、`roots`；启用高危反向能力时，STDIO 上游强制单并发互斥，HTTP 上游在归属不明确时立即拒绝，杜绝跨会话串路由。
-  - HTTP 服务端与 `/mcp` 端点在回环监听时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验，并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`；2025 有状态会话严格绑定 `viewName`，跨视图复用 `Mcp-Session-Id` 直接拒绝。
-  - 普通 `ad serve` 默认标记 `reusable: false`（公网与临时服务天然隔离）；仅 `ad serve --shared` 与 `ad mcp --connect local-shared` 注册 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 以 `0600` 权限写入，强制关闭查询参数令牌）。
+  - `ad serve` 是唯一 HTTP 与 MCP 服务端（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`），同时暴露 `/mcp`、`/mcp/flat`、`/mcp/gateway` 及 `/views/<view>/mcp*` 并共享同一 `InMemoryServerEventBus`；回环监听时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验，并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`；2025 有状态会话严格绑定 `(viewName, exposure)`，跨视图或跨暴露模式复用 `Mcp-Session-Id` 直接返回 403。
+  - 普通 `ad serve` 默认标记 `reusable: false`（公网与临时服务天然隔离）；`--mcp-only` 仅保留 `/health`、回环 `/_control/*` 与 `/mcp*` 而令 `/api/v2/*` 返回 404，且与 `--shared` 严格互斥（因 `local-shared` 须同时承接 `ad run mcp.*` REST 委托）；仅 `ad serve --shared` 与默认 `ad mcp` 注册 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 以 `0600` 权限写入，强制关闭查询参数令牌）。
+  - `ad mcp -p <profile>` 与 `ad mcp -s <url>` 远端桥接对非回环明文 HTTP 强制拦截并抛出 `INSECURE_TRANSPORT`，目标不支持 `/mcp/gateway` 返回 404 时显式报错不降级，且对在途 `tools/call` 断链严守 `SERVICE_RESULT_UNKNOWN` 零重放红线。
   - 前台 `ad serve` 仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
   - 启用热换代时（`--reload dev` 或 `--reload version`），单宿主仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads` 沙箱，新调用切至新代次线程，旧代次排空在途任务后终止回收内存，端口、MCP 会话与外部长连接不中断。
   - 交付隔离：`ad build`、`ad pack` 与 `ad export skill` 不包含 `upstreams.json`、工具快照、加密配置与运行态文件；项目 `uses` 引用 `mcp.*` 时，`ad doctor` 自动检测缺失上游与缺失或损坏的快照并给出自愈命令。
