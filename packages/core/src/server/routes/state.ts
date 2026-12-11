@@ -22,16 +22,16 @@ import {
   type RouteContext,
 } from "./common";
 
-function isClientStateError(err: any): boolean {
-  return (
-    err?.code === PACKAGE_NOT_FOUND ||
-    err?.code === INVALID_PACKAGE_ID ||
-    err?.code === PATH_TRAVERSAL ||
-    err?.code === AMBIGUOUS_STATE_KEY ||
-    err?.code === INVALID_ARGUMENT ||
-    err?.status === 400 ||
-    err?.status === 404
-  );
+const CLIENT_STATE_ERROR_CODES = new Set<string>([
+  PACKAGE_NOT_FOUND,
+  INVALID_PACKAGE_ID,
+  PATH_TRAVERSAL,
+  AMBIGUOUS_STATE_KEY,
+  INVALID_ARGUMENT,
+]);
+
+function errorResponse(code: string, message: string, status: number, corsHeaders: Record<string, string>): Response {
+  return jsonResponse({ ok: false, error: { code, message } }, status, corsHeaders);
 }
 
 /** 状态路由统一错误映射：包鉴权 403、客户端错误 400、其余按 fallbackCode 返回 500。 */
@@ -39,39 +39,51 @@ function stateErrorResponse(err: any, corsHeaders: Record<string, string>, fallb
   if (isPackageNotAllowedError(err)) {
     return packageNotAllowedResponse(err, corsHeaders);
   }
-  const isClient = isClientStateError(err);
-  return jsonResponse(
-    { ok: false, error: { code: isClient ? INVALID_ARGUMENT : fallbackCode, message: err.message } },
-    isClient ? 400 : 500,
-    corsHeaders
+  const isClient = CLIENT_STATE_ERROR_CODES.has(err?.code) || err?.status === 400 || err?.status === 404;
+  return errorResponse(isClient ? INVALID_ARGUMENT : fallbackCode, err.message, isClient ? 400 : 500, corsHeaders);
+}
+
+/** 解析目标包：优先 query 参数，其次 body 提供的 package 标识。 */
+async function resolveStateTargetPackage(ctx: RouteContext, bodyPackage?: string): Promise<string> {
+  const pkgParam =
+    ctx.url.searchParams.get("package") ||
+    ctx.url.searchParams.get("packageId") ||
+    bodyPackage ||
+    undefined;
+  const pkgs = await ctx.service.discovery.listPackages();
+  return resolveTargetPackageId(pkgs, pkgParam, ctx.activePolicy);
+}
+
+/** 提取 action 作用域参数，保留显式空串语义。 */
+function resolveActionParam(url: URL, body?: Record<string, any>): string | undefined {
+  return (
+    url.searchParams.get("action") ??
+    url.searchParams.get("actionId") ??
+    body?.action ??
+    body?.actionId ??
+    undefined
   );
 }
 
-/** 解析目标包：优先 body 提供的 package 标识，其次 query 参数。 */
-async function resolveStateTargetPackage(
-  ctx: RouteContext,
-  bodyPackage?: string
-): Promise<{ packages: Awaited<ReturnType<RouteContext["service"]["discovery"]["listPackages"]>>; targetPackageId: string }> {
-  const { url, service, activePolicy: policy } = ctx;
-  const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || bodyPackage || undefined;
-  const pkgs = await service.discovery.listPackages();
-  const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
-  return { packages: pkgs, targetPackageId };
+/** 未显式指定 action 或 namespace 时，按转义规则从复合键拆解命名空间。 */
+function resolveScopedStateKey(
+  key: string,
+  action: string | undefined,
+  namespace: string | undefined
+): { key: string; namespace: string | undefined } {
+  return action === undefined && namespace === undefined ? decodeStateKey(key) : { key, namespace };
 }
 
 /** State List: GET /state */
 async function handleStateList(ctx: RouteContext): Promise<Response> {
   const { url, corsHeaders, service } = ctx;
-  const statePort = service.management!.state;
   try {
-    const rawAction = url.searchParams.get("action") ?? url.searchParams.get("actionId");
-    const actionParam = rawAction !== null ? rawAction : undefined;
+    const actionParam = resolveActionParam(url);
     const nsParam = url.searchParams.get("namespace") ?? undefined;
     const prefix = url.searchParams.get("prefix") || "";
+    const targetPackageId = await resolveStateTargetPackage(ctx);
 
-    const { targetPackageId } = await resolveStateTargetPackage(ctx);
-
-    const keys = await statePort.list(targetPackageId, actionParam, {
+    const keys = await service.management!.state.list(targetPackageId, actionParam, {
       namespace: nsParam,
       prefix,
     });
@@ -84,21 +96,13 @@ async function handleStateList(ctx: RouteContext): Promise<Response> {
 /** State Clear: POST /state/clear */
 async function handleStateClear(ctx: RouteContext): Promise<Response> {
   const { req, url, corsHeaders, options, service } = ctx;
-  const statePort = service.management!.state;
   try {
     const body = await readJsonBody(req, { maxBytes: options.maxBodyBytes }).catch(() => ({}));
-    const rawAction =
-      url.searchParams.get("action") ??
-      url.searchParams.get("actionId") ??
-      body.action ??
-      body.actionId;
-    const actionParam = rawAction !== null && rawAction !== undefined ? rawAction : undefined;
-    const rawNs = body.namespace ?? url.searchParams.get("namespace");
-    const baseNs = rawNs !== null && rawNs !== undefined ? rawNs : undefined;
+    const actionParam = resolveActionParam(url, body);
+    const baseNs = body.namespace ?? url.searchParams.get("namespace") ?? undefined;
+    const targetPackageId = await resolveStateTargetPackage(ctx, body.package);
 
-    const { targetPackageId } = await resolveStateTargetPackage(ctx, body.package);
-
-    const clearedCount = await statePort.clear(targetPackageId, actionParam, {
+    const clearedCount = await service.management!.state.clear(targetPackageId, actionParam, {
       namespace: baseNs,
       all: Boolean(body.all ?? url.searchParams.get("all") === "true"),
       prefix: body.prefix ?? (url.searchParams.get("prefix") || undefined),
@@ -115,26 +119,15 @@ async function handleStateKeyGet(
   args: { key: string; targetPackageId: string; actionParam?: string; nsParam?: string }
 ): Promise<Response> {
   const { corsHeaders, service } = ctx;
-  const statePort = service.management!.state;
   const { key, targetPackageId, actionParam, nsParam } = args;
-  let actualKey = key;
-  let ns = nsParam;
-  if (actionParam === undefined && nsParam === undefined) {
-    const decoded = decodeStateKey(key);
-    ns = decoded.namespace;
-    actualKey = decoded.key;
-  }
+  const { key: actualKey, namespace: ns } = resolveScopedStateKey(key, actionParam, nsParam);
 
-  const entry = await statePort.get(targetPackageId, actionParam ?? "", actualKey, {
+  const entry = await service.management!.state.get(targetPackageId, actionParam ?? "", actualKey, {
     namespace: ns,
     detail: true,
   });
   if (!entry || (typeof entry === "object" && (entry as any).value === undefined)) {
-    return jsonResponse(
-      { ok: false, error: { code: STATE_KEY_NOT_FOUND, message: `State key '${key}' not found` } },
-      404,
-      corsHeaders
-    );
+    return errorResponse(STATE_KEY_NOT_FOUND, `State key '${key}' not found`, 404, corsHeaders);
   }
   const data = typeof entry === "object" && "value" in entry
     ? entry
@@ -159,28 +152,15 @@ async function handleStateKeySet(
   args: { key: string; targetPackageId: string; nsParam?: string }
 ): Promise<Response> {
   const { req, url, corsHeaders, options, service } = ctx;
-  const statePort = service.management!.state;
   const { key, targetPackageId, nsParam } = args;
   const body = await readJsonBody(req, { maxBytes: options.maxBodyBytes });
   const val = body.value !== undefined ? body.value : body;
   const ttl = typeof body.ttl === "number" ? body.ttl : undefined;
-  const rawActionFromReq =
-    url.searchParams.get("action") ??
-    url.searchParams.get("actionId") ??
-    body.action ??
-    body.actionId;
-  const bodyAction = rawActionFromReq !== null && rawActionFromReq !== undefined ? rawActionFromReq : undefined;
+  const bodyAction = resolveActionParam(url, body);
   const explicitNs = body.namespace ?? nsParam;
+  const { key: actualKey, namespace: ns } = resolveScopedStateKey(key, bodyAction, explicitNs);
 
-  let actualKey = key;
-  let ns = explicitNs;
-  if (bodyAction === undefined && explicitNs === undefined) {
-    const decoded = decodeStateKey(key);
-    ns = decoded.namespace;
-    actualKey = decoded.key;
-  }
-
-  await statePort.set(targetPackageId, bodyAction ?? "", actualKey, val, {
+  await service.management!.state.set(targetPackageId, bodyAction ?? "", actualKey, val, {
     namespace: ns,
     ttl,
   });
@@ -197,50 +177,33 @@ async function handleStateKeyDelete(
   args: { key: string; targetPackageId: string; actionParam?: string; nsParam?: string }
 ): Promise<Response> {
   const { corsHeaders, service } = ctx;
-  const statePort = service.management!.state;
   const { key, targetPackageId, actionParam, nsParam } = args;
-  let actualKey = key;
-  let ns = nsParam;
-  if (actionParam === undefined && nsParam === undefined) {
-    const decoded = decodeStateKey(key);
-    ns = decoded.namespace;
-    actualKey = decoded.key;
-  }
+  const { key: actualKey, namespace: ns } = resolveScopedStateKey(key, actionParam, nsParam);
 
-  const deleted = await statePort.delete(targetPackageId, actionParam ?? "", actualKey, {
+  const deleted = await service.management!.state.delete(targetPackageId, actionParam ?? "", actualKey, {
     namespace: ns,
   });
   if (!deleted) {
-    return jsonResponse(
-      { ok: false, error: { code: STATE_KEY_NOT_FOUND, message: `State key '${key}' not found` } },
-      404,
-      corsHeaders
-    );
+    return errorResponse(STATE_KEY_NOT_FOUND, `State key '${key}' not found`, 404, corsHeaders);
   }
   return jsonResponse({ ok: true, packageId: targetPackageId, key: actualKey, deleted: true }, 200, corsHeaders);
 }
 
 /** State Key CRUD: GET / PUT / POST / DELETE /state/:key */
 async function handleStateKeyCrud(ctx: RouteContext, rawKey: string): Promise<Response | null> {
-  const { req, url, corsHeaders, service, activePolicy: policy } = ctx;
+  const { req, url, corsHeaders } = ctx;
   try {
     const key = decodeURIComponent(rawKey);
-    const pkgParam = url.searchParams.get("package") || url.searchParams.get("packageId") || undefined;
-    const rawAction = url.searchParams.get("action") ?? url.searchParams.get("actionId");
-    const actionParam = rawAction !== null ? rawAction : undefined;
+    const actionParam = resolveActionParam(url);
     const nsParam = url.searchParams.get("namespace") ?? undefined;
-
-    const pkgs = await service.discovery.listPackages();
-    const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, policy);
+    const targetPackageId = await resolveStateTargetPackage(ctx);
 
     if (req.method === "GET") {
       return await handleStateKeyGet(ctx, { key, targetPackageId, actionParam, nsParam });
     }
-
     if (req.method === "PUT" || req.method === "POST") {
       return await handleStateKeySet(ctx, { key, targetPackageId, nsParam });
     }
-
     if (req.method === "DELETE") {
       return await handleStateKeyDelete(ctx, { key, targetPackageId, actionParam, nsParam });
     }
@@ -258,25 +221,14 @@ export async function handleStateRoutes(ctx: RouteContext): Promise<Response | n
   const { req, pathname, corsHeaders, service, activePolicy: policy } = ctx;
   const subpath = getSubPath(pathname);
 
-  const isStateRoute =
-    subpath === "/state" ||
-    subpath.startsWith("/state/") ||
-    subpath.startsWith("/management/state");
-
-  if (!isStateRoute) {
+  if (subpath !== "/state" && !subpath.startsWith("/state/") && !subpath.startsWith("/management/state")) {
     return null;
   }
 
-  // 校验管理能力开关
   if (!isManagementAllowedByPolicy(policy) || !service.management?.state) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: {
-          code: CAPABILITY_UNAVAILABLE,
-          message: "Management APIs are not enabled on this server. Set enableManagement: true to enable.",
-        },
-      },
+    return errorResponse(
+      CAPABILITY_UNAVAILABLE,
+      "Management APIs are not enabled on this server. Set enableManagement: true to enable.",
       403,
       corsHeaders
     );
@@ -285,7 +237,6 @@ export async function handleStateRoutes(ctx: RouteContext): Promise<Response | n
   if (subpath === "/state" && req.method === "GET") {
     return handleStateList(ctx);
   }
-
   if (subpath === "/state/clear" && req.method === "POST") {
     return handleStateClear(ctx);
   }

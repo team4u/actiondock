@@ -1,36 +1,31 @@
 import type { PackageInfo } from "../../package/types";
 import { assertValidPackageId } from "../../utils";
-import { ACTION_FORBIDDEN, PACKAGE_FORBIDDEN, PACKAGE_NOT_ALLOWED, PACKAGE_NOT_FOUND, ActionDockError } from "../../errors";
+import { ACTION_FORBIDDEN, ActionDockError, PACKAGE_FORBIDDEN, PACKAGE_NOT_ALLOWED, PACKAGE_NOT_FOUND } from "../../errors";
 import type { EffectiveServerPolicy, RouteContext, ServerOptions } from "../types";
 import {
-  ActionForbiddenError,
   assertActionAllowedByPolicy,
   assertPackageAllowedByPolicy,
-  filterActionsByPolicy,
-  filterPackagesByPolicy,
-  isActionAllowed,
-  isActionAllowedByPolicy,
   isFullAccessGranted,
-  isManagementAllowedByPolicy,
   isPackageAllowedByPolicy,
   isPackageVisibleByPolicy,
   PackageNotAllowedError,
-  requiresMinimalPackageProjection,
 } from "../policy";
 
 export type { RouteContext };
 export {
   ActionForbiddenError,
-  PackageNotAllowedError,
+  filterActionsByPolicy,
+  filterPackagesByPolicy,
   isActionAllowed,
   isActionAllowedByPolicy,
+  isManagementAllowedByPolicy,
+  requiresMinimalPackageProjection,
+} from "../policy";
+export {
+  PackageNotAllowedError,
   isFullAccessGranted,
   isPackageAllowedByPolicy,
   isPackageVisibleByPolicy,
-  isManagementAllowedByPolicy,
-  requiresMinimalPackageProjection,
-  filterActionsByPolicy,
-  filterPackagesByPolicy,
   assertActionAllowedByPolicy,
   assertPackageAllowedByPolicy,
 };
@@ -42,25 +37,22 @@ export function jsonResponse(data: unknown, status = 200, corsHeaders: Record<st
   });
 }
 
+function errorResponse(code: string, message: string, status: number, corsHeaders: Record<string, string>): Response {
+  return jsonResponse({ ok: false, error: { code, message } }, status, corsHeaders);
+}
+
 export function getSubPath(pathname: string): string {
   return pathname.startsWith("/api/v2/") ? pathname.slice(7) : pathname;
 }
 
-/**
- * 构造包级鉴权 403 响应（单一事实源，供 runs 与 actions 路由共用）。
- */
+/** 构造包级鉴权 403 响应（单一事实源，供 runs 与 actions 路由共用）。 */
 export function packageForbiddenResponse(
   packageId: string | undefined,
   corsHeaders: Record<string, string>
 ): Response {
-  return jsonResponse(
-    {
-      ok: false,
-      error: {
-        code: PACKAGE_FORBIDDEN,
-        message: `Package '${packageId || "unknown"}' is not in the allowed package list`,
-      },
-    },
+  return errorResponse(
+    PACKAGE_FORBIDDEN,
+    `Package '${packageId || "unknown"}' is not in the allowed package list`,
     403,
     corsHeaders
   );
@@ -95,19 +87,11 @@ export function isPackageNotAllowedError(err: any): boolean {
   return err?.code === PACKAGE_NOT_ALLOWED || err?.status === 403;
 }
 
-/**
- * 构造包不在允许清单的 403 响应（单一事实源，供各管理路由共用）。
- * 命中条件见 isPackageNotAllowedError，消息透传原始错误或使用默认文案。
- */
+/** 构造包不在允许清单的 403 响应（单一事实源，供各管理路由共用）。 */
 export function packageNotAllowedResponse(err: any, corsHeaders: Record<string, string>): Response {
-  return jsonResponse(
-    {
-      ok: false,
-      error: {
-        code: PACKAGE_NOT_ALLOWED,
-        message: err.message || "Package is not in the allowed package list",
-      },
-    },
+  return errorResponse(
+    PACKAGE_NOT_ALLOWED,
+    err.message || "Package is not in the allowed package list",
     403,
     corsHeaders
   );
