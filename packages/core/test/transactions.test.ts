@@ -8,8 +8,8 @@ import {
   acquireProjectLock,
   beginTransaction,
   hasPendingTransactions,
+  hasPendingTransactionsAsync,
   recoverPendingTransactions,
-  safeReleaseProjectLock,
 } from "../src/project/transactions";
 
 describe("原子事务快照与崩溃恢复", () => {
@@ -84,11 +84,13 @@ describe("原子事务快照与崩溃恢复", () => {
     // 模拟进程直接退出（释放排他锁但未执行 commit 或 rollback，留下 pending 状态）
     tx.releaseLock();
     assert.strictEqual(hasPendingTransactions(tempDir), true);
+    assert.strictEqual(await hasPendingTransactionsAsync(tempDir), true);
 
     // 下次执行恢复
     const recovered = await recoverPendingTransactions(tempDir, { frozenInstall: false });
     assert.strictEqual(recovered.length, 1);
     assert.strictEqual(hasPendingTransactions(tempDir), false);
+    assert.strictEqual(await hasPendingTransactionsAsync(tempDir), false);
 
     const restored = JSON.parse(readFileSync(join(tempDir, "actiondock.json"), "utf-8"));
     assert.strictEqual(restored.version, "1.0.0");

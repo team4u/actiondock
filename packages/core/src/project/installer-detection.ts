@@ -26,28 +26,17 @@ export const INSTALLER_LOCKFILES: readonly {
 
 /**
  * 判断安装根是否存在指定包管理器归属的锁文件。
- *
- * 同一管理器的多个锁文件名互为别名，任一命中即视为存在；
- * 不同管理器的锁文件互不排斥，多管理器同时命中由调用方显式裁决。
  */
 export function hasInstallerLockfile(installRoot: string, installer: "npm" | "bun"): boolean {
   const entry = INSTALLER_LOCKFILES.find((item) => item.installer === installer);
-  if (!entry) return false;
-  return entry.lockFiles.some((lockFile) => existsSync(join(installRoot, lockFile)));
+  return entry ? entry.lockFiles.some((lockFile) => existsSync(join(installRoot, lockFile))) : false;
 }
 
 /**
  * 按探测表优先级返回安装根下首个命中锁文件的包管理器。
- *
- * 优先级即表序（bun 优先于 npm）；未命中任何支持的锁文件时返回 undefined，
- * pnpm 与 yarn 锁文件不在探测范围内。
  */
 export function detectLockfileInstaller(installRoot?: string): "npm" | "bun" | undefined {
   if (!installRoot) return undefined;
-  for (const { installer, lockFiles } of INSTALLER_LOCKFILES) {
-    if (lockFiles.some((lockFile) => existsSync(join(installRoot, lockFile)))) {
-      return installer;
-    }
-  }
-  return undefined;
+  return INSTALLER_LOCKFILES.find(({ installer }) => hasInstallerLockfile(installRoot, installer))
+    ?.installer;
 }

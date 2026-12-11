@@ -12,7 +12,9 @@ import {
   acquireFileLockSync,
   isLockHeld,
   isLockHeldAsync,
-  safeReleaseFileLockSync,
+  runAsync,
+  runSync,
+  type FileLockOptions,
 } from "../storage/file-lock";
 import { isProcessAlive, pathExistsAsync } from "../utils";
 import {
@@ -62,83 +64,68 @@ export interface ProjectTransaction {
 }
 
 /**
- * 安全释放工程主锁。
- */
-export function safeReleaseProjectLock(
-  lockPath: string,
-  expectedSessionToken?: string,
-  expectedLockToken?: string
-): void {
-  safeReleaseFileLockSync(lockPath, expectedLockToken, expectedSessionToken);
-}
-
-/**
  * 检查项目修改锁 .actiondock/project.lock 是否存在且持有者 PID 处于存活状态。
  *
  * @param projectRoot 项目根目录
  * @param excludeSelf 是否排除当前进程本身（默认为 true，即仅当其他活跃进程持锁时判定为锁被占用）
  */
 export function isProjectLockHeld(projectRoot: string, excludeSelf = true): boolean {
-  const lockPath = join(projectRoot, ".actiondock", LOCK_DIR_NAME);
-  return isLockHeld(lockPath, excludeSelf);
+  return isLockHeld(join(projectRoot, ".actiondock", LOCK_DIR_NAME), excludeSelf);
 }
 
-
 /**
- * 检查项目修改锁是否被其他活跃进程持有（异步入口，异步链路专用）。
- *
- * 决策语义与同步版完全一致，锁元数据读取与状态探测走 fs/promises，
- * 不阻塞事件循环，供宿主初始化等长驻异步链路消费。
+ * 检查项目修改锁是否被其他活跃进程持有（异步入口，不阻塞事件循环）。
  */
 export async function isProjectLockHeldAsync(projectRoot: string, excludeSelf = true): Promise<boolean> {
-  const lockPath = join(projectRoot, ".actiondock", LOCK_DIR_NAME);
-  return isLockHeldAsync(lockPath, excludeSelf);
+  return isLockHeldAsync(join(projectRoot, ".actiondock", LOCK_DIR_NAME), excludeSelf);
 }
+
+function createProjectLockConfig(
+  projectRoot: string,
+  options: { sessionToken?: string; acquireTimeoutMs?: number } = {}
+): { metaDir: string; lockPath: string; lockOptions: FileLockOptions } {
+  const metaDir = join(projectRoot, ".actiondock");
+  return {
+    metaDir,
+    lockPath: join(metaDir, LOCK_DIR_NAME),
+    lockOptions: {
+      metadata: {
+        pid: process.pid,
+        sessionToken: options.sessionToken || randomUUID(),
+        lockToken: randomUUID(),
+        createdAt: Date.now(),
+      },
+      createLockError() {
+        return new ActionDockError(
+          PROJECT_BUSY,
+          `PROJECT_BUSY: Project modification lock is held by another process. Another command is running in ${projectRoot}.`
+        );
+      },
+      assertHolderReclaimable(info) {
+        const holderPid = info.pid as number | undefined;
+        if (holderPid && isProcessAlive(holderPid)) {
+          throw new ActionDockError(
+            PROJECT_BUSY,
+            `PROJECT_BUSY: Project modification lock is held by PID ${holderPid}. Another command is running in ${projectRoot}.`
+          );
+        }
+      },
+    },
+  };
+}
+
 /**
  * 获取工程修改排他锁（.actiondock/project.lock）。
- * 基于统一轻量文件锁原语实现，非阻塞且支持原子抢占与崩溃恢复。
- *
- * @param projectRoot 项目根目录
- * @param options 锁配置参数
  */
 export function acquireProjectLock(
   projectRoot: string,
   options: { sessionToken?: string; acquireTimeoutMs?: number } = {}
 ): () => void {
-  const metaDir = join(projectRoot, ".actiondock");
+  const { metaDir, lockPath, lockOptions } = createProjectLockConfig(projectRoot, options);
   if (!existsSync(metaDir)) {
     mkdirSync(metaDir, { recursive: true });
   }
-
-  const lockPath = join(metaDir, LOCK_DIR_NAME);
-  const sessionToken = options.sessionToken || randomUUID();
-  const lockToken = randomUUID();
-  const lockData = {
-    pid: process.pid,
-    sessionToken,
-    lockToken,
-    createdAt: Date.now(),
-  };
-
-  const handle = acquireFileLockSync(lockPath, {
-    metadata: lockData,
-    createLockError() {
-      return new ActionDockError(
-        PROJECT_BUSY,
-        `PROJECT_BUSY: Project modification lock is held by another process. Another command is running in ${projectRoot}.`
-      );
-    },
-    assertHolderReclaimable(info) {
-      const holderPid = info.pid as number | undefined;
-      if (holderPid && isProcessAlive(holderPid)) {
-        throw new ActionDockError(
-          PROJECT_BUSY,
-          `PROJECT_BUSY: Project modification lock is held by PID ${holderPid}. Another command is running in ${projectRoot}.`
-        );
-      }
-    },
-  });
-
+  const handle = acquireFileLockSync(lockPath, lockOptions);
   let released = false;
   return () => {
     if (released) return;
@@ -148,48 +135,15 @@ export function acquireProjectLock(
 }
 
 /**
- * 获取工程修改排他锁的异步变体：争用路径上的锁元数据读写不阻塞事件循环，
- * 重试与心跳由异步锁驱动提供。锁语义与同步版完全一致。
- *
- * @param projectRoot 项目根目录
- * @param options 锁配置参数
+ * 获取工程修改排他锁的异步变体（不阻塞事件循环，锁语义与同步版一致）。
  */
 export async function acquireProjectLockAsync(
   projectRoot: string,
   options: { sessionToken?: string; acquireTimeoutMs?: number } = {}
 ): Promise<() => Promise<void>> {
-  const metaDir = join(projectRoot, ".actiondock");
+  const { metaDir, lockPath, lockOptions } = createProjectLockConfig(projectRoot, options);
   await fsPromises.mkdir(metaDir, { recursive: true });
-
-  const lockPath = join(metaDir, LOCK_DIR_NAME);
-  const sessionToken = options.sessionToken || randomUUID();
-  const lockToken = randomUUID();
-  const lockData = {
-    pid: process.pid,
-    sessionToken,
-    lockToken,
-    createdAt: Date.now(),
-  };
-
-  const handle = await acquireFileLock(lockPath, {
-    metadata: lockData,
-    createLockError() {
-      return new ActionDockError(
-        PROJECT_BUSY,
-        `PROJECT_BUSY: Project modification lock is held by another process. Another command is running in ${projectRoot}.`
-      );
-    },
-    assertHolderReclaimable(info) {
-      const holderPid = info.pid as number | undefined;
-      if (holderPid && isProcessAlive(holderPid)) {
-        throw new ActionDockError(
-          PROJECT_BUSY,
-          `PROJECT_BUSY: Project modification lock is held by PID ${holderPid}. Another command is running in ${projectRoot}.`
-        );
-      }
-    },
-  });
-
+  const handle = await acquireFileLock(lockPath, lockOptions);
   let released = false;
   return async () => {
     if (released) return;
@@ -286,24 +240,42 @@ function isPendingTransactionMeta(raw: string): boolean {
   return meta?.status === "pending";
 }
 
+interface PendingTxIOAdapter {
+  isLockHeld(projectRoot: string): any;
+  readdir(dir: string): any;
+  exists(path: string): any;
+  readFile(path: string): any;
+}
+
+const syncPendingTxIO: PendingTxIOAdapter = {
+  isLockHeld: (projectRoot) => isProjectLockHeld(projectRoot),
+  readdir: (dir) => readdirSync(dir),
+  exists: (path) => existsSync(path),
+  readFile: (path) => readFileSync(path, "utf-8"),
+};
+
+const asyncPendingTxIO: PendingTxIOAdapter = {
+  isLockHeld: (projectRoot) => isProjectLockHeldAsync(projectRoot),
+  readdir: (dir) => fsPromises.readdir(dir),
+  exists: (path) => pathExistsAsync(path),
+  readFile: (path) => fsPromises.readFile(path, "utf-8"),
+};
+
 /**
- * 检查项目是否存在未完成提交的悬空事务（同步入口，仅供同步诊断路径）。
- * 决策语义与异步版一致（共用 isPendingTransactionMeta 判定单一事实源）。
- *
- * 边界安全：事务目录不存在（ENOENT）视为无悬空事务；单条 transaction.json
- * 解析失败按无事务处理（与恢复链路的客错语义一致）；其余读取异常（如目录
- * 存在但不可读）输出告警并按存在悬空事务处理，杜绝损坏的悬空事务绕过
- * 恢复链路被后续写操作静默覆盖。
+ * 悬空事务探测状态机（同步与异步入口共用单一事实源）。
+ * 目录 ENOENT 视为无事务，损坏元数据按无事务处理，其余读取异常告警并保守返回 true。
  */
-export function hasPendingTransactions(projectRoot: string): boolean {
-  if (isProjectLockHeld(projectRoot)) {
+function* hasPendingTransactionsMachine(
+  projectRoot: string
+): Generator<(io: PendingTxIOAdapter) => any, boolean, any> {
+  if (yield (io) => io.isLockHeld(projectRoot)) {
     return false;
   }
 
   const txBaseDir = join(projectRoot, ".actiondock", "transactions");
   let entries: string[];
   try {
-    entries = readdirSync(txBaseDir);
+    entries = yield (io) => io.readdir(txBaseDir);
   } catch (err: any) {
     if (err?.code === "ENOENT") {
       return false;
@@ -317,12 +289,12 @@ export function hasPendingTransactions(projectRoot: string): boolean {
   let sawUnreadableEntry = false;
   for (const entry of entries) {
     const metaPath = join(txBaseDir, entry, "transaction.json");
-    if (!existsSync(metaPath)) {
+    if (!(yield (io) => io.exists(metaPath))) {
       continue;
     }
     let raw: string;
     try {
-      raw = readFileSync(metaPath, "utf-8");
+      raw = yield (io) => io.readFile(metaPath);
     } catch (err: any) {
       console.warn(
         `[Transactions] Failed to read transaction metadata at '${metaPath}': ${err?.message || String(err)}`
@@ -339,51 +311,46 @@ export function hasPendingTransactions(projectRoot: string): boolean {
 }
 
 /**
- * 检查项目是否存在未完成提交的悬空事务（异步入口，异步链路专用）。
- * 决策语义与同步版一致（共用 isPendingTransactionMeta 判定单一事实源）；
- * 目录扫描与元数据读取走 fs/promises，不阻塞事件循环。
+ * 检查项目是否存在未完成提交的悬空事务（同步入口）。
+ */
+export function hasPendingTransactions(projectRoot: string): boolean {
+  return runSync(syncPendingTxIO, hasPendingTransactionsMachine(projectRoot));
+}
+
+/**
+ * 检查项目是否存在未完成提交的悬空事务（异步入口，走 fs/promises 不阻塞事件循环）。
  */
 export async function hasPendingTransactionsAsync(projectRoot: string): Promise<boolean> {
-  if (await isProjectLockHeldAsync(projectRoot)) {
-    return false;
-  }
+  return runAsync(asyncPendingTxIO, hasPendingTransactionsMachine(projectRoot));
+}
 
-  const txBaseDir = join(projectRoot, ".actiondock", "transactions");
-  let entries: string[];
-  try {
-    entries = await fsPromises.readdir(txBaseDir);
-  } catch (err: any) {
-    if (err?.code === "ENOENT") {
-      return false;
-    }
-    console.warn(
-      `[Transactions] Failed to inspect pending transactions at '${txBaseDir}': ${err?.message || String(err)}`
-    );
-    return true;
-  }
+function writeTransactionMeta(metaPath: string, meta: TransactionMetadata): Promise<void> {
+  return fsPromises.writeFile(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8");
+}
 
-  let sawUnreadableEntry = false;
-  for (const entry of entries) {
-    const metaPath = join(txBaseDir, entry, "transaction.json");
-    if (!(await pathExistsAsync(metaPath))) {
-      continue;
-    }
-    let raw: string;
-    try {
-      raw = await fsPromises.readFile(metaPath, "utf-8");
-    } catch (err: any) {
-      console.warn(
-        `[Transactions] Failed to read transaction metadata at '${metaPath}': ${err?.message || String(err)}`
-      );
-      sawUnreadableEntry = true;
-      continue;
-    }
-    if (isPendingTransactionMeta(raw)) {
-      return true;
+async function restoreSnapshotFiles(
+  projectRoot: string,
+  snapshotDir: string,
+  files: readonly TransactionFileRecord[]
+): Promise<void> {
+  for (const rec of files) {
+    const targetPath = join(projectRoot, rec.name);
+    const snapPath = join(snapshotDir, rec.name);
+    if (rec.existed) {
+      if (existsSync(snapPath)) {
+        await fsPromises.copyFile(snapPath, targetPath);
+      }
+    } else if (existsSync(targetPath)) {
+      await fsPromises.unlink(targetPath);
     }
   }
+}
 
-  return sawUnreadableEntry;
+function createRecoveryInstallDisabledError(projectRoot: string): ActionDockError {
+  return new ActionDockError(
+    PROJECT_RECOVERY_REQUIRED,
+    `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
+  );
 }
 
 /**
@@ -432,7 +399,8 @@ export async function beginTransaction(
       files: fileRecords,
     };
 
-    await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+    const metaPath = join(txDir, "transaction.json");
+    await writeTransactionMeta(metaPath, meta);
 
     let isFinalized = false;
 
@@ -442,7 +410,7 @@ export async function beginTransaction(
 
       meta.status = "committed";
       try {
-        await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+        await writeTransactionMeta(metaPath, meta);
         await fsPromises.rm(txDir, { recursive: true, force: true });
       } finally {
         releaseLock();
@@ -454,26 +422,14 @@ export async function beginTransaction(
       isFinalized = true;
 
       try {
-        for (const rec of fileRecords) {
-          const targetPath = join(projectRoot, rec.name);
-          const snapPath = join(snapshotDir, rec.name);
-          if (rec.existed) {
-            if (existsSync(snapPath)) {
-              await fsPromises.copyFile(snapPath, targetPath);
-            }
-          } else {
-            if (existsSync(targetPath)) {
-              await fsPromises.unlink(targetPath);
-            }
-          }
-        }
+        await restoreSnapshotFiles(projectRoot, snapshotDir, fileRecords);
 
         if (options?.frozenInstall !== false) {
           await runFrozenInstall(projectRoot);
         }
 
         meta.status = "rolled_back";
-        await fsPromises.writeFile(join(txDir, "transaction.json"), JSON.stringify(meta, null, 2) + "\n", "utf-8");
+        await writeTransactionMeta(metaPath, meta);
         await fsPromises.rm(txDir, { recursive: true, force: true });
       } finally {
         releaseLock();
@@ -510,10 +466,7 @@ export async function ensureNoPendingTransactions(
     return;
   }
   if (!isAutoInstallAllowed(options)) {
-    throw new ActionDockError(
-      PROJECT_RECOVERY_REQUIRED,
-      `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
-    );
+    throw createRecoveryInstallDisabledError(projectRoot);
   }
   await recoverPendingTransactions(projectRoot, {
     frozenInstall: options?.frozenInstall,
@@ -567,26 +520,10 @@ export async function recoverPendingTransactions(
         options?.signal?.throwIfAborted();
 
         if (options?.frozenInstall !== false && !isAutoInstallAllowed(options)) {
-          throw new ActionDockError(
-            PROJECT_RECOVERY_REQUIRED,
-            `PROJECT_RECOVERY_REQUIRED: Project at '${projectRoot}' has pending transactions requiring recovery install, but installation is disabled (--no-install or ACTIONDOCK_AUTO_INSTALL=false).`
-          );
+          throw createRecoveryInstallDisabledError(projectRoot);
         }
 
-        const snapshotDir = join(txDir, "snapshot");
-        for (const rec of meta.files) {
-          const targetPath = join(projectRoot, rec.name);
-          const snapPath = join(snapshotDir, rec.name);
-          if (rec.existed) {
-            if (existsSync(snapPath)) {
-              await fsPromises.copyFile(snapPath, targetPath);
-            }
-          } else {
-            if (existsSync(targetPath)) {
-              await fsPromises.unlink(targetPath);
-            }
-          }
-        }
+        await restoreSnapshotFiles(projectRoot, join(txDir, "snapshot"), meta.files);
 
         if (options?.frozenInstall !== false) {
           await runFrozenInstall(projectRoot, { signal: options?.signal });
@@ -594,7 +531,7 @@ export async function recoverPendingTransactions(
 
         meta.status = "rolled_back";
         try {
-          await fsPromises.writeFile(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8");
+          await writeTransactionMeta(metaPath, meta);
         } catch (err: any) {
           // 状态落盘失败不得继续删除事务证据：保留目录并向上抛出，避免目标文件已恢复但元数据丢失导致无法审计
           throw new ActionDockError(
