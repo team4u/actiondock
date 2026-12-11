@@ -14,6 +14,7 @@ import {
   applyTargetOptions,
   getEffectiveOptions,
   resolveLocalPackageRoot,
+  resolveUpstreamPackageEntry,
   withService,
 } from "../utils";
 
@@ -38,13 +39,18 @@ export function attachDescribeCommand(parent: Command, context?: CliContext): Co
         throw new ArgumentError("Action ID is required for describe");
       }
 
-      // 目标拓扑解析（仅 local 分支需要包寻址）
-      const targetPackageRoot = resolveLocalPackageRoot(options.package);
-      if (options.package && !targetPackageRoot) {
+      // 目标拓扑解析（仅 local 分支需要包寻址；支持磁盘包与 mcp.<name> 外部上游虚拟包）
+      const targetPackageRoot = resolveLocalPackageRoot(options.package, context?.customHome);
+      const upstreamEntry =
+        options.package && !targetPackageRoot
+          ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+          : undefined;
+      if (options.package && !targetPackageRoot && !upstreamEntry) {
         throw packageNotFoundError(options.package);
       }
 
-      const targetRef = id;
+      const targetRef =
+        upstreamEntry && !id.includes("/") ? `${upstreamEntry.packageId}/${id}` : id;
 
       // 通过 Service 门面统一查询 Action 规范
       await withService(

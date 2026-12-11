@@ -4,10 +4,17 @@ import {
 import {
   filterWithFallbackInfo,
 } from "@actiondock/core/project";
+import {
+  buildUpstreamProjectConfig,
+} from "@actiondock/core/upstream";
 import type { Command } from "commander";
 import { packageNotFoundError } from "../../errors";
 import { renderConfigList, renderResult } from "../../renderer";
-import { buildMergedConfigEntries, type MergedConfigEntry } from "../../services/config-merge";
+import {
+  buildMergedConfigEntries,
+  buildMergedConfigEntriesForConfig,
+  type MergedConfigEntry,
+} from "../../services/config-merge";
 import type { CliContext } from "../../types";
 import {
   applyTargetOptions,
@@ -17,6 +24,7 @@ import {
   resolveIntent,
   resolveLocalPackageRoot,
   resolveTargetFromOptions,
+  resolveUpstreamPackageEntry,
   withService,
 } from "../../utils";
 import { fetchRemoteConfigSafe } from "./remote-helper";
@@ -89,15 +97,19 @@ export function registerConfigListCommand(configCmd: Command, context?: CliConte
         return;
       }
 
-      // 本地分支
+      // 本地分支（支持磁盘包与 mcp.<name> 外部上游虚拟包）
       await withService(
         options,
         context,
         async (service) => {
-          const root = resolveLocalPackageRoot(options.package) || undefined;
+          const root = resolveLocalPackageRoot(options.package, context?.customHome) || undefined;
+          const upstreamEntry =
+            !options.global && !root && options.package
+              ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+              : undefined;
 
           // 全局作用域分支
-          if (options.global || !root) {
+          if (options.global || (!root && !upstreamEntry)) {
             if (!options.global && options.package) {
               throw packageNotFoundError(options.package);
             }
@@ -133,10 +145,14 @@ export function registerConfigListCommand(configCmd: Command, context?: CliConte
             return;
           }
 
-          const projConfig = loadProjectConfig(root);
+          const projConfig = upstreamEntry
+            ? buildUpstreamProjectConfig(upstreamEntry)
+            : loadProjectConfig(root!);
 
           // 跨作用域合并视图单一事实源
-          const merged = await buildMergedConfigEntries(root, service);
+          const merged = upstreamEntry
+            ? await buildMergedConfigEntriesForConfig(projConfig, service)
+            : await buildMergedConfigEntries(root!, service);
 
           const filterRes = filterWithFallbackInfo(
             merged,
@@ -158,7 +174,7 @@ export function registerConfigListCommand(configCmd: Command, context?: CliConte
           });
         },
         {
-          localRoot: () => resolveLocalPackageRoot(options.package) || undefined,
+          localRoot: () => resolveLocalPackageRoot(options.package, context?.customHome) || undefined,
         }
       );
     });
