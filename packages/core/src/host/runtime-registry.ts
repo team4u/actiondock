@@ -26,8 +26,6 @@ import type { RemoteServiceOptions } from "../service/types";
 export interface HostRuntimeRegistryOptions {
   /** 宿主级自定义主目录（远程绑定 Profile 解析使用）。 */
   customHome?: string;
-  /** 宿主级显式绑定声明（按包标识覆盖绑定文件读取）。 */
-  explicitActionBindings?: Record<string, unknown>;
   /** 调用链鉴权策略（图重建后同步可见性上下文）。 */
   policy: InvocationPolicy;
   /** 宿主提供的调用链构造器：绑定装配时为运行时注入 ActionInvoker。 */
@@ -360,26 +358,12 @@ export class HostRuntimeRegistry {
 
   /** 以当前登记的运行时集合重建包依赖图与动作目录（异步优先：委托收集走 fs/promises 不阻塞事件循环）。 */
   async rebuildGraphAndCatalogAsync(): Promise<void> {
-    const graph = await this.buildGraphWithBuilder();
-    this.applyGraphAndCatalog(graph);
+    this.applyGraphAndCatalog(await this.createGraphBuilder().buildAsync());
   }
 
   /** 以当前登记的运行时集合重建包依赖图与动作目录（同步版：仅限同步公共端口与 CLI 诊断路径）。 */
   rebuildGraphAndCatalog(): void {
-    const graph = this.buildGraphWithBuilderSync();
-    this.applyGraphAndCatalog(graph);
-  }
-
-  /** 构建包依赖图（异步：模式 A 委托收集走异步 IO）。 */
-  private async buildGraphWithBuilder(): Promise<PackageGraph> {
-    const builder = this.createGraphBuilder();
-    return builder.buildAsync();
-  }
-
-  /** 构建包依赖图（同步）。 */
-  private buildGraphWithBuilderSync(): PackageGraph {
-    const builder = this.createGraphBuilder();
-    return builder.buildSync();
+    this.applyGraphAndCatalog(this.createGraphBuilder().buildSync());
   }
 
   /** 以当前登记的运行时集合创建包图构建器。 */

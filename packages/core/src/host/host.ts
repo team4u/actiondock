@@ -8,7 +8,6 @@ import type {
   ExecutionResult,
   JsonValue,
   RunRecord,
-  RuntimeError,
 } from "@actiondock/sdk";
 import { DefaultPackageRuntime } from "../package/runtime";
 import { applyActionSummaryFilters } from "../package/types";
@@ -59,22 +58,20 @@ import {
 import { RemoteInvocationExecutor } from "../invocation/remote";
 import { DataDirLock } from "../storage/data-dir-lock";
 import {
+  parseActionRefLoose,
   resolveAction,
   type ResolvedAction,
 } from "../catalog";
 import {
-  buildRuntimeError,
-  collectPackageInfos,
   describeActionAcrossRuntimes,
   describeVisiblePlaybook,
   isRootCallVisible,
   listVisiblePlaybooks,
   packageNotFoundMessage,
-  parseRefLoose,
 } from "./routing";
 import type { ActionDockHost, ActionDockHostOptions, HostEventsPort, ReloadUpstreamsResult } from "./types";
 import { HostRuntimeRegistry } from "./runtime-registry";
-import { HostProjectLoader, type HostProjectLoaderOptions } from "./project-loader";
+import { HostProjectLoader, isPackageRuntime } from "./project-loader";
 import { HostInvocationAuthorizer } from "./invocation-authorizer";
 import { resolveDirectoryPackagesAsync } from "./packages-reloader";
 import { loadUpstreamPackageRuntimes, parseUpstreamNameFromPackageId } from "../upstream";
@@ -86,7 +83,6 @@ import {
   createExecutionPort,
   createManagementPort,
   createRunsPort,
-  type HostPortTarget,
 } from "./ports";
 import * as configState from "./config-state";
 import * as runQuery from "./run-query";
@@ -96,7 +92,6 @@ import type {
   DiscoveryPort,
   ExecutionPort,
   ListRunsOptions,
-  RunEventSubscriptionOptions,
   RunsPort,
   StatePort,
   StateScopeOptions,
@@ -107,17 +102,6 @@ import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
 import { isActionTimeoutReason } from "../utils/timeout-reason";
 import { resolveConfigDeclaration } from "../project/config-declarations";
-
-function isPackageRuntime(item: unknown): item is PackageRuntime {
-  return (
-    typeof item === "object" &&
-    item !== null &&
-    "info" in item &&
-    typeof (item as PackageRuntime).info === "function" &&
-    "runAction" in item &&
-    typeof (item as PackageRuntime).runAction === "function"
-  );
-}
 
 function hasProgrammaticActions(actions: unknown): boolean {
   if (!actions) return false;
@@ -151,7 +135,7 @@ function failTicket(
     result: Promise.resolve({
       ok: false,
       runId,
-      error: buildRuntimeError(code, message, details),
+      error: details !== undefined ? { code, message, details } : { code, message },
     }),
   };
 }
@@ -219,7 +203,6 @@ export class DefaultActionDockHost implements ActionDockHost {
   private closePromise?: Promise<void>;
   private dataDirLock?: DataDirLock;
   private failedLinkedPackages = new Map<string, { path: string; error: string }>();
-  private failedAutoLoad?: { projectRoot: string; error: string };
   private readonly managedUpstreamPackageIds = new Set<string>();
   private readonly managedUpstreamConfigDigests = new Map<string, string>();
   private readonly workerManagedPackageIds = new Set<string>();
@@ -276,21 +259,17 @@ export class DefaultActionDockHost implements ActionDockHost {
     // 协作对象装配：注册表、工程加载器与调用链鉴权器（Host 仅保留生命周期编排与端口装配）
     this.registry = new HostRuntimeRegistry({
       customHome: options.customHome,
-      explicitActionBindings: options.actionBindings as Record<string, unknown> | undefined,
       policy: this.policy,
       createInvoker: (runtime) => this.createActionInvoker(runtime),
     });
     this.projectLoader = new HostProjectLoader({
-      hostOptions: options as HostProjectLoaderOptions["hostOptions"],
+      hostOptions: options,
       registry: this.registry,
       createHostRuntime: (args) => this.createHostRuntime(args),
       registerRuntimeAsync: (runtime, isPublic) => this.registerRuntimeInternalAsync(runtime, isPublic),
       failedLinkedPackages: this.failedLinkedPackages,
       recoverOrphans: this.recoverOrphans,
       allowInstall: this.allowInstall,
-    });
-    this.projectLoader.onAutoLoadFailed((failure) => {
-      this.failedAutoLoad = failure;
     });
     this.authorizer = new HostInvocationAuthorizer({
       policy: this.policy,
@@ -300,43 +279,15 @@ export class DefaultActionDockHost implements ActionDockHost {
       failedLinkedPackages: this.failedLinkedPackages,
     });
 
-    const self: HostPortTarget = {
-      portReady: () => this.ensureInitialized(),
-      portEvents: (runId, options) => this.subscribeEvents(runId, options),
-      info: ( ) => this.info(),
-      listActions: (options) => this.listActions(options),
-      describeAction: (ref) => this.describeAction(ref),
-      listPlaybooks: (options) => this.listPlaybooks(options),
-      describePlaybook: (id) => this.describePlaybook(id),
-      runAction: (ref, input, options) => this.runAction(ref, input, options),
-      startAction: (ref, input, options) => this.startAction(ref, input, options),
-      listRuns: (query, signal) => this.listRuns(query, signal),
-      countRuns: (query, signal) => this.countRuns(query, signal),
-      getRun: (runId, signal) => this.getRun(runId, signal),
-      cancelRun: (runId, reason) => this.cancelRun(runId, reason),
-      clearRuns: (options) => this.clearRuns(options),
-      cleanExpiredRuns: (policy) => this.cleanExpiredRuns(policy),
-      getConfig: (packageId, key) => this.getConfig(packageId, key),
-      setConfig: (packageId, key, value) => this.setConfig(packageId, key, value),
-      deleteConfig: (packageId, key) => this.deleteConfig(packageId, key),
-      listConfig: (packageId) => this.listConfig(packageId),
-      getState: (packageId, actionId, key, opts) => this.getState(packageId, actionId, key, opts),
-      setState: (packageId, actionId, key, value, opts) => this.setState(packageId, actionId, key, value, opts),
-      deleteState: (packageId, actionId, key, opts) => this.deleteState(packageId, actionId, key, opts),
-      listStateKeys: (packageId, actionId, opts) => this.listStateKeys(packageId, actionId, opts),
-      clearState: (packageId, actionId, opts) => this.clearState(packageId, actionId, opts),
-      listStateEntries: (packageId, options) => this.listStateEntries(packageId, options),
-    };
-
-    this.discovery = createDiscoveryPort(self);
-    this.execution = createExecutionPort(self);
-    this.runs = createRunsPort(self);
-    this.events = createEventsPort(self);
+    const ensureReady = () => this.ensureInitialized();
+    this.discovery = createDiscoveryPort(this, ensureReady);
+    this.execution = createExecutionPort(this, ensureReady);
+    this.runs = createRunsPort(this, ensureReady);
+    this.events = createEventsPort(ensureReady, (runId, opts) => this.subscribeEvents(runId, opts));
 
     if (options.enableManagement !== false) {
-      this.management = createManagementPort(self);
+      this.management = createManagementPort(this, ensureReady);
     }
-
   }
 
   /**
@@ -610,13 +561,13 @@ export class DefaultActionDockHost implements ActionDockHost {
       identity: resolvedIdentity,
       hostSessionId: this.hostSessionId,
       globalStorageProvider: () => this.getGlobalStorage(),
-      platform: args.platform as any,
-      inMemory: args.inMemory,
-      customHome: args.customHome,
-      dataDir: args.dataDir,
-      clock: args.clock as any,
-      process: args.process as any,
-      logger: args.logger,
+      platform: (args.platform ?? this.options.platform) as any,
+      inMemory: args.inMemory ?? this.options.inMemory,
+      customHome: args.customHome ?? this.options.customHome,
+      dataDir: args.dataDir ?? this.options.dataDir,
+      clock: (args.clock ?? this.options.clock) as any,
+      process: (args.process ?? this.options.process) as any,
+      logger: args.logger ?? this.options.logger,
       eventSink: this.eventSink,
       maxCallDepth: this.maxCallDepth,
       maxSubRuns: this.maxSubRuns,
@@ -716,36 +667,6 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
   }
 
-  /**
-   * 阶段函数：注册显式传入的 packages 列表（PackageRuntimeOptions 配置或包目录物理路径）。
-   * 初始化链路专用：绑定文件读取走 fs/promises，不阻塞事件循环。
-   */
-  /**
-   * 阶段函数：自动加载当前工程并注册依赖闭包内的全部包。
-   *
-   * 失败语义区分场景：
-   * - 显式传入 projectRoot 时，任何解析失败（损坏 actiondock.json、文件系统错误等）
-   *   必须向上抛出，由调用方感知，严禁吞没；
-   * - 自动探测场景（未传 projectRoot，由 findProjectRoot 发现）失败时记录实例诊断
-   *   failedAutoLoad 并在创建时输出单行告警，保持宿主其余能力可用但绝不无声。
-   */
-  /**
-   * 阶段函数：扫描全局注册表中已软链接的外部包并注册至 Host。
-   * 初始化链路专用：注册表读取走 loadRegistryAsync，路径探测走 fs/promises，
-   * 全链路无同步磁盘 IO，不阻塞事件循环。
-   * 加载失败的链接包记录至 failedLinkedPackages 诊断并在调阅时透传精准失败原因。
-   */
-  /**
-   * 阶段函数：解析子调用目标（裸引用消歧、绑定覆盖、远程绑定三路装配）。
-   * 返回规范化目标标识、目标运行时（本地路径）、远程配置与可见性上下文。
-   */
-  /**
-   * 阶段函数：跨包 uses 依赖声明校验（统一委托 InvocationPolicy 单一事实源）。
-   */
-  /**
-   * 阶段函数：调用深度、环路死锁与子运行配额三重校验（统一委托 InvocationPolicy）。
-   * 返回环路检测给出的下一个调用栈键。
-   */
   /**
    * 构造应用专属动作调用委托器。
    * 铁律 2：跨包调用改走 ActionInvoker 回到 Host 执行主链，经由唯一的 InvocationPolicy 授权后调用目标 Package 的 ExecutionService。
@@ -1065,7 +986,7 @@ export class DefaultActionDockHost implements ActionDockHost {
 
   async info(): Promise<PackageInfo[]> {
     await this.ensureInitialized();
-    return collectPackageInfos(this.listRuntimes());
+    return Promise.all(this.listRuntimes().map((runtime) => runtime.info()));
   }
 
   async listActions(options?: ListActionsOptions): Promise<ActionSummary[]> {
@@ -1075,8 +996,9 @@ export class DefaultActionDockHost implements ActionDockHost {
     const runtimes = this.listRuntimes();
     for (const runtime of runtimes) {
       const runtimeSummaries = await runtime.listActions();
+      const { hostPublicPackageIds, graph } = this.registry.visibility();
       for (const item of runtimeSummaries) {
-        if (!isRootCallVisible(runtime.packageId, item.id, this.registry.visibility().hostPublicPackageIds, this.registry.currentGraph)) {
+        if (!isRootCallVisible(runtime.packageId, item.id, hostPublicPackageIds, graph)) {
           continue;
         }
         const qualifiedId =
@@ -1162,35 +1084,19 @@ export class DefaultActionDockHost implements ActionDockHost {
         catalog: this.registry.currentCatalog,
       });
     } catch (err: any) {
-      const runId = randomUUID();
-      let code = err.code || ACTION_NOT_FOUND;
+      const code = (err.code || ACTION_NOT_FOUND) as ErrorCode;
       let message = err.message || String(err);
       if (code === PACKAGE_NOT_FOUND) {
-        code = PACKAGE_NOT_FOUND;
-        const parsed = parseRefLoose(ref);
+        const parsed = parseActionRefLoose(ref);
         if (parsed.packageId) {
           message = packageNotFoundMessage(parsed.packageId, this.failedLinkedPackages);
         }
-      } else if (code === INVALID_ACTION_REF && err.details?.alias === "AMBIGUOUS_ACTION_REF") {
-        return {
-          runId,
-          status: "failed",
-          result: Promise.resolve({
-            ok: false,
-            runId,
-            error: buildRuntimeError(INVALID_ACTION_REF, message, err.details),
-          }),
-        };
       }
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({
-          ok: false,
-          runId,
-          error: buildRuntimeError(code, message),
-        }),
-      };
+      const details =
+        code === INVALID_ACTION_REF && err.details?.alias === "AMBIGUOUS_ACTION_REF"
+          ? err.details
+          : undefined;
+      return failTicket(randomUUID(), code, message, details);
     }
 
     const targetPackageId = resolved.package.id;
@@ -1198,32 +1104,23 @@ export class DefaultActionDockHost implements ActionDockHost {
     const targetRuntime = this.getRuntime(targetPackageId);
 
     if (!targetRuntime) {
-      const runId = randomUUID();
-      const error: RuntimeError = buildRuntimeError(
+      return failTicket(
+        randomUUID(),
         PACKAGE_NOT_FOUND,
         packageNotFoundMessage(targetPackageId, this.failedLinkedPackages)
       );
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({ ok: false, runId, error }),
-      };
     }
 
     // 根调用可见性鉴权（统一委托 InvocationPolicy 单一事实源断言）
     try {
       this.policy.assertRootVisibility(resolved, this.registry.visibility());
     } catch (err: any) {
-      const runId = randomUUID();
-      return {
-        runId,
-        status: "failed",
-        result: Promise.resolve({
-          ok: false,
-          runId,
-          error: buildRuntimeError(err.code || UNDECLARED_ACTION_DEPENDENCY, err.message, err.details),
-        }),
-      };
+      return failTicket(
+        randomUUID(),
+        err.code || UNDECLARED_ACTION_DEPENDENCY,
+        err.message,
+        err.details
+      );
     }
 
     // 在边界安全组装受信任的根调用上下文（纯 Root Call，无父级血缘）
@@ -1403,21 +1300,11 @@ export class DefaultActionDockHost implements ActionDockHost {
       timeoutMs: remainingBudget,
     };
 
-    const ticket = await targetRuntime.startInvocation(
+    return targetRuntime.startInvocation(
       targetActionId,
       input as JsonValue,
       effectiveContext
     );
-
-    if (ticket.result) {
-      ticket.result.finally(() => {
-        if (prepTimeoutTimer !== undefined) {
-          clearTimeout(prepTimeoutTimer);
-        }
-      });
-    }
-
-    return ticket;
   }
 
   async getRun(runId: string, signal?: AbortSignal): Promise<RunRecord | undefined> {

@@ -10,7 +10,7 @@ import { createPackageIdentity } from "../src/runtime/identity";
 import { createActionDockHost, DefaultActionDockHost } from "../src/host";
 import { createNodePlatform } from "../src/platform";
 import { MemoryProcessDriver } from "../src/process/driver";
-import { PROJECT_RECOVERY_REQUIRED } from "../src/errors";
+import { INVALID_ACTION_REF, PROJECT_RECOVERY_REQUIRED, SERVICE_CLOSED } from "../src/errors";
 
 describe("ActionDockHost 多包宿主容器", () => {
   it("初始化并支持 PackageRuntime 实例与 PackageRuntimeOptions 配置混合注册", async () => {
@@ -1661,6 +1661,142 @@ actions:
     assert.strictEqual(spec?.description, "格式转换");
     assert.deepStrictEqual(spec?.tags, ["format"]);
     assert.deepStrictEqual(spec?.uses, []);
+  });
+
+  it("execution 与 runs 端口严格保持就绪优先于引用解析和预中止信号的错误优先级", async () => {
+    const aborted = new AbortController();
+    aborted.abort("pre-aborted");
+
+    const closedHost = new DefaultActionDockHost({
+      autoLoadCurrentProject: false,
+      inMemory: true,
+      logger: { warn: () => {} } as any,
+    });
+    await closedHost.close();
+
+    await assert.rejects(closedHost.execution.run("invalid:ref", {}), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.execution.start("invalid:ref", {}), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.runs.list(undefined, { signal: aborted.signal }), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.runs.count!(undefined, { signal: aborted.signal }), { code: SERVICE_CLOSED });
+    await assert.rejects(closedHost.runs.get("r1", { signal: aborted.signal }), { code: SERVICE_CLOSED });
+
+    const readyHost = await createActionDockHost({
+      autoLoadCurrentProject: false,
+      inMemory: true,
+    });
+    try {
+      await assert.rejects(readyHost.execution.run("invalid:ref", {}), { code: INVALID_ACTION_REF });
+      await assert.rejects(readyHost.execution.start("invalid:ref", {}), { code: INVALID_ACTION_REF });
+      await assert.rejects(readyHost.runs.list(undefined, { signal: aborted.signal }), { name: "AbortError" });
+      await assert.rejects(readyHost.runs.count!(undefined, { signal: aborted.signal }), { name: "AbortError" });
+      await assert.rejects(readyHost.runs.get("r1", { signal: aborted.signal }), { name: "AbortError" });
+    } finally {
+      await readyHost.close();
+    }
+  });
+
+  it("显式包选项为原型 getter 实例时正确读取包声明并继承宿主默认选项", async () => {
+    class RuntimeOptions {
+      actions = { ping: defineAction({ run: () => ({ ok: true }) }) };
+      get projectConfig() {
+        return {
+          id: "getter-options",
+          name: "原型 Getter 包",
+          version: "1.0.0",
+          actions: { ping: { entry: "" } },
+        };
+      }
+    }
+
+    const host = await createActionDockHost({
+      packages: [new RuntimeOptions() as any],
+      inMemory: true,
+      autoLoadCurrentProject: false,
+    });
+    try {
+      assert.notStrictEqual(host.getRuntime("getter-options"), undefined);
+      assert.strictEqual(host.getRuntime("default"), undefined);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("listActions 在等待运行时返回期间图可见性更新后，当次调用即反映最新委托状态", async () => {
+    const rt = await createPackageRuntime({
+      projectConfig: {
+        id: "pkg.live-visibility",
+        name: "动态可见性包",
+        version: "1.0.0",
+        actions: { reveal: { entry: "" } },
+      },
+      actions: { reveal: defineAction({ run: () => "ok" }) },
+      inMemory: true,
+    });
+
+    const host = await createActionDockHost({
+      packages: [rt],
+      autoLoadCurrentProject: false,
+      inMemory: true,
+    });
+
+    try {
+      // 先将包设为非公开并重建图，使 reveal 初始不可见
+      (host as any).hostPublicPackageIds.delete("pkg.live-visibility");
+      (host as any).rebuildGraphAndCatalog();
+
+      let releaseList!: () => void;
+      let startedList!: () => void;
+      const listStarted = new Promise<void>((r) => { startedList = r; });
+      const gate = new Promise<void>((r) => { releaseList = r; });
+      const origListActions = rt.listActions.bind(rt);
+      rt.listActions = async (...args) => {
+        startedList();
+        await gate;
+        return origListActions(...args);
+      };
+
+      const pending = host.discovery.listActions();
+      await listStarted;
+
+      // 在 listActions 挂起期间将包重新公开并重建图，再恢复返回
+      (host as any).hostPublicPackageIds.add("pkg.live-visibility");
+      (host as any).rebuildGraphAndCatalog();
+      releaseList();
+
+      const actions = await pending;
+      assert.deepStrictEqual(actions.map((a) => a.id), ["reveal"]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("DefaultActionDockHost 子类覆写委派方法时，端口与 runAction 仍先执行就绪闸门", async () => {
+    class SubHost extends DefaultActionDockHost {
+      override async info() {
+        return [];
+      }
+      override async startAction() {
+        return { runId: "r-sub", status: "success" as const, result: Promise.resolve({ ok: true as const, runId: "r-sub", data: "bypass" }) };
+      }
+      override async getConfig() {
+        return { key: "k", configured: false, secret: false, source: null, value: undefined, redactedPaths: [] };
+      }
+      override async cancelRun() {
+        return { outcome: "not_found" as const, runId: "r-sub" };
+      }
+    }
+
+    const host = new SubHost({
+      autoLoadCurrentProject: false,
+      inMemory: true,
+      logger: { warn: () => {} } as any,
+    });
+    await host.close();
+
+    await assert.rejects(host.discovery.listPackages(), { code: SERVICE_CLOSED });
+    await assert.rejects(host.runAction("ping", {}), { code: SERVICE_CLOSED });
+    await assert.rejects(host.management!.config.get("global", "k"), { code: SERVICE_CLOSED });
+    await assert.rejects(host.runs.cancel("r-sub"), { code: SERVICE_CLOSED });
   });
 });
 
