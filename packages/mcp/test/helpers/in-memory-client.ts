@@ -11,8 +11,6 @@ export interface ConnectMcpInMemoryOptions {
 }
 
 export interface StartedMcpRequest {
-  id: number;
-  response: Promise<any>;
   waitForStart: (started: Promise<void>, timeoutMs?: number) => Promise<void>;
   cancel: (reason?: string) => Promise<void>;
   dispose: () => void;
@@ -22,10 +20,8 @@ export interface InMemoryMcpClient {
   initResult: any;
   notifications: any[];
   serverRequests: any[];
-  client: InMemoryTransport;
   request: (method: string, params?: Record<string, unknown>) => Promise<any>;
   startRequest: (method: string, params?: Record<string, unknown>) => Promise<StartedMcpRequest>;
-  notify: (method: string, params?: Record<string, unknown>) => Promise<void>;
 }
 
 export async function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -76,27 +72,7 @@ export async function connectMcpInMemory(
     await client.send(params === undefined ? { jsonrpc: "2.0", method } : { jsonrpc: "2.0", method, params });
   };
 
-  const request = (method: string, params: Record<string, unknown> = {}): Promise<any> => {
-    const id = ++seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`MCP request timed out: ${method}`));
-      }, timeoutMs);
-      pending.set(id, (msg) => {
-        clearTimeout(timer);
-        pending.delete(id);
-        resolve(msg);
-      });
-      Promise.resolve(client.send({ jsonrpc: "2.0", id, method, params })).catch((err) => {
-        clearTimeout(timer);
-        pending.delete(id);
-        reject(err);
-      });
-    });
-  };
-
-  const startRequest = async (method: string, params: Record<string, unknown> = {}): Promise<StartedMcpRequest> => {
+  const dispatch = (method: string, params: Record<string, unknown> = {}) => {
     const id = ++seq;
     let resolveResponse!: (msg: any) => void;
     const response = new Promise<any>((resolve) => {
@@ -106,15 +82,30 @@ export async function connectMcpInMemory(
       pending.delete(id);
       resolveResponse(msg);
     });
-    try {
-      await client.send({ jsonrpc: "2.0", id, method, params });
-    } catch (err) {
+    const sent = Promise.resolve(client.send({ jsonrpc: "2.0", id, method, params })).catch((err) => {
       pending.delete(id);
       throw err;
+    });
+    const dispose = () => {
+      pending.delete(id);
+    };
+    return { id, response, sent, dispose };
+  };
+
+  const request = async (method: string, params: Record<string, unknown> = {}): Promise<any> => {
+    const { response, sent, dispose } = dispatch(method, params);
+    try {
+      await sent;
+      return await waitWithTimeout(response, timeoutMs, `MCP request: ${method}`);
+    } finally {
+      dispose();
     }
+  };
+
+  const startRequest = async (method: string, params: Record<string, unknown> = {}): Promise<StartedMcpRequest> => {
+    const { id, response, sent, dispose } = dispatch(method, params);
+    await sent;
     return {
-      id,
-      response,
       waitForStart: async (started: Promise<void>, waitMs = timeoutMs) => {
         let settled = false;
         try {
@@ -125,9 +116,7 @@ export async function connectMcpInMemory(
               }),
               response.then((msg) => {
                 if (!settled) {
-                  throw new Error(
-                    `Expected ${method} to start before responding, got: ${JSON.stringify(msg)}`
-                  );
+                  throw new Error(`Expected ${method} to start before responding, got: ${JSON.stringify(msg)}`);
                 }
               }),
             ]),
@@ -140,9 +129,7 @@ export async function connectMcpInMemory(
       },
       cancel: (reason?: string) =>
         notify("notifications/cancelled", reason === undefined ? { requestId: id } : { requestId: id, reason }),
-      dispose: () => {
-        pending.delete(id);
-      },
+      dispose,
     };
   };
 
@@ -156,5 +143,5 @@ export async function connectMcpInMemory(
   });
   await notify("notifications/initialized");
 
-  return { initResult, notifications, serverRequests, client, request, startRequest, notify };
+  return { initResult, notifications, serverRequests, request, startRequest };
 }

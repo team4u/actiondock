@@ -34,13 +34,13 @@ export function flushDeferredCleanup(): void {
   deferredCleanupDirs.clear();
 }
 
-export function linkRootNodeModules(targetDir: string): void {
+export function linkRootNodeModules(targetDir: string, options?: { ignoreErrors?: boolean }): void {
   if (!existsSync(ROOT_NODE_MODULES)) return;
-  const dest = join(targetDir, "node_modules");
-  if (existsSync(dest)) return;
   try {
-    symlinkSync(ROOT_NODE_MODULES, dest, "junction");
-  } catch {}
+    symlinkSync(ROOT_NODE_MODULES, join(targetDir, "node_modules"), "junction");
+  } catch (err) {
+    if (!options?.ignoreErrors) throw err;
+  }
 }
 
 export function writeJson(filePath: string, value: unknown): void {

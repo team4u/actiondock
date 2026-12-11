@@ -52,7 +52,7 @@ describe("Build & Skill Export Contract", () => {
     mkdirSync(tempHome, { recursive: true });
     customDataDir = join(tempDir, ".custom-data");
 
-    linkRootNodeModules(tempDir);
+    linkRootNodeModules(tempDir, { ignoreErrors: true });
     initProject(tempDir, {
       id: "test.sample-tools",
       name: "Sample Tools",

@@ -178,6 +178,7 @@ export class FakeProcessDriver implements ProcessDriver {
    * 派生启动新进程。
    */
   async spawn(spec: LaunchSpec, observer: ProcessObserver): Promise<ProcessHandle> {
+    const customId = observer.processId;
     if (this.nextSpawnError) {
       const err = this.nextSpawnError;
       this.nextSpawnError = undefined;
@@ -188,7 +189,7 @@ export class FakeProcessDriver implements ProcessDriver {
       throw err;
     }
 
-    const id = observer.processId ?? randomUUID();
+    const id = customId ?? randomUUID();
     const pid = this.nextFakePid++;
 
     const internalHandle: FakeInternalHandle = {

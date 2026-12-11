@@ -558,14 +558,13 @@ describe("@actiondock/mcp Adapter", () => {
 
     const { request } = await connectMcpInMemory(server, { clientName: "client", clientVersion: "1.0" });
     const toolsList = (await request("tools/list")).result.tools;
-    // Call namespaced conflicting tool from pkg1
-    const callResult1 = (
-      await request("tools/call", { name: "pkg-one_echo", arguments: { msg: "hello" } })
-    ).result;
-    // Call unique tool from pkg2
-    const callResult2 = (
-      await request("tools/call", { name: "unique2", arguments: {} })
-    ).result;
+    // Concurrently call namespaced conflicting tool from pkg1 and unique tool from pkg2
+    const [callResult1, callResult2] = (
+      await Promise.all([
+        request("tools/call", { name: "pkg-one_echo", arguments: { msg: "hello" } }),
+        request("tools/call", { name: "unique2", arguments: {} }),
+      ])
+    ).map((res) => res.result);
 
     assert.notStrictEqual(toolsList, undefined);
     const toolNames = toolsList.map((t: any) => t.name);

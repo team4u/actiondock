@@ -160,7 +160,7 @@ describe("@actiondock/builder 测试套件", () => {
     caseIndex++;
     tempDir = join(suiteBaseDir, `case-${caseIndex}`);
     mkdirSync(tempDir, { recursive: true });
-    linkRootNodeModules(tempDir);
+    linkRootNodeModules(tempDir, { ignoreErrors: true });
 
     // 初始化基础项目结构
     initProject(tempDir, {

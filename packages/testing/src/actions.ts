@@ -240,7 +240,7 @@ export class MockActionInvoker {
     }
   }
 
-  private addRule(
+  #addRule(
     ref: ActionRef | string,
     handlerOrJsonResult: unknown,
     options: MockActionOptions | undefined,
@@ -306,7 +306,7 @@ export class MockActionInvoker {
     handlerOrJsonResult: unknown,
     options?: MockActionOptions
   ): this {
-    return this.addRule(ref, handlerOrJsonResult, options, false);
+    return this.#addRule(ref, handlerOrJsonResult, options, false);
   }
 
   /**
@@ -339,7 +339,7 @@ export class MockActionInvoker {
     handlerOrJsonResult: unknown,
     options?: MockActionOptions
   ): this {
-    return this.addRule(ref, handlerOrJsonResult, options, true);
+    return this.#addRule(ref, handlerOrJsonResult, options, true);
   }
 
   /**
