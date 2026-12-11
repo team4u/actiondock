@@ -159,7 +159,7 @@ class UpstreamSyntheticPackageRuntime extends DefaultPackageRuntime {
     this.runtimeOpts = options;
   }
 
-  override async close(options?: { graceMs?: number }): Promise<void> {
+  override async close(options?: { graceMs?: number; drain?: boolean }): Promise<void> {
     this.closed = true;
     await super.close(options);
   }

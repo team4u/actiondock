@@ -205,6 +205,8 @@ export class DefaultActionDockHost implements ActionDockHost {
   private failedLinkedPackages = new Map<string, { path: string; error: string }>();
   private readonly managedUpstreamPackageIds = new Set<string>();
   private readonly managedUpstreamConfigDigests = new Map<string, string>();
+  private readonly managedUpstreamRuntimeDigests = new Map<string, string>();
+  private upstreamReloadTail: Promise<unknown> = Promise.resolve();
   private readonly workerManagedPackageIds = new Set<string>();
   /** 透传给内部创建 Runtime 的存储收割开关（Host 默认持有者身份，显式可关） */
   private recoverOrphans: boolean;
@@ -429,6 +431,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     const { extraRuntimes, allRuntimes } = this.registry.drainForTeardown();
     this.managedUpstreamPackageIds.clear();
     this.managedUpstreamConfigDigests.clear();
+    this.managedUpstreamRuntimeDigests.clear();
     await Promise.all(
       allRuntimes.map(async (runtime) => {
         try {
@@ -641,6 +644,18 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
   }
 
+  private computeUpstreamRuntimeDigest(
+    config: unknown,
+    runtime: DefaultPackageRuntime,
+    hasSnapshot: boolean
+  ): string {
+    return computeDigest({
+      config,
+      projectConfig: runtime.projectConfig,
+      hasSnapshot,
+    });
+  }
+
   private async loadUpstreamsInternal(): Promise<void> {
     const existingPackages = new Map<string, string>();
     for (const rt of this.registry.listRuntimes()) {
@@ -656,6 +671,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     });
 
     const entryByPkgId = new Map(loaded.entries.map((entry) => [entry.packageId, entry]));
+    const missingSnapshotSet = new Set(loaded.missingSnapshots);
 
     for (const runtime of loaded.runtimes) {
       await this.registerRuntimeInternalAsync(runtime, true);
@@ -663,6 +679,10 @@ export class DefaultActionDockHost implements ActionDockHost {
       const entry = entryByPkgId.get(runtime.packageId);
       if (entry) {
         this.managedUpstreamConfigDigests.set(runtime.packageId, computeDigest(entry.config));
+        this.managedUpstreamRuntimeDigests.set(
+          runtime.packageId,
+          this.computeUpstreamRuntimeDigest(entry.config, runtime, !missingSnapshotSet.has(entry.name))
+        );
       }
     }
   }
@@ -872,6 +892,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     if (removed) {
       this.managedUpstreamPackageIds.delete(packageId);
       this.managedUpstreamConfigDigests.delete(packageId);
+      this.managedUpstreamRuntimeDigests.delete(packageId);
     }
     return removed;
   }
@@ -879,8 +900,16 @@ export class DefaultActionDockHost implements ActionDockHost {
   /**
    * 热重载 ~/.actiondock/upstreams.json 与工具快照对应的全部 mcp.* 虚拟包运行时，
    * 原子更新注册表与包图/动作目录，并对移除或配置变更的上游驱逐旧连接。
+   * 串行排队执行并跳过配置与快照均未变化的运行时，防止重复热重载中断在途调用。
    */
   async reloadUpstreamsAsync(): Promise<ReloadUpstreamsResult> {
+    const run = () => this.reloadUpstreamsInternalAsync();
+    const next = this.upstreamReloadTail.then(run, run);
+    this.upstreamReloadTail = next.catch(() => undefined);
+    return next;
+  }
+
+  private async reloadUpstreamsInternalAsync(): Promise<ReloadUpstreamsResult> {
     await this.ensureInitialized();
     if (this.isClosed) {
       throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed");
@@ -907,6 +936,7 @@ export class DefaultActionDockHost implements ActionDockHost {
       nextById.set(rt.packageId, rt);
     }
     const entryByPkgId = new Map(loaded.entries.map((entry) => [entry.packageId, entry]));
+    const missingSnapshotSet = new Set(loaded.missingSnapshots);
 
     const added: string[] = [];
     const reloaded: string[] = [];
@@ -920,10 +950,11 @@ export class DefaultActionDockHost implements ActionDockHost {
       const oldRuntime = await this.registry.unregisterRuntimeAsync(prevPkgId);
       this.managedUpstreamPackageIds.delete(prevPkgId);
       this.managedUpstreamConfigDigests.delete(prevPkgId);
+      this.managedUpstreamRuntimeDigests.delete(prevPkgId);
       removed.push(prevPkgId);
 
       if (oldRuntime) {
-        void oldRuntime.close().catch(() => {});
+        void oldRuntime.close({ graceMs: 30_000, drain: true }).catch(() => {});
       }
       const upstreamName = parseUpstreamNameFromPackageId(prevPkgId);
       if (upstreamName && this.options.upstreamConnector?.evict) {
@@ -935,10 +966,26 @@ export class DefaultActionDockHost implements ActionDockHost {
       }
     }
 
-    // 2. 新增或原子替换已启用的上游虚拟包
+    // 2. 新增或原子替换已启用的上游虚拟包（未变化者跳过替换以保护在途调用）
     const explicitBindings = this.options.actionBindings;
     for (const [pkgId, nextRuntime] of nextById) {
       const wasManaged = this.managedUpstreamPackageIds.has(pkgId);
+      const entry = entryByPkgId.get(pkgId);
+      const nextConfigDigest = entry ? computeDigest(entry.config) : undefined;
+      const nextRuntimeDigest = entry
+        ? this.computeUpstreamRuntimeDigest(entry.config, nextRuntime, !missingSnapshotSet.has(entry.name))
+        : undefined;
+      const prevRuntimeDigest = this.managedUpstreamRuntimeDigests.get(pkgId);
+
+      if (
+        wasManaged &&
+        nextRuntimeDigest !== undefined &&
+        prevRuntimeDigest === nextRuntimeDigest
+      ) {
+        void nextRuntime.close().catch(() => {});
+        continue;
+      }
+
       const bindings =
         explicitBindings && Object.hasOwn(explicitBindings, pkgId)
           ? validateActionBindings(explicitBindings[pkgId])
@@ -947,19 +994,25 @@ export class DefaultActionDockHost implements ActionDockHost {
       const previousRuntime = await this.registry.replaceRuntimeAsync(pkgId, nextRuntime, true, bindings);
       this.managedUpstreamPackageIds.add(pkgId);
 
-      const entry = entryByPkgId.get(pkgId);
-      const nextDigest = entry ? computeDigest(entry.config) : undefined;
-      const prevDigest = this.managedUpstreamConfigDigests.get(pkgId);
-      if (nextDigest !== undefined) {
-        this.managedUpstreamConfigDigests.set(pkgId, nextDigest);
+      const prevConfigDigest = this.managedUpstreamConfigDigests.get(pkgId);
+      if (nextConfigDigest !== undefined) {
+        this.managedUpstreamConfigDigests.set(pkgId, nextConfigDigest);
+      }
+      if (nextRuntimeDigest !== undefined) {
+        this.managedUpstreamRuntimeDigests.set(pkgId, nextRuntimeDigest);
       }
 
       if (wasManaged) {
         reloaded.push(pkgId);
         if (previousRuntime && previousRuntime !== nextRuntime) {
-          void previousRuntime.close().catch(() => {});
+          void previousRuntime.close({ graceMs: 30_000, drain: true }).catch(() => {});
         }
-        if (entry && prevDigest !== undefined && prevDigest !== nextDigest && this.options.upstreamConnector?.evict) {
+        if (
+          entry &&
+          prevConfigDigest !== undefined &&
+          prevConfigDigest !== nextConfigDigest &&
+          this.options.upstreamConnector?.evict
+        ) {
           try {
             await this.options.upstreamConnector.evict(entry.name);
           } catch {

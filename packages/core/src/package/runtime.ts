@@ -1268,7 +1268,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     );
   }
 
-  async close(options?: { graceMs?: number }): Promise<void> {
+  async close(options?: { graceMs?: number; drain?: boolean }): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
 

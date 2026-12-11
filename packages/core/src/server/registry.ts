@@ -424,6 +424,8 @@ export async function acquireServerStartupLock(
     acquireTimeoutMs: options.acquireTimeoutMs ?? DEFAULT_SERVER_LOCK_TIMEOUT_MS,
     staleMs: options.staleMs ?? DEFAULT_FILE_LOCK_STALE_MS,
     retryDelayMs: options.retryDelayMs,
+    // 优先依据 mtime 判定陈旧性，避免同进程多并发争用释放间隙误判为同 PID 残留锁并触发 STORAGE_BUSY
+    mtimeFirst: true,
     clock: options.clock,
     metadata: {
       serverName: name,

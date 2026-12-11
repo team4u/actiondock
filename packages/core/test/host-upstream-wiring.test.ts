@@ -322,8 +322,109 @@ describe("Wave 2B: Core Host & Server Wiring", () => {
         await removeUpstreamServer("alpha", fakeHome);
         const reload2 = await host.reloadUpstreamsAsync();
         assert.deepEqual(reload2.removed, ["mcp.alpha"]);
+        assert.deepEqual(reload2.reloaded, []);
         assert.equal(host.getRuntime("mcp.alpha"), undefined);
         assert.deepEqual(evicted, ["alpha", "alpha"]);
+      } finally {
+        await host.close();
+      }
+    });
+
+    it("skips replacing unchanged upstream runtimes and drains in-flight calls across concurrent or changed reloads", async () => {
+      await upsertUpstreamServer(
+        "slow",
+        { url: "https://slow.example.com/mcp", headers: { "X-Ver": "1" } },
+        fakeHome
+      );
+      await saveUpstreamSnapshot(
+        buildUpstreamSnapshot({
+          upstreamName: "slow",
+          rawTools: [{ name: "work", description: "Slow tool" }],
+        }),
+        fakeHome
+      );
+
+      let releaseInFlight!: () => void;
+      let startedInFlight!: () => void;
+      const inFlightStarted = new Promise<void>((r) => {
+        startedInFlight = r;
+      });
+      const inFlightGate = new Promise<void>((r) => {
+        releaseInFlight = r;
+      });
+
+      const connector: UpstreamMcpConnector = {
+        async listTools() {
+          return { tools: [] };
+        },
+        async callTool(opts) {
+          if (opts.arguments?.wait === true) {
+            startedInFlight();
+            await inFlightGate;
+          }
+          return {
+            structuredContent: {
+              ver: opts.config.headers?.["X-Ver"] ?? "none",
+              wait: Boolean(opts.arguments?.wait),
+            },
+          };
+        },
+        evict() {},
+        close() {},
+      };
+
+      const host = await createActionDockHost({
+        customHome: fakeHome,
+        autoLoadCurrentProject: false,
+        scanLinkedPackages: false,
+        inMemory: true,
+        upstreamConnector: connector,
+      });
+
+      try {
+        const initialRuntime = host.getRuntime("mcp.slow");
+        assert.ok(initialRuntime);
+
+        // 1. Concurrent no-op reloads must skip replacing unchanged runtime and keep it intact
+        const [noop1, noop2] = await Promise.all([
+          host.reloadUpstreamsAsync(),
+          host.reloadUpstreamsAsync(),
+        ]);
+        assert.deepEqual(noop1.added, []);
+        assert.deepEqual(noop1.reloaded, []);
+        assert.deepEqual(noop1.removed, []);
+        assert.equal(noop1.tools, false);
+        assert.deepEqual(noop2.reloaded, []);
+        assert.equal(noop2.tools, false);
+        assert.equal(host.getRuntime("mcp.slow"), initialRuntime);
+
+        // 2. Start an in-flight call on v1, trigger a config change reload while in-flight,
+        //    then verify the v1 call drains cleanly while a new call runs on v2.
+        const inFlightPromise = host.runAction("mcp.slow/work", { wait: true });
+        await inFlightStarted;
+
+        await upsertUpstreamServer(
+          "slow",
+          { url: "https://slow.example.com/mcp", headers: { "X-Ver": "2" } },
+          fakeHome
+        );
+        const changedReload = await host.reloadUpstreamsAsync();
+        assert.deepEqual(changedReload.reloaded, ["mcp.slow"]);
+        assert.notEqual(host.getRuntime("mcp.slow"), initialRuntime);
+
+        // Release the in-flight v1 call after replacement; drain grace must let it succeed
+        releaseInFlight();
+        const inFlightRes = await inFlightPromise;
+        assert.equal(inFlightRes.ok, true);
+        if (inFlightRes.ok) {
+          assert.deepEqual(inFlightRes.data, { ver: "1", wait: true });
+        }
+
+        const v2Res = await host.runAction("mcp.slow/work", { wait: false });
+        assert.equal(v2Res.ok, true);
+        if (v2Res.ok) {
+          assert.deepEqual(v2Res.data, { ver: "2", wait: false });
+        }
       } finally {
         await host.close();
       }

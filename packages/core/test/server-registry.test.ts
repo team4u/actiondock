@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { INVALID_ARGUMENT } from "../src/errors";
 import {
+  acquireServerStartupLock,
   checkServerLiveness,
   cleanupServerRuntimeFiles,
   createServerRegistryRecord,
@@ -238,6 +239,39 @@ describe("Async heartbeat startup lock (local-shared.lock)", () => {
     assert.equal(uniqueIds.size, 1);
 
     // Lock directory must be cleaned up after release
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+  });
+
+  it("handles high same-PID contention on acquireServerStartupLock without false STORAGE_BUSY", async () => {
+    const home = makeTempDir("ad-srv-lock-contention-");
+    let activeHolders = 0;
+    let maxConcurrentHolders = 0;
+    let completed = 0;
+
+    const contend = async () => {
+      for (let round = 0; round < 3; round += 1) {
+        const lock = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, {
+          customHome: home,
+          heartbeatMs: 100,
+          acquireTimeoutMs: 10_000,
+          retryDelayMs: 5,
+        });
+        try {
+          activeHolders += 1;
+          maxConcurrentHolders = Math.max(maxConcurrentHolders, activeHolders);
+          await new Promise((r) => setTimeout(r, 5));
+          completed += 1;
+        } finally {
+          activeHolders -= 1;
+          await lock.release();
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: 8 }, () => contend()));
+
+    assert.equal(maxConcurrentHolders, 1);
+    assert.equal(completed, 24);
     assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
   });
 });

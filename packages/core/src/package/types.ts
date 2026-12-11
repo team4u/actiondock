@@ -449,8 +449,8 @@ export interface PackageRuntime {
   /** 列出当前包在存储中的状态条目（含完整元数据） */
   listStateEntries?(options?: any): Promise<StateEntry[]>;
 
-  /** 优雅关闭应用并收尾清理所有底层资源 */
-  close(options?: { graceMs?: number }): Promise<void>;
+  /** 优雅关闭应用并收尾清理所有底层资源（drain 为 true 时先在宽限期内自然排水，再释放资源） */
+  close(options?: { graceMs?: number; drain?: boolean }): Promise<void>;
 }
 
 /**

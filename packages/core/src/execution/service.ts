@@ -1116,10 +1116,12 @@ export class DefaultExecutionService implements ExecutionService {
     return this.eventSink.subscribe(runId, options);
   }
 
-  public async close(options: { graceMs?: number } = {}): Promise<void> {
+  public async close(options: { graceMs?: number; drain?: boolean } = {}): Promise<void> {
     this.isClosing = true;
-    const activeSnapshot = this.activeRunRegistry.beginClose();
     const graceMs = options.graceMs ?? 5000;
+    const activeSnapshot = options.drain
+      ? this.activeRunRegistry.beginDrain()
+      : this.activeRunRegistry.beginClose();
 
     if (activeSnapshot.length > 0) {
       const waitPromise = Promise.all(
@@ -1133,6 +1135,7 @@ export class DefaultExecutionService implements ExecutionService {
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise((resolve) => {
         timeoutTimer = setTimeout(resolve, graceMs);
+        timeoutTimer.unref?.();
       });
       try {
         await Promise.race([waitPromise, timeoutPromise]);
@@ -1140,6 +1143,14 @@ export class DefaultExecutionService implements ExecutionService {
         if (timeoutTimer !== undefined) {
           clearTimeout(timeoutTimer);
         }
+      }
+    }
+
+    if (options.drain) {
+      // 排水宽限结束或全部在途任务已结算后，停止心跳并中止任何超时残留任务
+      const remaining = this.activeRunRegistry.beginClose();
+      if (remaining.length > 0) {
+        await Promise.allSettled(remaining.map((a) => a.ticket.result));
       }
     }
 
