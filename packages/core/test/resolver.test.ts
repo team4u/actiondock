@@ -52,7 +52,7 @@ describe("包图构建器 PackageGraphBuilder 与包图 PackageGraph", () => {
     }
   }
 
-  it("成功解析直接依赖与传递依赖闭包", () => {
+  it("成功解析直接依赖与传递依赖闭包", async () => {
     const rootDir = join(tempDir, "root");
     const depBDir = join(tempDir, "node_modules", "pkg-b");
     const depCDir = join(tempDir, "node_modules", "pkg-c");
@@ -95,12 +95,15 @@ describe("包图构建器 PackageGraphBuilder 与包图 PackageGraph", () => {
 
     const builder = new PackageGraphBuilder({ projectRoot: rootDir });
     const graph = builder.buildSync();
+    const asyncGraph = await builder.buildAsync();
 
-    assert.strictEqual(graph.rootPackageId, "root-app");
-    assert.strictEqual(graph.packages.has("pkg-b"), true);
-    assert.strictEqual(graph.packages.has("pkg-c"), true);
-    assert.strictEqual(graph.directDependencyIds.has("pkg-b"), true);
-    assert.strictEqual(graph.transitiveDependencyIds.has("pkg-c"), true);
+    for (const g of [graph, asyncGraph]) {
+      assert.strictEqual(g.rootPackageId, "root-app");
+      assert.strictEqual(g.packages.has("pkg-b"), true);
+      assert.strictEqual(g.packages.has("pkg-c"), true);
+      assert.strictEqual(g.directDependencyIds.has("pkg-b"), true);
+      assert.strictEqual(g.transitiveDependencyIds.has("pkg-c"), true);
+    }
   });
 
   it("检测版本冲突并在不可收敛时抛出 ACTION_PACKAGE_VERSION_CONFLICT", () => {

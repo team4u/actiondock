@@ -12,10 +12,10 @@ import {
 } from "../errors";
 import type { ProcessDriver } from "../process/driver";
 import type { CommandExecutionResult } from "../process/command-executor";
+import { runAsync, runSync } from "../storage/file-lock";
 import { pathExistsAsync } from "../utils";
-import {
-  runPackageManager,
-} from "./package-manager";
+import { INSTALLER_LOCKFILES } from "./installer-detection";
+import { runPackageManager } from "./package-manager";
 import { acquireProjectLock, hasPendingTransactions } from "./transactions";
 
 export interface EnsureProjectDependenciesOptions {
@@ -40,16 +40,29 @@ export interface EnsureProjectDependenciesResult {
   packageManager?: "npm" | "bun";
 }
 
+function packageDirectoryResolveError(path: string, error: any): ActionDockError {
+  return new ActionDockError(
+    DEPENDENCIES_NOT_READY,
+    `Cannot resolve project directory '${path}': ${error?.message || String(error)}`,
+    { path, cause: error }
+  );
+}
+
 function resolvePackageDirectory(packageRoot: string): string {
   const path = resolve(packageRoot);
   try {
     return realpathSync(path);
   } catch (error: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Cannot resolve project directory '${path}': ${error?.message || String(error)}`,
-      { path, cause: error }
-    );
+    throw packageDirectoryResolveError(path, error);
+  }
+}
+
+async function resolvePackageDirectoryAsync(packageRoot: string): Promise<string> {
+  const path = resolve(packageRoot);
+  try {
+    return await fsp.realpath(path);
+  } catch (error: any) {
+    throw packageDirectoryResolveError(path, error);
   }
 }
 
@@ -78,13 +91,15 @@ export function isAutoInstallAllowed(
   return process.env.ACTIONDOCK_AUTO_INSTALL !== "false";
 }
 
+function normalizeWorkspacePattern(raw: string): string {
+  let p = raw.replace(/\\/g, "/").trim();
+  if (p.startsWith("./")) p = p.slice(2);
+  if (p.endsWith("/")) p = p.slice(0, -1);
+  return p;
+}
+
 /**
  * 校验指定相对路径是否匹配 npm workspaces 通配符规则。
- *
- * 契约：
- * - 支持正向规则与负向排除规则（以 ! 开头）；
- * - 路径与规则统一规范化（去除前导 ./ 与末尾 /）；
- * - 正向规则匹配且未被负向排除时判定为匹配。
  */
 function matchesWorkspacePatterns(patterns: string[], relPath: string): boolean {
   const normRel = relPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
@@ -92,78 +107,73 @@ function matchesWorkspacePatterns(patterns: string[], relPath: string): boolean 
   let matched = false;
   for (const raw of patterns) {
     if (typeof raw !== "string") continue;
-    let p = raw.replace(/\\/g, "/").trim();
-    if (p.startsWith("./")) p = p.slice(2);
-    if (p.endsWith("/")) p = p.slice(0, -1);
-
+    const p = normalizeWorkspacePattern(raw);
     const isNeg = p.startsWith("!");
     const cleanPattern = isNeg ? p.slice(1).replace(/^\.\//, "").replace(/\/+$/, "") : p;
 
-    if (isNeg) {
-      if (matchesGlob(normRel, cleanPattern)) {
-        return false;
-      }
-    } else {
-      if (matchesGlob(normRel, cleanPattern)) {
-        matched = true;
-      }
+    if (matchesGlob(normRel, cleanPattern)) {
+      if (isNeg) return false;
+      matched = true;
     }
   }
 
   return matched;
 }
 
-/**
- * 安装根解析 IO 适配器：同步与异步入口仅注入各自的磁盘访问实现，
- * 决策逻辑（node_modules 边界、工作区归属、返回值构造）收敛在共享生成器内核。
- */
-interface InstallRootIOAdapter {
+/** 依赖探测 IO 适配器：供安装根解析与已有 node_modules 探测共享同步/异步驱动。 */
+interface DepIOAdapter {
   exists(path: string): any;
   readOwn(path: string): any;
   readCandidate(path: string): any;
+  findWorkspaceNodeModules(installRoot: string, globPattern: string, patterns: string[]): any;
 }
 
-/** 同步 IO 适配器：自身与候选 package.json 错误文案分别保留历史措辞。 */
-const syncInstallRootIO: InstallRootIOAdapter = {
+const syncDepIO: DepIOAdapter = {
   exists: (path) => existsSync(path),
   readOwn: (path) => readValidatedPackageJsonSync(path),
-  readCandidate: (path) => readValidatedWorkspacePackageJsonSync(path),
+  readCandidate: (path) => readValidatedPackageJsonSync(path, "workspace package.json"),
+  findWorkspaceNodeModules: (installRoot, globPattern, patterns) => {
+    for (const match of globSync(globPattern, { cwd: installRoot })) {
+      const matchPath = join(installRoot, match);
+      const memberRel = dirname(match).replace(/\\/g, "/");
+      if (matchesWorkspacePatterns(patterns, memberRel) && existsSync(matchPath)) {
+        return matchPath;
+      }
+    }
+    return null;
+  },
 };
 
-/** 异步 IO 适配器：目录探测走 fs/promises，读取共用异步校验单一事实源。 */
-const asyncInstallRootIO: InstallRootIOAdapter = {
+const asyncDepIO: DepIOAdapter = {
   exists: (path) => pathExistsAsync(path),
   readOwn: (path) => readValidatedPackageJsonAsync(path),
   readCandidate: (path) => readValidatedPackageJsonAsync(path),
+  findWorkspaceNodeModules: async (installRoot, globPattern, patterns) => {
+    for await (const match of fsp.glob(globPattern, { cwd: installRoot })) {
+      const matchPath = join(installRoot, match);
+      const memberRel = dirname(match).replace(/\\/g, "/");
+      if (matchesWorkspacePatterns(patterns, memberRel) && (await pathExistsAsync(matchPath))) {
+        return matchPath;
+      }
+    }
+    return null;
+  },
 };
 
 /**
- * 安装根解析决策内核（同步与异步入口共用的单一事实源，生成器驱动模式）。
- *
- * 归属规则：
- * - 位于 node_modules 目录内的包（包括经符号链接指向物理 node_modules 的情形），直接跳过（不在其内部再执行安装）；
- * - 无 package.json 的工程，直接跳过（保留无外部依赖合法工程的运行路径）；
- * - 工作区子包：校验上级 package.json.workspaces 归属，确属工作区子包时使用工作区根目录；
- * - 仅接受实际 workspace 声明归属，不因祖先存在锁文件误认工作区根；
- * - 校验 package.json 及 workspaces 声明类型，严禁吞没 JSON 解析与 I/O 异常；
- * - 独立包：使用自身 package.json 所在目录作为安装根。
- *
- * 生成器产出待执行的 IO 操作（接收适配器并返回结果），由同步或异步驱动推进。
+ * 安装根解析决策内核（同步与异步入口共用的单一事实源，经由 runSync/runAsync 驱动）。
  */
 function* resolveInstallRootMachine(
   requestedRoot: string,
   absRoot: string
-): Generator<(io: InstallRootIOAdapter) => any, {
+): Generator<(io: DepIOAdapter) => any, {
   installRoot?: string;
   isWorkspace: boolean;
   skip: boolean;
   reason?: string;
   workspacePatterns?: string[];
 }, any> {
-  const isInsideNodeModules = (p: string) => {
-    const parts = p.replace(/\\/g, "/").split("/");
-    return parts.includes("node_modules");
-  };
+  const isInsideNodeModules = (p: string) => p.replace(/\\/g, "/").split("/").includes("node_modules");
 
   if (isInsideNodeModules(requestedRoot) || isInsideNodeModules(absRoot)) {
     return { isWorkspace: false, skip: true, reason: "Inside node_modules" };
@@ -175,14 +185,12 @@ function* resolveInstallRootMachine(
   }
 
   const pkgJson: Record<string, any> = yield (io) => io.readOwn(pkgJsonPath);
-
   const ownPatterns = readWorkspacePatterns(pkgJson, pkgJsonPath);
   let current = dirname(absRoot);
   while (true) {
     const candidatePkgJson = join(current, "package.json");
     if (yield (io) => io.exists(candidatePkgJson)) {
       const candidateParsed: Record<string, any> = yield (io) => io.readCandidate(candidatePkgJson);
-
       const patterns = readWorkspacePatterns(candidateParsed, candidatePkgJson);
       if (patterns.length > 0 && matchesWorkspacePatterns(patterns, relative(current, absRoot))) {
         return {
@@ -195,41 +203,15 @@ function* resolveInstallRootMachine(
     }
 
     const parent = dirname(current);
-    if (parent === current) {
-      break;
-    }
+    if (parent === current) break;
     current = parent;
   }
 
   return { installRoot: absRoot, isWorkspace: ownPatterns.length > 0, skip: false, workspacePatterns: ownPatterns };
 }
 
-/** 同步驱动：逐次以同步适配器推进决策生成器。 */
-function driveInstallRootSync(
-  machine: Generator<(io: InstallRootIOAdapter) => any, any, any>
-): any {
-  let result = machine.next();
-  while (!result.done) {
-    result = machine.next(result.value(syncInstallRootIO));
-  }
-  return result.value;
-}
-
-/** 异步驱动：逐次 await 异步适配器推进决策生成器。 */
-async function driveInstallRootAsync(
-  machine: Generator<(io: InstallRootIOAdapter) => any, any, any>
-): Promise<any> {
-  let result = machine.next();
-  while (!result.done) {
-    result = machine.next(await result.value(asyncInstallRootIO));
-  }
-  return result.value;
-}
-
 /**
- * 解析并确定目标工程的实际安装根目录。
- * 决策内核与异步版共享 resolveInstallRootMachine 单一事实源，
- * 本入口仅提供同步 IO 驱动（错误文案与历史行为完全一致）。
+ * 解析并确定目标工程的实际安装根目录（同步入口）。
  */
 export function resolveInstallRoot(packageRoot: string): {
   installRoot?: string;
@@ -240,57 +222,61 @@ export function resolveInstallRoot(packageRoot: string): {
 } {
   const requestedRoot = resolve(packageRoot);
   const absRoot = resolvePackageDirectory(requestedRoot);
-  return driveInstallRootSync(resolveInstallRootMachine(requestedRoot, absRoot));
+  return runSync(syncDepIO, resolveInstallRootMachine(requestedRoot, absRoot));
 }
 
-/** 同步读取并断言候选 workspace package.json（错误文案与同步版历史行为一致）。 */
-function readValidatedWorkspacePackageJsonSync(pkgJsonPath: string): Record<string, any> {
-  let candidateParsed: any;
+function packageJsonReadError(pkgJsonPath: string, err: any, label: string): ActionDockError {
+  return new ActionDockError(
+    DEPENDENCIES_NOT_READY,
+    `Failed to read or parse ${label} at '${pkgJsonPath}': ${err?.message || String(err)}`,
+    { path: pkgJsonPath, cause: err }
+  );
+}
+
+function parseValidatedPackageJson(
+  raw: string,
+  pkgJsonPath: string,
+  label = "package.json"
+): Record<string, any> {
+  let parsed: any;
   try {
-    const raw = readFileSync(pkgJsonPath, "utf-8");
-    candidateParsed = JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch (err: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Failed to read or parse workspace package.json at '${pkgJsonPath}': ${err?.message || String(err)}`,
-      { path: pkgJsonPath, cause: err }
-    );
+    throw packageJsonReadError(pkgJsonPath, err, label);
   }
-  if (
-    !candidateParsed ||
-    typeof candidateParsed !== "object" ||
-    Array.isArray(candidateParsed)
-  ) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new ActionDockError(
       DEPENDENCIES_NOT_READY,
       `Invalid package.json at '${pkgJsonPath}': root must be a JSON object.`,
       { path: pkgJsonPath }
     );
   }
-  return candidateParsed;
+  return parsed;
 }
 
-/** 同步读取并断言 package.json 为对象结构（与异步分支共用错误语义）。 */
-function readValidatedPackageJsonSync(pkgJsonPath: string): Record<string, any> {
-  let pkgJson: Record<string, any>;
+/** 同步读取并断言 package.json 为对象结构。 */
+function readValidatedPackageJsonSync(
+  pkgJsonPath: string,
+  label = "package.json"
+): Record<string, any> {
+  let raw: string;
   try {
-    const raw = readFileSync(pkgJsonPath, "utf-8");
-    pkgJson = JSON.parse(raw);
+    raw = readFileSync(pkgJsonPath, "utf-8");
   } catch (err: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Failed to read or parse package.json at '${pkgJsonPath}': ${err?.message || String(err)}`,
-      { path: pkgJsonPath, cause: err }
-    );
+    throw packageJsonReadError(pkgJsonPath, err, label);
   }
-  if (!pkgJson || typeof pkgJson !== "object" || Array.isArray(pkgJson)) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Invalid package.json at '${pkgJsonPath}': root must be a JSON object.`,
-      { path: pkgJsonPath }
-    );
+  return parseValidatedPackageJson(raw, pkgJsonPath, label);
+}
+
+/** 异步读取并断言 package.json 为对象结构。 */
+async function readValidatedPackageJsonAsync(pkgJsonPath: string): Promise<Record<string, any>> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(pkgJsonPath, "utf-8");
+  } catch (err: any) {
+    throw packageJsonReadError(pkgJsonPath, err, "package.json");
   }
-  return pkgJson;
+  return parseValidatedPackageJson(raw, pkgJsonPath);
 }
 
 /**
@@ -313,29 +299,12 @@ function evaluateDependenciesMaterialized(
   missing: string[];
   requiredCount: number;
 } {
-  if (pkgJson.dependencies !== undefined) {
-    if (
-      typeof pkgJson.dependencies !== "object" ||
-      pkgJson.dependencies === null ||
-      Array.isArray(pkgJson.dependencies)
-    ) {
+  for (const field of ["dependencies", "optionalDependencies"] as const) {
+    const record = pkgJson[field];
+    if (record !== undefined && (typeof record !== "object" || record === null || Array.isArray(record))) {
       throw new ActionDockError(
         DEPENDENCIES_NOT_READY,
-        `Invalid 'dependencies' field in '${pkgJsonPath}': expected an object record.`,
-        { path: pkgJsonPath }
-      );
-    }
-  }
-
-  if (pkgJson.optionalDependencies !== undefined) {
-    if (
-      typeof pkgJson.optionalDependencies !== "object" ||
-      pkgJson.optionalDependencies === null ||
-      Array.isArray(pkgJson.optionalDependencies)
-    ) {
-      throw new ActionDockError(
-        DEPENDENCIES_NOT_READY,
-        `Invalid 'optionalDependencies' field in '${pkgJsonPath}': expected an object record.`,
+        `Invalid '${field}' field in '${pkgJsonPath}': expected an object record.`,
         { path: pkgJsonPath }
       );
     }
@@ -412,63 +381,18 @@ export function checkDependenciesMaterialized(packageRoot: string): {
   return evaluateDependenciesMaterialized(pkgJson, pkgJsonPath);
 }
 
-/** 异步解析包目录真实路径（语义与同步版一致：解析失败转译为 DEPENDENCIES_NOT_READY）。 */
-async function resolvePackageDirectoryAsync(packageRoot: string): Promise<string> {
-  const path = resolve(packageRoot);
-  try {
-    return await fsp.realpath(path);
-  } catch (error: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Cannot resolve project directory '${path}': ${error?.message || String(error)}`,
-      { path, cause: error }
-    );
-  }
-}
-
 /**
- * 异步读取并解析 JSON 文件（语义与同步读取分支一致：读取与解析异常统一转译）。
+ * 已有 node_modules 探测状态机（同步与异步入口共用单一事实源）。
+ * 覆盖安装根、packageRoot 到 installRoot 祖先链与声明工作区成员目录。
  */
-async function readJsonFileAsync(path: string): Promise<any> {
-  let raw: string;
-  try {
-    raw = await fsp.readFile(path, "utf-8");
-  } catch (err: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Failed to read or parse package.json at '${path}': ${err?.message || String(err)}`,
-      { path, cause: err }
-    );
-  }
-  try {
-    return JSON.parse(raw);
-  } catch (err: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Failed to read or parse package.json at '${path}': ${err?.message || String(err)}`,
-      { path, cause: err }
-    );
-  }
-}
-
-/**
- * 检查目标工程链、安装根及声明工作区成员中是否存在已有的 node_modules 目录（同步版）。
- * 执行分发链路专用：从锁获取到 spawn 的同步原子窗口内使用，杜绝取消信号
- * 落在安装前异步间隙导致取消清理时序偏离基线语义。
- *
- * 契约：
- * - 若安装根或从 packageRoot 到 installRoot 路径链上已存在 node_modules，返回其完整路径；
- * - 若为工作区，检索已声明工作区成员目录下是否已存在 node_modules，避免冷安装（如 npm ci）破坏性清除子包已有依赖；
- * - 若不存在任何已有依赖目录，返回 null。
- */
-function findExistingNodeModules(
+function* findExistingNodeModulesMachine(
   installRoot: string,
   packageRoot: string,
   isWorkspace: boolean,
   patterns: string[] = []
-): string | null {
+): Generator<(io: DepIOAdapter) => any, string | null, any> {
   const rootNm = join(installRoot, "node_modules");
-  if (existsSync(rootNm)) {
+  if (yield (io) => io.exists(rootNm)) {
     return rootNm;
   }
 
@@ -476,7 +400,7 @@ function findExistingNodeModules(
   let curr = resolve(packageRoot);
   while (curr.startsWith(rootAbs)) {
     const nm = join(curr, "node_modules");
-    if (existsSync(nm)) {
+    if (nm !== rootNm && (yield (io) => io.exists(nm))) {
       return nm;
     }
     if (curr === rootAbs) break;
@@ -488,20 +412,14 @@ function findExistingNodeModules(
   if (isWorkspace && patterns.length > 0) {
     for (const raw of patterns) {
       if (typeof raw !== "string") continue;
-      let p = raw.replace(/\\/g, "/").trim();
-      if (p.startsWith("./")) p = p.slice(2);
-      if (p.endsWith("/")) p = p.slice(0, -1);
+      const p = normalizeWorkspacePattern(raw);
       if (p.startsWith("!")) continue;
 
       try {
-        const globPattern = `${p}/node_modules`;
-        const matches = globSync(globPattern, { cwd: installRoot });
-        for (const match of matches) {
-          const matchPath = join(installRoot, match);
-          const memberRel = dirname(match).replace(/\\/g, "/");
-          if (matchesWorkspacePatterns(patterns, memberRel) && existsSync(matchPath)) {
-            return matchPath;
-          }
+        const matchPath: string | null = yield (io) =>
+          io.findWorkspaceNodeModules(installRoot, `${p}/node_modules`, patterns);
+        if (matchPath) {
+          return matchPath;
         }
       } catch (error: any) {
         throw new ActionDockError(
@@ -514,6 +432,19 @@ function findExistingNodeModules(
   }
 
   return null;
+}
+
+/**
+ * 检查目标工程链、安装根及声明工作区成员中是否存在已有的 node_modules 目录（同步版）。
+ * 执行分发链路专用：锁获取到 spawn 同步窗口内使用，无事件循环让出点。
+ */
+function findExistingNodeModules(
+  installRoot: string,
+  packageRoot: string,
+  isWorkspace: boolean,
+  patterns: string[] = []
+): string | null {
+  return runSync(syncDepIO, findExistingNodeModulesMachine(installRoot, packageRoot, isWorkspace, patterns));
 }
 
 /**
@@ -526,58 +457,11 @@ export async function findExistingNodeModulesAsync(
   isWorkspace: boolean,
   patterns: string[] = []
 ): Promise<string | null> {
-  const rootNm = join(installRoot, "node_modules");
-  if (await pathExistsAsync(rootNm)) {
-    return rootNm;
-  }
-
-  const rootAbs = resolve(installRoot);
-  let curr = resolve(packageRoot);
-  while (curr.startsWith(rootAbs)) {
-    const nm = join(curr, "node_modules");
-    if (await pathExistsAsync(nm)) {
-      return nm;
-    }
-    if (curr === rootAbs) break;
-    const parent = dirname(curr);
-    if (parent === curr) break;
-    curr = parent;
-  }
-
-  if (isWorkspace && patterns.length > 0) {
-    for (const raw of patterns) {
-      if (typeof raw !== "string") continue;
-      let p = raw.replace(/\\/g, "/").trim();
-      if (p.startsWith("./")) p = p.slice(2);
-      if (p.endsWith("/")) p = p.slice(0, -1);
-      if (p.startsWith("!")) continue;
-
-      try {
-        const globPattern = `${p}/node_modules`;
-        for await (const match of fsp.glob(globPattern, { cwd: installRoot })) {
-          const matchPath = join(installRoot, match);
-          const memberRel = dirname(match).replace(/\\/g, "/");
-          if (matchesWorkspacePatterns(patterns, memberRel) && (await pathExistsAsync(matchPath))) {
-            return matchPath;
-          }
-        }
-      } catch (error: any) {
-        throw new ActionDockError(
-          DEPENDENCIES_NOT_READY,
-          `Cannot inspect workspace dependency directories in '${installRoot}': ${error?.message || String(error)}`,
-          { installRoot, pattern: p, cause: error }
-        );
-      }
-    }
-  }
-
-  return null;
+  return runAsync(asyncDepIO, findExistingNodeModulesMachine(installRoot, packageRoot, isWorkspace, patterns));
 }
 
 /**
  * 解析并确定目标工程的实际安装根目录（异步版）。
- * 决策内核与同步版共享 resolveInstallRootMachine 单一事实源；
- * 磁盘读取与目录探测走 fs/promises，供执行分发链路使用。
  */
 export async function resolveInstallRootAsync(packageRoot: string): Promise<{
   installRoot?: string;
@@ -588,20 +472,7 @@ export async function resolveInstallRootAsync(packageRoot: string): Promise<{
 }> {
   const requestedRoot = resolve(packageRoot);
   const absRoot = await resolvePackageDirectoryAsync(requestedRoot);
-  return await driveInstallRootAsync(resolveInstallRootMachine(requestedRoot, absRoot));
-}
-
-/** 异步读取并断言 package.json 为对象结构（与同步分支共用错误语义）。 */
-async function readValidatedPackageJsonAsync(pkgJsonPath: string): Promise<Record<string, any>> {
-  const parsed = await readJsonFileAsync(pkgJsonPath);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Invalid package.json at '${pkgJsonPath}': root must be a JSON object.`,
-      { path: pkgJsonPath }
-    );
-  }
-  return parsed;
+  return runAsync(asyncDepIO, resolveInstallRootMachine(requestedRoot, absRoot));
 }
 
 /**
@@ -642,15 +513,14 @@ export interface LockfilePresence {
   yarn: boolean;
 }
 
-/** 锁文件到包管理器的归属映射单一事实源（探测顺序即优先级顺序）。 */
+/** 锁文件到包管理器的归属映射（npm/bun 条目源自 installer-detection 单一事实源）。 */
 const LOCKFILE_MANAGER_ENTRIES: ReadonlyArray<{
   file: string;
   manager: keyof LockfilePresence;
 }> = [
-  { file: "bun.lockb", manager: "bun" },
-  { file: "bun.lock", manager: "bun" },
-  { file: "package-lock.json", manager: "npm" },
-  { file: "npm-shrinkwrap.json", manager: "npm" },
+  ...INSTALLER_LOCKFILES.flatMap(({ installer, lockFiles }) =>
+    lockFiles.map((file) => ({ file, manager: installer }))
+  ),
   { file: "pnpm-lock.yaml", manager: "pnpm" },
   { file: "yarn.lock", manager: "yarn" },
 ];
@@ -689,42 +559,34 @@ function parseDeclaredPackageManager(raw: unknown): string | undefined {
   return match ? match[1].toLowerCase() : undefined;
 }
 
-/** 同步读取安装根 package.json 的 packageManager 声明（错误语义与历史行为一致）。 */
-function readDeclaredPackageManagerSync(installRoot: string): string | undefined {
-  const rootPkgJsonPath = join(installRoot, "package.json");
-  if (!existsSync(rootPkgJsonPath)) {
-    return undefined;
-  }
-  let rootPkg: any;
-  try {
-    rootPkg = JSON.parse(readFileSync(rootPkgJsonPath, "utf-8"));
-  } catch (error: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Cannot read package manager declaration at '${rootPkgJsonPath}': ${error?.message || String(error)}`,
-      { path: rootPkgJsonPath, cause: error }
-    );
-  }
-  return parseDeclaredPackageManager(rootPkg?.packageManager);
+function declaredPackageManagerReadError(rootPkgJsonPath: string, error: any): ActionDockError {
+  return new ActionDockError(
+    DEPENDENCIES_NOT_READY,
+    `Cannot read package manager declaration at '${rootPkgJsonPath}': ${error?.message || String(error)}`,
+    { path: rootPkgJsonPath, cause: error }
+  );
 }
 
-/** 异步读取安装根 package.json 的 packageManager 声明（错误语义与同步版一致）。 */
+/** 同步读取安装根 package.json 的 packageManager 声明。 */
+function readDeclaredPackageManagerSync(installRoot: string): string | undefined {
+  const rootPkgJsonPath = join(installRoot, "package.json");
+  if (!existsSync(rootPkgJsonPath)) return undefined;
+  try {
+    return parseDeclaredPackageManager(JSON.parse(readFileSync(rootPkgJsonPath, "utf-8"))?.packageManager);
+  } catch (error: any) {
+    throw declaredPackageManagerReadError(rootPkgJsonPath, error);
+  }
+}
+
+/** 异步读取安装根 package.json 的 packageManager 声明。 */
 async function readDeclaredPackageManagerAsync(installRoot: string): Promise<string | undefined> {
   const rootPkgJsonPath = join(installRoot, "package.json");
-  if (!(await pathExistsAsync(rootPkgJsonPath))) {
-    return undefined;
-  }
-  let rootPkg: any;
+  if (!(await pathExistsAsync(rootPkgJsonPath))) return undefined;
   try {
-    rootPkg = JSON.parse(await fsp.readFile(rootPkgJsonPath, "utf-8"));
+    return parseDeclaredPackageManager(JSON.parse(await fsp.readFile(rootPkgJsonPath, "utf-8"))?.packageManager);
   } catch (error: any) {
-    throw new ActionDockError(
-      DEPENDENCIES_NOT_READY,
-      `Cannot read package manager declaration at '${rootPkgJsonPath}': ${error?.message || String(error)}`,
-      { path: rootPkgJsonPath, cause: error }
-    );
+    throw declaredPackageManagerReadError(rootPkgJsonPath, error);
   }
-  return parseDeclaredPackageManager(rootPkg?.packageManager);
 }
 
 /**

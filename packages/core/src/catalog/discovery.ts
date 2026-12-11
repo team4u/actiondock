@@ -55,11 +55,6 @@ export interface PackageDiscoveryOptions {
  */
 export class PackageDiscovery {
   private readonly options: PackageDiscoveryOptions;
-  /** 包标识到物理根路径及来源元数据的查重映射，避免注册路径的线性全表扫描 */
-  private readonly idRealPaths = new Map<
-    string,
-    { realPath: string; absPath: string; workspaceRoot?: string; isCurrentProject?: boolean }
-  >();
 
   constructor(options: PackageDiscoveryOptions = {}) {
     this.options = options;
@@ -70,7 +65,10 @@ export class PackageDiscovery {
    */
   public discoverSync(): DiscoveredPackage[] {
     const packages = new Map<string, DiscoveredPackage>();
-    this.idRealPaths.clear();
+    const idRealPaths = new Map<
+      string,
+      { realPath: string; absPath: string; workspaceRoot?: string; isCurrentProject?: boolean }
+    >();
     const scanLinked = this.options.scanLinkedPackages !== false;
 
     const registerPackage = (
@@ -102,8 +100,7 @@ export class PackageDiscovery {
         return;
       }
 
-      // 以 id 到物理路径的映射做常数查重，替代全表线性扫描；同物理路径重复注册静默去重
-      const idRealPaths = this.idRealPaths;
+      // 以 id 到物理路径的映射做常数查重；同物理路径重复注册静默去重
       const existing = idRealPaths.get(manifest.id);
       if (existing !== undefined && existing.realPath !== real) {
         throw createPackageIdConflictError(
@@ -136,6 +133,13 @@ export class PackageDiscovery {
       });
     };
 
+    const scanWorkspace = (wsPath: string) => {
+      if (!existsSync(wsPath)) return;
+      for (const item of discoverProjectConfigs(wsPath, this.options.workspaceScanDepth ?? 3)) {
+        registerPackage(item.root, { isWorkspaceChild: true, workspaceRoot: wsPath });
+      }
+    };
+
     // 1. 当前工程根路径
     if (this.options.currentProjectRoot) {
       registerPackage(this.options.currentProjectRoot, { isCurrentProject: true });
@@ -161,15 +165,7 @@ export class PackageDiscovery {
         }
         if (regData.workspaces) {
           for (const wsPath of Object.keys(regData.workspaces)) {
-            if (existsSync(wsPath)) {
-              const configs = discoverProjectConfigs(
-                wsPath,
-                this.options.workspaceScanDepth ?? 3
-              );
-              for (const item of configs) {
-                registerPackage(item.root, { isWorkspaceChild: true, workspaceRoot: wsPath });
-              }
-            }
+            scanWorkspace(wsPath);
           }
         }
       } catch (err: any) {
@@ -185,15 +181,7 @@ export class PackageDiscovery {
     // 4. 显式附加工作区根目录
     if (this.options.workspaceRoots) {
       for (const wsPath of this.options.workspaceRoots) {
-        if (existsSync(wsPath)) {
-          const configs = discoverProjectConfigs(
-            wsPath,
-            this.options.workspaceScanDepth ?? 3
-          );
-          for (const item of configs) {
-            registerPackage(item.root, { isWorkspaceChild: true, workspaceRoot: wsPath });
-          }
-        }
+        scanWorkspace(wsPath);
       }
     }
 

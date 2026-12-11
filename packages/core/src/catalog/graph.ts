@@ -439,6 +439,23 @@ function io<T>(op: (driver: GraphIoDriver<any>) => T): GraphIoStep<unknown> {
   return op as GraphIoStep<unknown>;
 }
 
+/** 逐级向上同步探测 node_modules 定位依赖包目录（命中含清单目录即返回）。 */
+function resolvePackageDir(absProjectRoot: string, candidateNames: string[]): string | null {
+  let cur = absProjectRoot;
+  while (true) {
+    for (const candName of candidateNames) {
+      const candPath = join(cur, "node_modules", candName);
+      if (existsSync(candPath) && existsSync(join(candPath, MANIFEST_FILE_NAME))) {
+        return candPath;
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
 /** 逐级向上异步探测 node_modules 定位依赖包目录（命中含清单目录即返回）。 */
 async function resolvePackageDirAsyncImpl(absProjectRoot: string, candidateNames: string[]): Promise<string | null> {
   let cur = absProjectRoot;
@@ -523,24 +540,6 @@ function* collectDelegatedActionsMachine(
   return delegatedActions;
 }
 
-/** 同步入口：委托收集（同步 IO 驱动）。 */
-function collectDelegatedActions(
-  options: PackageGraphBuilderOptions,
-  rootNode: PackageNode | undefined,
-  nodes: Map<string, PackageNode>
-): ReadonlySet<string> {
-  return runGraphSync(collectDelegatedActionsMachine(rootNode, nodes, resolveWarnChannel(options)));
-}
-
-/** 异步入口：委托收集（异步 IO 驱动）。 */
-async function collectDelegatedActionsAsync(
-  options: PackageGraphBuilderOptions,
-  rootNode: PackageNode | undefined,
-  nodes: Map<string, PackageNode>
-): Promise<ReadonlySet<string>> {
-  return runGraphAsync(collectDelegatedActionsMachine(rootNode, nodes, resolveWarnChannel(options)));
-}
-
 /**
  * 装配 devLink 合并映射（单一事实源，generator 状态机，同步与异步共用）。
  * 除 PACKAGE_ID_CONFLICT 冲突必须透传外，其余扫描失败输出告警后跳过，
@@ -583,26 +582,8 @@ function* collectDevLinkMapMachine(
   return devLinkMap;
 }
 
-/** 同步入口：devLink 合并映射（同步 IO 驱动）。 */
-function collectDevLinkMap(
-  options: PackageGraphBuilderOptions,
-  rootPackageId: string,
-  absProjectRoot: string
-): Map<string, string> {
-  return runGraphSync(collectDevLinkMapMachine(options, rootPackageId, absProjectRoot));
-}
-
-/** 异步入口：devLink 合并映射（异步 IO 驱动）。 */
-async function collectDevLinkMapAsync(
-  options: PackageGraphBuilderOptions,
-  rootPackageId: string,
-  absProjectRoot: string
-): Promise<Map<string, string>> {
-  return runGraphAsync(collectDevLinkMapMachine(options, rootPackageId, absProjectRoot));
-}
-
 /**
- * 构建包节点公共字段（单一事实源：模式 A/B/C 共用，避免节点构造字面量三处拷贝）。
+ * 构建包节点公共字段（单一事实源：模式 A/B/C 共用）。
  */
 function createPackageNodeFields(params: {
   id: string;
@@ -613,20 +594,7 @@ function createPackageNodeFields(params: {
   isRoot: boolean;
   identity?: PackageIdentity;
   generation?: string;
-}): {
-  identity: PackageIdentity;
-  packageId: string;
-  root: string;
-  manifest: ActionDockManifest;
-  manifestDigest: string;
-  version: string;
-  npmPackage: string;
-  directDependencies: Set<string>;
-  transitiveDependencies: Set<string>;
-  isDirect: boolean;
-  isRoot: boolean;
-} {
-  const digest = computeManifestDigest(params.manifest);
+}): PackageNode {
   const identity =
     params.identity ??
     createPackageIdentity({
@@ -639,7 +607,7 @@ function createPackageNodeFields(params: {
     packageId: params.id,
     root: params.root,
     manifest: params.manifest,
-    manifestDigest: digest,
+    manifestDigest: computeManifestDigest(params.manifest),
     version: params.manifest.version || "0.1.0",
     npmPackage: params.npmPackage,
     directDependencies: new Set<string>(),
@@ -688,32 +656,8 @@ function computeTransitiveDependencies(nodes: Map<string, PackageNode>): void {
 }
 
 /**
- * 逐级向上查找 node_modules 定位依赖包目录。
- * 优先锁定 npm 包名，其次原始引用规格与包标识，命中含清单目录即返回。
- */
-function resolvePackageDir(
-  absProjectRoot: string,
-  candidateNames: string[]
-): string | null {
-  let cur = absProjectRoot;
-  while (true) {
-    for (const candName of candidateNames) {
-      const candPath = join(cur, "node_modules", candName);
-      if (existsSync(candPath) && existsSync(join(candPath, MANIFEST_FILE_NAME))) {
-        return candPath;
-      }
-    }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  return null;
-}
-
-/**
  * 读取工程根清单（单一事实源状态机，同步与异步经驱动注入共用）：
- * 缺失时回退默认清单。
- * 损坏（解析/校验失败）与缺失必须区分：损坏时输出含路径的告警，禁止静默伪装根包。
+ * 缺失时回退默认清单；解析失败时输出告警。
  */
 function* loadRootManifestOrDefaultMachine(
   absProjectRoot: string,
@@ -737,9 +681,47 @@ function* loadRootManifestOrDefaultMachine(
   };
 }
 
+type VersionRequirementsMap = Map<string, Array<{ requester: string; rangeOrVersion: string }>>;
+
+/** 校验目标版本与已登记的全部版本需求兼容（新节点与已入图节点共用）。 */
+function assertVersionCompatible(
+  versionRequirements: VersionRequirementsMap,
+  pkgId: string,
+  pkgVersion: string
+): void {
+  for (const req of versionRequirements.get(pkgId) || []) {
+    if (!areVersionsCompatible(req.rangeOrVersion, pkgVersion)) {
+      throw new ActionPackageVersionConflictError(pkgId, [
+        req,
+        { requester: pkgId, rangeOrVersion: pkgVersion },
+      ]);
+    }
+  }
+}
+
+/** 登记一次版本需求：与既有需求不兼容时立即抛出版本冲突错误。 */
+function recordRequirement(
+  versionRequirements: VersionRequirementsMap,
+  pkgId: string,
+  requester: string,
+  rangeOrVersion: string
+): void {
+  const existing = versionRequirements.get(pkgId) || [];
+  for (const req of existing) {
+    if (!areVersionsCompatible(req.rangeOrVersion, rangeOrVersion)) {
+      throw new ActionPackageVersionConflictError(pkgId, [
+        req,
+        { requester, rangeOrVersion },
+      ]);
+    }
+  }
+  existing.push({ requester, rangeOrVersion });
+  versionRequirements.set(pkgId, existing);
+}
+
 /**
  * 校验已解析依赖清单并构建图节点（同步与异步闭包构建共用的纯函数）。
- * 覆盖摘要核验、版本兼容裁决与节点字段装配，两套 IO 适配共用同一决策逻辑。
+ * 覆盖摘要核验、版本兼容裁决与节点字段装配。
  */
 function verifyAndCreateDependencyNode(args: {
   pkgId: string;
@@ -750,7 +732,7 @@ function verifyAndCreateDependencyNode(args: {
   npmPackage: string;
   lockedDigest?: string;
   lockedVersion?: string;
-  versionRequirements: Map<string, Array<{ requester: string; rangeOrVersion: string }>>;
+  versionRequirements: VersionRequirementsMap;
 }): PackageNode {
   const { pkgId, pkgDir, manifestRaw, generation, isDirect, npmPackage, lockedDigest, lockedVersion } = args;
   const depManifest = parseJsonWithoutDuplicates<ActionDockManifest>(manifestRaw);
@@ -764,254 +746,17 @@ function verifyAndCreateDependencyNode(args: {
   }
 
   const pkgVersion = depManifest.version || lockedVersion || "0.1.0";
-  const reqs = args.versionRequirements.get(pkgId) || [];
-  for (const req of reqs) {
-    if (!areVersionsCompatible(req.rangeOrVersion, pkgVersion)) {
-      throw new ActionPackageVersionConflictError(pkgId, [
-        req,
-        { requester: pkgId, rangeOrVersion: pkgVersion },
-      ]);
-    }
-  }
+  assertVersionCompatible(args.versionRequirements, pkgId, pkgVersion);
 
-  const identity = createPackageIdentity({
+  return createPackageNodeFields({
     id: pkgId,
-    instanceId: `${pkgId}:${pkgDir}`,
+    root: pkgDir,
+    manifest: depManifest,
+    npmPackage,
+    isDirect,
+    isRoot: false,
     generation,
   });
-
-  return {
-    ...createPackageNodeFields({
-      id: pkgId,
-      root: pkgDir,
-      manifest: depManifest,
-      npmPackage,
-      isDirect,
-      isRoot: false,
-      identity,
-    }),
-  };
-}
-
-/**
- * 工程闭包构建共享状态：版本需求登记、队列项与 devLink 合并决策的单一事实源。
- *
- * 同步与异步两套 BFS 驱动仅注入不同的 IO 适配，决策逻辑（版本兼容裁决、
- * PACKAGE_NOT_FOUND / MANIFEST_READ_FAILED 错误映射、devLink 合并）全部收敛
- * 在本模块级函数与共享状态对象中，禁止任一驱动另行拷贝。
- */
-interface ProjectClosureState {
-  /** 已构建节点映射（与构建器 nodes 同一实例） */
-  nodes: Map<string, PackageNode>;
-  /** 依赖包标识到版本需求列表的登记表 */
-  versionRequirements: Map<string, Array<{ requester: string; rangeOrVersion: string }>>;
-  /** 待处理 BFS 队列项 */
-  queue: Array<{
-    pkgId: string;
-    requester: string;
-    rangeOrSpec: string;
-    isDirect: boolean;
-  }>;
-}
-
-/** 创建工程闭包共享状态并完成根包初始化（共享初始化）。 */
-function createClosureState(
-  nodes: Map<string, PackageNode>,
-  rootManifest: ActionDockManifest,
-  rootPackageId: string,
-  rootNode: PackageNode
-): ProjectClosureState {
-  const state: ProjectClosureState = {
-    nodes,
-    versionRequirements: new Map(),
-    queue: [],
-  };
-  seedClosureQueue(state, rootManifest, rootPackageId, rootNode);
-  return state;
-}
-
-/**
- * 登记一次版本需求：与既有需求不可兼容时立即抛出版本冲突错误（共享决策）。
- */
-function recordRequirement(
-  state: ProjectClosureState,
-  pkgId: string,
-  requester: string,
-  rangeOrVersion: string
-): void {
-  const existing = state.versionRequirements.get(pkgId) || [];
-  for (const req of existing) {
-    if (!areVersionsCompatible(req.rangeOrVersion, rangeOrVersion)) {
-      throw new ActionPackageVersionConflictError(pkgId, [
-        req,
-        { requester, rangeOrVersion },
-      ]);
-    }
-  }
-  existing.push({ requester, rangeOrVersion });
-  state.versionRequirements.set(pkgId, existing);
-}
-
-/**
- * 队列项已入图时校验既有节点版本与全部登记需求兼容（共享决策）。
- */
-function verifyQueuedNodeVersion(
-  state: ProjectClosureState,
-  pkgId: string,
-  existingNode: PackageNode
-): void {
-  const pkgVer = existingNode.version || existingNode.manifest.version || "0.1.0";
-  const reqs = state.versionRequirements.get(pkgId) || [];
-  for (const req of reqs) {
-    if (!areVersionsCompatible(req.rangeOrVersion, pkgVer)) {
-      throw new ActionPackageVersionConflictError(pkgId, [
-        req,
-        { requester: pkgId, rangeOrVersion: pkgVer },
-      ]);
-    }
-  }
-}
-
-/**
- * 装配根包节点（共享初始化）：同步与异步闭包构建共用。
- */
-function createRootNode(
-  rootManifest: ActionDockManifest,
-  absProjectRoot: string,
-  generation: string
-): { rootPackageId: string; rootIdentity: PackageIdentity; rootNode: PackageNode } {
-  const rootPackageId = rootManifest.id;
-  const rootIdentity = createPackageIdentity({
-    id: rootPackageId,
-    instanceId: `${rootPackageId}:${absProjectRoot}`,
-    generation,
-  });
-  const rootNode: PackageNode = {
-    ...createPackageNodeFields({
-      id: rootPackageId,
-      root: absProjectRoot,
-      manifest: rootManifest,
-      npmPackage: rootPackageId,
-      isDirect: true,
-      isRoot: true,
-      identity: rootIdentity,
-    }),
-  };
-  return { rootPackageId, rootIdentity, rootNode };
-}
-
-/**
- * 构造包目录未命中时的 PACKAGE_NOT_FOUND 错误（共享错误映射）。
- */
-function createPackageNotFoundError(
-  pkgId: string,
-  requester: string,
-  rangeOrSpec: string,
-  absProjectRoot: string
-): ActionDockError {
-  return new ActionDockError(
-    PACKAGE_NOT_FOUND,
-    `PACKAGE_NOT_FOUND: Package '${pkgId}' required by '${requester}' is not installed in ${absProjectRoot}. Please run 'ad add ${rangeOrSpec}'.`
-  );
-}
-
-/**
- * 构造清单缺失错误（共享错误映射）。
- */
-function createManifestNotFoundError(pkgId: string, pkgDir: string): ActionDockError {
-  return new ActionDockError(
-    MANIFEST_NOT_FOUND,
-    `Action package '${pkgId}' at '${pkgDir}' misses required manifest 'actiondock.json'`
-  );
-}
-
-/**
- * 构造清单读取失败错误（共享错误映射）。
- */
-function createManifestReadFailedError(pkgId: string, cause: any): ActionDockError {
-  return new ActionDockError(
-    MANIFEST_READ_FAILED,
-    `Failed to read manifest for '${pkgId}': ${cause.message}`
-  );
-}
-
-/**
- * 计算依赖包目录查找候选名列表：锁定 npm 包名优先，其次引用规格与包标识。
- */
-function buildCandidateNames(lockedNpmPackage: string | undefined, item: {
-  rangeOrSpec: string;
-  pkgId: string;
-}): string[] {
-  const candidateNames: string[] = [];
-  if (lockedNpmPackage) {
-    candidateNames.push(lockedNpmPackage);
-  }
-  candidateNames.push(item.rangeOrSpec);
-  candidateNames.push(item.pkgId);
-  return candidateNames;
-}
-
-/**
- * 解析依赖包目录：显式 packageRoots 优先，其次 devLink 映射，最后逐级向上查找 node_modules。
- * 目录存在性由调用方的 pathExists 适配器判定（同步/异步双轨仅在此处分野）。
- */
-interface PackageDirResolver {
-  (
-    item: { pkgId: string; requester: string; rangeOrSpec: string },
-    locked: { npmPackage?: string; manifestDigest?: string; version?: string } | undefined
-  ): string | null;
-}
-
-/**
- * 读取根包直接依赖并入队（共享初始化）。
- */
-function seedClosureQueue(
-  state: ProjectClosureState,
-  rootManifest: ActionDockManifest,
-  rootPackageId: string,
-  rootNode: PackageNode
-): void {
-  for (const [depId, spec] of Object.entries(rootManifest.dependencies || {})) {
-    rootNode.directDependencies.add(depId);
-    recordRequirement(state, depId, rootPackageId, spec);
-    state.queue.push({
-      pkgId: depId,
-      requester: rootPackageId,
-      rangeOrSpec: spec,
-      isDirect: true,
-    });
-  }
-}
-
-/**
- * 解析显式 packageRoots 字典形态（数组形态不参与闭包寻址）。
- */
-function resolvePackageRootsRecord(
-  options: PackageGraphBuilderOptions
-): Record<string, string> | undefined {
-  return options.packageRoots && !Array.isArray(options.packageRoots)
-    ? (options.packageRoots as Record<string, string>)
-    : undefined;
-}
-
-/**
- * 将新解析节点的子依赖登记并入队（共享推进决策）。
- */
-function enqueueSubDependencies(
-  state: ProjectClosureState,
-  parentNode: PackageNode
-): void {
-  for (const [subDepId, subSpec] of Object.entries(parentNode.manifest.dependencies || {})) {
-    recordRequirement(state, subDepId, parentNode.packageId, subSpec);
-    if (!state.nodes.has(subDepId)) {
-      state.queue.push({
-        pkgId: subDepId,
-        requester: parentNode.packageId,
-        rangeOrSpec: subSpec,
-        isDirect: false,
-      });
-    }
-  }
 }
 
 /**
@@ -1025,24 +770,17 @@ export class PackageGraphBuilder {
     this.options = options;
   }
 
-  /**
-   * 同步构建包依赖拓扑图（模式 A：显式包集合）。
-   */
-  private buildFromPackages(nodes: Map<string, PackageNode>, generation: string): PackageGraph {
-    const { rootIdentity } = this.assemblePackagesGraph(nodes, generation);
-    const effectiveRootNode = rootIdentity ? nodes.get(rootIdentity.id) : undefined;
-    const delegatedActions = collectDelegatedActions(this.options, effectiveRootNode, nodes);
-    return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
-  }
-
-  /**
-   * 异步构建包依赖拓扑图（模式 A：显式包集合，委托收集走异步 IO）。
-   */
-  private async buildFromPackagesAsync(nodes: Map<string, PackageNode>, generation: string): Promise<PackageGraph> {
-    const { rootIdentity } = this.assemblePackagesGraph(nodes, generation);
-    const effectiveRootNode = rootIdentity ? nodes.get(rootIdentity.id) : undefined;
-    const delegatedActions = await collectDelegatedActionsAsync(this.options, effectiveRootNode, nodes);
-    return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
+  private prepareBuildContext(): {
+    absProjectRoot: string | undefined;
+    generation: string;
+    nodes: Map<string, PackageNode>;
+  } {
+    const projectRoot = this.options.projectRoot || this.options.root;
+    return {
+      absProjectRoot: projectRoot ? resolve(projectRoot) : undefined,
+      generation: this.options.generationId || crypto.randomUUID(),
+      nodes: new Map<string, PackageNode>(),
+    };
   }
 
   /**
@@ -1116,54 +854,26 @@ export class PackageGraphBuilder {
     };
     const discovered = new PackageDiscovery(discOpts).discoverSync();
     for (const pkg of discovered) {
-      const fields = createPackageNodeFields({
-        id: pkg.id,
-        root: pkg.root,
-        manifest: pkg.manifest,
-        npmPackage: pkg.id,
-        isDirect: Boolean(pkg.isCurrentProject),
-        isRoot: Boolean(pkg.isCurrentProject),
-        generation,
-      });
-      nodes.set(pkg.id, fields);
+      nodes.set(
+        pkg.id,
+        createPackageNodeFields({
+          id: pkg.id,
+          root: pkg.root,
+          manifest: pkg.manifest,
+          npmPackage: pkg.id,
+          isDirect: Boolean(pkg.isCurrentProject),
+          isRoot: Boolean(pkg.isCurrentProject),
+          generation,
+        })
+      );
     }
 
     return new DefaultPackageGraph(nodes);
   }
 
   /**
-   * 同步构建包依赖拓扑图（模式 B：工程闭包 BFS）。
-   *
-   * 决策循环与异步版共享 buildProjectClosureMachine 单一事实源，
-   * 本方法仅以同步 IO 驱动执行状态机。
-   */
-  private buildFromProjectClosure(
-    nodes: Map<string, PackageNode>,
-    absProjectRoot: string,
-    generation: string
-  ): PackageGraph {
-    return runGraphSync(this.buildProjectClosureMachine(nodes, absProjectRoot, generation));
-  }
-
-  /**
-   * 异步构建包依赖拓扑图（宿主初始化与运行期注册的优先入口）。
-   * 决策循环与同步版共享 buildProjectClosureMachine 单一事实源，
-   * 本方法仅以异步 IO 驱动执行状态机（全部磁盘访问走 fs/promises）。
-   */
-  private async buildFromProjectClosureAsync(
-    nodes: Map<string, PackageNode>,
-    absProjectRoot: string,
-    generation: string
-  ): Promise<PackageGraph> {
-    return runGraphAsync(this.buildProjectClosureMachine(nodes, absProjectRoot, generation));
-  }
-
-  /**
    * 工程闭包 BFS 构建状态机（同步与异步共用的单一事实源）。
-   *
-   * 队列推进、版本裁决、错误映射、devLink 合并、链接包采纳与委托收集
-   * 全部在本状态机内完成，磁盘访问经 GraphIoDriver 注入：
-   * 同步驱动即时返回，异步驱动返回 Promise。
+   * 磁盘访问经 GraphIoDriver 注入：同步驱动即时返回，异步驱动返回 Promise。
    */
   private *buildProjectClosureMachine(
     nodes: Map<string, PackageNode>,
@@ -1173,7 +883,17 @@ export class PackageGraphBuilder {
     const warn = resolveWarnChannel(this.options);
     const rootManifest: ActionDockManifest =
       this.options.manifest || (yield* loadRootManifestOrDefaultMachine(absProjectRoot, warn));
-    const { rootPackageId, rootIdentity, rootNode } = createRootNode(rootManifest, absProjectRoot, generation);
+    const rootPackageId = rootManifest.id;
+    const rootNode = createPackageNodeFields({
+      id: rootPackageId,
+      root: absProjectRoot,
+      manifest: rootManifest,
+      npmPackage: rootPackageId,
+      isDirect: true,
+      isRoot: true,
+      generation,
+    });
+    const rootIdentity = rootNode.identity;
     nodes.set(rootPackageId, rootNode);
 
     const lockfile =
@@ -1184,47 +904,77 @@ export class PackageGraphBuilder {
       this.options.discoveryOptions?.scanLinkedPackages ?? this.options.allowDevLinks
     );
 
-    const state = createClosureState(nodes, rootManifest, rootPackageId, rootNode);
-    const packageRootsRecord = resolvePackageRootsRecord(this.options);
+    const versionRequirements: VersionRequirementsMap = new Map();
+    const queue: Array<{
+      pkgId: string;
+      requester: string;
+      rangeOrSpec: string;
+      isDirect: boolean;
+    }> = [];
+    for (const [depId, spec] of Object.entries(rootManifest.dependencies || {})) {
+      rootNode.directDependencies.add(depId);
+      recordRequirement(versionRequirements, depId, rootPackageId, spec);
+      queue.push({ pkgId: depId, requester: rootPackageId, rangeOrSpec: spec, isDirect: true });
+    }
 
-    while (state.queue.length > 0) {
-      const item = state.queue.shift()!;
-      if (state.nodes.has(item.pkgId)) {
-        verifyQueuedNodeVersion(state, item.pkgId, state.nodes.get(item.pkgId)!);
+    const packageRootsRecord =
+      this.options.packageRoots && !Array.isArray(this.options.packageRoots)
+        ? (this.options.packageRoots as Record<string, string>)
+        : undefined;
+
+    while (queue.length > 0) {
+      const item = queue.shift()!;
+      const existingNode = nodes.get(item.pkgId);
+      if (existingNode) {
+        assertVersionCompatible(
+          versionRequirements,
+          item.pkgId,
+          existingNode.version || existingNode.manifest.version || "0.1.0"
+        );
         continue;
       }
 
       const locked = lockfile?.packages?.[item.pkgId];
-
       let pkgDir: string | null = null;
       if (packageRootsRecord?.[item.pkgId]) {
         pkgDir = packageRootsRecord[item.pkgId];
       } else if (devLinkMap.has(item.pkgId)) {
         pkgDir = devLinkMap.get(item.pkgId)!;
       } else {
-        pkgDir = (yield io((d) =>
-          d.resolvePackageDir(absProjectRoot, buildCandidateNames(locked?.npmPackage, item))
-        )) as string | null;
+        const candidateNames = [
+          ...(locked?.npmPackage ? [locked.npmPackage] : []),
+          item.rangeOrSpec,
+          item.pkgId,
+        ];
+        pkgDir = (yield io((d) => d.resolvePackageDir(absProjectRoot, candidateNames))) as string | null;
       }
 
       if (!pkgDir || !(yield io((d) => d.pathExists(pkgDir)))) {
-        throw createPackageNotFoundError(item.pkgId, item.requester, item.rangeOrSpec, absProjectRoot);
+        throw new ActionDockError(
+          PACKAGE_NOT_FOUND,
+          `PACKAGE_NOT_FOUND: Package '${item.pkgId}' required by '${item.requester}' is not installed in ${absProjectRoot}. Please run 'ad add ${item.rangeOrSpec}'.`
+        );
       }
 
       const manifestPath = join(pkgDir, MANIFEST_FILE_NAME);
       if (!(yield io((d) => d.pathExists(manifestPath)))) {
-        throw createManifestNotFoundError(item.pkgId, pkgDir);
+        throw new ActionDockError(
+          MANIFEST_NOT_FOUND,
+          `Action package '${item.pkgId}' at '${pkgDir}' misses required manifest 'actiondock.json'`
+        );
       }
 
       let manifestRaw: string;
       try {
         manifestRaw = (yield io((d) => d.readFile(manifestPath))) as string;
       } catch (err: any) {
-        throw createManifestReadFailedError(item.pkgId, err);
+        throw new ActionDockError(
+          MANIFEST_READ_FAILED,
+          `Failed to read manifest for '${item.pkgId}': ${err.message}`
+        );
       }
 
-      const newNode = this.verifyAndAdoptDependencyNode({
-        state,
+      const newNode = verifyAndCreateDependencyNode({
         pkgId: item.pkgId,
         pkgDir,
         manifestRaw,
@@ -1233,8 +983,21 @@ export class PackageGraphBuilder {
         npmPackage: locked?.npmPackage || item.rangeOrSpec,
         lockedDigest: locked?.manifestDigest,
         lockedVersion: locked?.version,
+        versionRequirements,
       });
-      enqueueSubDependencies(state, newNode);
+      nodes.set(item.pkgId, newNode);
+
+      for (const [subDepId, subSpec] of Object.entries(newNode.manifest.dependencies || {})) {
+        recordRequirement(versionRequirements, subDepId, newNode.packageId, subSpec);
+        if (!nodes.has(subDepId)) {
+          queue.push({
+            pkgId: subDepId,
+            requester: newNode.packageId,
+            rangeOrSpec: subSpec,
+            isDirect: false,
+          });
+        }
+      }
     }
 
     if (scanLinked) {
@@ -1244,7 +1007,20 @@ export class PackageGraphBuilder {
           if (!(yield io((d) => d.pathExists(manifestPath)))) continue;
           try {
             const manifestRaw = (yield io((d) => d.readFile(manifestPath))) as string;
-            this.adoptLinkedPackageNode(nodes, rootNode, devPkgId, devPkgDir, manifestRaw, generation);
+            const devManifest = parseJsonWithoutDuplicates<ActionDockManifest>(manifestRaw);
+            nodes.set(
+              devPkgId,
+              createPackageNodeFields({
+                id: devPkgId,
+                root: devPkgDir,
+                manifest: devManifest,
+                npmPackage: devPkgId,
+                isDirect: true,
+                isRoot: false,
+                generation,
+              })
+            );
+            rootNode.directDependencies.add(devPkgId);
           } catch (err: any) {
             warn(
               `[PackageGraph] Failed to parse linked package manifest '${devPkgId}' at '${devPkgDir}': ${err?.message || String(err)}`
@@ -1262,100 +1038,46 @@ export class PackageGraphBuilder {
   }
 
   /**
-   * 异步构建包依赖拓扑图入口（保留原有导出行为）。
-   *
-   * 模式 B（工程闭包）走真实异步 IO：逐级 node_modules 探测与清单读取均不阻塞事件循环，
-   * 决策逻辑与同步版共享 verifyAndCreateDependencyNode 单一事实源。
-   * 模式 A 与 C 仅内存计算，直接复用同步实现。
+   * 异步构建包依赖拓扑图入口（宿主初始化与运行期注册的优先路径，模式 A/B 磁盘 I/O 走 fs/promises）。
    */
   public async buildAsync(): Promise<PackageGraph> {
-    const projectRoot = this.options.projectRoot || this.options.root;
-    const absProjectRoot = projectRoot ? resolve(projectRoot) : undefined;
-    const generation = this.options.generationId || crypto.randomUUID();
-    const nodes = new Map<string, PackageNode>();
+    const { absProjectRoot, generation, nodes } = this.prepareBuildContext();
 
     if (this.options.packages) {
-      return this.buildFromPackagesAsync(nodes, generation);
+      const { rootIdentity } = this.assemblePackagesGraph(nodes, generation);
+      const effectiveRootNode = rootIdentity ? nodes.get(rootIdentity.id) : undefined;
+      const delegatedActions = await runGraphAsync(
+        collectDelegatedActionsMachine(effectiveRootNode, nodes, resolveWarnChannel(this.options))
+      );
+      return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
     }
 
     if (absProjectRoot) {
-      return await this.buildFromProjectClosureAsync(nodes, absProjectRoot, generation);
+      return await runGraphAsync(this.buildProjectClosureMachine(nodes, absProjectRoot, generation));
     }
 
     return this.buildFromGlobalDiscovery(nodes, generation);
   }
 
   /**
-   * 共享决策封装：校验并采纳依赖节点（清单摘要核验、版本裁决与节点装配
-   * 委托 verifyAndCreateDependencyNode 单一事实源），随后写入节点表。
-   */
-  private verifyAndAdoptDependencyNode(args: {
-    state: ProjectClosureState;
-    pkgId: string;
-    pkgDir: string;
-    manifestRaw: string;
-    generation: string;
-    isDirect: boolean;
-    npmPackage: string;
-    lockedDigest?: string;
-    lockedVersion?: string;
-  }): PackageNode {
-    const { state, ...rest } = args;
-    const newNode = verifyAndCreateDependencyNode({
-      ...rest,
-      versionRequirements: state.versionRequirements,
-    });
-    state.nodes.set(args.pkgId, newNode);
-    return newNode;
-  }
-
-  /**
-   * 共享决策封装：解析并采纳链接包节点为直接依赖（同步/异步闭包共用）。
-   */
-  private adoptLinkedPackageNode(
-    nodes: Map<string, PackageNode>,
-    rootNode: PackageNode,
-    devPkgId: string,
-    devPkgDir: string,
-    manifestRaw: string,
-    generation: string
-  ): void {
-    const devManifest = parseJsonWithoutDuplicates<ActionDockManifest>(manifestRaw);
-    nodes.set(
-      devPkgId,
-      createPackageNodeFields({
-        id: devPkgId,
-        root: devPkgDir,
-        manifest: devManifest,
-        npmPackage: devPkgId,
-        isDirect: true,
-        isRoot: false,
-        generation,
-      })
-    );
-    rootNode.directDependencies.add(devPkgId);
-  }
-
-  /**
    * 同步构建包依赖拓扑图（纯 CLI 诊断路径优先使用；宿主初始化请走 buildAsync）。
    */
   public buildSync(): PackageGraph {
-    const projectRoot = this.options.projectRoot || this.options.root;
-    const absProjectRoot = projectRoot ? resolve(projectRoot) : undefined;
-    const generation = this.options.generationId || crypto.randomUUID();
-    const nodes = new Map<string, PackageNode>();
+    const { absProjectRoot, generation, nodes } = this.prepareBuildContext();
 
-    // 模式 A：显式包集合模式（由 Host.rebuildGraphAndCatalog 或测试直接传入已发现包）
     if (this.options.packages) {
-      return this.buildFromPackages(nodes, generation);
+      const { rootIdentity } = this.assemblePackagesGraph(nodes, generation);
+      const effectiveRootNode = rootIdentity ? nodes.get(rootIdentity.id) : undefined;
+      const delegatedActions = runGraphSync(
+        collectDelegatedActionsMachine(effectiveRootNode, nodes, resolveWarnChannel(this.options))
+      );
+      return new DefaultPackageGraph(nodes, rootIdentity, delegatedActions);
     }
 
-    // 模式 B：单工程或根目录依赖解析闭包构建
     if (absProjectRoot) {
-      return this.buildFromProjectClosure(nodes, absProjectRoot, generation);
+      return runGraphSync(this.buildProjectClosureMachine(nodes, absProjectRoot, generation));
     }
 
-    // 模式 C：全局包发现构建
     return this.buildFromGlobalDiscovery(nodes, generation);
   }
 }

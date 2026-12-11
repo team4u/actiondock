@@ -114,169 +114,119 @@ export function saveManifest(projectRoot: string, manifest: ActionDockManifest):
 }
 
 /**
- * 校验相对 entry 路径的静态安全性：绝对路径、穿越段与工程根越界。
+ * 校验相对路径的静态安全性：绝对路径、穿越段与工程根越界。
  * 返回首个命中的错误消息，安全时返回 undefined。
  */
 function checkEntryPathBoundary(
   entry: string,
-  projectRoot: string | undefined
+  projectRoot: string | undefined,
+  subject: string,
+  traversalParts: readonly string[] = ["..", "\\.."]
 ): string | undefined {
   if (isAbsolute(entry)) {
-    return `entry cannot be an absolute path: ${entry}`;
+    return `${subject} cannot be an absolute path: ${entry}`;
   }
-  if (entry.split("/").some((part) => part === ".." || part === "\\..")) {
-    return `entry cannot contain path traversal: ${entry}`;
+  if (entry.split("/").some((part) => traversalParts.includes(part))) {
+    return `${subject} cannot contain path traversal: ${entry}`;
   }
   if (projectRoot) {
     const resolvedPath = resolve(projectRoot, entry);
-    const rel = relative(projectRoot, resolvedPath);
-    if (isPathOutsideBoundary(rel)) {
-      return `entry escapes project root: ${entry}`;
+    if (isPathOutsideBoundary(relative(projectRoot, resolvedPath))) {
+      return `${subject} escapes project root: ${entry}`;
     }
   }
   return undefined;
 }
 
 /**
- * 可选的符号链接越界磁盘探测：目标存在时以 realpath 二次校验，
- * 解析失败或越界时返回对应错误消息，安全时返回 undefined。
+ * 可选的符号链接越界磁盘探测：目标存在时以 realpath 二次校验。
  */
 function checkSymlinkBoundary(
-  kind: string,
-  name: string,
   entry: string,
-  projectRoot: string
+  projectRoot: string,
+  outsideMessage: string,
+  errorSubject: string
 ): string | undefined {
   const resolvedPath = resolve(projectRoot, entry);
   if (!existsSync(resolvedPath)) {
     return undefined;
   }
   try {
-    const realEntry = realpathSync(resolvedPath);
-    const realRoot = realpathSync(projectRoot);
-    const relReal = relative(realRoot, realEntry);
+    const relReal = relative(realpathSync(projectRoot), realpathSync(resolvedPath));
     if (isPathOutsideBoundary(relReal)) {
-      return `${kind} '${name}' entry symlink resolves outside project root: ${entry}`;
+      return outsideMessage;
     }
   } catch (err: any) {
-    return `Failed to resolve real path for ${kind} '${name}': ${err.message}`;
+    return `Failed to resolve real path for ${errorSubject}: ${err.message}`;
   }
   return undefined;
 }
 
 /**
- * 校验单个 Action 声明项：id 正则、entry 存在与路径安全、uses 与 tags 类型。
- * 返回错误消息数组（安全时为空数组）。
+ * 校验单个 Action / Playbook 声明项：id 正则、entry 存在与路径安全及数组字段类型。
  */
-function validateActionEntry(
-  actionId: string,
+function validateDeclaredEntry(
+  kind: "Action" | "Playbook",
+  id: string,
   item: unknown,
+  idRegex: RegExp,
+  arrayFields: readonly string[],
   options?: { projectRoot?: string }
 ): string[] {
   const errors: string[] = [];
-  if (!ACTION_ID_REGEX.test(actionId)) {
-    errors.push(`Invalid action ID '${actionId}' in manifest. Action IDs must match ${ACTION_ID_REGEX}`);
+  if (!idRegex.test(id)) {
+    errors.push(`Invalid ${kind.toLowerCase()} ID '${id}' in manifest. ${kind} IDs must match ${idRegex}`);
   }
   if (!item || typeof item !== "object") {
-    errors.push(`Action entry '${actionId}' must be an object`);
+    errors.push(`${kind} entry '${id}' must be an object`);
     return errors;
   }
   const entry = (item as any).entry;
   if (!entry || typeof entry !== "string") {
-    errors.push(`Action '${actionId}' must specify string 'entry'`);
+    errors.push(`${kind} '${id}' must specify string 'entry'`);
   } else {
-    const boundaryErr = checkEntryPathBoundary(entry, options?.projectRoot);
+    const boundaryErr = checkEntryPathBoundary(entry, options?.projectRoot, `${kind} '${id}' entry`);
     if (boundaryErr) {
-      errors.push(`Action '${actionId}' ${boundaryErr}`);
+      errors.push(boundaryErr);
     } else if (options?.projectRoot) {
-      const symlinkErr = checkSymlinkBoundary("Action", actionId, entry, options.projectRoot);
+      const symlinkErr = checkSymlinkBoundary(
+        entry,
+        options.projectRoot,
+        `${kind} '${id}' entry symlink resolves outside project root: ${entry}`,
+        `${kind} '${id}'`
+      );
       if (symlinkErr) errors.push(symlinkErr);
     }
   }
-  if ((item as any).uses && !Array.isArray((item as any).uses)) {
-    errors.push(`Action '${actionId}' property 'uses' must be an array`);
-  }
-  if ((item as any).tags && !Array.isArray((item as any).tags)) {
-    errors.push(`Action '${actionId}' property 'tags' must be an array`);
+  for (const field of arrayFields) {
+    if ((item as any)[field] && !Array.isArray((item as any)[field])) {
+      errors.push(`${kind} '${id}' property '${field}' must be an array`);
+    }
   }
   return errors;
 }
 
 /**
- * 校验单个 Playbook 声明项：id 正则、entry 存在与路径安全、actions 类型。
- * 返回错误消息数组（安全时为空数组）。
- */
-function validatePlaybookEntry(
-  playbookId: string,
-  item: unknown,
-  options?: { projectRoot?: string }
-): string[] {
-  const errors: string[] = [];
-  if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
-    errors.push(`Invalid playbook ID '${playbookId}' in manifest. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`);
-  }
-  if (!item || typeof item !== "object") {
-    errors.push(`Playbook entry '${playbookId}' must be an object`);
-    return errors;
-  }
-  const entry = (item as any).entry;
-  if (!entry || typeof entry !== "string") {
-    errors.push(`Playbook '${playbookId}' must specify string 'entry'`);
-  } else {
-    const boundaryErr = checkEntryPathBoundary(entry, options?.projectRoot);
-    if (boundaryErr) {
-      errors.push(`Playbook '${playbookId}' ${boundaryErr}`);
-    } else if (options?.projectRoot) {
-      const symlinkErr = checkSymlinkBoundary("Playbook", playbookId, entry, options.projectRoot);
-      if (symlinkErr) errors.push(symlinkErr);
-    }
-  }
-  if ((item as any).actions && !Array.isArray((item as any).actions)) {
-    errors.push(`Playbook '${playbookId}' property 'actions' must be an array`);
-  }
-  return errors;
-}
-
-/**
- * 校验单个资产路径：字符串类型、绝对路径、穿越段与工程根越界及符号链接探测。
+ * 校验单个资产路径：字符串类型、静态边界与符号链接越界探测。
  */
 function validateAssetEntry(asset: unknown, options?: { projectRoot?: string }): string[] {
-  const errors: string[] = [];
   if (typeof asset !== "string") {
-    errors.push("Asset entry must be a string");
-    return errors;
+    return ["Asset entry must be a string"];
   }
-  if (isAbsolute(asset)) {
-    errors.push(`Asset path cannot be an absolute path: ${asset}`);
-    return errors;
-  }
-  if (asset.split("/").some((part) => part === ".." || part === "\\\\..")) {
-    errors.push(`Asset path cannot contain path traversal: ${asset}`);
-    return errors;
+  const boundaryErr = checkEntryPathBoundary(asset, options?.projectRoot, "Asset path", ["..", "\\\\.."]);
+  if (boundaryErr) {
+    return [boundaryErr];
   }
   if (!options?.projectRoot) {
-    return errors;
+    return [];
   }
-  const resolvedPath = resolve(options.projectRoot, asset);
-  const rel = relative(options.projectRoot, resolvedPath);
-  if (isPathOutsideBoundary(rel)) {
-    errors.push(`Asset path escapes project root: ${asset}`);
-    return errors;
-  }
-  if (!existsSync(resolvedPath)) {
-    return errors;
-  }
-  try {
-    const realAsset = realpathSync(resolvedPath);
-    const realRoot = realpathSync(options.projectRoot);
-    const relReal = relative(realRoot, realAsset);
-    if (isPathOutsideBoundary(relReal)) {
-      errors.push(`Asset symlink resolves outside project root: ${asset}`);
-    }
-  } catch (err: any) {
-    errors.push(`Failed to resolve real path for asset '${asset}': ${err.message}`);
-  }
-  return errors;
+  const symlinkErr = checkSymlinkBoundary(
+    asset,
+    options.projectRoot,
+    `Asset symlink resolves outside project root: ${asset}`,
+    `asset '${asset}'`
+  );
+  return symlinkErr ? [symlinkErr] : [];
 }
 
 /**
@@ -317,7 +267,7 @@ export function validateManifest(
       errors.push("Manifest 'actions' must be an object");
     } else {
       for (const [actionId, item] of Object.entries(m.actions)) {
-        errors.push(...validateActionEntry(actionId, item, options));
+        errors.push(...validateDeclaredEntry("Action", actionId, item, ACTION_ID_REGEX, ["uses", "tags"], options));
       }
     }
   }
@@ -327,7 +277,7 @@ export function validateManifest(
       errors.push("Manifest 'playbooks' must be an object");
     } else {
       for (const [playbookId, item] of Object.entries(m.playbooks)) {
-        errors.push(...validatePlaybookEntry(playbookId, item, options));
+        errors.push(...validateDeclaredEntry("Playbook", playbookId, item, PLAYBOOK_ID_REGEX, ["actions"], options));
       }
     }
   }

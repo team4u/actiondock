@@ -19,6 +19,13 @@ import { loadManifest, loadManifestAsync, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } f
 import { assertValidConfigDeclarations } from "./config-declarations";
 import { ALLOWED_INSTALLERS, detectLockfileInstaller } from "./installer-detection";
 import { runPackageManager } from "./package-manager";
+import { runAsync, runSync } from "../storage/file-lock";
+import {
+  PACKAGE_ID_REGEX,
+  assertPathWithinRoot,
+  assertWithinProjectRoot,
+  traverseDirectory,
+} from "../utils";
 import type {
   ActionDockManifest,
   PlaybookDefinition,
@@ -56,13 +63,6 @@ export function findProjectRoot(cwd?: string): string | null {
   }
   return null;
 }
-
-import {
-  PACKAGE_ID_REGEX,
-  assertPathWithinRoot,
-  assertWithinProjectRoot,
-  traverseDirectory,
-} from "../utils";
 
 /**
  * 加载并校验指定目录下的 `actiondock.json` 配置文件。
@@ -408,133 +408,107 @@ export function parsePlaybookContent(
   };
 }
 
+interface PlaybookIOAdapter {
+  loadManifest(projectRoot: string): any;
+  readPlaybook(fullPath: string, entry: string, playbookId: string, projectRoot: string): any;
+}
+
+function createPlaybookNotFoundError(entry: string, playbookId: string, projectRoot: string): ActionDockError {
+  return new ActionDockError(
+    PLAYBOOK_NOT_FOUND,
+    `Playbook file '${entry}' for '${playbookId}' not found in ${projectRoot}`
+  );
+}
+
+const syncPlaybookIO: PlaybookIOAdapter = {
+  loadManifest: (projectRoot) => loadManifest(projectRoot),
+  readPlaybook: (fullPath, entry, playbookId, projectRoot) => {
+    if (!existsSync(fullPath)) {
+      throw createPlaybookNotFoundError(entry, playbookId, projectRoot);
+    }
+    return readFileSync(fullPath, "utf-8");
+  },
+};
+
+const asyncPlaybookIO: PlaybookIOAdapter = {
+  loadManifest: (projectRoot) => loadManifestAsync(projectRoot),
+  readPlaybook: async (fullPath, entry, playbookId, projectRoot) => {
+    try {
+      return await readFile(fullPath, "utf-8");
+    } catch (err: any) {
+      if (err?.code === "ENOENT") {
+        throw createPlaybookNotFoundError(entry, playbookId, projectRoot);
+      }
+      throw err;
+    }
+  },
+};
+
+function* loadPlaybooksMachine(
+  projectRoot: string,
+  customManifest?: ActionDockManifest | null
+): Generator<(io: PlaybookIOAdapter) => any, Map<string, PlaybookDefinition>, any> {
+  const playbooks = new Map<string, PlaybookDefinition>();
+
+  let manifest: ActionDockManifest | null = null;
+  if (customManifest !== undefined) {
+    manifest = customManifest;
+  } else {
+    try {
+      manifest = yield (io) => io.loadManifest(projectRoot);
+    } catch (err: any) {
+      const reason = err instanceof Error ? err.message : String(err ?? "Unknown error");
+      process.stderr.write(
+        `[actiondock] Warning: Failed to load manifest in ${projectRoot}: ${reason}\n`
+      );
+      return playbooks;
+    }
+  }
+
+  if (manifest?.playbooks && Object.keys(manifest.playbooks).length > 0) {
+    for (const [playbookId, pbEntry] of Object.entries(manifest.playbooks)) {
+      if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
+        throw new ActionDockError(
+          INVALID_PLAYBOOK_ID,
+          `Invalid playbook ID '${playbookId}' in actiondock.json. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`
+        );
+      }
+      const fullPath = resolve(projectRoot, pbEntry.entry);
+      assertPathWithinRoot(projectRoot, fullPath, `playbook entry '${pbEntry.entry}'`);
+      const content: string = yield (io) => io.readPlaybook(fullPath, pbEntry.entry, playbookId, projectRoot);
+      playbooks.set(
+        playbookId,
+        parsePlaybookContent(content, fullPath, {
+          id: playbookId,
+          name: (pbEntry as any)?.name,
+          description: pbEntry.description,
+          actions: pbEntry.actions,
+        })
+      );
+    }
+  }
+
+  return playbooks;
+}
+
 /**
- * 加载项目声明的 Playbook SOP 规程文档。
- * 以 actiondock.json 中的 playbooks 声明作为唯一事实源。
- * 
- * @param projectRoot 项目根目录
- * @param _playbooksDir playbooks 子目录（向后兼容保留参数）
- * @param customManifest 可选的显式清单对象（若未提供则从磁盘加载）
- * @returns Map<PlaybookId, PlaybookDefinition> 映射
+ * 加载项目声明的 Playbook SOP 规程文档（同步入口，以 actiondock.json 为唯一事实源）。
  */
 export function loadPlaybooks(
   projectRoot: string,
   _playbooksDir = "playbooks",
   customManifest?: ActionDockManifest | null
 ): Map<string, PlaybookDefinition> {
-  const playbooks = new Map<string, PlaybookDefinition>();
-
-  let manifest: ActionDockManifest | null = null;
-  if (customManifest !== undefined) {
-    manifest = customManifest;
-  } else {
-    try {
-      manifest = loadManifest(projectRoot);
-    } catch (err: any) {
-      // 容错与可观测性取舍说明：
-      // - 工程无清单时 loadManifest 返回 null，按空规程集处理属正常场景；
-      // - 清单文件存在但内容损坏或解析失败时，记录可观测警告后安全降级，避免静默吞没异常。
-      const reason = err instanceof Error ? err.message : String(err ?? "Unknown error");
-      process.stderr.write(
-        `[actiondock] Warning: Failed to load manifest in ${projectRoot}: ${reason}\n`
-      );
-      return playbooks;
-    }
-  }
-
-  // 以 actiondock.json 为唯一事实源
-  if (manifest?.playbooks && Object.keys(manifest.playbooks).length > 0) {
-    for (const [playbookId, pbEntry] of Object.entries(manifest.playbooks)) {
-      if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
-        throw new ActionDockError(
-          INVALID_PLAYBOOK_ID,
-          `Invalid playbook ID '${playbookId}' in actiondock.json. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`
-        );
-      }
-      const fullPath = resolve(projectRoot, pbEntry.entry);
-      assertPathWithinRoot(projectRoot, fullPath, `playbook entry '${pbEntry.entry}'`);
-      if (!existsSync(fullPath)) {
-        throw new ActionDockError(
-          PLAYBOOK_NOT_FOUND,
-          `Playbook file '${pbEntry.entry}' for '${playbookId}' not found in ${projectRoot}`
-        );
-      }
-      const content = readFileSync(fullPath, "utf-8");
-      playbooks.set(playbookId, parsePlaybookDefinition(content, fullPath, playbookId, pbEntry));
-    }
-  }
-
-  return playbooks;
+  return runSync(syncPlaybookIO, loadPlaybooksMachine(projectRoot, customManifest));
 }
 
 /**
- * 异步加载项目声明的 Playbook SOP 规程文档。
- * 语义与同步版完全一致（以 actiondock.json 声明为唯一事实源），
- * 文件存在性与内容读取走 fs/promises 不阻塞事件循环。
+ * 异步加载项目声明的 Playbook SOP 规程文档（走 fs/promises，不阻塞事件循环）。
  */
 export async function loadPlaybooksAsync(
   projectRoot: string,
   customManifest?: ActionDockManifest | null
 ): Promise<Map<string, PlaybookDefinition>> {
-  const playbooks = new Map<string, PlaybookDefinition>();
-
-  let manifest: ActionDockManifest | null = null;
-  if (customManifest !== undefined) {
-    manifest = customManifest;
-  } else {
-    try {
-      manifest = await loadManifestAsync(projectRoot);
-    } catch (err: any) {
-      // 容错语义与同步版一致：损坏清单告警后按空规程集处理，不静默丢失可观测性
-      const reason = err instanceof Error ? err.message : String(err ?? "Unknown error");
-      process.stderr.write(
-        `[actiondock] Warning: Failed to load manifest in ${projectRoot}: ${reason}\n`
-      );
-      return playbooks;
-    }
-  }
-
-  if (manifest?.playbooks && Object.keys(manifest.playbooks).length > 0) {
-    for (const [playbookId, pbEntry] of Object.entries(manifest.playbooks)) {
-      if (!PLAYBOOK_ID_REGEX.test(playbookId)) {
-        throw new ActionDockError(
-          INVALID_PLAYBOOK_ID,
-          `Invalid playbook ID '${playbookId}' in actiondock.json. Playbook IDs must match ${PLAYBOOK_ID_REGEX}`
-        );
-      }
-      const fullPath = resolve(projectRoot, pbEntry.entry);
-      assertPathWithinRoot(projectRoot, fullPath, `playbook entry '${pbEntry.entry}'`);
-      let content: string;
-      try {
-        content = await readFile(fullPath, "utf-8");
-      } catch (err: any) {
-        if (err?.code === "ENOENT") {
-          throw new ActionDockError(
-            PLAYBOOK_NOT_FOUND,
-            `Playbook file '${pbEntry.entry}' for '${playbookId}' not found in ${projectRoot}`
-          );
-        }
-        throw err;
-      }
-      playbooks.set(playbookId, parsePlaybookDefinition(content, fullPath, playbookId, pbEntry));
-    }
-  }
-
-  return playbooks;
-}
-
-/** 解析单条规程正文为定义（同步与异步分支共用的单一事实源）。 */
-function parsePlaybookDefinition(
-  content: string,
-  fullPath: string,
-  playbookId: string,
-  pbEntry: PlaybookManifestEntry
-): PlaybookDefinition {
-  return parsePlaybookContent(content, fullPath, {
-    id: playbookId,
-    name: (pbEntry as any)?.name,
-    description: pbEntry.description,
-    actions: pbEntry.actions,
-  });
+  return runAsync(asyncPlaybookIO, loadPlaybooksMachine(projectRoot, customManifest));
 }
 

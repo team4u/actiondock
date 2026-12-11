@@ -12,7 +12,9 @@ import {
 import {
   checkDependenciesMaterialized,
   ensureProjectDependencies,
+  findExistingNodeModulesAsync,
   resolveInstallRoot,
+  resolveInstallRootAsync,
 } from "../src/project/dependencies.ts";
 import { acquireProjectLock } from "../src/project/transactions.ts";
 import { FakeProcessDriver } from "@actiondock/testing";
@@ -47,7 +49,7 @@ describe("依赖准备边界与安全约束体系", () => {
     }
   });
 
-  it("workspace子包tool-*与嵌套glob正确解析安装根与排除规则", () => {
+  it("workspace子包tool-*与嵌套glob正确解析安装根与排除规则", async () => {
     const rootPkgJson = {
       name: "monorepo-root",
       version: "1.0.0",
@@ -92,6 +94,8 @@ describe("依赖准备边界与安全约束体系", () => {
     const resOther = resolveInstallRoot(otherAppDir);
     assert.strictEqual(resOther.isWorkspace, false);
     assert.strictEqual(resOther.installRoot, otherAppDir);
+    assert.deepStrictEqual(await resolveInstallRootAsync(toolAlphaDir), resAlpha);
+    assert.deepStrictEqual(await resolveInstallRootAsync(excludedDir), resExcluded);
   });
 
   it("目录符号链接与node_modules内部边界安全跳过", () => {
@@ -386,6 +390,10 @@ describe("依赖准备边界与安全约束体系", () => {
         err instanceof ActionDockError &&
         err.code === DEPENDENCIES_NOT_READY &&
         err.message.includes("Existing node_modules found")
+    );
+    assert.strictEqual(
+      await findExistingNodeModulesAsync(monorepoRoot, subToolB, true, ["packages/*"]),
+      join(subToolA, "node_modules")
     );
 
     writeFileSync(join(monorepoRoot, "package.json"), JSON.stringify({
