@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { after, afterEach, beforeEach, describe, it } from "node:test";
 import { SelectionPlanner } from "../src/planner";
 import { exportSkill } from "../src/exporter";
 import { PlannerError } from "../src/errors";
 import { ActionDockError } from "@actiondock/core";
-import { safeCleanDir, writeFixturePackage, writeJson } from "./helpers/fixture-project";
+import { flushDeferredCleanup, safeCleanDir, writeFixturePackage, writeJson } from "./helpers/fixture-project";
 
 describe("远端动作绑定规划与依赖隔离", () => {
   let tempDir: string;
@@ -22,6 +22,10 @@ describe("远端动作绑定规划与依赖隔离", () => {
 
   afterEach(() => {
     safeCleanDir(tempDir);
+  });
+
+  after(() => {
+    flushDeferredCleanup();
   });
 
   it("仅远端实现的 uses 依赖正常通过规划且记录 remoteActionRefs", async () => {

@@ -7,15 +7,39 @@ export interface ConnectMcpInMemoryOptions {
   clientName?: string;
   clientVersion?: string;
   timeoutMs?: number;
+  onServerRequest?: (msg: any, client: InMemoryTransport) => void;
+}
+
+export interface StartedMcpRequest {
+  id: number;
+  response: Promise<any>;
+  waitForStart: (started: Promise<void>, timeoutMs?: number) => Promise<void>;
+  cancel: (reason?: string) => Promise<void>;
+  dispose: () => void;
 }
 
 export interface InMemoryMcpClient {
   initResult: any;
   notifications: any[];
+  serverRequests: any[];
   client: InMemoryTransport;
   request: (method: string, params?: Record<string, unknown>) => Promise<any>;
-  startRequest: (method: string, params?: Record<string, unknown>) => Promise<number>;
+  startRequest: (method: string, params?: Record<string, unknown>) => Promise<StartedMcpRequest>;
   notify: (method: string, params?: Record<string, unknown>) => Promise<void>;
+}
+
+export async function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export async function connectMcpInMemory(
@@ -27,16 +51,30 @@ export async function connectMcpInMemory(
   let seq = 0;
   const pending = new Map<number, (msg: any) => void>();
   const notifications: any[] = [];
+  const serverRequests: any[] = [];
 
   client.onmessage = (msg: any) => {
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      pending.get(msg.id)!(msg);
-    } else if (msg.method) {
-      notifications.push(msg);
+    if (!msg || typeof msg !== "object") return;
+    // 仅消费无 method 且含 result/error 的 JSON-RPC 响应，避免服务端反向 request（同 id）被误当作响应
+    if (msg.method === undefined && msg.id !== undefined && ("result" in msg || "error" in msg)) {
+      pending.get(msg.id)?.(msg);
+      return;
+    }
+    if (typeof msg.method === "string") {
+      if (msg.id !== undefined) {
+        serverRequests.push(msg);
+        options.onServerRequest?.(msg, client);
+      } else {
+        notifications.push(msg);
+      }
     }
   };
 
   await server.connect(transport);
+
+  const notify = async (method: string, params?: Record<string, unknown>): Promise<void> => {
+    await client.send(params === undefined ? { jsonrpc: "2.0", method } : { jsonrpc: "2.0", method, params });
+  };
 
   const request = (method: string, params: Record<string, unknown> = {}): Promise<any> => {
     const id = ++seq;
@@ -45,7 +83,6 @@ export async function connectMcpInMemory(
         pending.delete(id);
         reject(new Error(`MCP request timed out: ${method}`));
       }, timeoutMs);
-      timer.unref?.();
       pending.set(id, (msg) => {
         clearTimeout(timer);
         pending.delete(id);
@@ -59,14 +96,54 @@ export async function connectMcpInMemory(
     });
   };
 
-  const startRequest = async (method: string, params: Record<string, unknown> = {}): Promise<number> => {
+  const startRequest = async (method: string, params: Record<string, unknown> = {}): Promise<StartedMcpRequest> => {
     const id = ++seq;
-    await client.send({ jsonrpc: "2.0", id, method, params });
-    return id;
-  };
-
-  const notify = async (method: string, params?: Record<string, unknown>): Promise<void> => {
-    await client.send(params === undefined ? { jsonrpc: "2.0", method } : { jsonrpc: "2.0", method, params });
+    let resolveResponse!: (msg: any) => void;
+    const response = new Promise<any>((resolve) => {
+      resolveResponse = resolve;
+    });
+    pending.set(id, (msg) => {
+      pending.delete(id);
+      resolveResponse(msg);
+    });
+    try {
+      await client.send({ jsonrpc: "2.0", id, method, params });
+    } catch (err) {
+      pending.delete(id);
+      throw err;
+    }
+    return {
+      id,
+      response,
+      waitForStart: async (started: Promise<void>, waitMs = timeoutMs) => {
+        let settled = false;
+        try {
+          await waitWithTimeout(
+            Promise.race([
+              started.then(() => {
+                settled = true;
+              }),
+              response.then((msg) => {
+                if (!settled) {
+                  throw new Error(
+                    `Expected ${method} to start before responding, got: ${JSON.stringify(msg)}`
+                  );
+                }
+              }),
+            ]),
+            waitMs,
+            `${method} to start`
+          );
+        } finally {
+          settled = true;
+        }
+      },
+      cancel: (reason?: string) =>
+        notify("notifications/cancelled", reason === undefined ? { requestId: id } : { requestId: id, reason }),
+      dispose: () => {
+        pending.delete(id);
+      },
+    };
   };
 
   const initResult = await request("initialize", {
@@ -79,5 +156,5 @@ export async function connectMcpInMemory(
   });
   await notify("notifications/initialized");
 
-  return { initResult, notifications, client, request, startRequest, notify };
+  return { initResult, notifications, serverRequests, client, request, startRequest, notify };
 }

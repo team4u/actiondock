@@ -10,7 +10,7 @@ import {
 } from "../src/skill";
 import { exportSkill } from "../src/exporter";
 import type { ProjectConfig } from "@actiondock/core";
-import { safeCleanDir, writeFixturePackage } from "./helpers/fixture-project";
+import { removeDir, writeFixturePackage } from "./helpers/fixture-project";
 
 function createFixturePackage(
   pkgDir: string,
@@ -77,7 +77,7 @@ describe("Single package SKILL.custom.md custom declaration", () => {
   });
 
   afterEach(() => {
-    safeCleanDir(tempDir);
+    removeDir(tempDir, { maxRetries: 10, retryDelay: 100 });
   });
 
   it("generateSourceSkillMd injects custom sections into matching slots and overrides description", () => {

@@ -3,11 +3,12 @@ import { describe, it } from "node:test";
 import { createActionDock } from "@actiondock/core";
 import { defineAction, type ActionContext } from "@actiondock/sdk";
 import { createActionDockMcpServer } from "../src/adapter";
-import { connectMcpInMemory } from "./helpers/in-memory-client";
+import { connectMcpInMemory, waitWithTimeout } from "./helpers/in-memory-client";
 
 describe("@actiondock/mcp Host Integration", () => {
   it("connects ActionDockService directly, handling tools/list, tools/call, cancellation, and close", async () => {
     let slowTaskCancelled = false;
+    let slowTimer: ReturnType<typeof setTimeout> | undefined;
     let markSlowStarted!: () => void;
     let markSlowAborted!: () => void;
     const slowStarted = new Promise<void>((r) => {
@@ -28,13 +29,17 @@ describe("@actiondock/mcp Host Integration", () => {
         const delay = input.durationMs || 1000;
         return new Promise((resolve, reject) => {
           markSlowStarted();
-          const timer = setTimeout(() => {
+          slowTimer = setTimeout(() => {
+            slowTimer = undefined;
             resolve({ completed: true });
           }, delay);
 
           ctx.signal.addEventListener("abort", () => {
             slowTaskCancelled = true;
-            clearTimeout(timer);
+            if (slowTimer !== undefined) {
+              clearTimeout(slowTimer);
+              slowTimer = undefined;
+            }
             markSlowAborted();
             reject(new Error("Action execution was cancelled"));
           });
@@ -99,52 +104,60 @@ describe("@actiondock/mcp Host Integration", () => {
       packageAllowlist: ["*"],
       cascadeServiceClose: true,
     });
-    const { request, startRequest, notify } = await connectMcpInMemory(server, {
-      clientName: "test-mcp-host-client",
-    });
+    let serverClosed = false;
+    try {
+      const { request, startRequest } = await connectMcpInMemory(server, {
+        clientName: "test-mcp-host-client",
+      });
 
-    // 断言 tools/list 正确注册工具
-    const toolsListResult = (await request("tools/list")).result;
-    assert.notStrictEqual(toolsListResult, undefined);
-    assert.strictEqual(Array.isArray(toolsListResult.tools), true);
-    assert.strictEqual(toolsListResult.tools.length, 2);
+      // 断言 tools/list 正确注册工具且单包场景保持字面短名不加前缀
+      const toolsListResult = (await request("tools/list")).result;
+      assert.notStrictEqual(toolsListResult, undefined);
+      assert.strictEqual(Array.isArray(toolsListResult.tools), true);
+      assert.strictEqual(toolsListResult.tools.length, 2);
 
-    const calcTool = toolsListResult.tools.find((t: any) => t.name.includes("calc.add"));
-    assert.notStrictEqual(calcTool, undefined);
-    assert.strictEqual(calcTool.description, "加法计算动作");
-    assert.strictEqual(calcTool.inputSchema.properties.a.type, "number");
-    assert.strictEqual(calcTool.outputSchema.properties.sum.type, "number");
+      const calcTool = toolsListResult.tools.find((t: any) => t.name === "calc.add");
+      assert.notStrictEqual(calcTool, undefined);
+      assert.strictEqual(calcTool.description, "加法计算动作");
+      assert.strictEqual(calcTool.inputSchema.properties.a.type, "number");
+      assert.strictEqual(calcTool.outputSchema.properties.sum.type, "number");
+      assert.notStrictEqual(toolsListResult.tools.find((t: any) => t.name === "task.slow"), undefined);
 
-    // 断言 tools/call 同步执行成功
-    const syncCallResult = (
-      await request("tools/call", {
-        name: calcTool.name,
-        arguments: { a: 15, b: 27 },
-      })
-    ).result;
-    assert.notStrictEqual(syncCallResult, undefined);
-    assert.deepStrictEqual(syncCallResult.structuredContent, { sum: 42 });
-    const syncParsed = JSON.parse(syncCallResult.content[0].text);
-    assert.strictEqual(syncParsed.ok, true);
-    assert.deepStrictEqual(syncParsed.data, { sum: 42 });
+      // 以字面短名发起 tools/call 同步执行
+      const syncCallResult = (
+        await request("tools/call", {
+          name: "calc.add",
+          arguments: { a: 15, b: 27 },
+        })
+      ).result;
+      assert.notStrictEqual(syncCallResult, undefined);
+      assert.deepStrictEqual(syncCallResult.structuredContent, { sum: 42 });
+      const syncParsed = JSON.parse(syncCallResult.content[0].text);
+      assert.strictEqual(syncParsed.ok, true);
+      assert.deepStrictEqual(syncParsed.data, { sum: 42 });
 
-    // 断言标准 MCP 取消流程：真实异步挂起并通过 notifications/cancelled 向下传播中止信号
-    const slowTool = toolsListResult.tools.find((t: any) => t.name.includes("task.slow"));
-    const cancelReqId = await startRequest("tools/call", {
-      name: slowTool.name,
-      arguments: { durationMs: 2000 },
-    });
-    await slowStarted;
-    await notify("notifications/cancelled", {
-      requestId: cancelReqId,
-      reason: "Testing MCP host cancel",
-    });
-    await Promise.race([slowAborted, new Promise((r) => setTimeout(r, 1500))]);
-    assert.strictEqual(slowTaskCancelled, true);
+      // 以字面短名发起真实异步挂起调用并通过 notifications/cancelled 向下传播中止信号
+      const slowCall = await startRequest("tools/call", {
+        name: "task.slow",
+        arguments: { durationMs: 2000 },
+      });
+      try {
+        await slowCall.waitForStart(slowStarted, 2000);
+        await slowCall.cancel("Testing MCP host cancel");
+        await waitWithTimeout(slowAborted, 1500, "task.slow abort signal");
+        assert.strictEqual(slowTaskCancelled, true);
+      } finally {
+        slowCall.dispose();
+      }
 
-    // 断言 server.close() 优雅关闭 host 资源（全限定名与短名均拒绝）
-    await server.close();
-    await assert.rejects(service.execution.run("test.mcp-host-app/calc.add", { a: 1, b: 2 }));
-    await assert.rejects(service.execution.run("calc.add", { a: 1, b: 2 }));
+      // 断言 server.close() 优雅关闭 host 资源（全限定名与短名均拒绝）
+      await server.close();
+      serverClosed = true;
+      await assert.rejects(service.execution.run("test.mcp-host-app/calc.add", { a: 1, b: 2 }));
+      await assert.rejects(service.execution.run("calc.add", { a: 1, b: 2 }));
+    } finally {
+      if (slowTimer !== undefined) clearTimeout(slowTimer);
+      if (!serverClosed) await server.close();
+    }
   });
 });

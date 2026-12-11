@@ -10,7 +10,7 @@ import {
   type CompositeSkillPackageInfo,
 } from "../src/skill";
 import { exportCompositeSkill } from "../src/exporter";
-import { safeCleanDir, writeFixturePackage } from "./helpers/fixture-project";
+import { removeDir, writeFixturePackage } from "./helpers/fixture-project";
 
 function createFixturePackage(
   workspaceDir: string,
@@ -64,7 +64,7 @@ describe("Composite SKILL.md custom declaration", () => {
   });
 
   afterEach(() => {
-    safeCleanDir(tempDir);
+    removeDir(tempDir, { maxRetries: 10, retryDelay: 100 });
   });
 
   it("parses slot markers and routes leading content to append", () => {

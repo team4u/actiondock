@@ -4,6 +4,15 @@ import { dirname, join, resolve } from "node:path";
 const ROOT_NODE_MODULES = resolve(import.meta.dirname, "../../../../node_modules");
 const deferredCleanupDirs = new Set<string>();
 
+/** 同步移除目录，保留调用方原有重试参数与显式失败语义 */
+export function removeDir(
+  targetDir?: string,
+  options?: { maxRetries?: number; retryDelay?: number }
+): void {
+  if (!targetDir || !existsSync(targetDir)) return;
+  rmSync(targetDir, { recursive: true, force: true, ...options });
+}
+
 /** 快速非阻塞清理目录，遇到 Windows 短暂句柄占用时安全捕获并推迟回收 */
 export function safeCleanDir(targetDir?: string): void {
   if (!targetDir || !existsSync(targetDir)) return;
@@ -18,7 +27,7 @@ export function flushDeferredCleanup(): void {
   for (const dir of deferredCleanupDirs) {
     if (existsSync(dir)) {
       try {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 1, retryDelay: 10 });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       } catch {}
     }
   }

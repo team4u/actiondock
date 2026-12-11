@@ -19,7 +19,7 @@ import {
   extractRelativeSpecifiers,
   resolveRelativeModule,
 } from "../src/dependency-check";
-import { linkRootNodeModules, safeCleanDir } from "./helpers/fixture-project";
+import { linkRootNodeModules, removeDir } from "./helpers/fixture-project";
 
 function writeGreetImportAction(projectDir: string, symbol: string, specifier: string): void {
   writeFileSync(
@@ -74,7 +74,7 @@ describe("本地相对路径依赖完整性校验", () => {
     });
 
     afterEach(() => {
-      safeCleanDir(tempDir);
+      removeDir(tempDir);
     });
 
     it("正确支持 .js 到 .ts 的 ESM 映射以及无扩展名与 index 解析", () => {
@@ -118,7 +118,7 @@ describe("本地相对路径依赖完整性校验", () => {
     });
 
     afterEach(() => {
-      safeCleanDir(tempDir);
+      removeDir(tempDir);
     });
 
     it("当 Action 引用未在 files 中声明的本地 src 模块时直接报错阻断", () => {
@@ -196,7 +196,7 @@ describe("本地相对路径依赖完整性校验", () => {
           SelectionPlanner.plan({ projectRoot: tempDir });
         }, BuilderError);
       } finally {
-        safeCleanDir(outsideDir);
+        removeDir(outsideDir);
       }
     });
 
@@ -219,8 +219,8 @@ describe("本地相对路径依赖完整性校验", () => {
           SelectionPlanner.plan({ projectRoot: projectDir });
         }, BuilderError);
       } finally {
-        safeCleanDir(nestedBase);
-        safeCleanDir(otherTree);
+        removeDir(nestedBase);
+        removeDir(otherTree);
       }
     });
 

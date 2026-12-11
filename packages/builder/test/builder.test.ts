@@ -119,19 +119,24 @@ async function createLinkedExternalPackage(options: {
   description?: string;
 }): Promise<string> {
   const extDir = mkdtempSync(join(tmpdir(), options.prefix));
-  initProject(extDir, { id: options.id, name: options.name });
-  writeFileSync(join(extDir, "actions", options.actionFile), options.actionSource, "utf-8");
-  updateJsonFile(join(extDir, "actiondock.json"), (cfg) => {
-    cfg.actions = {
-      [options.actionId]: {
-        entry: `actions/${options.actionFile}`,
-        ...(options.description ? { description: options.description } : {}),
-        uses: [],
-      },
-    };
-  });
-  await linkPackage(extDir);
-  return extDir;
+  try {
+    initProject(extDir, { id: options.id, name: options.name });
+    writeFileSync(join(extDir, "actions", options.actionFile), options.actionSource, "utf-8");
+    updateJsonFile(join(extDir, "actiondock.json"), (cfg) => {
+      cfg.actions = {
+        [options.actionId]: {
+          entry: `actions/${options.actionFile}`,
+          ...(options.description ? { description: options.description } : {}),
+          uses: [],
+        },
+      };
+    });
+    await linkPackage(extDir);
+    return extDir;
+  } catch (err) {
+    safeCleanDir(extDir);
+    throw err;
+  }
 }
 
 describe("@actiondock/builder 测试套件", () => {

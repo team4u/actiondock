@@ -8,7 +8,7 @@ import { linkPackage } from "@actiondock/core/registry";
 import { decodeText, defineAction } from "@actiondock/sdk";
 import { createActionDockMcpServer, toMcpResult } from "../src/adapter";
 import { startMcpHttpServer } from "../src/http";
-import { connectMcpInMemory } from "./helpers/in-memory-client";
+import { connectMcpInMemory, waitWithTimeout } from "./helpers/in-memory-client";
 
 function setupTestProject(tmpDir: string) {
   mkdirSync(tmpDir, { recursive: true });
@@ -247,6 +247,7 @@ describe("@actiondock/mcp Adapter", () => {
 
   it("M14: MCP client cancellation propagates to ActionRunner signal", async () => {
     let actionSignalAborted = false;
+    let actionTimer: ReturnType<typeof setTimeout> | undefined;
     let markStarted!: () => void;
     let markAborted!: () => void;
     const actionStarted = new Promise<void>((r) => {
@@ -259,10 +260,16 @@ describe("@actiondock/mcp Adapter", () => {
       async run(_input, ctx) {
         return new Promise((resolve, reject) => {
           markStarted();
-          const timer = setTimeout(() => resolve({ done: true }), 2000);
+          actionTimer = setTimeout(() => {
+            actionTimer = undefined;
+            resolve({ done: true });
+          }, 2000);
           ctx.signal.addEventListener("abort", () => {
             actionSignalAborted = true;
-            clearTimeout(timer);
+            if (actionTimer !== undefined) {
+              clearTimeout(actionTimer);
+              actionTimer = undefined;
+            }
             markAborted();
             reject(new Error("Action execution was cancelled"));
           });
@@ -275,17 +282,24 @@ describe("@actiondock/mcp Adapter", () => {
       packageAllowlist: ["*"],
       actions: new Map([["task.test-cancel", testCancelAction]]),
     });
-    const { startRequest, notify } = await connectMcpInMemory(server);
-
-    const reqId = await startRequest("tools/call", {
-      name: "task.test-cancel",
-      arguments: {},
-    });
-    await actionStarted;
-    await notify("notifications/cancelled", { requestId: reqId, reason: "user aborted" });
-    await Promise.race([actionAborted, new Promise((r) => setTimeout(r, 1500))]);
-
-    assert.strictEqual(actionSignalAborted, true);
+    try {
+      const { startRequest } = await connectMcpInMemory(server);
+      const cancelCall = await startRequest("tools/call", {
+        name: "task.test-cancel",
+        arguments: {},
+      });
+      try {
+        await cancelCall.waitForStart(actionStarted, 2000);
+        await cancelCall.cancel("user aborted");
+        await waitWithTimeout(actionAborted, 1500, "task.test-cancel abort signal");
+        assert.strictEqual(actionSignalAborted, true);
+      } finally {
+        cancelCall.dispose();
+      }
+    } finally {
+      if (actionTimer !== undefined) clearTimeout(actionTimer);
+      await server.close();
+    }
   });
 
   it("M12, M13: HTTP Transport enforces security defaults and handles MCP requests", async () => {
