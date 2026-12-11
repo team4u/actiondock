@@ -342,6 +342,24 @@ export class DefaultExecutionService implements ExecutionService {
         ? { action: targetActionDef }
         : await this.resolveExecutionTarget(targetPackageId, targetActionId);
 
+      if (!target.action) {
+        return this.failTicketForMissingAction({
+          target,
+          input,
+          context,
+          targetPackageId,
+          targetActionId,
+          designatedRunId,
+          effectiveClock,
+        });
+      }
+
+      const currentAction = target.action;
+
+      if (this.isClosing) {
+        throw new ActionDockError(SERVICE_CLOSED, "ExecutionService is closing: new tasks rejected");
+      }
+
       const runId = designatedRunId || context.runId || crypto.randomUUID();
       const rootRunId = context.rootRunId || context.parentRunId || runId;
       const bridge = createExecutionEventBridge({
@@ -363,28 +381,6 @@ export class DefaultExecutionService implements ExecutionService {
           input,
           effectiveClock,
         });
-
-      if (!target.action) {
-        releaseSlot();
-        const error: RuntimeError = target.resolveError || {
-          code: ACTION_NOT_FOUND,
-          message: `Action '${targetActionId}' not found in package '${targetPackageId}'`,
-        };
-        return this.failFastTicket({
-          error,
-          persistenceInput,
-          bridge,
-          runId,
-          strictPersist: true,
-          includeInput: true,
-        });
-      }
-
-      const currentAction = target.action;
-
-      if (this.isClosing) {
-        throw new ActionDockError(SERVICE_CLOSED, "ExecutionService is closing: new tasks rejected");
-      }
 
       // 输入参数 JSON 格式与合法性校验
       const inputCheck = validateActionInputValue(input);
@@ -555,39 +551,34 @@ export class DefaultExecutionService implements ExecutionService {
     }
   }
 
-  /**
-   * 失败快速票据：落库失败记录、发射 status/finish 事件并返回失败票据。
-   *
-   * 统一承接动作缺失（strictPersist: true，存储不可用时抛 RUN_REPOSITORY_UNAVAILABLE）、
-   * 输入 JSON 校验与输入 Schema 校验失败路径。
-   */
-  private failFastTicket(args: {
-    error: RuntimeError;
-    persistenceInput: () => InitialRunRecordInput;
-    bridge: ExecutionEventBridge;
-    runId: string;
-    strictPersist?: boolean;
-    includeInput?: boolean;
-  }): ExecutionTicket & ExecutionHandle {
-    const { error, persistenceInput, bridge, runId, strictPersist = false, includeInput = false } = args;
-    const inputData = persistenceInput();
-    const record = buildInitialRunRecord(inputData, "failed", error);
-    if (includeInput) {
-      record.input = inputData.input as JsonValue;
-    }
-    if (strictPersist) {
-      createRunOrThrow(this.storage, record);
-    } else {
-      tryCreateRun(this.storage, record);
-    }
-    bridge.emitEvent({ type: "status", status: "failed" });
-    bridge.emitEvent({ type: "finish", result: { ok: false, runId, error } });
+  #createFailedTicket(runId: string, error: RuntimeError): ExecutionTicket & ExecutionHandle {
     return {
       runId,
       status: "failed",
       result: Promise.resolve({ ok: false, runId, error }),
       cancel: () => false,
     };
+  }
+
+  /**
+   * 校验失败快速票据：落库失败记录、发射 status/finish 事件并返回失败票据。
+   *
+   * 输入 JSON 校验与输入 Schema 校验两条失败路径的统一模板，行为保持一致。
+   */
+  private failFastTicket(args: {
+    error: RuntimeError;
+    persistenceInput: () => InitialRunRecordInput;
+    bridge: ExecutionEventBridge;
+    runId: string;
+  }): ExecutionTicket & ExecutionHandle {
+    const { error, persistenceInput, bridge, runId } = args;
+    tryCreateRun(
+      this.storage,
+      buildInitialRunRecord(persistenceInput(), "failed", error)
+    );
+    bridge.emitEvent({ type: "status", status: "failed" });
+    bridge.emitEvent({ type: "finish", result: { ok: false, runId, error } });
+    return this.#createFailedTicket(runId, error);
   }
 
   /**
@@ -1000,6 +991,49 @@ export class DefaultExecutionService implements ExecutionService {
       this.registry.registerAction(targetActionId, loaded.action);
     }
     return loaded;
+  }
+
+  private failTicketForMissingAction(args: {
+    target: { action?: ActionDefinition; resolveError?: RuntimeError };
+    input: unknown;
+    context: InvocationContext;
+    targetPackageId: string;
+    targetActionId: string;
+    designatedRunId?: string;
+    effectiveClock?: Clock;
+  }): ExecutionTicket & ExecutionHandle {
+    const { target, input, context, targetPackageId, targetActionId, designatedRunId, effectiveClock } = args;
+    const runId = designatedRunId || context.runId || crypto.randomUUID();
+    const now = (effectiveClock?.now() ?? this.clock.now()).toISOString();
+    const error: RuntimeError = target.resolveError || {
+      code: ACTION_NOT_FOUND,
+      message: `Action '${targetActionId}' not found in package '${targetPackageId}'`,
+    };
+    const rootRunId = context.rootRunId || context.parentRunId || runId;
+    const origin = snapshotRunOrigin(context.origin);
+    createRunOrThrow(this.storage, {
+      id: runId,
+      ...(origin !== undefined ? { origin } : {}),
+      rootRunId,
+      parentRunId: context.parentRunId,
+      packageId: targetPackageId,
+      packageInstanceId: context.package?.instanceId || this.packageInstanceId,
+      actionId: targetActionId,
+      generationId: context.package?.generation || this.generationId,
+      ownerId: this.ownerId,
+      hostSessionId: context.hostSessionId || this.hostSessionId,
+      hostPid: this.hostPid,
+      status: "failed",
+      input: input as JsonValue,
+      error,
+      startedAt: now,
+      finishedAt: now,
+    });
+
+    const result: ExecutionResult = { ok: false, runId, error };
+    this.eventSink.emit({ runId, rootRunId, sequence: 0, timestamp: now, type: "status", status: "failed" });
+    this.eventSink.emit({ runId, rootRunId, sequence: 1, timestamp: now, type: "finish", result });
+    return this.#createFailedTicket(runId, error);
   }
 
   private buildPersistenceInput(args: {

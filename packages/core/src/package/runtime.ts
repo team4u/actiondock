@@ -35,7 +35,6 @@ import {
   ACTION_NOT_FOUND,
   ActionDockError,
   CAPABILITY_UNAVAILABLE,
-  EXECUTION_FAILED,
   INVALID_ARGUMENT,
   INVOCATION_UNSUPPORTED,
   NOT_FOUND,
@@ -659,26 +658,10 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     });
   }
 
-  async runAction(
+  async #prepareActionInvocation(
     id: string,
-    input: JsonValue,
     options?: RunOptions
-  ): Promise<ExecutionResult> {
-    const ticket = await this.startAction(id, input, options);
-    if (!ticket.result) {
-      throw new ActionDockError(
-        EXECUTION_FAILED,
-        `Execution ticket for run '${ticket.runId}' has no result Promise`
-      );
-    }
-    return ticket.result;
-  }
-
-  async startAction(
-    id: string,
-    input: JsonValue,
-    options?: RunOptions
-  ): Promise<ExecutionTicket> {
+  ): Promise<{ service: DefaultExecutionService; actionId: string; context: InvocationContext }> {
     const origin = snapshotRunOrigin(options?.origin);
     const effectiveOptions = { ...options, origin };
     const service = await this.prepareExecution();
@@ -694,6 +677,24 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       }
     }
     const context = this.buildRootInvocationContext(actionId, effectiveOptions);
+    return { service, actionId, context };
+  }
+
+  async runAction(
+    id: string,
+    input: JsonValue,
+    options?: RunOptions
+  ): Promise<ExecutionResult> {
+    const { service, actionId, context } = await this.#prepareActionInvocation(id, options);
+    return service.execute(actionId, input, context);
+  }
+
+  async startAction(
+    id: string,
+    input: JsonValue,
+    options?: RunOptions
+  ): Promise<ExecutionTicket> {
+    const { service, actionId, context } = await this.#prepareActionInvocation(id, options);
     return service.start(actionId, input, context);
   }
 
