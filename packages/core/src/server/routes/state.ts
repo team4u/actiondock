@@ -1,7 +1,11 @@
 import { decodeStateKey } from "../../storage";
 import {
   AMBIGUOUS_STATE_KEY,
+  CAPABILITY_UNAVAILABLE,
   INVALID_ARGUMENT,
+  INVALID_PACKAGE_ID,
+  PACKAGE_NOT_FOUND,
+  PATH_TRAVERSAL,
   STATE_CLEAR_ERROR,
   STATE_KEY_ERROR,
   STATE_KEY_NOT_FOUND,
@@ -9,25 +13,45 @@ import {
 } from "../../errors";
 import { readJsonBody } from "../body";
 import {
-  errorResponse,
   getSubPath,
-  isClientRouteError,
   isManagementAllowedByPolicy,
   isPackageNotAllowedError,
   jsonResponse,
-  managementDisabledResponse,
   packageNotAllowedResponse,
-  resolveRouteTargetPackage,
+  resolveTargetPackageId,
   type RouteContext,
 } from "./common";
+
+const CLIENT_STATE_ERROR_CODES = new Set<string>([
+  PACKAGE_NOT_FOUND,
+  INVALID_PACKAGE_ID,
+  PATH_TRAVERSAL,
+  AMBIGUOUS_STATE_KEY,
+  INVALID_ARGUMENT,
+]);
+
+function errorResponse(code: string, message: string, status: number, corsHeaders: Record<string, string>): Response {
+  return jsonResponse({ ok: false, error: { code, message } }, status, corsHeaders);
+}
 
 /** 状态路由统一错误映射：包鉴权 403、客户端错误 400、其余按 fallbackCode 返回 500。 */
 function stateErrorResponse(err: any, corsHeaders: Record<string, string>, fallbackCode: string): Response {
   if (isPackageNotAllowedError(err)) {
     return packageNotAllowedResponse(err, corsHeaders);
   }
-  const isClient = isClientRouteError(err, AMBIGUOUS_STATE_KEY);
+  const isClient = CLIENT_STATE_ERROR_CODES.has(err?.code) || err?.status === 400 || err?.status === 404;
   return errorResponse(isClient ? INVALID_ARGUMENT : fallbackCode, err.message, isClient ? 400 : 500, corsHeaders);
+}
+
+/** 解析目标包：优先 query 参数，其次 body 提供的 package 标识。 */
+async function resolveStateTargetPackage(ctx: RouteContext, bodyPackage?: string): Promise<string> {
+  const pkgParam =
+    ctx.url.searchParams.get("package") ||
+    ctx.url.searchParams.get("packageId") ||
+    bodyPackage ||
+    undefined;
+  const pkgs = await ctx.service.discovery.listPackages();
+  return resolveTargetPackageId(pkgs, pkgParam, ctx.activePolicy);
 }
 
 /** 提取 action 作用域参数，保留显式空串语义。 */
@@ -57,7 +81,7 @@ async function handleStateList(ctx: RouteContext): Promise<Response> {
     const actionParam = resolveActionParam(url);
     const nsParam = url.searchParams.get("namespace") ?? undefined;
     const prefix = url.searchParams.get("prefix") || "";
-    const { targetPackageId } = await resolveRouteTargetPackage(ctx);
+    const targetPackageId = await resolveStateTargetPackage(ctx);
 
     const keys = await service.management!.state.list(targetPackageId, actionParam, {
       namespace: nsParam,
@@ -76,7 +100,7 @@ async function handleStateClear(ctx: RouteContext): Promise<Response> {
     const body = await readJsonBody(req, { maxBytes: options.maxBodyBytes }).catch(() => ({}));
     const actionParam = resolveActionParam(url, body);
     const baseNs = body.namespace ?? url.searchParams.get("namespace") ?? undefined;
-    const { targetPackageId } = await resolveRouteTargetPackage(ctx, body.package);
+    const targetPackageId = await resolveStateTargetPackage(ctx, body.package);
 
     const clearedCount = await service.management!.state.clear(targetPackageId, actionParam, {
       namespace: baseNs,
@@ -172,7 +196,7 @@ async function handleStateKeyCrud(ctx: RouteContext, rawKey: string): Promise<Re
     const key = decodeURIComponent(rawKey);
     const actionParam = resolveActionParam(url);
     const nsParam = url.searchParams.get("namespace") ?? undefined;
-    const { targetPackageId } = await resolveRouteTargetPackage(ctx);
+    const targetPackageId = await resolveStateTargetPackage(ctx);
 
     if (req.method === "GET") {
       return await handleStateKeyGet(ctx, { key, targetPackageId, actionParam, nsParam });
@@ -202,7 +226,12 @@ export async function handleStateRoutes(ctx: RouteContext): Promise<Response | n
   }
 
   if (!isManagementAllowedByPolicy(policy) || !service.management?.state) {
-    return managementDisabledResponse(corsHeaders);
+    return errorResponse(
+      CAPABILITY_UNAVAILABLE,
+      "Management APIs are not enabled on this server. Set enableManagement: true to enable.",
+      403,
+      corsHeaders
+    );
   }
 
   if (subpath === "/state" && req.method === "GET") {

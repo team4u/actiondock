@@ -1,16 +1,6 @@
 import type { PackageInfo } from "../../package/types";
 import { assertValidPackageId } from "../../utils";
-import {
-  ACTION_FORBIDDEN,
-  ActionDockError,
-  CAPABILITY_UNAVAILABLE,
-  INVALID_ARGUMENT,
-  INVALID_PACKAGE_ID,
-  PACKAGE_FORBIDDEN,
-  PACKAGE_NOT_ALLOWED,
-  PACKAGE_NOT_FOUND,
-  PATH_TRAVERSAL,
-} from "../../errors";
+import { ACTION_FORBIDDEN, ActionDockError, PACKAGE_FORBIDDEN, PACKAGE_NOT_ALLOWED, PACKAGE_NOT_FOUND } from "../../errors";
 import type { EffectiveServerPolicy, RouteContext, ServerOptions } from "../types";
 import {
   assertActionAllowedByPolicy,
@@ -40,13 +30,6 @@ export {
   assertPackageAllowedByPolicy,
 };
 
-const BASE_CLIENT_ERROR_CODES = new Set<string>([
-  PACKAGE_NOT_FOUND,
-  INVALID_PACKAGE_ID,
-  PATH_TRAVERSAL,
-  INVALID_ARGUMENT,
-]);
-
 export function jsonResponse(data: unknown, status = 200, corsHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -54,18 +37,8 @@ export function jsonResponse(data: unknown, status = 200, corsHeaders: Record<st
   });
 }
 
-export function errorResponse(
-  code: string,
-  message: string,
-  status: number,
-  corsHeaders?: Record<string, string>,
-  extraError?: Record<string, unknown>
-): Response {
-  return jsonResponse(
-    { ok: false, error: extraError ? { code, message, ...extraError } : { code, message } },
-    status,
-    corsHeaders
-  );
+function errorResponse(code: string, message: string, status: number, corsHeaders: Record<string, string>): Response {
+  return jsonResponse({ ok: false, error: { code, message } }, status, corsHeaders);
 }
 
 export function getSubPath(pathname: string): string {
@@ -124,26 +97,6 @@ export function packageNotAllowedResponse(err: any, corsHeaders: Record<string, 
   );
 }
 
-/** 构造管理接口未开启时的 403 响应（供 config 与 state 路由共用）。 */
-export function managementDisabledResponse(corsHeaders: Record<string, string>): Response {
-  return errorResponse(
-    CAPABILITY_UNAVAILABLE,
-    "Management APIs are not enabled on this server. Set enableManagement: true to enable.",
-    403,
-    corsHeaders
-  );
-}
-
-/** 判定管理路由异常是否为客户端参数/目标错误。 */
-export function isClientRouteError(err: any, extraCode?: string): boolean {
-  return (
-    BASE_CLIENT_ERROR_CODES.has(err?.code) ||
-    (extraCode !== undefined && err?.code === extraCode) ||
-    err?.status === 400 ||
-    err?.status === 404
-  );
-}
-
 export function assertActionAllowed(
   action: { actionId?: string; id?: string; packageId?: string } | string,
   options?: ServerOptions | EffectiveServerPolicy
@@ -185,19 +138,4 @@ export function resolveTargetPackageId(
   const target = packages.find((pkg) => isPackageAllowedByPolicy(pkg.id, options));
   if (!target) throw new PackageNotAllowedError("No fully authorized package available for management");
   return target.id;
-}
-
-/** 从请求查询参数与可选请求体解析管理路由目标包。 */
-export async function resolveRouteTargetPackage(
-  ctx: RouteContext,
-  bodyPackage?: string
-): Promise<{ targetPackageId: string; pkg: PackageInfo | undefined }> {
-  const pkgParam =
-    ctx.url.searchParams.get("package") ||
-    ctx.url.searchParams.get("packageId") ||
-    bodyPackage ||
-    undefined;
-  const pkgs = await ctx.service.discovery.listPackages();
-  const targetPackageId = resolveTargetPackageId(pkgs, pkgParam, ctx.activePolicy);
-  return { targetPackageId, pkg: pkgs.find((p) => p.id === targetPackageId) };
 }

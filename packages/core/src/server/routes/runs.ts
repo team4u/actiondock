@@ -22,7 +22,6 @@ import { readOptionalJsonBody } from "../body";
 import { parseActionRef } from "../../catalog/resolve-action";
 import {
   actionForbiddenResponse,
-  errorResponse,
   getSubPath,
   isActionAllowedByPolicy,
   isFullAccessGranted,
@@ -33,6 +32,20 @@ import {
   type RouteContext,
 } from "./common";
 import type { EffectiveServerPolicy } from "../types";
+
+function errorResponse(
+  code: string,
+  message: string,
+  status: number,
+  corsHeaders?: Record<string, string>,
+  extraError?: Record<string, unknown>
+): Response {
+  return jsonResponse(
+    { ok: false, error: extraError ? { code, message, ...extraError } : { code, message } },
+    status,
+    corsHeaders
+  );
+}
 
 /** 校验单条运行记录的包可见性与动作级访问权限。 */
 function authorizeRunAccess(
