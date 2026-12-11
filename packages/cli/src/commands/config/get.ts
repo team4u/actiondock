@@ -1,5 +1,6 @@
 import {
   loadProjectConfig,
+  type ConfigValueView,
 } from "@actiondock/core";
 import {
   assertConcreteConfigKey,
@@ -24,6 +25,20 @@ import {
 } from "../../utils";
 import { fetchRemoteConfigSafe } from "./remote-helper";
 
+function toConfigPayload(
+  key: string,
+  view?: Omit<Partial<ConfigValueView>, "value"> & { value?: unknown }
+) {
+  return {
+    key: view?.key ?? key,
+    value: view?.value,
+    source: view?.source ?? null,
+    secret: Boolean(view?.secret),
+    configured: Boolean(view?.configured),
+    redactedPaths: view?.redactedPaths ?? [],
+  };
+}
+
 /**
  * 注册 config get 子命令：查询指定配置键的生效值。
  *
@@ -47,7 +62,9 @@ export function registerConfigGetCommand(configCmd: Command, context?: CliContex
       }
       assertConcreteConfigKey(key);
 
-      // 远端服务分支
+      let payload = toConfigPayload(key);
+
+      // 远端服务分支（保留 fetchRemoteConfigSafe 与本地声明安全边界）
       const target = resolveTargetFromOptions(options, context);
 
       if (target.type === "remote") {
@@ -59,96 +76,43 @@ export function registerConfigGetCommand(configCmd: Command, context?: CliContex
           },
           { ...options, key }
         );
+        payload = toConfigPayload(key, items.find((it) => it.key === key));
+      } else {
+        // 本地分支（支持磁盘包与 mcp.<name> 外部上游虚拟包）
+        const root = resolvePackageRoot(options.package, undefined, context?.customHome);
+        const upstreamEntry =
+          !options.global && !root && options.package
+            ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+            : undefined;
 
-        const matchedItem = items.find((it) => it.key === key);
-        const payload = matchedItem
-          ? {
-              key: matchedItem.key,
-              value: matchedItem.value,
-              source: matchedItem.source,
-              secret: matchedItem.secret,
-              configured: matchedItem.configured,
-              redactedPaths: matchedItem.redactedPaths,
-            }
-          : {
-              key,
-              value: undefined,
-              source: null,
-              secret: false,
-              configured: false,
-              redactedPaths: [],
-            };
-
-        renderResult(payload, {
-          json: options.json,
-          humanFormatter: () => formatSingleConfigDisplay(payload),
+        await withService(
+          options,
           context,
-        });
-        return;
+          async (service) => {
+            if (options.global || (!root && !upstreamEntry)) {
+              if (!options.global && options.package && !root && !upstreamEntry) {
+                throw packageNotFoundError(options.package);
+              }
+              payload = toConfigPayload(key, await service.management?.config.get("global", key));
+              return;
+            }
+
+            const projConfig = upstreamEntry
+              ? buildUpstreamProjectConfig(upstreamEntry)
+              : loadProjectConfig(root!);
+            payload = toConfigPayload(
+              key,
+              await resolveMergedConfigEntry(key, projConfig.id, projConfig.config?.[key], service)
+            );
+          },
+          { localRoot: root || undefined }
+        );
       }
 
-      // 本地分支（支持磁盘包与 mcp.<name> 外部上游虚拟包）
-      const root = resolvePackageRoot(options.package, undefined, context?.customHome);
-      const upstreamEntry =
-        !options.global && !root && options.package
-          ? resolveUpstreamPackageEntry(options.package, context?.customHome)
-          : undefined;
-
-      await withService(
-        options,
+      renderResult(payload, {
+        json: options.json,
+        humanFormatter: () => formatSingleConfigDisplay(payload),
         context,
-        async (service) => {
-          if (options.global || (!root && !upstreamEntry)) {
-            if (!options.global && options.package && !root && !upstreamEntry) {
-              throw packageNotFoundError(options.package);
-            }
-
-            const confView = await service.management?.config.get("global", key);
-            const payload = {
-              key,
-              value: confView?.value,
-              source: confView?.source ?? null,
-              secret: Boolean(confView?.secret),
-              configured: Boolean(confView?.configured),
-              redactedPaths: confView?.redactedPaths ?? [],
-            };
-
-            renderResult(payload, {
-              json: options.json,
-              humanFormatter: () => formatSingleConfigDisplay(payload),
-              context,
-            });
-            return;
-          }
-
-          const projConfig = upstreamEntry
-            ? buildUpstreamProjectConfig(upstreamEntry)
-            : loadProjectConfig(root!);
-          const declaredItem = projConfig.config?.[key];
-
-          const merged = await resolveMergedConfigEntry(
-            key,
-            projConfig.id,
-            declaredItem,
-            service
-          );
-
-          const payload = {
-            key,
-            value: merged.value,
-            source: merged.source,
-            secret: merged.secret,
-            configured: merged.configured,
-            redactedPaths: merged.redactedPaths,
-          };
-
-          renderResult(payload, {
-            json: options.json,
-            humanFormatter: () => formatSingleConfigDisplay(payload),
-            context,
-          });
-        },
-        { localRoot: root || undefined }
-      );
+      });
     });
 }

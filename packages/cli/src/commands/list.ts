@@ -17,19 +17,19 @@ import {
 } from "../utils";
 
 /**
- * 挂载 list 子命令至指定 Commander 节点。
- * 
- * @param parent 目标 Commander 命令节点
+ * 注册顶层统一 list 命令：列出当前工程、已链接包或远端服务中的可用 Action。
+ *
+ * @param program Commander 根程序对象
  * @param context 命令行上下文
  */
-export function attachListCommand(parent: Command, context?: CliContext): Command {
-  const cmd = parent
+export function registerListCommand(program: Command, context?: CliContext): void {
+  const cmd = program
     .command("list [patterns...]")
     .description("List actions in current project, linked packages, or remote profile")
     .option("-i, --intent <pattern>", "Regex or fuzzy intent filter; falls back to full list when no match")
     .option("-P, --package <id>", "Target package ID or path");
 
-  return applyTargetOptions(cmd)
+  applyTargetOptions(cmd)
     .option("--fallback", "Enable fallback to full list when no items match intent")
     .option("--no-fallback", "Disable fallback to full list when no items match intent")
     .option("--json", "Output as JSON")
@@ -102,21 +102,17 @@ export function attachListCommand(parent: Command, context?: CliContext): Comman
           ];
 
           if (isMachine) {
-            if (filterRes.isFallback) {
-              renderResult(
-                { items: filterRes.items, isFallback: true, matchedCount: 0, hints },
-                { json: options.json, context }
-              );
-              return;
-            }
-
             renderResult(
               {
                 items: filterRes.items,
-                ...(filterRes.matchedCount !== undefined ? { matchedCount: filterRes.matchedCount } : {}),
+                ...(filterRes.isFallback
+                  ? { isFallback: true, matchedCount: 0 }
+                  : filterRes.matchedCount !== undefined
+                    ? { matchedCount: filterRes.matchedCount }
+                    : {}),
                 hints,
               },
-              { json: options.json, context }
+              { json: true, context }
             );
             return;
           }
@@ -129,7 +125,6 @@ export function attachListCommand(parent: Command, context?: CliContext): Comman
               : "Available Actions";
 
           renderResult(filterRes.items, {
-            json: options.json,
             humanFormatter: () =>
               renderActionList(
                 filterRes.items,
@@ -143,14 +138,4 @@ export function attachListCommand(parent: Command, context?: CliContext): Comman
         { localRoot: targetPackageRoot || undefined, scanLinkedPackages: true }
       );
     });
-}
-
-/**
- * 注册顶层统一 list 命令：列出当前工程、已链接包或远端服务中的可用 Action。
- * 
- * @param program Commander 根程序对象
- * @param context 命令行上下文
- */
-export function registerListCommand(program: Command, context?: CliContext): void {
-  attachListCommand(program, context);
 }

@@ -146,7 +146,7 @@ const COMMAND_DECLARATIONS: CommandDeclaration[] = [
     name: "playbook",
     spec: "playbook",
     description: "Manage task Playbooks (Task SOPs for AI Agents)",
-    loader: "./playbook",
+    loader: "./playbook/index",
     registerFn: "registerPlaybookCommands",
   },
   {
@@ -167,7 +167,7 @@ const COMMAND_DECLARATIONS: CommandDeclaration[] = [
     name: "runs",
     spec: "runs",
     description: "Inspect action execution history",
-    loader: "./runs",
+    loader: "./runs/index",
     registerFn: "registerRunsCommands",
   },
   {
@@ -436,51 +436,36 @@ Workflow Guidance:
   return program;
 }
 
-export const registerActionCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./action/create").then((m) => m.registerActionCommands(program, context));
-export const registerAddCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./add").then((m) => m.registerAddCommand(program, context));
-export const registerBuildCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./build").then((m) => m.registerBuildCommand(program, context));
-export const registerConfigCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./config/index").then((m) => m.registerConfigCommands(program, context));
-export const registerDescribeCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./describe").then((m) => m.registerDescribeCommand(program, context));
-export const registerDoctorCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./doctor").then((m) => m.registerDoctorCommand(program, context));
-export const registerExportCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./export").then((m) => m.registerExportCommand(program, context));
-export const registerGenerateCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./generate").then((m) => m.registerGenerateCommands(program, context));
-export const registerInfoCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./info").then((m) => m.registerInfoCommand(program, context));
-export const registerInitCommand = (program: Command) =>
-  importCommandModule("./init").then((m) => m.registerInitCommand(program));
-export const registerLinkCommands = (program: Command) =>
-  importCommandModule("./link").then((m) => m.registerLinkCommands(program));
-export const registerListCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./list").then((m) => m.registerListCommand(program, context));
-export const registerMcpCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./mcp").then((m) => m.registerMcpCommands(program, context));
-export const registerPackCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./pack").then((m) => m.registerPackCommand(program, context));
-export const registerPlaybookCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./playbook").then((m) => m.registerPlaybookCommands(program, context));
-export const registerProfileCommands = (program: Command) =>
-  importCommandModule("./profile").then((m) => m.registerProfileCommands(program));
-export const registerRemoveCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./remove").then((m) => m.registerRemoveCommand(program, context));
-export const registerRunCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./run").then((m) => m.registerRunCommand(program, context));
-export const registerRunsCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./runs").then((m) => m.registerRunsCommands(program, context));
-export const registerServeCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./serve").then((m) => m.registerServeCommand(program, context));
-export const registerStateCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./state").then((m) => m.registerStateCommands(program, context));
-export const registerTestCommand = (program: Command) =>
-  importCommandModule("./test").then((m) => m.registerTestCommand(program));
-export const registerUpstreamCommands = (program: Command, context?: CliContext) =>
-  importCommandModule("./upstream").then((m) => m.registerUpstreamCommands(program, context));
-export const registerValidateCommand = (program: Command, context?: CliContext) =>
-  importCommandModule("./validate").then((m) => m.registerValidateCommand(program, context));
+function lazyRegister(loader: string, registerFn: string) {
+  return (program: Command, context?: CliContext) =>
+    importCommandModule(loader).then((m) => m[registerFn](program, context));
+}
+function lazyRegisterProgram(loader: string, registerFn: string) {
+  return (program: Command) =>
+    importCommandModule(loader).then((m) => m[registerFn](program));
+}
+
+export const registerActionCommands = lazyRegister("./action/create", "registerActionCommands");
+export const registerAddCommand = lazyRegister("./add", "registerAddCommand");
+export const registerBuildCommand = lazyRegister("./build", "registerBuildCommand");
+export const registerConfigCommands = lazyRegister("./config/index", "registerConfigCommands");
+export const registerDescribeCommand = lazyRegister("./describe", "registerDescribeCommand");
+export const registerDoctorCommand = lazyRegister("./doctor", "registerDoctorCommand");
+export const registerExportCommand = lazyRegister("./export", "registerExportCommand");
+export const registerGenerateCommands = lazyRegister("./generate", "registerGenerateCommands");
+export const registerInfoCommand = lazyRegister("./info", "registerInfoCommand");
+export const registerInitCommand = lazyRegisterProgram("./init", "registerInitCommand");
+export const registerLinkCommands = lazyRegisterProgram("./link", "registerLinkCommands");
+export const registerListCommand = lazyRegister("./list", "registerListCommand");
+export const registerMcpCommands = lazyRegister("./mcp", "registerMcpCommands");
+export const registerPackCommand = lazyRegister("./pack", "registerPackCommand");
+export const registerPlaybookCommands = lazyRegister("./playbook/index", "registerPlaybookCommands");
+export const registerProfileCommands = lazyRegisterProgram("./profile", "registerProfileCommands");
+export const registerRemoveCommand = lazyRegister("./remove", "registerRemoveCommand");
+export const registerRunCommand = lazyRegister("./run", "registerRunCommand");
+export const registerRunsCommands = lazyRegister("./runs/index", "registerRunsCommands");
+export const registerServeCommand = lazyRegister("./serve", "registerServeCommand");
+export const registerStateCommands = lazyRegister("./state", "registerStateCommands");
+export const registerTestCommand = lazyRegisterProgram("./test", "registerTestCommand");
+export const registerUpstreamCommands = lazyRegister("./upstream", "registerUpstreamCommands");
+export const registerValidateCommand = lazyRegister("./validate", "registerValidateCommand");

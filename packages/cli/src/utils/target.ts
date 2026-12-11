@@ -202,10 +202,7 @@ export async function withService(
  * 供命令在创建 Target 前统一完成包寻址，返回 null 表示当前目录无工程或目标非磁盘包。
  */
 export function resolveLocalPackageRoot(pkgId?: string, customHome?: string): string | null {
-  if (pkgId) {
-    return resolvePackageRoot(pkgId, undefined, customHome);
-  }
-  return findProjectRoot();
+  return resolvePackageRoot(pkgId, undefined, customHome);
 }
 
 /**

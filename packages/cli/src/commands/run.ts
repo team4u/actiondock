@@ -739,13 +739,13 @@ Flat Input Syntax & Examples:
     ad run <id> --input-file input.json`;
 
 /**
- * 挂载 run 子命令至指定 Commander 节点。
- * 
- * @param parent 目标 Commander 命令节点
+ * 注册顶层统一 run 命令：执行指定 Action。
+ *
+ * @param program Commander 根程序对象
  * @param context 命令行上下文
  */
-export function attachRunCommand(parent: Command, context?: CliContext): Command {
-  const cmd = parent
+export function registerRunCommand(program: Command, context?: CliContext): void {
+  const cmd = program
     .command("run <id> [params...]")
     .description("Execute an action (from current project, linked packages, or remote profile)")
     .option("-P, --package <id>", "Target package ID or path")
@@ -762,7 +762,7 @@ export function attachRunCommand(parent: Command, context?: CliContext): Command
     );
   };
 
-  return applyTargetOptions(cmd)
+  applyTargetOptions(cmd)
     .option("--timeout <duration>", "Execution timeout (e.g. 30s, 5m, 500ms)")
     .option("--request-id <id>", "Idempotency request ID for deduplication")
     .option("--async", "Execute asynchronously in background (requires remote server or profile)")
@@ -783,14 +783,4 @@ export function attachRunCommand(parent: Command, context?: CliContext): Command
       const options = getEffectiveOptions(effectiveRawOptions, effectiveCmd);
       await executeAction(id, { ...options, flatArgs }, context, undefined, context?.control);
     });
-}
-
-/**
- * 注册顶层统一 run 命令：执行指定 Action。
- * 
- * @param program Commander 根程序对象
- * @param context 命令行上下文
- */
-export function registerRunCommand(program: Command, context?: CliContext): void {
-  attachRunCommand(program, context);
 }

@@ -130,18 +130,8 @@ export function renderActionList(
   return lines.join("\n");
 }
 
-/**
- * 格式化渲染 Action 详情（编码顾问 Encoding Advisor）。
- * 统一复用核心 formatActionDetail 实现。
- */
-export function renderActionDetail(action: {
-  id: string;
-  packageId?: string;
-  projectRoot?: string;
-  description?: string;
-  inputSchema?: unknown;
-  outputSchema?: unknown;
-}): string {
+/** 格式化渲染 Action 详情（保留单参公开契约，实现委托核心 formatActionDetail）。 */
+export function renderActionDetail(action: Parameters<typeof formatActionDetail>[0]): string {
   return formatActionDetail(action);
 }
 

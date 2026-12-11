@@ -29,6 +29,9 @@ import {
 } from "../../utils";
 import { fetchRemoteConfigSafe } from "./remote-helper";
 
+const FULL_SEARCH_FIELDS: Array<(c: MergedConfigEntry) => unknown> = [(c) => c.key, (c) => c.value, (c) => c.description, (c) => c.source];
+const GLOBAL_SEARCH_FIELDS: Array<(c: MergedConfigEntry) => unknown> = [(c) => c.key, (c) => c.value];
+
 /**
  * 注册 config list 子命令：列出全局与项目配置项。
  *
@@ -53,7 +56,11 @@ export function registerConfigListCommand(configCmd: Command, context?: CliConte
       const effectiveIntent = resolveIntent(options.intent, patterns);
       const { shouldFallback } = resolveFallbackStrategy(options);
 
-      // 远端服务分支
+      let entries: MergedConfigEntry[] = [];
+      let scopeLabel = "";
+      let searchFields = FULL_SEARCH_FIELDS;
+
+      // 远端服务分支（保留 fetchRemoteConfigSafe 与本地声明 description 合并语义）
       const remoteTargetInfo = resolveTargetFromOptions(options, context);
 
       if (remoteTargetInfo.type === "remote") {
@@ -65,8 +72,7 @@ export function registerConfigListCommand(configCmd: Command, context?: CliConte
           },
           options
         );
-
-        const entries: MergedConfigEntry[] = items.map((it) => ({
+        entries = items.map((it) => ({
           key: it.key,
           value: it.value,
           source: it.source,
@@ -75,107 +81,57 @@ export function registerConfigListCommand(configCmd: Command, context?: CliConte
           redactedPaths: it.redactedPaths,
           ...(declared?.[it.key]?.description ? { description: declared[it.key].description } : {}),
         }));
-
-        const filterRes = filterWithFallbackInfo(
-          entries,
-          effectiveIntent,
-          [(c) => c.key, (c) => c.value, (c) => c.description, (c) => c.source],
-          shouldFallback
-        );
-
-        renderResult(filterRes.items, {
-          json: options.json,
-          humanFormatter: () =>
-            renderConfigList(
-              filterRes.items,
-              remoteTargetLabel(remoteTargetInfo),
-              filterRes.isFallback,
-              effectiveIntent
-            ),
+        scopeLabel = remoteTargetLabel(remoteTargetInfo);
+      } else {
+        // 本地分支（支持磁盘包与 mcp.<name> 外部上游虚拟包）
+        await withService(
+          options,
           context,
-        });
-        return;
-      }
+          async (service) => {
+            const root = resolveLocalPackageRoot(options.package, context?.customHome) || undefined;
+            const upstreamEntry =
+              !options.global && !root && options.package
+                ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+                : undefined;
 
-      // 本地分支（支持磁盘包与 mcp.<name> 外部上游虚拟包）
-      await withService(
-        options,
-        context,
-        async (service) => {
-          const root = resolveLocalPackageRoot(options.package, context?.customHome) || undefined;
-          const upstreamEntry =
-            !options.global && !root && options.package
-              ? resolveUpstreamPackageEntry(options.package, context?.customHome)
-              : undefined;
+            if (options.global || (!root && !upstreamEntry)) {
+              if (!options.global && options.package) {
+                throw packageNotFoundError(options.package);
+              }
 
-          // 全局作用域分支
-          if (options.global || (!root && !upstreamEntry)) {
-            if (!options.global && options.package) {
-              throw packageNotFoundError(options.package);
+              const all = (await service.management?.config.list("global")) ?? [];
+              entries = all.map((item) => ({
+                key: item.key,
+                value: item.value,
+                source: item.source,
+                secret: item.secret,
+                configured: item.configured,
+                redactedPaths: item.redactedPaths ?? [],
+              }));
+              scopeLabel = options.global ? "Global Scope" : "Global Scope (No project found)";
+              searchFields = GLOBAL_SEARCH_FIELDS;
+              return;
             }
 
-            const all = (await service.management?.config.list("global")) ?? [];
-            const entries: MergedConfigEntry[] = all.map((item) => ({
-              key: item.key,
-              value: item.value,
-              source: item.source,
-              secret: item.secret,
-              configured: item.configured,
-              redactedPaths: item.redactedPaths ?? [],
-            }));
+            const projConfig = upstreamEntry
+              ? buildUpstreamProjectConfig(upstreamEntry)
+              : loadProjectConfig(root!);
+            entries = upstreamEntry
+              ? await buildMergedConfigEntriesForConfig(projConfig, service)
+              : await buildMergedConfigEntries(root!, service);
+            scopeLabel = `${projConfig.name} (${projConfig.id})`;
+          },
+          { localRoot: () => resolveLocalPackageRoot(options.package, context?.customHome) || undefined }
+        );
+      }
 
-            const filterRes = filterWithFallbackInfo(
-              entries,
-              effectiveIntent,
-              [(c) => c.key, (c) => c.value],
-              shouldFallback
-            );
+      const filterRes = filterWithFallbackInfo(entries, effectiveIntent, searchFields, shouldFallback);
 
-            renderResult(filterRes.items, {
-              json: options.json,
-              humanFormatter: () =>
-                renderConfigList(
-                  filterRes.items,
-                  options.global ? "Global Scope" : "Global Scope (No project found)",
-                  filterRes.isFallback,
-                  effectiveIntent
-                ),
-              context,
-            });
-            return;
-          }
-
-          const projConfig = upstreamEntry
-            ? buildUpstreamProjectConfig(upstreamEntry)
-            : loadProjectConfig(root!);
-
-          // 跨作用域合并视图单一事实源
-          const merged = upstreamEntry
-            ? await buildMergedConfigEntriesForConfig(projConfig, service)
-            : await buildMergedConfigEntries(root!, service);
-
-          const filterRes = filterWithFallbackInfo(
-            merged,
-            effectiveIntent,
-            [(c) => c.key, (c) => c.value, (c) => c.description, (c) => c.source],
-            shouldFallback
-          );
-
-          renderResult(filterRes.items, {
-            json: options.json,
-            humanFormatter: () =>
-              renderConfigList(
-                filterRes.items,
-                `${projConfig.name} (${projConfig.id})`,
-                filterRes.isFallback,
-                effectiveIntent
-              ),
-            context,
-          });
-        },
-        {
-          localRoot: () => resolveLocalPackageRoot(options.package, context?.customHome) || undefined,
-        }
-      );
+      renderResult(filterRes.items, {
+        json: options.json,
+        humanFormatter: () =>
+          renderConfigList(filterRes.items, scopeLabel, filterRes.isFallback, effectiveIntent),
+        context,
+      });
     });
 }

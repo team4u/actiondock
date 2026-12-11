@@ -10,17 +10,9 @@ export function resolveLocalRunScope(packageOption?: string): {
   targetPackageRoot: string | undefined;
   projConfig: any;
 } {
-  if (packageOption) {
-    const { root } = requirePackageRoot(packageOption);
-    try {
-      return { targetPackageRoot: root, projConfig: loadProjectConfig(root) };
-    } catch {
-      // 工程清单损坏时降级为链接包作用域视图
-      return { targetPackageRoot: root, projConfig: null };
-    }
-  }
-
-  const root = resolveLocalPackageRoot();
+  const root = packageOption
+    ? requirePackageRoot(packageOption).root
+    : resolveLocalPackageRoot();
   if (!root) {
     return { targetPackageRoot: undefined, projConfig: null };
   }
@@ -55,9 +47,9 @@ export function parsePositiveDuration(raw: string | undefined, flagName: string)
 }
 
 /**
- * Commander 可重复选项收集函数：同一选项多次出现时累积为数组。
+ * Commander 可重复选项收集函数：同一选项多次出现时按原样累积为数组（不拆分逗号）。
  */
-export function collectRepeatableOption(value: string, previous: string[]): string[] {
+export function collectRepeatableOption(value: string, previous: string[] = []): string[] {
   return previous.concat([value]);
 }
 

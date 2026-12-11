@@ -146,6 +146,27 @@ function resolveStateScope(
 }
 
 /**
+ * 封装状态写/单键查询命令的惰性作用域解析与 Service 生命周期（仅 local 分支求值一次）。
+ */
+async function withStateScope(
+  options: any,
+  context: CliContext | undefined,
+  rawKey: string | undefined,
+  fn: (service: ActionDockService, resolved: ResolvedTarget, scope: StateScope) => Promise<void>
+): Promise<void> {
+  let scope: StateScope | undefined;
+  const resolveScope = (resolved: ResolvedTarget): StateScope =>
+    (scope ??= resolveStateScope(resolved, options, rawKey));
+
+  await withService(
+    options,
+    context,
+    (service, resolved) => fn(service, resolved, resolveScope(resolved)),
+    { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot }
+  );
+}
+
+/**
  * 状态键列表渲染参数视图。
  */
 interface StateListRenderArgs {
@@ -357,7 +378,7 @@ export function registerStateCommands(program: Command, context?: CliContext): v
     .option("--json", "Output as JSON")
     .action(handleListKeys);
 
-  // state keys 别名
+  // state keys 别名（保留独立命令节点、原帮助文案与选项顺序，共享 handleListKeys 处理体）
   applyTargetOptions(
     stateCmd
       .command("keys [prefix]")
@@ -391,42 +412,30 @@ export function registerStateCommands(program: Command, context?: CliContext): v
         throw new ArgumentError("State key is required");
       }
 
-      // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options, rawKey));
+      await withStateScope(options, context, rawKey, async (service, resolved, targetScope) => {
+        const address = resolveStateAddress(targetScope.effectiveKey, options, context);
+        const entry = await service.management?.state.get(targetScope.packageId, options.action || "", address.key, {
+          namespace: address.namespace,
+          detail: true,
+        });
 
-      await withService(
-        options,
-        context,
-        async (service, resolved) => {
-          const actionId = options.action || "";
-          const targetScope = resolveScope(resolved);
-          const address = resolveStateAddress(targetScope.effectiveKey, options, context);
+        if (entry === undefined || (entry as any).value === undefined) {
+          throw new ExecutionError(`State key '${rawKey}' not found ${targetScope.scopeSuffix}`);
+        }
 
-          const entry = await service.management?.state.get(targetScope.packageId, actionId, address.key, {
-            namespace: address.namespace,
-            detail: true,
-          });
+        const val = (entry as any).value;
+        const matchedNamespace =
+          resolved.type === "remote" ? (entry as any).namespace || address.namespace : (entry as any).namespace;
 
-          if (entry === undefined || (entry as any).value === undefined) {
-            throw new ExecutionError(`State key '${rawKey}' not found ${targetScope.scopeSuffix}`);
+        renderResult(
+          { key: rawKey, value: val, namespace: matchedNamespace },
+          {
+            json: options.json,
+            humanFormatter: () => (typeof val === "object" ? JSON.stringify(val, null, 2) : String(val)),
+            context,
           }
-
-          const val = (entry as any).value;
-          const matchedNamespace = resolved.type === "remote" ? ((entry as any).namespace || address.namespace) : (entry as any).namespace;
-
-          renderResult(
-            { key: rawKey, value: val, namespace: matchedNamespace },
-            {
-              json: options.json,
-              humanFormatter: () => (typeof val === "object" ? JSON.stringify(val, null, 2) : String(val)),
-              context,
-            }
-          );
-        },
-        { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot }
-      );
+        );
+      });
     });
 
   // state set 只更换输入编码，不改变状态作用域和整键替换语义。
@@ -454,31 +463,19 @@ export function registerStateCommands(program: Command, context?: CliContext): v
         stdinField: options.stdinField,
       }, context);
 
-      // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options, rawKey));
+      await withStateScope(options, context, rawKey, async (service, resolved, targetScope) => {
+        const address = resolveStateAddress(targetScope.effectiveKey, options, context);
+        context?.control?.signal?.throwIfAborted();
+        await service.management?.state.set(targetScope.packageId, options.action || "", address.key, parsedVal, {
+          namespace: address.namespace,
+          ttl: ttlSec,
+        });
 
-      await withService(
-        options,
-        context,
-        async (service, resolved) => {
-          const actionId = options.action || "";
-          const targetScope = resolveScope(resolved);
-          const address = resolveStateAddress(targetScope.effectiveKey, options, context);
-
-          context?.control?.signal?.throwIfAborted();
-          await service.management?.state.set(targetScope.packageId, actionId, address.key, parsedVal, {
-            namespace: address.namespace,
-            ttl: ttlSec,
-          });
-
-          // 远端回显原始键；本地回显解耦后的 ns:key 复合视图
-          const displayKey = resolved.type === "remote" ? rawKey : (address.namespace ? `${address.namespace}:${address.key}` : address.key);
-          writeStdout(`[OK] State '${displayKey}' updated ${targetScope.scopeSuffix}`, context);
-        },
-        { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot }
-      );
+        // 远端回显原始键；本地回显解耦后的 ns:key 复合视图
+        const displayKey =
+          resolved.type === "remote" ? rawKey : address.namespace ? `${address.namespace}:${address.key}` : address.key;
+        writeStdout(`[OK] State '${displayKey}' updated ${targetScope.scopeSuffix}`, context);
+      });
     });
 
   // state delete <key>
@@ -498,31 +495,18 @@ export function registerStateCommands(program: Command, context?: CliContext): v
         throw new ArgumentError("State key is required");
       }
 
-      // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options, rawKey));
+      await withStateScope(options, context, rawKey, async (service, _resolved, targetScope) => {
+        const address = resolveStateAddress(targetScope.effectiveKey, options, context);
+        const deleted = await service.management?.state.delete(targetScope.packageId, options.action || "", address.key, {
+          namespace: address.namespace,
+        });
 
-      await withService(
-        options,
-        context,
-        async (service, resolved) => {
-          const actionId = options.action || "";
-          const targetScope = resolveScope(resolved);
-          const address = resolveStateAddress(targetScope.effectiveKey, options, context);
+        if (!deleted) {
+          throw new ExecutionError(`State key '${rawKey}' not found ${targetScope.scopeSuffix}`);
+        }
 
-          const deleted = await service.management?.state.delete(targetScope.packageId, actionId, address.key, {
-            namespace: address.namespace,
-          });
-
-          if (!deleted) {
-            throw new ExecutionError(`State key '${rawKey}' not found ${targetScope.scopeSuffix}`);
-          }
-
-          writeStdout(`[OK] State '${rawKey}' deleted ${targetScope.deleteSuffix}`, context);
-        },
-        { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot }
-      );
+        writeStdout(`[OK] State '${rawKey}' deleted ${targetScope.deleteSuffix}`, context);
+      });
     });
 
   // state clear
@@ -545,36 +529,20 @@ export function registerStateCommands(program: Command, context?: CliContext): v
         );
       }
 
-      // 惰性作用域缓存：仅本地分支求值一次，避免远端模式触发包寻址副作用
-      let scope: StateScope | undefined;
-      const resolveScope = (resolved: ResolvedTarget): StateScope =>
-        (scope ??= resolveStateScope(resolved, options));
-
-      await withService(options, context, async (service, resolved) => {
-        const actionId = options.action || "";
-
-        if (resolved.type === "remote") {
-          const count = (await service.management?.state.clear(options.package || "", actionId, {
+      await withStateScope(options, context, undefined, async (service, resolved, targetScope) => {
+        const count =
+          (await service.management?.state.clear(targetScope.packageId, options.action || "", {
             namespace: options.namespace,
             all: Boolean(options.all),
           })) ?? 0;
-          writeStdout(`[OK] Cleared ${count} state entry(s) on remote server`, context);
-          return;
-        }
 
-        // 本地项目模式
-        const targetScope = resolveScope(resolved);
-
-        const count = (await service.management?.state.clear(targetScope.packageId, actionId, {
-          namespace: options.namespace,
-          all: Boolean(options.all),
-        })) ?? 0;
-
-        const scopeDesc = options.all
-          ? "all namespaces"
-          : `namespace '${options.namespace}'`;
-        writeStdout(`[OK] Cleared ${count} state entry(s) in ${scopeDesc} for package '${targetScope.projConfig!.id}'`, context);
-      },
-      { localRoot: () => resolveScope(resolveTargetFromOptions(options, context)).localRoot });
+        const message =
+          resolved.type === "remote"
+            ? `[OK] Cleared ${count} state entry(s) on remote server`
+            : `[OK] Cleared ${count} state entry(s) in ${
+                options.all ? "all namespaces" : `namespace '${options.namespace}'`
+              } for package '${targetScope.projConfig!.id}'`;
+        writeStdout(message, context);
+      });
     });
 }

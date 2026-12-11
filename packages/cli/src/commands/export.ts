@@ -188,6 +188,20 @@ async function runSkillExport(
     return;
   }
 
+  const baseExportOptions = {
+    mode,
+    archive: options.archive,
+    playbooks: options.playbook,
+    actions: options.actions,
+    skillMdPath: options.skillMd,
+    customMdPath: options.customMd,
+    vendorDeps: options.vendorDeps,
+    allowInstallScripts: options.allowInstallScripts,
+    requireReproducible: options.requireReproducible,
+    bundleDeps: Boolean(options.bundleDeps),
+    standalone: Boolean(options.standalone),
+  };
+
   if (roots.length > 1) {
     if (!isMachine) {
       writeStdout(`Batch exporting ${roots.length} Skill packages...`);
@@ -202,21 +216,10 @@ async function runSkillExport(
       const config = loadProjectConfig(projectRoot);
       const pkgSlug = allocatePackageDirName(usedDirNames, config.id);
 
-      const pkgOutDir = join(baseOutDir, `${pkgSlug}-skill`);
       const res = await exportSkill({
+        ...baseExportOptions,
         projectRoot,
-        mode,
-        outDir: pkgOutDir,
-        archive: options.archive,
-        playbooks: options.playbook,
-        actions: options.actions,
-        skillMdPath: options.skillMd,
-        customMdPath: options.customMd,
-        vendorDeps: options.vendorDeps,
-        allowInstallScripts: options.allowInstallScripts,
-        requireReproducible: options.requireReproducible,
-        bundleDeps: Boolean(options.bundleDeps),
-        standalone: Boolean(options.standalone),
+        outDir: join(baseOutDir, `${pkgSlug}-skill`),
       });
       results.push(res);
     }
@@ -236,19 +239,9 @@ async function runSkillExport(
     writeStdout(`Exporting ${mode === "node" ? "Node.js directory" : "source"} Skill artifact...`);
   }
   const result = await exportSkill({
+    ...baseExportOptions,
     projectRoot: root,
-    mode,
     outDir: options.out,
-    archive: options.archive,
-    playbooks: options.playbook,
-    actions: options.actions,
-    skillMdPath: options.skillMd,
-    customMdPath: options.customMd,
-    vendorDeps: options.vendorDeps,
-    allowInstallScripts: options.allowInstallScripts,
-    requireReproducible: options.requireReproducible,
-    bundleDeps: Boolean(options.bundleDeps),
-    standalone: Boolean(options.standalone),
   });
   renderSingleResult(result, isMachine, context);
 }

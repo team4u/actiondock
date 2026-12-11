@@ -4,7 +4,7 @@ import {
   ArgumentError,
   ExecutionError,
 } from "../../errors";
-import { writeStdout } from "../../renderer";
+import { renderResult } from "../../renderer";
 import {
   pollRunsUntilTerminal,
   renderWatchSummary,
@@ -99,35 +99,10 @@ function createWatchDeadline(
 }
 
 /**
- * 创建单段预算的取消计时器（requestId 解析阶段使用），
- * 到期触发取消信号并由 dispose 释放计时器。
- */
-function createBudgetAbortTimer(delayMs: number): {
-  signal: AbortSignal;
-  dispose(): void;
-} {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort();
-  }, delayMs);
-  if (timer.unref) timer.unref();
-  let disposed = false;
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      if (disposed) return;
-      disposed = true;
-      clearTimeout(timer);
-    },
-  };
-}
-
-/**
  * 解析 --request-id 至 runId 映射。
  *
  * 预算取「总截止时间」与「解析超时预算」的较小者；
- * 解析超时或存在未命中 requestId 时抛执行错误。
- * 查询信号合并解析预算、外部取消与总超时三路信号。
+ * 解析预算计时器由 resolveRunsByRequestIds 内部统一管理，外部仅透传 deadline.readSignal。
  */
 async function resolveWatchRequestIds(
   service: ActionDockService,
@@ -138,7 +113,6 @@ async function resolveWatchRequestIds(
     resolveTimeoutRaw: string;
     commandStartedAt: number;
     deadline: WatchDeadline;
-    externalSignal: AbortSignal | undefined;
     normalizedPackageId: string | undefined;
     whereDescription: string;
   }
@@ -148,34 +122,19 @@ async function resolveWatchRequestIds(
     return resolvedMap;
   }
 
-  const current = Date.now();
   const resolveDeadline =
     args.deadline.deadline !== undefined
       ? Math.min(args.deadline.deadline, args.commandStartedAt + args.resolveTimeoutMs)
       : args.commandStartedAt + args.resolveTimeoutMs;
-  const remainingResolveBudgetMs = Math.max(0, resolveDeadline - current);
+  const remainingResolveBudgetMs = Math.max(0, resolveDeadline - Date.now());
 
-  const budgetTimer = createBudgetAbortTimer(remainingResolveBudgetMs);
-  const resolveSignals: AbortSignal[] = [budgetTimer.signal];
-  if (args.externalSignal) resolveSignals.push(args.externalSignal);
-  if (args.deadline.timeoutController) resolveSignals.push(args.deadline.timeoutController.signal);
-  const resolveSignal = AbortSignal.any(resolveSignals);
-
-  let hits: RequestIdResolution[] = [];
-  let unresolved: string[] = [];
-  try {
-    const res = await resolveRunsByRequestIds(service, requestIds, {
-      packageId: args.normalizedPackageId,
-      intervalMs: args.intervalMs,
-      resolveTimeoutMs: remainingResolveBudgetMs,
-      deadline: resolveDeadline,
-      signal: resolveSignal,
-    });
-    hits = res.resolved;
-    unresolved = res.unresolved;
-  } finally {
-    budgetTimer.dispose();
-  }
+  const { resolved: hits, unresolved } = await resolveRunsByRequestIds(service, requestIds, {
+    packageId: args.normalizedPackageId,
+    intervalMs: args.intervalMs,
+    resolveTimeoutMs: remainingResolveBudgetMs,
+    deadline: resolveDeadline,
+    signal: args.deadline.readSignal,
+  });
 
   // 查询返回后再次校验截止时间
   if (unresolved.length > 0 || Date.now() >= resolveDeadline) {
@@ -282,32 +241,28 @@ function renderWatchOutcome(
   context: CliContext | undefined,
   remoteSuffix: string | undefined
 ): void {
-  if (options.json) {
-    writeStdout(
-      JSON.stringify(
-        {
-          ok: aggregation.ok,
-          timedOut: aggregation.timedOut,
-          interrupted: aggregation.interrupted,
-          reason: aggregation.reason,
-          runs: aggregation.runs.map((r) => ({
-            runId: r.runId,
-            source: r.source,
-            ...(r.requestId !== undefined ? { requestId: r.requestId } : {}),
-            status: r.status,
-            terminal: r.terminal,
-            ...(r.data !== undefined ? { data: r.data } : {}),
-            ...(r.error !== undefined ? { error: r.error } : {}),
-          })),
-        },
-        null,
-        2
-      ),
-      context
-    );
-  } else {
-    writeStdout(renderWatchSummary(aggregation, remoteSuffix), context);
-  }
+  renderResult(
+    {
+      ok: aggregation.ok,
+      timedOut: aggregation.timedOut,
+      interrupted: aggregation.interrupted,
+      reason: aggregation.reason,
+      runs: aggregation.runs.map((r) => ({
+        runId: r.runId,
+        source: r.source,
+        ...(r.requestId !== undefined ? { requestId: r.requestId } : {}),
+        status: r.status,
+        terminal: r.terminal,
+        ...(r.data !== undefined ? { data: r.data } : {}),
+        ...(r.error !== undefined ? { error: r.error } : {}),
+      })),
+    },
+    {
+      json: options.json,
+      humanFormatter: () => renderWatchSummary(aggregation, remoteSuffix),
+      context,
+    }
+  );
 
   if (!aggregation.ok) {
     if (context) {
@@ -375,16 +330,16 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
       // 绑定统一超时与外部取消信号至读取取消控制器
       const overallDeadline = createWatchDeadline(timeoutMs, externalSignal);
 
+      let localScope: ReturnType<typeof resolveLocalRunScope> | undefined;
+      const getLocalScope = () => (localScope ??= resolveLocalRunScope(options.package));
+
       try {
         // 单一环境服务生命周期：一次 withService 包住标识解析和整个等待过程
         await withService(
           options,
           context,
           async (service, resolved) => {
-            const scope =
-              resolved.type === "local"
-                ? resolveLocalRunScope(options.package)
-                : undefined;
+            const scope = resolved.type === "local" ? getLocalScope() : undefined;
             const normalizedPackageId = options.package
               ? (resolved.type === "remote" ? options.package : scope?.projConfig?.id || options.package)
               : undefined;
@@ -402,7 +357,6 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
               resolveTimeoutRaw: options.resolveTimeout,
               commandStartedAt,
               deadline: overallDeadline,
-              externalSignal,
               normalizedPackageId,
               whereDescription,
             });
@@ -440,7 +394,7 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
             );
           },
           {
-            localRoot: () => resolveLocalRunScope(options.package).targetPackageRoot,
+            localRoot: () => getLocalScope().targetPackageRoot,
             scanLinkedPackages: !options.package,
           }
         );

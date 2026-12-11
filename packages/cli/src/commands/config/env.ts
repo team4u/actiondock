@@ -21,57 +21,46 @@ export function registerConfigEnvCommand(configCmd: Command, context?: CliContex
   )
     .option("--json", "Output as JSON")
     .action(async (identifier: string | undefined, rawOptions: any, cmd: any) => {
-      const options = getEffectiveOptions(rawOptions, cmd);
-      const targetPkg = identifier || options.package;
+    const options = getEffectiveOptions(rawOptions, cmd);
+    const targetPkg = identifier || options.package;
+    const target = resolveTargetFromOptions(options, context);
 
-      // 远端服务分支直接查询远端配置环境诊断接口
-      const target = resolveTargetFromOptions(options, context);
+    let payload: unknown;
+    let envChecks: EnvCheckItem[];
+    let packageId: string | undefined;
 
-      if (target.type === "remote") {
-        const scope = resolveRemoteConfigScope({ package: targetPkg });
-        const res = await fetchRemoteConfigEnv(target.serverUrl!, target.token, scope.packageId, {
-          allowInsecureHttp: Boolean(options.allowInsecureHttp),
-          insecure: target.insecure,
-        });
-        renderResult(res, {
-          json: options.json,
-          humanFormatter: () => renderConfigEnv(res.envChecks || [], res.packageId),
-          context,
-        });
-        const allSatisfied = (res.envChecks || []).every(
-          (c: any) => !c.required || c.satisfied
-        );
-        if (!allSatisfied) {
-          process.exitCode = 1;
-        }
-        return;
-      }
-
-      // 本地项目分支
+    if (target.type === "remote") {
+      const scope = resolveRemoteConfigScope({ package: targetPkg });
+      const res = await fetchRemoteConfigEnv(target.serverUrl!, target.token, scope.packageId, {
+        allowInsecureHttp: Boolean(options.allowInsecureHttp),
+        insecure: target.insecure,
+      });
+      payload = res;
+      envChecks = res.envChecks || [];
+      packageId = res.packageId;
+    } else {
       const { root, projConfig } = requirePackageRoot(targetPkg, {
         loadConfig: true,
         hint: "Usage: ad config env [package-id] or cd into a project directory.",
       });
-
-      const declared = projConfig.config || {};
-      const envChecks: EnvCheckItem[] = buildConfigEnvChecks(declared, projConfig.id);
-
-      const allSatisfied = envChecks.every((c) => !c.required || c.satisfied);
-      const payload = {
-        packageId: projConfig.id,
+      envChecks = buildConfigEnvChecks(projConfig.config || {}, projConfig.id);
+      packageId = projConfig.id;
+      payload = {
+        packageId,
         projectRoot: root,
-        ok: allSatisfied,
+        ok: envChecks.every((c) => !c.required || c.satisfied),
         envChecks,
       };
+    }
 
-      renderResult(payload, {
-        json: options.json,
-        humanFormatter: () => renderConfigEnv(envChecks, projConfig.id),
-        context,
-      });
-
-      if (!allSatisfied) {
-        process.exitCode = 1;
-      }
+    renderResult(payload, {
+      json: options.json,
+      humanFormatter: () => renderConfigEnv(envChecks, packageId),
+      context,
     });
+
+    if (!envChecks.every((c: any) => !c.required || c.satisfied)) {
+      process.exitCode = 1;
+    }
+  });
 }

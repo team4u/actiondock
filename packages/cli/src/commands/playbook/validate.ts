@@ -39,14 +39,19 @@ interface ValidateTarget {
   playbooks: PlaybookDefinition[];
 }
 
-/**
- * 单个校验目标的预载上下文：包配置、清单与动作集合。
- */
-interface TargetContext {
-  manifest: ReturnType<typeof loadManifest>;
-  actions: Awaited<ReturnType<typeof loadActions>>;
-  graph: ReturnType<PackageGraphBuilder["buildSync"]>;
-  catalog: DefaultActionCatalog;
+function buildSharedGraph(customHome?: string) {
+  const graph = new PackageGraphBuilder({
+    root: resolveLocalPackageRoot() || undefined,
+    customHome,
+    allowDevLinks: true,
+  }).buildSync();
+  return { graph, catalog: new DefaultActionCatalog(graph) };
+}
+
+type SharedGraphContext = ReturnType<typeof buildSharedGraph>;
+
+function missingActionHint(actRef: string): string {
+  return `Hint: Action '${actRef}' not found. Run 'ad action create ${actRef}' to create local action, or 'ad add <pkg>' to install external dependency.`;
 }
 
 /**
@@ -55,6 +60,7 @@ interface TargetContext {
 async function collectValidateTargets(
   id: string | undefined,
   options: any,
+  getSharedGraph: () => SharedGraphContext,
   context?: CliContext
 ): Promise<ValidateTarget[]> {
   const root = options.package
@@ -75,31 +81,16 @@ async function collectValidateTargets(
   }
 
   if (id) {
-    let resolved;
     try {
-      const graph = new PackageGraphBuilder({
-        root: resolveLocalPackageRoot() || undefined,
-        customHome: context?.customHome,
-        allowDevLinks: true,
-      }).buildSync();
-      resolved = resolvePlaybook(id, { graph });
+      const resolved = resolvePlaybook(id, { graph: getSharedGraph().graph });
+      return [{ root: resolved.projectRoot, packageId: resolved.packageId, playbooks: [resolved.playbook] }];
     } catch (err: any) {
-      if (err?.code === "PACKAGE_ID_CONFLICT") {
-        throw err;
-      }
+      if (err?.code === "PACKAGE_ID_CONFLICT") throw err;
       throw new ArgumentError(err.message);
     }
-    return [
-      {
-        root: resolved.projectRoot,
-        packageId: resolved.packageId,
-        playbooks: [resolved.playbook],
-      },
-    ];
   }
 
-  const linkedList = listLinkedPackages(context?.customHome);
-  if (linkedList.length === 0) {
+  if (listLinkedPackages(context?.customHome).length === 0) {
     throw new ArgumentError(`${NO_PROJECT_NO_LINKED_MESSAGE} Please run 'ad link' inside a package first.`);
   }
   return collectLinkedPackageSummaries(context, ({ entry, config }) => ({
@@ -110,41 +101,22 @@ async function collectValidateTargets(
 }
 
 /**
- * 预载单个校验目标的清单、动作集合与共享图目录。
- */
-async function loadTargetContext(
-  target: ValidateTarget,
-  context?: CliContext
-): Promise<TargetContext> {
-  const config = loadProjectConfig(target.root);
-  const manifest = loadManifest(target.root);
-  const actions = await loadActions(target.root, config.actionsDir);
-  const graph = new PackageGraphBuilder({
-    root: resolveLocalPackageRoot() || undefined,
-    customHome: context?.customHome,
-    allowDevLinks: true,
-  }).buildSync();
-  return { manifest, actions, graph, catalog: new DefaultActionCatalog(graph) };
-}
-
-/**
  * 校验单个 Playbook 的格式与动作引用
  * （包内动作查 manifest/actions，跨包动作走共享图目录解析）。
  */
 function validateSinglePlaybook(
   target: ValidateTarget,
   pb: PlaybookDefinition,
-  targetCtx: TargetContext
+  targetCtx: SharedGraphContext & {
+    manifest: ReturnType<typeof loadManifest>;
+    actions: Awaited<ReturnType<typeof loadActions>>;
+  }
 ): { id: string; packageId: string; valid: boolean; warnings: string[]; errors: string[] } {
   const warnings: string[] = [];
   const errors: string[] = [];
 
-  if (!pb.id) {
-    errors.push("Missing id in playbook");
-  }
-  if (!pb.description) {
-    warnings.push("Missing description in actiondock.json");
-  }
+  if (!pb.id) errors.push("Missing id in playbook");
+  if (!pb.description) warnings.push("Missing description in actiondock.json");
 
   if (pb.actions && Array.isArray(pb.actions)) {
     for (const actRef of pb.actions) {
@@ -156,25 +128,15 @@ function validateSinglePlaybook(
             caller: target.packageId,
           });
         } catch (e: any) {
-          errors.push(`Referenced cross-package action '${actRef}' not resolvable: ${e.message}. Hint: Action '${actRef}' not found. Run 'ad action create ${actRef}' to create local action, or 'ad add <pkg>' to install external dependency.`);
+          errors.push(`Referenced cross-package action '${actRef}' not resolvable: ${e.message}. ${missingActionHint(actRef)}`);
         }
-      } else {
-        const foundInActions = targetCtx.actions.has(actRef);
-        const foundInManifest = Boolean(targetCtx.manifest?.actions?.[actRef]);
-        if (!foundInActions && !foundInManifest) {
-          errors.push(`Referenced action '${actRef}' not found in project actions. Hint: Action '${actRef}' not found. Run 'ad action create ${actRef}' to create local action, or 'ad add <pkg>' to install external dependency.`);
-        }
+      } else if (!targetCtx.actions.has(actRef) && !targetCtx.manifest?.actions?.[actRef]) {
+        errors.push(`Referenced action '${actRef}' not found in project actions. ${missingActionHint(actRef)}`);
       }
     }
   }
 
-  return {
-    id: pb.id,
-    packageId: target.packageId,
-    valid: errors.length === 0,
-    warnings,
-    errors,
-  };
+  return { id: pb.id, packageId: target.packageId, valid: errors.length === 0, warnings, errors };
 }
 
 /**
@@ -191,14 +153,23 @@ export function registerPlaybookValidateCommand(pbCmd: Command, context?: CliCon
     .option("--json", "Output as JSON")
     .action(async (id: string | undefined, rawOptions: any, cmd: any) => {
       const options = getEffectiveOptions(rawOptions, cmd);
+      let cachedGraph: SharedGraphContext | undefined;
+      const getSharedGraph = () => (cachedGraph ??= buildSharedGraph(context?.customHome));
 
-      const targets = await collectValidateTargets(id, options, context);
-
+      const targets = await collectValidateTargets(id, options, getSharedGraph, context);
       const results: Array<{ id: string; packageId: string; valid: boolean; warnings: string[]; errors: string[] }> = [];
-      for (const target of targets) {
-        const targetCtx = await loadTargetContext(target, context);
-        for (const pb of target.playbooks) {
-          results.push(validateSinglePlaybook(target, pb, targetCtx));
+      if (targets.length > 0) {
+        const shared = getSharedGraph();
+        for (const target of targets) {
+          const config = loadProjectConfig(target.root);
+          const targetCtx = {
+            ...shared,
+            manifest: loadManifest(target.root),
+            actions: await loadActions(target.root, config.actionsDir),
+          };
+          for (const pb of target.playbooks) {
+            results.push(validateSinglePlaybook(target, pb, targetCtx));
+          }
         }
       }
 

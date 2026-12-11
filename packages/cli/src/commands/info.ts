@@ -32,6 +32,10 @@ import {
   resolveUpstreamPackageEntry,
 } from "../utils";
 
+const INFO_HINTS = [
+  "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
+];
+
 /**
  * 将远端信息响应归一为本地工程详情视图。
  */
@@ -156,11 +160,8 @@ async function renderLocalNoIntent(
     return;
   }
 
-  const infoHints = [
-    "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
-  ];
   renderResult(
-    { linkedPackages: aggregated, hints: infoHints },
+    { linkedPackages: aggregated, hints: INFO_HINTS },
     {
       ...outOpts,
       humanFormatter: () => renderAggregatedPackages(aggregated),
@@ -169,42 +170,35 @@ async function renderLocalNoIntent(
 }
 
 /**
- * 渲染意图过滤结果：无匹配 / 回退 / 机器态列表 / 单匹配详情 / 多匹配列表五路。
+ * 渲染意图过滤结果：机器态列表 / 无匹配 / 回退 / 单匹配详情 / 多匹配列表。
  */
 async function renderIntentFilterResult(
-  aggregated: AggregatedPackage[],
   effectiveIntent: string,
   filterRes: { items: AggregatedPackage[]; matchedCount: number; isFallback: boolean },
-  shouldFallback: boolean,
   isMachine: boolean,
   outOpts: { json?: boolean; context?: CliContext }
 ): Promise<void> {
-  const infoHints = [
-    "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
-  ];
+  // 机器模式下稳定返回列表结构（不因 matchedCount === 1 突变为详情）
+  if (isMachine) {
+    renderResult(
+      {
+        linkedPackages: filterRes.items,
+        matchedCount: filterRes.matchedCount,
+        isFallback: filterRes.isFallback,
+        hints: INFO_HINTS,
+      },
+      outOpts
+    );
+    return;
+  }
 
   // 无匹配项
   if (filterRes.matchedCount === 0) {
     if (!filterRes.isFallback) {
-      if (isMachine) {
-        renderResult(
-          { linkedPackages: [], matchedCount: 0, isFallback: false, hints: infoHints },
-          outOpts
-        );
-        return;
-      }
       throw new ExecutionError(`No packages matched intent '${effectiveIntent}'`);
     }
 
     // 回退模式：展示全部包并附带提示
-    if (isMachine) {
-      renderResult(
-        { linkedPackages: filterRes.items, isFallback: true, matchedCount: 0, hints: infoHints },
-        outOpts
-      );
-      return;
-    }
-
     renderResult(
       { linkedPackages: filterRes.items, isFallback: true, matchedCount: 0 },
       {
@@ -213,15 +207,6 @@ async function renderIntentFilterResult(
           `(No linked packages matched intent '${effectiveIntent}', showing all packages)\n\n` +
           renderAggregatedPackages(filterRes.items),
       }
-    );
-    return;
-  }
-
-  // 机器模式下搜索：稳定返回列表结构，不因为 matchedCount === 1 突变为详情
-  if (isMachine) {
-    renderResult(
-      { linkedPackages: filterRes.items, matchedCount: filterRes.matchedCount, isFallback: false, hints: infoHints },
-      outOpts
     );
     return;
   }
@@ -356,11 +341,8 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
 
       if (aggregated.length === 0) {
         if (isMachine) {
-          const infoHints = [
-            "Tip: Run 'ad info <package-id>' to view detailed package configuration and schema.",
-          ];
           renderResult(
-            { linkedPackages: [], matchedCount: 0, isFallback: false, hints: infoHints },
+            { linkedPackages: [], matchedCount: 0, isFallback: false, hints: INFO_HINTS },
             outOpts
           );
           return;
@@ -384,6 +366,6 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
         shouldFallback
       );
 
-      await renderIntentFilterResult(aggregated, effectiveIntent, filterRes, shouldFallback, isMachine, outOpts);
+      await renderIntentFilterResult(effectiveIntent, filterRes, isMachine, outOpts);
     });
 }

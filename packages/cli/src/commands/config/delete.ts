@@ -47,36 +47,29 @@ export function registerConfigDeleteCommand(configCmd: Command, context?: CliCon
         options,
         context,
         async (service, resolved) => {
+          let scopeId: string;
+          let message: string;
           if (resolved.type === "remote") {
-            await service.management?.config.delete(resolveRemoteConfigScope(options).packageId || "", key);
-            writeStdout(`[OK] Configuration '${key}' deleted from remote server`, context);
-            return;
-          }
-
-          if (options.global) {
-            await service.management?.config.delete("global", key);
-            writeStdout(`[OK] Global configuration '${key}' deleted`, context);
-            return;
-          }
-
-          if (upstreamEntry) {
-            await service.management?.config.delete(upstreamEntry.packageId, key);
-            writeStdout(`[OK] Configuration '${key}' deleted for package '${upstreamEntry.packageId}'`, context);
-            return;
-          }
-
-          if (!root) {
+            scopeId = resolveRemoteConfigScope(options).packageId || "";
+            message = `[OK] Configuration '${key}' deleted from remote server`;
+          } else if (options.global) {
+            scopeId = "global";
+            message = `[OK] Global configuration '${key}' deleted`;
+          } else if (upstreamEntry) {
+            scopeId = upstreamEntry.packageId;
+            message = `[OK] Configuration '${key}' deleted for package '${scopeId}'`;
+          } else if (!root) {
             if (options.package) {
               throw packageNotFoundError(options.package);
             }
-            await service.management?.config.delete("global", key);
-            writeStdout(`[OK] Global configuration '${key}' deleted`, context);
-            return;
+            scopeId = "global";
+            message = `[OK] Global configuration '${key}' deleted`;
+          } else {
+            scopeId = loadProjectConfig(root).id;
+            message = `[OK] Configuration '${key}' deleted for package '${scopeId}'`;
           }
-
-          const projConfig = loadProjectConfig(root);
-          await service.management?.config.delete(projConfig.id, key);
-          writeStdout(`[OK] Configuration '${key}' deleted for package '${projConfig.id}'`, context);
+          await service.management?.config.delete(scopeId, key);
+          writeStdout(message, context);
         },
         { localRoot: root || undefined }
       );
