@@ -8,8 +8,10 @@ description: >-
   使用或排查 ad 命令行工具。
   支持 ad init、ad action、ad playbook、ad info、ad list 与 ad describe。
   支持 ad run、ad validate、ad generate、ad config、ad state 与 ad runs。
-  支持 ad serve、ad mcp、ad build、ad test、ad add 与 ad remove。
+  支持 ad upstream、ad serve、ad mcp、ad build、ad test、ad add 与 ad remove。
   支持 ad pack、ad doctor、ad link、ad unlink、ad export skill 与 ad profile。
+  统一接管外部 HTTP 与 STDIO MCP 服务，配置加密凭据、双代次双向 MCP 与检索网关模式。
+  配置本机共享聚合服务、单宿主 Worker 线程热换代与瘦 STDIO 桥接。
   配置持久化状态与环境变量，管理全局路由注册表，执行环境体检。
   配置动作命名绑定。在 ctx.actions 调用中混合本地与远端依赖。
   处理同一动作多目标调用与显式降级。
@@ -76,8 +78,9 @@ Action 业务继续使用 `ctx.process`。
 | **管理配置项** | `ad config list`、`ad config get`、`ad config set` | 读取、写入、列出或校验配置。敏感键自动静态加密。旧库自动迁移。 | [cli.md](references/cli.md) |
 | **管理持久化状态** | `ad state list`、`ad state get`、`ad state set` | 跨执行生命周期读写状态键。清理命名空间。 | [cli.md](references/cli.md) |
 | **配置远端执行环境** | `ad profile list`、`ad profile add`、`ad profile use`、`ad profile update` | 管理远端 Runner 连接凭证与内网证书忽略。切换当前目标。 | [cli.md](references/cli.md) |
-| **启动微服务或协议** | `ad serve` 与 `ad mcp` | 暴露 HTTP/HTTPS 服务或 MCP 协议接口。支持单端口多视图安全隔离与并集授权。支持 `--https` 自动生成证书。 | [cli.md](references/cli.md) |
-| **本地注册与开发挂载** | `ad link [path]`、`ad unlink [id|path]` | 登记本机源码。不注册远端 Profile，不替代正式依赖。拒绝同 ID 不同目录，解除多余来源后可链接。 | [cli.md](references/cli.md) |
+| **统一接管外部 MCP** | `ad upstream add`、`import`、`sync`、`list`、`remove` | 声明式 `upstreams.json` 与快照缓存分离。凭据经 `ad config set -P mcp.<name>` 加密。默认仅放行 `progress` 桥接。 | [cli.md](references/cli.md) |
+| **启动微服务或协议** | `ad serve`（`--shared` / `--reload` / `--exposure`）与 `ad mcp`（`--connect local-shared`） | 支持双代次双向 MCP、四元工具检索网关、单宿主 Worker 线程热换代与 `ad serve ps/reload/stop/logs` 控制面。普通 `ad serve` 默认隔离。 | [cli.md](references/cli.md) |
+| **本地注册与开发挂载** | `ad link [path] [-w, --workspace]`、`ad unlink [id\|path]` | 登记本机源码或预登记空工作区目录供共享服务热换代。不注册远端 Profile，不替代正式依赖。拒绝同 ID 不同目录。 | [cli.md](references/cli.md) |
 | **排查错误并自愈** | 遇到错误时按错误码检索决策表并自愈 | 仅在错误时查阅。严禁在执行前盲目体检。 | [troubleshooting.md](references/troubleshooting.md) |
 
 ---
@@ -118,10 +121,17 @@ Action 业务继续使用 `ctx.process`。
   - 纯远端依赖通过 `uses` 声明能力，由命名绑定指向 Profile。
   - 纯远端依赖无需安装远端源码。
   - 详见 [action-bindings.md](references/action-bindings.md)。
+- 外部 MCP 统一接管与前台调用边界：
+  - 声明式配置文件 `~/.actiondock/upstreams.json` 采用 `mcpServers` 结构，与工具快照缓存 `~/.actiondock/upstream-snapshots/<name>.json` 严格分离。
+  - 通过 `ad upstream add`、`import [--dry-run]`、`sync [name]`、`list [name]`、`remove <name>` 维护外部 HTTP 与 STDIO MCP 服务。
+  - 敏感请求头与环境变量不落明文至 `upstreams.json`，统一通过 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 加密落盘；修改凭据后连接池按摘要自动退役旧连接并重连。
+  - `ad list`、`ad describe mcp.<name>/<tool>`、`ad info` 与 `ad config -P mcp.<name>` 均基于静态快照离线运行，不触发网络握手或子进程拉起。
+  - `ad run` 严守前台零后台残留承诺：本地源码包始终原地直跑；目标或 `ctx.actions.invoke` 指向 `mcp.*` 时，仅在本机 `local-shared` 已在线时顺路复用其热连接池，未在线则原地直连并在命令退出时关闭，绝不隐式拉起后台守护进程。
 - 集成工具 MCP 服务挂载：
-  - 在 Cursor 或 Claude Desktop 配置文件中配置命令 `"ad"`。
-  - 单项目参数配置为 `["mcp"]`。
-  - 全局挂载参数配置为 `["mcp", "--all"]`。
+  - 多 IDE 与多客户端本机推荐统一配置 `"command": "ad"`，参数为 `["mcp", "--connect", "local-shared"]`。
+  - 瘦 STDIO 桥接自动发现或按需拉起本机共享聚合服务 `local-shared`，维持持久通知长流（按需拉起时在全部连接与任务归零后经默认 60 秒宽限期优雅退出）。
+  - 接管大量 Skill 与外部 MCP 时，可附加 `["--exposure", "gateway"]` 启用四元工具检索网关（`search_actions`、`describe_action`、`run_action`、`read_playbook`）替代默认 `flat` 平铺模式，防止上下文膨胀。
+  - 独立单项目挂载可使用 `["mcp"]`，全局挂载全部链接包可使用 `["mcp", "--all"]`，临时挂载单包或多包工作区目录可重复传入 `-d <dir>`。
 
 ### 作业流二：作为开发者生成与扩展 Action
 
@@ -311,6 +321,14 @@ Action 业务继续使用 `ctx.process`。
   - 受限授权不能发起无范围或越权的历史清理。
   - 受限授权也不能通过 `package=global` 绕过包级授权。
   - 安全边界详见 [cli.md](references/cli.md)。
+- 外部 MCP、双代次双向网关与本机共享实例安全边界：
+  - 声明式配置 `~/.actiondock/upstreams.json` 严禁保存明文密钥或同步缓存状态；HTTP 上游对非回环明文地址默认拒绝并抛出 `INSECURE_TRANSPORT`（仅显式 `allowInsecureHttp: true` 豁免）；STDIO 上游仅传递最小基础系统路径与显式 `env` 或解密后的 `secretEnv`，不透传宿主全量环境变量。
+  - 反向请求桥接白名单 `allowBridge` 默认仅放行 `["progress"]`，严禁默认放行 `elicitation`、`sampling`、`roots`；启用高危反向能力时，STDIO 上游强制单并发互斥，HTTP 上游在归属不明确时立即拒绝，杜绝跨会话串路由。
+  - HTTP 服务端与 `/mcp` 端点在回环监听时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验，并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`；2025 有状态会话严格绑定 `viewName`，跨视图复用 `Mcp-Session-Id` 直接拒绝。
+  - 普通 `ad serve` 默认标记 `reusable: false`（公网与临时服务天然隔离）；仅 `ad serve --shared` 与 `ad mcp --connect local-shared` 注册 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 以 `0600` 权限写入，强制关闭查询参数令牌）。
+  - 前台 `ad serve` 仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
+  - 启用热换代时（`--reload dev` 或 `--reload version`），单宿主仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads` 沙箱，新调用切至新代次线程，旧代次排空在途任务后终止回收内存，端口、MCP 会话与外部长连接不中断。
+  - 交付隔离：`ad build`、`ad pack` 与 `ad export skill` 不包含 `upstreams.json`、工具快照、加密配置与运行态文件；项目 `uses` 引用 `mcp.*` 时，`ad doctor` 自动检测缺失上游与缺失或损坏的快照并给出自愈命令。
 
 ---
 
@@ -345,8 +363,9 @@ Action 业务继续使用 `ctx.process`。
 - 本地包身份边界：身份冲突比较完整包 ID 与真实目录。完整 ID 精确匹配优先于短名称。同短名但不同完整 ID 不构成 `PACKAGE_ID_CONFLICT`。按短名匹配到当前包时仍校验完整 ID 冲突。失效路径与损坏清单不作为有效身份参与冲突。独立包改名或交换 ID 不会覆盖其他来源。`ad unlink` 支持当前完整 ID 或物理路径。操作会移除同来源旧别名，且不误删其他来源。冲突状态下按独立包目录或工作区路径仍能解除。若重复 ID 来自工作区内部，应修正子包清单 ID 或移出多余目录。只重新链接同一工作区无法消除内部重复。详见 [排查指南](references/troubleshooting.md)。
 - 诊断与授权安全边界：`ad doctor` 授权范围仅控制报告对象，默认不扩大授权。已链接依赖在白名单外不等于缺失。依赖按完整引用定向确认，无关包冲突不干扰。失效来源保留清理诊断。损坏清单通过宿主告警与 `registry.global` 报告。受限诊断不能确认归属时不暴露未授权物理路径。
 - 目标选择边界：CLI 的 `--profile` 选择整条命令的宿主。内部依赖由宿主的命名绑定选择。CLI 未提供 `--binding` 参数。未指定绑定时仅查询 `default`，未配置则保持本地。显式绑定不存在时直接报告错误，禁止猜测目标。
-- 降级安全边界：框架不自动重试或回退。父任务取消后停止调用。网络断链与 `SERVICE_RESULT_UNKNOWN` 不代表远端未执行。严禁盲目重跑有副作用的 Action。
-- 交付隔离边界：`.actiondock/bindings.json` 与 Profile 凭据不进入交付产物。目标宿主需独立配置。远端执行记录必须在对应 Profile 中查询。
+- 降级安全边界：框架不自动重试或回退。父任务取消后停止调用。网络断链、外部 MCP 调用超时或 `local-shared` 在途断链产生的 `SERVICE_RESULT_UNKNOWN` 不代表远端未执行。严禁自动重试或盲目重跑有副作用的 Action。
+- 外部 MCP 与热换代边界：严禁向 `upstreams.json` 写入明文密钥或默认放行高危 `allowBridge` 能力。遇到 `UPSTREAM_SNAPSHOT_MISSING` 执行 `ad upstream sync`，遇到 `UPSTREAM_NOT_FOUND` 执行 `ad upstream add`。`ad serve -d <dir>` 与 `ad mcp -d <dir>` 指向不存在或无任何包的目录时立即报错，不向上回退。
+- 交付隔离边界：`.actiondock/bindings.json`、Profile 凭据、`upstreams.json`、工具快照与运行态文件均不进入交付产物。目标宿主需独立配置。远端执行记录必须在对应 Profile 中查询。
 - 响应式取消原则：对于网络通信与耗时循环，始终绑定并检测 `ctx.signal`。
 - 统一命名空间：多包交互时，Action 引用推荐采用完全限定标识符 `<package-id>/<action-id>`。此举可避免同名短标识符歧义冲突。
 - 解耦引用原则：跨工作区或跨包调用 Action 时禁止使用相对路径导入。必须使用逻辑标识符，通过 `ctx.actions.invoke` 动态寻址与调用。

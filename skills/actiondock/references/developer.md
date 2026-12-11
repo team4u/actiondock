@@ -11,6 +11,7 @@
 - [级联调用与依赖](#动作级联调用与跨包依赖声明)
 - [本地包执行前准备](#本地包执行前准备)
 - [命名绑定与远端调用](#动作命名绑定与远端调用)
+- [单宿主 Worker 线程热换代与开发调试](#单宿主-worker-线程热换代与开发调试)
 - [受管进程](#受管进程与系统命令治理)
 - [规程编写](#playbook-任务规程编写规范)
 - [测试规范](#单元测试与沙箱验证规范)
@@ -200,8 +201,8 @@ export default defineAction<Input, Output>(async (input, ctx) => {
 | | `write(id: string, input: ProcessWriteInput, call?: CallOptions): Promise<OperationReceipt>` | 向受管进程输入流写入原始字节数据，需持有有效控制令牌 |
 | | `stop(id: string, input: ProcessStopInput, call?: CallOptions): Promise<ProcessInfo>` | 终止受管进程并执行跨平台进程树清理 |
 | `ctx.actions` | `invoke<I, O>(action: ActionRef \| string, input?: I, options?: ActionInvokeOptions): Promise<O>` | 首参数为字符串或 ActionRef。第三参数可通过 `binding` 选择本地或远端执行目标。 |
-| `ctx.log` | `info / warn / error / debug(msg: string, data?: unknown): void` | 结构化诊断日志，强制定向至标准错误流 |
-| `ctx.progress` | `report(current: number, total?: number, message?: string): void` | 汇报当前执行进度 |
+| `ctx.log` | `info / warn / error / debug(msg: string, data?: unknown): void` | 结构化诊断日志，CLI 强制定向至标准错误流；经由 MCP 调用时自动按会话 `logging/setLevel` 经 `ctx.mcpReq.log` 实时推送 |
+| `ctx.progress` | `report(current: number, total?: number, message?: string): void` | 汇报当前执行进度；经由 MCP 调用且客户端提供 `_meta.progressToken` 时自动实时转发为 `notifications/progress` |
 | `ctx.signal` | `signal: AbortSignal` | 协作式中断信号，用于长操作与耗时循环终止 |
 | `ctx.run` | `{ id: string; rootId: string; parentId?: string }` | 当前执行任务追踪标识与调用链路快照 |
 
@@ -254,6 +255,14 @@ Action 之间的相互调度必须通过 `ctx.actions.invoke` 执行，严禁通
 - 正式工程的本地依赖：
   - 在工程根目录执行 `ad add <package>` 安装本地实现并锁定版本。信息写入 `actiondock.lock.json`。此机制同样适用于本地备用实现。
   - 权限声明与源码调度规则与上述跨包语法完全保持一致。
+
+- 调用外部 MCP 虚拟包 (`mcp.<name>`)：
+  - 已通过 `ad upstream add` 或 `ad upstream import` 接管的外部 MCP 服务以 `mcp.<name>` 虚拟包形式并入宿主包图。
+  - 跨包调用时同样必须在 `actiondock.json` 的 `uses` 中显式声明，例如 `"uses": ["mcp.github/create_issue"]` 或 `"uses": ["mcp.github/*"]`。
+  - 源码中使用归一化后的动作标识调度：`await ctx.actions.invoke("mcp.github/create_issue", input)`（外部上游原始工具名如 `createIssue` 由快照注解自动映射）。
+  - 执行 `ad doctor` 时会自动扫描工程 `uses` 中指向 `mcp.<name>/*` 的声明，若当前机器缺失对应上游或快照将提示执行 `ad upstream add <name>` 或 `ad upstream sync`。
+  - 根调用的 `requestId` 会沿 `InvocationContext` 透明透传至嵌套的 `ctx.actions.invoke("mcp.*")` 子调用（含 Worker 线程跨消息通道场景），供连接器按显式 `Map<requestId, BridgeSession>` 校验 `allowBridge` 白名单，不引入 `AsyncLocalStorage` 隐式状态。
+  - 外部上游返回非结构化多模态内容块（图片、音频或嵌入资源）时，落盘至 SQLite 前会对超出体积阈值的二进制块自动裁剪为元数据摘要，而经由 `@actiondock/mcp` 对外暴露（`flat` 与 `gateway` 模式的 `run_action`）时原生还原 MCP `content` 数组。
 
 - 复合包与多包工作区内部引用规范：
   - 工程结构与全局注册：多包套件包含多个子包目录（如 `packages/*`）。每个子包拥有独立的 `actiondock.json`。在聚合根目录执行 `ad link . -r`（或 `ad link .`）可批量将所有子包登记至全局路由表。
@@ -320,6 +329,23 @@ await ctx.actions.invoke("pricing/quote", input, { binding: "fallback" });
 - 降级由业务显式实现，不能吞掉取消、权限和契约错误。断链后结果可能未知，不能重跑写操作。
 
 完整配置、编程式装配、只读降级示例与边界说明见 [action-bindings.md](action-bindings.md)。
+
+---
+
+## 单宿主 Worker 线程热换代与开发调试
+
+在 `ad serve --reload dev` 或 `ad serve --shared`（默认 `--reload version`）模式下，服务端保持单进程、单 `ActionDockHost` 与单 SQLite 持有者，仅将本地源码包的加载与执行隔离在按包代次划分的 `node:worker_threads` 工作线程中，彻底解决 Node.js ESM 模块缓存不可卸载问题：
+
+- **开发期与分发期双模式触发**：
+  - 开发调试时可使用 `ad serve -d <dir> --reload dev`（`-d` 可重复指定单包或工作区目录），对 `actiondock.json`、`actions/`、`playbooks/` 与 `package.json` 启用防抖监听（默认 300 毫秒），保存源码即触发目标包热换代，无需递增版本号。
+  - 分发运行期使用 `--reload version`（`local-shared` 默认），通过 `ad link <dir> --workspace` 登记源码型 Skill 或普通 Action 包工作区，仅在请求节流巡检（默认不小于 2 秒）检测到版本或清单摘要变动、目录增删或收到 `ad serve reload` 时换代，同时监听 `upstreams.json` 与 `upstream-snapshots/` 热更新 `mcp.*`。
+- **单包零阻塞换代与故障隔离**：
+  - 换代仅影响发生变化的包，监听端口、MCP 会话、外部 MCP 长连接池与其余健康包均不中断；新请求路由至新代次 `Worker`，旧代次 `Worker` 在排空在途慢任务后调用 `worker.terminate()` 释放 V8 与 ESM 内存，同时向 MCP 客户端推送工具、资源与提示词变更通知。
+  - 若某包在更新时出现 `actiondock.json` 损坏或语法错误，新代次预检失败后自动保留旧健康代次继续服务；同一包连续 `Worker` 崩溃达到阈值（默认 3 次）后进入熔断态并暴露明确诊断。
+- **Worker 线程编写约束**：
+  - Node.js 在 `Worker` 内天然禁止 `process.chdir()`，Action 业务代码读写文件或调用 `ctx.process` 时必须使用显式路径与 `cwd`，不得依赖修改全局工作目录。
+  - Action 代码误调 `process.exit()` 仅会终止该包的 `Worker` 线程而不会击垮主宿主，但应始终通过抛出结构化错误结束异常流程。
+  - `ctx.config` 在派发时由主线程传入只读内存快照（保持同步语义且 Worker 内零 SQLite 打开）；`ctx.state`、`ctx.actions.invoke`、`ctx.process`、`ctx.log`、`ctx.progress` 与 `ctx.signal` 均经单通道 `MessagePort` 自动桥接至主宿主。内存注入的编程式测试包（`options.actions`）继续在当前线程原地执行。
 
 ---
 
@@ -488,3 +514,5 @@ describe("受管进程执行测试", () => {
   });
 });
 ```
+
+- 外部 MCP 上游确定性模拟：`@actiondock/testing` 额外导出纯内存替身 `FakeUpstreamMcpConnector`，用于在单元测试与集成测试中确定性模拟外部 MCP 工具列表、执行结果、进度与日志推送、业务错误（`UPSTREAM_TOOL_ERROR`）、建连失败（`UPSTREAM_UNAVAILABLE`）、在途断链（`SERVICE_RESULT_UNKNOWN`）以及反向请求桥接校验，无需依赖真实网络或外部子进程。

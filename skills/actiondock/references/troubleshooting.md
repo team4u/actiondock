@@ -59,7 +59,7 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 | `PACKAGE_NOT_FOUND` | 本地解析缺少实现，或所选远端未装载对应包。 | 先校验实际绑定。需要本地实现时用 `ad add` 安装，开发源码用 `ad link` 挂载。纯远端依赖校验调用方绑定和远端服务，不盲目安装远端源码。 |
 | `NOT_FOUND` | 显式指定的命名绑定不存在，错误详情含 `action` 与 `binding`。 | 校验调用方 `.actiondock/bindings.json` 的完全限定引用与绑定名，或编程式覆盖配置。修正后重新装配宿主，禁止修改为其他目标以绕过错误。 |
 | `INVALID_ARGUMENT` | 绑定配置或第三参数非法，或远端同名动作的输入输出模式与本地参照不一致。 | 第三参数仅保留 `binding`。远端目标只配置 `type` 与 `profile`，不放地址或令牌。若是契约不一致，核验两端模式，不绕过校验降级。 |
-| `SERVICE_RESULT_UNKNOWN` | 远端可能已接收请求，但握手、等待或清理阶段未能确认结果。 | 保留 `profile`、`requestId`、`remoteRunId` 与 `resultUnknown`，在对应远端查原执行。无记录不代表未执行，禁止无幂等保障地重跑写操作。 |
+| `SERVICE_RESULT_UNKNOWN` | 远端服务、外部 MCP 上游或 `local-shared` 在请求已发出后发生断链、超时或未能确认结果。 | 保留 `profile`、`requestId`、`remoteRunId` 与 `resultUnknown`，核验远端实际状态后再决定是否人工重试。框架对已发出调用严禁自动重试或静默重放，严禁无幂等保障地重跑有副作用操作。 |
 | `ACTION_CANCELLED` | 父任务取消或执行中止。 | 停止发起新调用，不进入降级分支。`cancelOutcome: requested` 仅表示已请求，结合 `resultUnknown` 核验远端是否终止。 |
 | `PACKAGE_NOT_ALLOWED` | 目标包未列入服务端启动白名单。 | 确认服务端启动参数 `-P, --package` 是否包含该包标识，或调整调用的包名。 |
 | `ACTION_FORBIDDEN` | 目标动作未列入服务端允许白名单。 | 确认服务端启动参数 `-A, --action` 是否包含该动作标识（短名或全限定名），或调整调用的动作名。 |
@@ -99,8 +99,20 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 | `TARGET_CAPABILITY_UNAVAILABLE` | 请求了目标宿主未启用的能力（如单次执行中请求异步任务）。 | 校验目标服务支持的能力清单，使用匹配的调用模式。 |
 | `UNSUPPORTED_BUILD_MODE` | 传入了已废弃的编译选项（如 `--target`、`--bytecode`、`--standalone`）。 | 移除废弃参数，使用标准的 Node.js 目录构建或 `--mode node` 模式。 |
 | `UNAUTHORIZED` | 访问受保护的 HTTP 或 MCP 服务时未提供有效令牌。 | CLI 直连校验目标参数。内部命名远端调用校验执行宿主上绑定所指 Profile 及其令牌环境变量。不向 `ctx.actions.invoke` 传递 token，不通过降级绕过授权。 |
-| `INSECURE_TRANSPORT` | 携带认证令牌向非本地回环的明文 HTTP 服务发起请求时，安全策略阻断请求。 | 推荐在服务端以 `--https` 启用安全传输。或在客户端通过 `-k, --insecure` 或 `--allow-insecure-http` 显式豁免。 |
+| `INSECURE_TRANSPORT` | 携带认证令牌向非本地回环的明文 HTTP 服务发起请求，或配置了非回环明文 `http://` 外部 MCP 上游且未显式豁免时，安全策略阻断请求。 | 远端服务推荐以 `--https` 启用安全传输，或在客户端通过 `-k, --insecure` 或 `--allow-insecure-http` 显式豁免；外部 MCP 上游优先改用 `https://`，仅在内网受控场景配置 `allowInsecureHttp: true`（或 `--allow-insecure-http`）。 |
 | `TARGET_CLOSED` | 尝试在已显式调用过 close() 关闭的远程目标门面实例上调用操作方法。 | 校验目标门面的生命周期管理，确保在所有异步调用完成前不要提前调用关闭。 |
+
+---
+
+### 外部 MCP 上游与双向共享网关
+
+| 错误代码 | 产生原因 | 标准排查与自愈步骤 |
+| :--- | :--- | :--- |
+| `UPSTREAM_NOT_FOUND` | 指定的外部 MCP 上游未在 `~/.actiondock/upstreams.json` 中登记。 | 请求未发出。执行 `ad upstream list` 查验已登记上游，或执行 `ad upstream add <name>` 登记后重试。 |
+| `UPSTREAM_SNAPSHOT_MISSING` | 上游工具快照 `~/.actiondock/upstream-snapshots/<name>.json` 缺失或损坏。 | 请求未发出。执行 `ad upstream sync`（或 `ad upstream sync <name>`）拉取并重建工具元数据快照。 |
+| `UPSTREAM_TOOL_CONFLICT` | 同一上游内多个外部工具经确定性归一化后产生重名碰撞。 | 同步阶段已拦截且未写入快照。在 `~/.actiondock/upstreams.json` 中调整 `toolFilter`（`allow`/`deny`）排除冲突工具后重新执行 `ad upstream sync`。 |
+| `UPSTREAM_UNAVAILABLE` | 外部 HTTP 建连、MCP 握手或 STDIO 子进程启动失败。 | 请求未送达上游。执行 `ad upstream list <name>` 与 `ad config list -P mcp.<name>` 核验地址、命令、网络与凭据，排查后可重试。 |
+| `UPSTREAM_TOOL_ERROR` | 外部 MCP 上游明确返回 `isError: true` 业务错误。 | 查阅透传的错误文本并执行 `ad describe mcp.<name>/<action>` 核对入参契约，不要自动重试有副作用的工具调用。 |
 
 ---
 
@@ -143,3 +155,11 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 - 配置与状态输入失败：
   - 模式冲突、扁平赋值解析与路径错误均在读取 stdin 或实际写入前以参数错误退出。退出码为 2，系统不吞错或部分写入。不要靠追加另一种输入方式掩盖错误。完整规则见 [cli.md](cli.md#运行时配置与状态持久化-ad-config-ad-state)。
   - `--stdin` 空输入报告参数错误。`--stdin-field` 空输入则绑定为空字符串，保留 BOM、换行与全部空白，不猜测 JSON。字段绑定只改变输入渠道，不自动加密或脱敏状态。状态读取可能展示原文，不能按配置安全视图的保护程度使用。
+- 外部 MCP 上游缺快照、缺依赖或凭据过期自愈：
+  - 适用现象：调用 `mcp.<name>/<action>` 报告 `UPSTREAM_NOT_FOUND`、`UPSTREAM_SNAPSHOT_MISSING`、`UPSTREAM_UNAVAILABLE`，或工程 `uses` 引用了 `mcp.*` 但在目标机不可用。
+  - 恢复流程：执行 `ad doctor` 定位缺失的上游、缺失或损坏的快照。缺失上游时执行 `ad upstream add <name>` 登记；缺凭据或凭据轮换时执行 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 写入加密库（连接池按凭据摘要自动退役旧连接并重连，无需重启 `local-shared`）；缺快照或上游新增工具时执行 `ad upstream sync <name>`。
+  - 安全红线：若工具调用已发出后因网络或子进程异常返回 `SERVICE_RESULT_UNKNOWN`，必须先在远端系统核验实际执行结果，严禁自动重跑写操作；遇到上游反向请求被拒时，先评估风险再决定是否在 `upstreams.json` 的 `allowBridge` 中显式放行。
+- 本机共享服务与双向 MCP 端点排查：
+  - 适用现象：`ad mcp --connect local-shared` 异常、本地 Skill 修改后未生效、单包热换代熔断，或 HTTP `/mcp` 端点返回 403。
+  - 排查流程：执行 `ad serve ps` 确认 `local-shared` 存活与端口状态，执行 `ad serve logs` 查看有界轮转日志；需要手工刷新时执行 `ad serve reload`，异常卡死时执行 `ad serve stop` 后由桥接自动重建。
+  - 常见拦截原因：若某包 `actiondock.json` 损坏或入口语法错误，单包故障隔离会保留旧健康代次并在日志中报告诊断；若连续 3 次 Worker 崩溃进入熔断态，修复代码后执行 `ad serve reload` 恢复。HTTP `/mcp` 返回 403 或 404 时，核验请求 `Host`/`Origin` 是否符合回环防 DNS Rebinding 规则，以及 2025 有状态会话 `Mcp-Session-Id` 是否跨 `viewName` 复用。

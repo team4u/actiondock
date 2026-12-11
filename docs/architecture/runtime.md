@@ -38,11 +38,11 @@ graph TD
 ```
 
 - `@actiondock/sdk`：纯契约层。该包零生产依赖，导出 `defineAction`、`ActionContext`、`ProcessAPI`、`Logger`、`Config` 与 `StateStore`，提供 `createStreamDecoder` 等受管进程辅助工具。
-- `@actiondock/core`：原生运行时与核心领域。包含包图发现、动作目录、调用治理与运行主链。提供 `NodeSqliteDriver`、`NodeProcessDriver` 与 `NodeHttpServer` 原生驱动。提供标准服务端口与统一服务门面。
+- `@actiondock/core`：原生运行时与核心领域（严格保持零 `@modelcontextprotocol/*` 依赖）。包含包图发现、动作目录、调用治理、运行主链、外部 MCP 声明配置与 `UpstreamMcpConnector` 端口契约、按包代次隔离的 `node:worker_threads` 热换代执行器、本机共享服务注册表与运行态锁。提供 `NodeSqliteDriver`、`NodeProcessDriver` 与 `NodeHttpServer` 原生驱动，以及标准服务端口与统一服务门面。
 - `@actiondock/builder`：构建规划与分发构建包。负责依赖规划、模板创建与规程渲染。支持 Node.js 目录产物构建、npm 打包与 Skill 资产导出。
-- `@actiondock/mcp`：MCP 协议适配层。对接核心层标准服务端口，将 Action 映射为 MCP 工具。支持 STDIO 与 HTTP 通道以及取消信号链路。
+- `@actiondock/mcp`：MCP 协议适配层。对接核心层标准服务端口，将 Action 映射为 MCP 工具（支持 `flat` 与四元工具 `gateway` 暴露模式），提供双代次双向通信（2026 与 2025）、`DefaultUpstreamMcpConnector` 外部上游长连接池与 `ad mcp --connect local-shared` 瘦 STDIO 桥接器。
 - `@actiondock/cli`：命令行门面与运行分发器。提供统一的 `ad` 命令行工具与标准信封输出。
-- `@actiondock/testing`：确定性测试沙箱框架。提供 `createTestRuntime` 测试运行时、`FakeClock` 虚拟时钟、`FakeProcessDriver` 进程驱动桩、`MockProcessExecutor` 与 `MemoryStorage`。
+- `@actiondock/testing`：确定性测试沙箱框架。提供 `createTestRuntime` 测试运行时、`FakeClock` 虚拟时钟、`FakeProcessDriver` 进程驱动桩、`MockProcessExecutor`、`FakeUpstreamMcpConnector` 与 `MemoryStorage`。
 
 ---
 
@@ -171,6 +171,8 @@ Node 原生运行时能力内聚归并入 `@actiondock/core`，基于 Node.js �
 - 同步存储驱动 `NodeSqliteDriver`：基于内置模块 `node:sqlite`（`DatabaseSync`）构建。满足同步驱动契约。默认开启预写日志模式（WAL）、外键约束检查与忙等待超时（`busy_timeout = 5000`）。
 - 受管进程平台驱动 `NodeProcessDriver`：实现 Core 层的 `ProcessDriver` 契约。提供基于 `node:child_process` 的管道隔离与 PTY 伪终端支持。标准输入输出物理隔离，结合独立进程组与跨平台信号精准管理子进程。支持 POSIX 负数 PID 与 Windows 进程树，杜绝孤儿进程。支持输入终止 `inputEOF` 与输出排空。保留 `NodeProcessExecutor` 兼容运行简单命令。
 - 原生模块加载器 `NodeModuleLoader`：基于 Node.js 现代模块解析机制加载 Action 源码。原生支持 TypeScript 类型擦除与 ESM 规范，免除前置编译等待。
+- 单宿主 Worker 线程代次隔离执行器：在启用热换代（`--reload dev` 或 `--reload version`）的 `ad serve` 中，主线程保持唯一 `ActionDockHost` 与 SQLite 持有者，仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads`。`ctx.config` 以同步只读快照传入 Worker，`ctx.state`、`ctx.actions.invoke`、`ctx.process`、`ctx.log`、`ctx.progress` 与 `ctx.signal` 经单通道 `MessagePort` 委托主宿主执行。换代时新调用路由至新代次线程，旧代次排空在途调用后立即调用 `worker.terminate()` 释放 V8 与 ESM 内存，单包损坏或连续崩溃（默认 3 次熔断）不影响其他包与外部 MCP 长连接。
+- 外部 MCP 虚拟包装配：基于 `~/.actiondock/upstreams.json` 与 `~/.actiondock/upstream-snapshots/<name>.json` 合成内存态 `ProjectConfig`（`id: "mcp.<name>"`），直接复用 `DefaultPackageRuntime`、AES-256-GCM 凭据加密、`uses` 授权与审计主链。前台 `ad run` 永不隐式拉起后台守护进程，调用 `mcp.*` 时仅在本机 `local-shared` 已在线时顺路复用其热连接池，未在线则原地直连并在命令退出时关闭。
 - 原生网络服务容器 `NodeHttpServer`：基于原生 `node:http` 实现。将底层请求与响应转化为标准 Web Request 与 Response 规范。通过 Web Streams 实现流式数据传输与管道转发。
 
 ---

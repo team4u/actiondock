@@ -26,6 +26,8 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 - `ACTIONDOCK_HOME=<path>`（环境变量）：指定 ActionDock 用户根目录。该变量覆盖默认的系统用户主目录。它用于测试环境、持续集成与沙箱隔离。包含以下内容：
   - 远端执行环境配置：`<path>/.actiondock/profiles.json`
   - 全局软链接注册表：`<path>/.actiondock/registry.json`
+  - 外部 MCP 上游声明配置与工具快照：`<path>/.actiondock/upstreams.json` 与 `<path>/.actiondock/upstream-snapshots/`
+  - 本机常驻服务运行态与轮转日志：`<path>/.actiondock/servers/`
   - 安全通信证书目录：`<path>/.actiondock/certs/`
   - 默认全局与包级数据库：`<path>/.actiondock/global.db` 与 `<path>/.actiondock/data/`
 
@@ -84,7 +86,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
   ```bash
   ad doctor [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--data-dir <path>] [--json]
   ```
-  全面校验运行时环境、依赖状态、配置就绪度与全局链接有效性。`registry.duplicates` 校验诊断范围内的包 ID 是否对应多个真实目录。发现首个冲突即报告错误，命令以退出码 1 结束。冲突状态下仍可生成诊断报告。`doctor` 授权范围只控制报告对象，默认不扩大对外授权。已链接依赖在白名单外不等于缺失。依赖按完整引用定向确认，无关包冲突不产生干扰。失效路径与损坏清单不作为有效身份参与冲突。失效来源保留清理诊断。损坏来源通过宿主告警与 `registry.global` 报告。受限诊断不能确认归属时不暴露未授权物理路径。
+  全面校验运行时环境、依赖状态、配置就绪度与全局链接有效性。`registry.duplicates` 校验诊断范围内的包 ID 是否对应多个真实目录。发现首个冲突即报告错误，命令以退出码 1 结束。冲突状态下仍可生成诊断报告。`doctor` 授权范围只控制报告对象，默认不扩大对外授权。已链接依赖在白名单外不等于缺失。依赖按完整引用定向确认，无关包冲突不产生干扰。失效路径与损坏清单不作为有效身份参与冲突。失效来源保留清理诊断。损坏来源通过宿主告警与 `registry.global` 报告。受限诊断不能确认归属时不暴露未授权物理路径。本地诊断同时校验 `upstreams.json` 与 `upstream-snapshots/<name>.json` 快照完整性（缺失或损坏时提示 `ad upstream sync`），并扫描当前工程 `actiondock.json` 中指向 `mcp.<name>/*` 的 `uses` 声明（缺失上游时提示 `ad upstream add <name>`）。
 
 ---
 
@@ -94,7 +96,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
   ```bash
   ad list [patterns...] [-i, --intent <pattern>] [--fallback] [--no-fallback] [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--data-dir <path>] [--json]
   ```
-  检索并列出当前包、工作区或远程服务中可用的 Action 清单。
+  检索并列出当前包、工作区、已同步外部 MCP 虚拟包（`mcp.<name>`）或远程服务中可用的 Action 清单。针对 `mcp.<name>` 的 `ad list`、`ad describe`、`ad info` 与 `ad config -P mcp.<name>` 均基于静态快照离线运行，不连接外部网络或拉起外部进程。
 
 - 查看 Action 详情与模式规范 (`ad describe` / `ad action describe`)：
   ```bash
@@ -126,6 +128,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
     - 安全边界：标准输入原始字节与最终入参序列化结果分别受默认 10MiB 上限约束。源字节超限报 `INPUT_LIMIT_EXCEEDED`。合并字段或转义后总大小超限报 `FLAT_INPUT_LIMIT_EXCEEDED`。UTF-8 校验失败报 `INPUT_FILE_READ_FAILED`。等待标准输入时可通过取消信号退出。`--text-field` 属于输出选择，可与本选项同时使用。
     - 管道非事务：Shell 管道不是事务。`pipefail` 只能反映失败，不能阻止下游已写入数据。高风险写入建议先完整生成并校验再写入。
   - 依赖按需准备与 `--no-install`：
+    - 前台零守护进程承诺：本地 `ad run` 绝不隐式拉起常驻后台守护进程。本地源码包始终在当前进程原地直跑；当目标动作或本地动作内部的 `ctx.actions.invoke` 指向 `mcp.*` 时，优先探测已在线的 `local-shared` 并顺路复用其热连接池，未在线则在当前进程直连外部上游并在退出时干净关闭。
     - 本地 `ad run` 默认按需准备依赖。主动作与快照中的本地子动作均在授权后、首次执行前按需准备依赖。
     - 若当前工程声明了正式 Action 包依赖，CLI 会先完成建图所需的首次准备，再固定宿主快照。这一步同样遵守禁装策略。仅普通 npm 依赖缺失时，未知动作不触发安装。
     - 未注入准备回调时，SDK、`ad serve` 与 `ad mcp` 不新增按需首装行为。既有事务崩溃恢复安装仍受 `allowInstall` 及 `ACTIONDOCK_AUTO_INSTALL` 环境变量控制。
@@ -368,9 +371,9 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 - 注册包至全局路由表 (`ad link`)：
   ```bash
-  ad link [path] [-r, --recursive]
+  ad link [path] [-r, --recursive] [-w, --workspace]
   ```
-  将本地 Action 包或工作区目录挂载至开发者注册表中。跨目录调用可使用该表。工作区是包含多个子包的父目录。登记后动态发现其子包。
+  将本地 Action 包或工作区目录挂载至开发者注册表中。跨目录调用与常驻共享服务热换代均可消费该表。工作区是包含多个子包（同时支持源码型 Skill 与普通 Action 包）的父目录，登记后动态发现其子包。传入 `-w, --workspace` 支持预先登记当前尚无子包的空工作区目录。
 
   身份冲突校验有效完整包 ID 与真实目录。完整 ID 精确匹配优先于短名称。同短名称但不同完整 ID 不构成冲突。按短名称匹配到当前包时仍校验该包完整 ID 冲突。失效路径和损坏清单不作为有效身份参与冲突。独立包清单修改 ID 后查询按当前清单生效。链接在注册表锁内校验已有来源与工作区内部重复。校验通过后统一同步索引。连续改名或交换 ID 不会覆盖其他有效来源。冲突时原注册表保持不变。查询与执行仍会校验链接后的动态变化。系统不按当前目录、登记顺序或版本号自动选择实现。
 
@@ -431,22 +434,59 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 ---
 
+### 外部 MCP 统一接管 (`ad upstream`)
+
+ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpServers` 结构，不存同步状态与明文密钥）与独立快照缓存 `~/.actiondock/upstream-snapshots/<name>.json`，将外部 Streamable HTTP 与本机 STDIO MCP 服务统一接管为 `mcp.<name>` 虚拟包：
+
+- 登记外部上游 (`ad upstream add`)：
+  ```bash
+  ad upstream add <name> --url <url> [--header K=V] [--secret-header Header=ConfigKey] [--allow-insecure-http] [--allow-bridge caps] [--timeout ms] [--allow-tool pattern] [--deny-tool pattern] [--no-sync]
+  ad upstream add <name> --command <cmd> [--args args...] [--cwd dir] [--env K=V] [--secret-env Env=ConfigKey] [--idle-timeout ms] [--allow-bridge caps] [--timeout ms] [--allow-tool pattern] [--deny-tool pattern] [--no-sync]
+  ```
+  写入声明式配置并默认同步快照（`--no-sync` 可跳过以便先执行 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 录入加密凭据）。HTTP 上游默认禁止非回环明文地址（抛出 `INSECURE_TRANSPORT`）；STDIO 上游仅传递最小基础环境变量与显式声明环境；`allowBridge` 默认仅放行 `["progress"]`。
+- 批量脱敏导入 (`ad upstream import`)：
+  ```bash
+  ad upstream import <file> [--dry-run] [--overwrite] [--no-sync]
+  ```
+  解析主流客户端 `mcpServers` JSON，自动识别敏感请求头与环境变量并迁入 `mcp.<name>` 加密数据库。
+- 同步工具快照 (`ad upstream sync`)：
+  ```bash
+  ad upstream sync [name]
+  ```
+  拉取最新工具元数据，执行确定性缩写感知归一化（冲突抛 `UPSTREAM_TOOL_CONFLICT`），仅重写快照文件并输出增删改差异；若 `local-shared` 在线则触发刷新。
+- 查看上游列表与详情 (`ad upstream list`)：
+  ```bash
+  ad upstream list [name] [--json]
+  ```
+  输出脱敏摘要或指定上游的完整脱敏配置、快照状态与已同步工具数。
+- 移除外部上游 (`ad upstream remove`)：
+  ```bash
+  ad upstream remove <name>
+  ```
+  删除 `upstreams.json` 条目、工具快照与包级加密配置，并通知在线共享服务驱逐旧连接。
+
+---
+
 ### 协议集成与微服务
 
 - 启动 MCP 服务 (`ad mcp`)：
   ```bash
-  # STDIO 传输模式（默认）
-  ad mcp [-d, --dir <path>] [--package <package-id>] [--all] [--timeout <duration>] [--allow-insecure-http]
+  # 瘦 STDIO 桥接接入本机共享聚合服务（多 IDE 推荐）
+  ad mcp --connect local-shared [--exposure flat|gateway]
+  # STDIO 传输模式（默认，-d 可重复指定单包或工作区目录）
+  ad mcp [-d, --dir <path>] [--package <package-id>] [--all] [--exposure flat|gateway] [--timeout <duration>] [--allow-insecure-http]
   # HTTP 传输微服务模式
-  ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [--token-env <env>] [--allow-insecure-no-auth] [--allow-insecure-http] [--allow-query-token] [--cors-origin <origin>] [--max-body <size>] [-d, --dir <path>] [--package <package-id>] [--all] [--timeout <duration>]
+  ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [--token-env <env>] [--allow-insecure-no-auth] [--allow-insecure-http] [--allow-query-token] [--cors-origin <origin>] [--max-body <size>] [-d, --dir <path>] [--package <package-id>] [--all] [--exposure flat|gateway] [--timeout <duration>]
   ```
-  - 命令入口即授权边界：命令入口显式授权执行环境。`--package` 声明整包授权白名单。`--all` 显式授权全部包。未指定 `--package` 时，命令入口显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主的实际边界，不是代码沙箱。
+  - 瘦 STDIO 桥接（`--connect local-shared`）：自动发现或持异步锁按需拉起 `local-shared`，维持持久通知长流（按需拉起时活跃数归零经默认 60 秒宽限期自动退出）。后端意外重启换端口时，仅对尚未发出的新请求重连并补发 `list_changed`；在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  - 暴露模式（`--exposure flat|gateway`）：默认 `flat` 平铺全部授权工具；`gateway` 仅注册 `search_actions`（分页默认 20 / 上限 50）、`describe_action`、`run_action` 与 `read_playbook` 四个受策略约束的元工具。
+  - 命令入口即授权边界：命令入口显式授权执行环境。`--package` 声明整包授权白名单。`--all` 显式授权全部包。未指定 `--package` 时，命令入口显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主的实际边界，不是代码沙箱。显式 `-d` 指向不存在或空目录时立即报错退出。
 
 - 启动远程调度 HTTP/HTTPS 微服务 (`ad serve`)：
   ```bash
-  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [-d, --dir <path>] [--data-dir <path>]
   ```
-  服务支持 HTTPS 模式。传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产证书。
+  服务支持 HTTPS 模式、双代次双向 MCP（2026 与 2025）、回环 `Host`/`Origin` 防 DNS Rebinding 保护与单宿主 Worker 线程热换代。传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产证书。
   - 参数说明：
     - `-P, --package <package-id>`：限制服务对外暴露的包白名单。授予所列整包全部动作。可多次指定或使用逗号分隔。未授权的包级访问返回 403 `PACKAGE_NOT_ALLOWED`。`-P '*'` 显式允许全量访问，但不开启管理端点。
     - `-A, --action <action-ref>`：限制服务对外暴露的动作白名单。仅接受 `packageId/actionId` 全限定精确引用。可多次指定或使用逗号分隔。未授权动作的详情与执行均返回 403 错误（`ACTION_FORBIDDEN`）。执行记录列表与取消同样受授权限制。内嵌 `/mcp` 端点同步过滤工具列表。
@@ -463,8 +503,20 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
     - `--allow-query-token`：允许通过 URL 查询参数 `?token=...` 传递令牌。
     - `--allow-insecure-no-auth`：允许在非回环地址下不启用令牌鉴权启动。
     - `--no-mcp`：禁用服务内嵌的 `/mcp` 协议端点。
-    - `-d, --dir <path>`：指定项目根目录。缺省自动查找当前工作目录所在的工程。
+    - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代（`dev` | `version` | `off`；`--shared` 默认 `version`，普通服务默认 `off`）。
+    - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。
+    - `--exposure <mode>`：切换内嵌 MCP 端点的暴露模式（`flat` | `gateway`，默认 `flat`）。
+    - `-d, --dir <path>`：指定单包目录或包含多个子包的工作区目录，可多次传入（同时支持源码型 Skill 与普通 Action 包）。显式路径不存在或未发现任何包时立即报错退出。
     - `--data-dir <path>`：指定运行时 SQLite 数据库存储目录。
+
+- 管理本机常驻服务 (`ad serve ps` / `reload` / `stop` / `logs`)：
+  ```bash
+  ad serve ps [--json]
+  ad serve reload [name]
+  ad serve stop [name]
+  ad serve logs [name] [-n, --lines <count>]
+  ```
+  `[name]` 默认为 `local-shared`。前台 `ad serve` 日志输出至 stdout 与 stderr；后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
 
 ---
 

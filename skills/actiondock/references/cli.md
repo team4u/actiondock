@@ -23,7 +23,7 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
 - `-h, --help`：打印命令帮助说明并退出。
 - `--json`：以标准 JSON 格式输出结果。
 - `--data-dir <path>`：指定运行时数据库保存目录。此选项覆盖默认的 `.actiondock/data/` 路径，仅隔离包级与全局 SQLite 数据库。
-- `ACTIONDOCK_HOME=<path>`（环境变量）：重定向 ActionDock 用户根目录基准。用于彻底隔离全局环境配置（`profiles.json`）、包注册表（`registry.json`）与安全证书（`certs/`）。
+- `ACTIONDOCK_HOME=<path>`（环境变量）：重定向 ActionDock 用户根目录基准。用于彻底隔离全局环境配置（`profiles.json`）、包注册表（`registry.json`）、外部上游配置与快照（`upstreams.json`、`upstream-snapshots/`）、常驻服务运行态与日志（`servers/`）以及安全证书（`certs/`）。
 
 ---
 
@@ -80,6 +80,7 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
   失效来源保留清理诊断。
   损坏来源（含新扫描出的无缓存坏清单）通过宿主告警与 `registry.global` 报告。
   受限诊断不能确认归属时不暴露未授权物理路径。
+  本地体检同时校验 `~/.actiondock/upstreams.json` 与 `~/.actiondock/upstream-snapshots/<name>.json` 的一致性，缺失或损坏快照时给出 `ad upstream sync` 修复提示；并扫描当前工程 `actiondock.json` 中指向 `mcp.<name>/*` 的 `uses` 依赖，在缺失对应上游时提示执行 `ad upstream add <name>`。
 
 ---
 
@@ -89,7 +90,7 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
   ```bash
   ad list [patterns...] [-i, --intent <pattern>] [--fallback] [--no-fallback] [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--data-dir <path>] [--json]
   ```
-  检索并列出当前包、工作区或远端服务中已注册的 Action 清单。
+  检索并列出当前包、工作区、已同步外部 MCP 虚拟包（`mcp.<name>`）或远端服务中已注册的 Action 清单。针对 `mcp.<name>` 的 `ad list`、`ad describe`、`ad info` 与 `ad config -P mcp.<name>` 均基于静态快照离线运行，不发起网络握手或拉起外部进程。
 
 - 查看 Action 详情与模式规范 (`ad describe` / `ad action describe`)：
   ```bash
@@ -133,6 +134,7 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
     - stdin 源字节与最终入参序列化结果各自受默认 10MiB 上限约束。分别超限抛出 `INPUT_LIMIT_EXCEEDED` 与 `FLAT_INPUT_LIMIT_EXCEEDED`。合并字段及 JSON 转义放大也计入最终大小。非法 UTF-8 报告读取失败而非 JSON 解析失败。等待 stdin 时 Ctrl-C 可退出。
     - 管道非事务：`pipefail` 只能反映失败，不能阻止下游已写入。高风险写入建议先完整生成并校验再执行。
   - 依赖按需准备与 `--no-install`：
+    - 前台零守护进程承诺：本地 `ad run` 严格遵守「启动、执行、干净退出、不留后台进程」原则，绝不隐式拉起常驻后台守护进程。本地源码包始终在当前进程原地直跑，保留真实工作目录、终端环境变量与磁盘最新源码。当目标动作或本地动作内部 `ctx.actions.invoke` 指向 `mcp.*` 时，先探测本机 `local-shared` 是否已在线且验活通过：在线则顺路经回环 HTTP 复用其热连接池；未在线则在当前进程内直连外部上游，执行完毕后随命令一并关闭退出。
     - 仅本地 `ad run` 默认按需准备依赖。主动作与宿主包图快照中的本地子动作均支持此特性。子动作在授权后、实际首次执行调用前按需准备依赖。
     - 工程在 `actiondock.json.dependencies` 声明依赖时，CLI 先准备工程依赖并固定宿主快照。此步骤同样遵守禁装策略。仅普通 npm 依赖缺失时，未知动作不触发安装。
     - 未注入准备回调时，SDK、`ad serve`、`ad mcp` 不新增按需首装行为。既有事务崩溃恢复安装仍受 `allowInstall` 及 `ACTIONDOCK_AUTO_INSTALL` 环境变量控制。
@@ -363,17 +365,96 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
 
 ---
 
+### 外部 MCP 统一接管 (`ad upstream`)
+
+ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等虚拟包（命名格式为 `mcp.<name>`），复用 `DefaultPackageRuntime`、AES-256-GCM 凭据加密、多视图白名单与执行审计主链。系统严格分离「声明式配置」与「机器生成的同步缓存」：
+
+- 声明式配置文件：`~/.actiondock/upstreams.json`（受 `ACTIONDOCK_HOME` 重定向），兼容业界通用的 `mcpServers` 结构（含 `url` 推断为 HTTP，含 `command` 推断为 STDIO，默认 `enabled: true`）。该文件严禁写入同步时间戳、哈希或明文密钥，支持手工编辑与命令维护。
+- 工具快照缓存：`~/.actiondock/upstream-snapshots/<name>.json`，集中记录 `syncedAt`、`snapshotDigest`、`serverInfo` 与归一化后的工具元数据。`ad upstream sync` 仅重写快照缓存，不修改 `upstreams.json`。
+- 工具名确定性归一化：同步时按词边界拆分驼峰与连续大写缩写（如 `getHTMLContent` 转为 `get_html_content`，`createPR` 转为 `create_pr`，`v2.listFiles` 转为 `v2_list_files`），将点号与非法字符替换为 `_` 并折叠边缘下划线；原始名保留在 `annotations["actiondock.mcp"].originalToolName` 中供实际 `tools/call` 使用；同上游归一化重名直接拒绝并抛出 `UPSTREAM_TOOL_CONFLICT`。
+- 凭据加密与摘要驱逐：敏感请求头（`secretHeaders`）与敏感环境变量（`secretEnv`）仅在 `upstreams.json` 中声明配置键映射，实际密钥经 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 写入 `~/.actiondock/data/mcp.<name>/runtime.db` 加密保存。连接池在每次执行前校验当前生效连接参数与解密凭据的摘要，摘要变化时自动将旧连接标为退役（排空在途调用后关闭）并以新凭据重连，无需重启服务。
+- 传输与环境安全红线：HTTP 上游对非回环明文 `http://` 默认拒绝并抛出 `INSECURE_TRANSPORT`（仅显式配置 `allowInsecureHttp: true` 时豁免）；STDIO 上游仅向子进程传递最小基础系统路径与显式 `env` / 解密后 `secretEnv`，绝不透传宿主全量环境变量。反向请求桥接白名单 `allowBridge` 默认仅放行 `["progress"]`，严禁默认放行 `elicitation`、`sampling`、`roots`。
+
+- 登记外部 MCP 上游 (`ad upstream add`)：
+  ```bash
+  # 登记远端 Streamable HTTP 上游（敏感请求头映射为加密配置键）
+  ad upstream add github --url https://api.githubcopilot.com/mcp/ \
+    --header X-Client=actiondock \
+    --secret-header Authorization=AUTH_HEADER \
+    --deny-tool delete_repository --no-sync
+  ad config set AUTH_HEADER -P mcp.github --browser
+  ad upstream sync github
+
+  # 登记本机 STDIO 上游
+  ad upstream add filesystem --command npx \
+    --args -y,@modelcontextprotocol/server-filesystem,/workspace \
+    --cwd /workspace --env NODE_ENV=production \
+    --secret-env API_TOKEN=FS_API_TOKEN --idle-timeout 600000
+  ```
+  支持参数：`--url <url>`、`--header <K=V>`、`--secret-header <Header=ConfigKey>`、`--allow-insecure-http`、`--command <cmd>`、`--args <args...>`、`--cwd <dir>`、`--env <K=V>`、`--secret-env <Env=ConfigKey>`、`--allow-bridge <caps>`、`--timeout <ms>`、`--idle-timeout <ms>`、`--allow-tool <pattern>`、`--deny-tool <pattern>`、`--no-sync`。写盘后默认立即同步快照（传入 `--no-sync` 可跳过以便先录入加密凭据），若 `local-shared` 在线则主动触发刷新。
+
+- 批量脱敏导入 `mcpServers` 配置 (`ad upstream import`)：
+  ```bash
+  # 先预览导入计划与识别出的敏感凭据
+  ad upstream import ./mcp.json --dry-run
+  # 正式导入（自动剥离明文密钥并迁入 mcp.<name> 加密库）
+  ad upstream import ./mcp.json [--overwrite] [--no-sync]
+  ```
+  解析主流客户端 `mcpServers` JSON 配置，自动识别敏感请求头与环境变量并迁入对应 `mcp.<name>` 包级加密库，`upstreams.json` 仅保留键名引用。若 `local-shared` 在线则同步触发刷新。
+
+- 同步工具元数据快照 (`ad upstream sync`)：
+  ```bash
+  ad upstream sync [name]
+  ```
+  连接指定上游或全部已启用上游拉取最新工具列表，仅重写 `upstream-snapshots/<name>.json` 并输出增删改差异；若 `local-shared` 在线则触发刷新并向客户端推送目录变更通知。
+
+- 查看上游列表与详情 (`ad upstream list`)：
+  ```bash
+  ad upstream list [name] [--json]
+  ```
+  不带参数时列出全部上游脱敏摘要；传入 `<name>` 时展示该上游完整脱敏配置、快照同步状态与已同步工具数量。
+
+- 移除外部 MCP 上游 (`ad upstream remove`)：
+  ```bash
+  ad upstream remove <name>
+  ```
+  从 `upstreams.json` 移除条目，清理对应快照缓存与包级加密配置，并通知在线的 `local-shared` 驱逐旧连接与虚拟包。
+
+---
+
 ### 远程微服务与协议适配 (`ad serve`, `ad mcp`, `ad profile`)
 
 - 启动 HTTP/HTTPS 微服务 (`ad serve`)：
   ```bash
-  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [-d, --dir <path>] [--data-dir <path>]
   ```
-  将本地 ActionDock 项目作为微服务暴露。服务支持 REST 与 SSE 接口。支持通过 `-P, --package` 指定包授权白名单。支持通过 `-A, --action` 指定动作授权白名单。两份白名单取并集授权。越权访问返回 403 `ACTION_FORBIDDEN`。服务原生支持 HTTPS 协议。仅传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产机构证书。
+  将本地 ActionDock 项目作为微服务暴露。服务支持 REST、SSE 与双代次双向 MCP 接口。支持通过 `-P, --package` 指定包授权白名单。支持通过 `-A, --action` 指定动作授权白名单。两份白名单取并集授权。越权访问返回 403 `ACTION_FORBIDDEN`。服务原生支持 HTTPS 协议。仅传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产机构证书。
   - 参数说明：
+    - `-d, --dir <path>`：指定包目录或包含多个子包的工作区目录，支持多次传入。路径自身含 `actiondock.json` 按单包加载，否则扫描子目录加载全部 Action 包（同时兼容源码型 Skill 与普通 Action 包，不要求存在 `SKILL.md`）。显式传入不存在或未发现任何包的路径时立即报错退出，禁止向上回退或静默加载零个包。
+    - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代模式，可选 `dev`、`version`、`off`。`--shared` 默认开启 `version`，普通 `ad serve` 默认 `off`：
+      - `dev`：对挂载目录中的 `actiondock.json`、`actions/`、`playbooks/` 与 `package.json` 启用防抖监听（默认 300 毫秒），保存源码即触发单包无感换代，端口、MCP 会话与外部 MCP 长连接不中断，旧代次 Worker 排空在途调用后终止并彻底释放 ESM 内存。
+      - `version`：不监听零碎源码，仅在请求节流巡检（默认不小于 2 秒）发现包版本或清单摘要变动、挂载目录增删，或执行 `ad serve reload` 时触发换代；同时监听 `upstreams.json` 与 `upstream-snapshots/` 热更新 `mcp.*`。
+      - `off`：关闭热换代，保持主线程静态装载。
+    - `--shared`：以本机共享聚合模式启动 `local-shared`。未指定 `--port` 时强制绑定 `127.0.0.1:0`（内核分配空闲端口），未指定令牌时自动生成高熵随机令牌，强制关闭查询参数令牌（`allowQueryToken: false`），并将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。凡未显式传入 `--shared` 的普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用。
+    - `--exposure <mode>`：配置内嵌 MCP 端点的工具暴露模式，可选 `flat`（默认，平铺全部授权工具）或 `gateway`（四元工具检索网关模式，恒定仅注册 `search_actions`、`describe_action`、`run_action`、`read_playbook`，均受视图 `EffectiveServerPolicy` 约束）。
+    - 日志边界：前台运行的 `ad serve` 严格仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（`~/.actiondock/servers/local-shared.log` 与 `.log.1`，单文件上限 5 MiB）。
+    - 回环安全与双代次双向 MCP：服务监听回环地址时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验；CORS 自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。MCP 端点同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp` SSE、`DELETE /mcp`、与 `viewName` 严格绑定的有状态 `Mcp-Session-Id` 会话池及工具/资源/提示词全量句柄对账），并将 `ctx.progress` 实时转发为 `notifications/progress`、将 `ctx.log` 经 `ctx.mcpReq.log` 按客户端 `logging/setLevel` 推送。
     - `-P, --package <package-id>`：包授权白名单，授予所列整包当前与未来全部动作。可多次指定或使用逗号分隔。`-P '*'` 是显式全量访问标记（不支持其他通配模式），仍不自动开启管理端点。
     - `-A, --action <action-ref>`：动作授权白名单，仅接受 `packageId/actionId` 全限定精确引用。拒绝短名与通配符，可多次指定或使用逗号分隔。只想暴露 `pkg-a/read` 时只写 `-A pkg-a/read`，不要再授权整包。未声明 `-P/-A` 时默认视图没有任何授权，服务无动作可用。
     - `--views-file <path>`：指定包含虚拟投影视图配置的外部 JSON 配置文件路径。支持在单个服务监听端口上划分多个虚拟视图。各视图具备独立权限策略。合并优先级高于 `actiondock.json` 中的 `server.views`。
+
+- 管理本机常驻服务 (`ad serve ps` / `reload` / `stop` / `logs`)：
+  ```bash
+  # 列出本机活跃服务实例及可复用状态
+  ad serve ps [--json]
+  # 手工触发指定实例的热换代与上游刷新（默认 local-shared）
+  ad serve reload [name]
+  # 优雅排空并停止指定实例（默认 local-shared）
+  ad serve stop [name]
+  # 查看后台共享实例的有界轮转日志（默认 local-shared）
+  ad serve logs [name] [-n, --lines <count>]
+  ```
+  `reload` 与 `stop` 经由回环保护且 Bearer 鉴权的控制端点触发，仅接受管理令牌，拒绝查询令牌与受限视图令牌。
   - 单端口多权限与虚拟投影视图：
     - 声明方式：支持在 `actiondock.json` 的 `server.views` 声明多视图配置，或通过 `--views-file <path>` 传入外部配置文件。命令行指定的文件优先级高于清单配置。同名视图按字段覆盖合并。显式提供的字段整项替换基础侧取值。仅覆盖 `token` 等其他字段时，不移除基础视图已有的授权字段。安全字段不会丢失。
     - 权限完全隔离：在单个监听端口下划分出多个虚拟端点视图。各视图具备独立安全策略。这免去了为不同角色启动多个服务的成本。各视图拥有独立的鉴权 Token 与授权策略。系统会拦截越权调用并返回 403。
@@ -404,12 +485,20 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
 
 - 启动 Model Context Protocol 协议服务 (`ad mcp`)：
   ```bash
-  # STDIO 模式启动
-  ad mcp [-d, --dir <path>] [--package <package-id>] [--all] [--timeout <duration>]
+  # 瘦 STDIO 桥接接入本机共享聚合服务（推荐多 IDE 统一入口）
+  ad mcp --connect local-shared [--exposure flat|gateway]
+  # 独立 STDIO 模式启动（-d 可重复传入单包或多包工作区目录）
+  ad mcp [-d, --dir <path>] [--package <package-id>] [--all] [--exposure flat|gateway] [--timeout <duration>]
   # HTTP 与 SSE 模式启动
-  ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>]
+  ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-d, --dir <path>] [--exposure flat|gateway]
   ```
-  - 命令入口即授权边界：`ad mcp` 的选定执行环境由命令入口显式授权，无需另设一套普通用户模式。STDIO 与 HTTP 模式通过 `--package` 显式声明包授权白名单。`--all` 显式授权选定执行环境中的全部包。未指定 `--package` 时，命令入口也会显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主已装载能力的实际边界，也不是 Action 代码沙箱。
+  - 瘦 STDIO 桥接 (`--connect local-shared`)：自动发现已在线的 `local-shared`（校验 PID 与 `GET /health` 的 `instanceId`），未运行时持异步启动锁在后台按需拉起，并在 STDIO 与回环 HTTP `/mcp` 之间双向透传请求与持久通知流。由桥接按需拉起的 `local-shared` 在所有通知流与在途任务归零后经默认 60 秒防抖宽限期自动退出；后端意外重启换端口时，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  - 检索网关模式 (`--exposure gateway`)：替代默认的 `flat` 平铺模式，恒定仅注册四个受策略约束的元工具，避免海量工具撑爆模型上下文：
+    - `search_actions`：按 `query`、`packageId`、`tag` 检索可见动作与规程摘要，内置游标分页（默认 `limit` 20，上限 50），无过滤条件时优先返回包级概览与首页条目。
+    - `describe_action`：查询指定动作的完整入参出参 Schema 与示例。
+    - `run_action`：按完全限定引用（`packageId/actionId`）执行动作，支持实时进度、日志推送与上游多模态 `content` 原生透传。
+    - `read_playbook`：读取整包授权范围内的操作规程正文。
+  - 命令入口即授权边界：`ad mcp` 的选定执行环境由命令入口显式授权，无需另设一套普通用户模式。STDIO 与 HTTP 模式通过 `--package` 显式声明包授权白名单。`--all` 显式授权选定执行环境中的全部包。未指定 `--package` 时，命令入口也会显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主已装载能力的实际边界，也不是 Action 代码沙箱。 `-d, --dir <path>` 显式指向不存在或不含任何包的目录时立即报错退出。
 
 - 管理远端执行环境配置 (`ad profile`)：
   ```bash
@@ -441,9 +530,9 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
 
 - 注册本地包至本机路由表 (`ad link`)：
   ```bash
-  ad link [path] [-r, --recursive]
+  ad link [path] [-r, --recursive] [-w, --workspace]
   ```
-  面向本地未发布源码开发联调。命令仅更新本地注册表（`~/.actiondock/registry.json`），不修改项目依赖。工作区是包含多个 ActionDock 子包的父目录。登记后会自动扫描子包。
+  面向本地未发布源码开发联调与常驻共享服务目录挂载。命令仅更新本地注册表（`~/.actiondock/registry.json`），不修改项目依赖。工作区是包含多个 ActionDock 子包的父目录（同时支持源码型 Skill 与普通 Action 包），登记后会自动扫描子包并供 `local-shared` 启动与热换代消费。传入 `-w, --workspace` 可预先登记当前尚无子包的空工作区目录，后续落入其中的子包自动被发现。
 
   身份冲突比较有效完整包 ID 与真实目录。完整 ID 精确匹配优先于短名称。同短名称但不同完整 ID 不构成 `PACKAGE_ID_CONFLICT`。按短名称匹配到当前包时，仍校验该包完整 ID 冲突。失效路径与损坏清单不作为有效身份参与冲突。独立包清单修改 ID 后，查询按当前清单生效。链接在注册表锁内校验已有包、工作区动态子包及本次工作区内部重复。校验通过后统一同步索引。连续重命名或交换 ID 不会覆盖其他有效来源。发生冲突时不覆盖原记录，也不残留本次部分登记。后续查询与执行仍会校验动态冲突。当前工程不能静默覆盖另一份同 ID 链接包。
 

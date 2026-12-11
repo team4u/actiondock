@@ -1,8 +1,8 @@
 # 接入集成开发环境 MCP 服务
 
-ActionDock 原生支持 Model Context Protocol 规范。
-系统可直接将 Action Package 挂载为本地 STDIO 服务。
-Cursor、Windsurf 或 Claude Code 藉此获得调用工具包的能力。
+ActionDock 原生支持 Model Context Protocol 双代次规范（2026 协议与 2025 协议）。
+系统既可将本机 Action Package、源码型 Skill 与接管的外部 MCP 统一汇聚至本机共享聚合服务供多客户端复用，也支持直接以独立 STDIO 进程或远程 HTTP 视图端点挂载。
+Cursor、Windsurf 或 Claude Code 藉此获得实时进度推送、日志转发、热换代目录同步与检索网关能力。
 
 ---
 
@@ -10,6 +10,38 @@ Cursor、Windsurf 或 Claude Code 藉此获得调用工具包的能力。
 
 在对应工具的配置文件中添加服务定义。
 配置文件可使用 `~/.cursor/mcp.json` 或 Claude Desktop 的 `claude_desktop_config.json`。
+
+### 本机共享聚合服务统一接入（多客户端推荐）
+
+在多 IDE 与多客户端并存的本机开发环境中，推荐所有客户端统一配置 `ad mcp --connect local-shared`。
+瘦 STDIO 桥接会自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），并维持持久通知长流：
+
+```json
+{
+  "mcpServers": {
+    "actiondock": {
+      "command": "ad",
+      "args": ["mcp", "--connect", "local-shared"]
+    }
+  }
+}
+```
+
+当接管的 Skill 与外部 MCP 工具数量较多时，推荐开启 `--exposure gateway` 四元工具检索网关模式，避免海量工具 Schema 撑爆模型上下文：
+
+```json
+{
+  "mcpServers": {
+    "actiondock-gateway": {
+      "command": "ad",
+      "args": ["mcp", "--connect", "local-shared", "--exposure", "gateway"]
+    }
+  }
+}
+```
+
+- 按需空闲退出：由 `ad mcp --connect local-shared` 自动拉起的共享服务在所有通知流与在途任务归零后，经默认 60 秒防抖宽限期自动优雅退出；显式执行 `ad serve --shared` 启动的共享服务默认不自动退出。
+- 安全重连与副作用红线：本地源码包热换代时单宿主不重启，桥接直接透传 `list_changed` 通知；若后端意外重启导致端口与令牌变化，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
 
 ### 挂载当前项目工程及其已锁定依赖
 
@@ -78,16 +110,49 @@ Cursor、Windsurf 或 Claude Code 藉此获得调用工具包的能力。
 
 ---
 
-## 多包聚合与高级参数
+## 外部 MCP 统一接管
 
-### 聚合多个 Action Package 目录
-
-`ad mcp` 支持挂载多个工具包目录。
-重名 Action 会自动附加包名命名空间：
+除本地 Action 包外，ActionDock 还可通过 `ad upstream` 将远端 Streamable HTTP 与本机 STDIO 外部 MCP 统一纳管为 `mcp.<name>` 虚拟包，集中实现凭据加密、工具裁剪与审计：
 
 ```bash
-ad mcp -d ./examples/github-tools -d ./packages/my-custom-tools
+# 登记远端 HTTP 上游并通过浏览器安全录入加密凭据
+ad upstream add github --url https://api.githubcopilot.com/mcp/ \
+  --secret-header Authorization=AUTH_HEADER \
+  --deny-tool delete_repository --no-sync
+ad config set AUTH_HEADER -P mcp.github --browser
+ad upstream sync github
+
+# 或从现有 IDE 的 mcpServers JSON 一键脱敏导入
+ad upstream import ./mcp.json --dry-run
+ad upstream import ./mcp.json
 ```
+
+- 配置与缓存分离：声明式配置存放于 `~/.actiondock/upstreams.json`（兼容 `mcpServers` 结构，严禁存放同步时间戳或明文密钥）；同步生成的工具元数据缓存存放于 `~/.actiondock/upstream-snapshots/<name>.json`。
+- 离线自省与热重连：`ad list`、`ad describe mcp.<name>/<tool>` 与 `ad config list -P mcp.<name>` 基于静态快照离线运行。修改加密凭据后，连接池按配置与凭据摘要自动退役旧连接并重连，无需重启共享服务。
+- 传输与桥接安全边界：HTTP 上游默认拒绝非回环明文地址（抛出 `INSECURE_TRANSPORT`，仅显式配置 `allowInsecureHttp: true` 豁免）；STDIO 上游仅向子进程传递最小基础系统路径与显式声明环境，绝不透传宿主全量环境变量；上游反向请求桥接白名单 `allowBridge` 默认仅放行 `["progress"]`。
+
+---
+
+## 多包聚合、检索网关与热换代
+
+### 检索网关模式 (`--exposure gateway`)
+
+`ad mcp` 与 `ad serve` 支持 `--exposure flat`（默认，平铺全部授权工具）与 `--exposure gateway` 两种模式。`gateway` 模式恒定仅注册四个受当前视图 `EffectiveServerPolicy` 约束的正交元工具：
+
+- `search_actions`：按 `query`、`packageId`、`tag` 检索可见动作与规程摘要，内置游标分页（默认每页 20 条，单次上限 50 条），空查询优先返回包级概览与首页条目。
+- `describe_action`：查询指定动作的完整入参出参 Schema 与示例。
+- `run_action`：按完全限定引用执行目标动作，支持实时进度、日志推送与上游多模态 `content` 原生透传。
+- `read_playbook`：读取整包授权范围内的操作规程正文。
+
+### 聚合多个目录与持久化工作区
+
+`ad mcp` 与 `ad serve` 的 `-d, --dir <path>` 支持重复传入，每个路径既可指向单个 Action 包目录，也可指向包含多个子包的工作区目录（同时识别源码型 Skill 与普通 Action 包，不要求存在 `SKILL.md`）。显式传入不存在或未发现任何包的路径时立即报错退出，禁止向上回退。重名 Action 会自动附加包名命名空间：
+
+```bash
+ad mcp -d ./examples/github-tools -d ./workspace-skills
+```
+
+若希望常驻共享服务持续发现并自动热换代某个目录中的源码包，可使用 `ad link <dir> --workspace` 预先登记该工作区目录（即使当前为空目录亦可登记）。
 
 ### 挂载全局所有注册包
 
@@ -97,8 +162,10 @@ ad mcp --all
 
 ---
 
-## 异步长任务支持
+## 双代次双向通信与实时推送
 
-对于耗时较长的 Action（如大规模数据同步、编译、长时代码审查），ActionDock MCP 适配器原生支持长任务机制：
-- 客户端发起长任务后立即获得任务句柄，并进入流式等待。
-- 客户端发送取消请求时直接触发服务端的 `ctx.signal`，中止底层任务。
+ActionDock MCP 适配层基于 `@modelcontextprotocol/server` 同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp` 推送流、与 `viewName` 严格绑定的有状态 `Mcp-Session-Id` 会话池、`DELETE /mcp` 与工具/资源/提示词全量句柄对账）：
+
+- 实时进度与日志：Action 内部的 `ctx.progress.report(...)` 在客户端提供 `_meta.progressToken` 时自动转发为 `notifications/progress`；`ctx.log.*` 经 `ctx.mcpReq.log` 按会话 `logging/setLevel` 实时推送，业务代码无需改动。
+- 动态目录对账：源码包经单宿主 Worker 线程热换代或执行 `ad upstream sync` 后，服务端自动完成句柄对账并推送 `list_changed` 变更通知。
+- 长任务与协同取消：客户端发送取消请求时直接触发服务端 `ctx.signal`，中止底层执行与子进程树。

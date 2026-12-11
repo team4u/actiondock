@@ -58,9 +58,14 @@ Action 运行系统命令时可调起外部操作系统进程。
   - 原子写入与权限保护：私钥文件创建时配置权限 `0o600`（仅当前用户读写），证书目录配置 `0o700`。写入过程配合原子重命名操作，防止并发竞争损坏私钥。
   - 临期自动轮换：加载本地缓存证书时解析过期时间与备用名称。剩余有效期小于 7 天或当前主机未包含在证书中时，系统自动重新签发并更新缓存。
   - 客户端传输断言防御：请求携带鉴权令牌且目标为非回环明文 HTTP 时，客户端默认阻断并返回错误。调用方须启用 HTTPS 或传入豁免选项（`-k, --insecure` 或 `--allow-insecure-http`）。
-- CORS 严格白名单机制：
-  - 系统默认关闭跨域资源共享，防范未经允许的前端站点发起请求。
-  - 仅当启动参数显式配置来源白名单时，服务端才返回跨域响应头。
+- CORS 严格白名单与回环防 DNS Rebinding 机制：
+  - 系统默认关闭跨域资源共享，仅当启动参数显式配置来源白名单时返回跨域响应头。
+  - CORS 响应头自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version`，并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。
+  - 监听回环地址（`localhost`、`127.0.0.1`、`[::1]`）时，服务端对 REST 路由与 `/mcp` 端点强制执行零依赖 `Host` 与 `Origin` 校验，拒绝非回环 `Host`、畸形来源与 `null` 来源，防范 DNS Rebinding 攻击。
+  - 2025 有状态 MCP 会话严格将 `Mcp-Session-Id` 绑定至创建时的 `viewName`，跨视图复用会话直接返回 403 或 404。
+- 公网默认隔离与本机共享实例边界：
+  - 普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用；仅 `ad serve --shared` 与 `ad mcp --connect local-shared` 注册 `local-shared`（`reusable: true`），强制绑定 `127.0.0.1:0`、自动启用高熵令牌鉴权并强制关闭查询参数令牌（`allowQueryToken: false`）。
+  - 本机共享运行态文件 `~/.actiondock/servers/local-shared.json` 在 Unix 平台以 `0600` 权限原子写入，后台轮转日志严格限制为双文件 5 MiB 上限；控制端点 `POST /_control/reload` 与 `POST /_control/stop` 仅接受回环来源与管理级 Bearer 令牌。
 - 访问白名单机制：
   - 支持通过全局参数（`-P, --package` 与 `-A, --action`）声明授权。支持通过虚拟视图配置（`packageAllowlist` 与 `actionAllowlist`）声明授权。
   - 两份白名单取并集。`packageAllowlist` 授予整包能力。`actionAllowlist` 以全限定精确引用补充单动作授权。
@@ -107,8 +112,13 @@ Action 运行系统命令时可调起外部操作系统进程。
 ## 本地凭据与存储安全
 
 - 物理文件系统权限保护：
-  - 存储连接凭据与访问令牌的配置文件（`~/.actiondock/profiles.json`）创建时配置 `0o600` 权限。
+  - 存储连接凭据与访问令牌的配置文件（`~/.actiondock/profiles.json`）以及本机共享服务运行态文件（`~/.actiondock/servers/<name>.json`）创建时配置 `0o600` 权限。
   - 仅当前系统用户具备读写权限，防止其他用户读取。
+- 外部 MCP 上游安全边界：
+  - 配置与缓存分离：`~/.actiondock/upstreams.json` 仅存声明式配置，严禁落盘明文密钥与同步状态；敏感请求头（`secretHeaders`）与敏感环境变量（`secretEnv`）仅保存配置键映射，实际密钥经 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 写入对应包级加密库（AES-256-GCM）。凭据变更后连接池按配置与凭据摘要自动退役旧连接并重连。
+  - 传输与进程环境隔离：HTTP 上游默认阻断非回环明文 `http://`（抛出 `INSECURE_TRANSPORT`，仅显式配置 `allowInsecureHttp: true` 豁免）；STDIO 上游仅向子进程传递最小基础系统路径与显式 `env` / 解密后 `secretEnv`，绝不透传宿主全量环境变量。
+  - 反向请求白名单与防串会话门禁：`allowBridge` 默认仅放行 `["progress"]`，严禁默认放行 `elicitation`、`sampling`、`roots`。反向桥接通过显式 `Map<requestId, BridgeSession>` 关联（不引入 `AsyncLocalStorage`）；启用高危反向能力时，STDIO 上游施加单并发互斥锁，HTTP 上游在归属不明确时立即拒绝，杜绝跨会话串路由。
+  - 副作用零重放红线：已发出的外部 MCP 调用或跨进程调用在断链或超时后一律返回 `SERVICE_RESULT_UNKNOWN`，严禁自动重试或静默重放。
 - 环境变量安全引用：
   - 配置文件支持通过 `tokenEnv` 声明关联环境变量名。
   - 系统在运行时动态提取令牌，避免将明文密钥写入磁盘。

@@ -85,8 +85,20 @@ npx skills remove <skill-name>
 - 不盲目安装远端源码：纯远端依赖通过 `uses` 与命名绑定使用。用户无需执行 `ad add` 或 `ad link` 把其实现复制到本机。若显式绑定了本地备用实现，该实现才需要在调用方宿主可用。
 - 出错后定位正确环境：结合父任务日志及错误详情中的字段定位。字段包括 `profile`、`remoteRunId`、`requestId` 与 `resultUnknown`。在对应远端查询执行记录。不能拿父任务的请求标识代替子调用标识。
 - 不把失败等同于未执行：远端超时或断链时，系统不自动重跑有副作用的操作。父任务取消后不启动备用调用。
+- 技能依赖外部 MCP 上游时：导出的技能资产与交付产物绝不包含开发机的 `upstreams.json`、工具快照、加密凭据或运行态文件。若目标技能在 `actiondock.json` 的 `uses` 中引用了 `mcp.<name>/*`，运行 `ad doctor` 可直接定位缺失的上游或快照，并按提示在目标机执行 `ad upstream add <name>`、录入加密配置及 `ad upstream sync` 完成恢复。
 
 完整配置与调用示例见 [action-bindings.md](action-bindings.md)。遇到实际错误再查阅 [troubleshooting.md](troubleshooting.md)。
+
+---
+
+## 外部 MCP 统一接管与前台调用边界
+
+当本机或团队需要统一管理多个外部 Streamable HTTP 或 STDIO MCP 服务时，可通过 `ad upstream` 将其接管为 `mcp.<name>` 虚拟包，集中完成凭据加密、工具裁剪与审计：
+
+- **配置与快照分离**：用户维护的声明式配置位于 `~/.actiondock/upstreams.json`（兼容标准 `mcpServers` 结构，不存同步状态与明文密钥）；机器同步的工具元数据缓存位于 `~/.actiondock/upstream-snapshots/<name>.json`。
+- **一键导入与凭据加密**：可通过 `ad upstream import ./mcp.json --dry-run` 预览主流客户端配置导入计划，正式导入时自动剥离明文密钥并迁入 `mcp.<name>` 加密数据库；日常也可通过 `ad upstream add` 登记并配合 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 录入密钥。凭据更新后，连接池按凭据摘要自动退役旧连接并重连，无需重启服务。
+- **离线自省与安全默认**：`ad list`、`ad describe mcp.<name>/<tool>` 与 `ad config list -P mcp.<name>` 基于静态快照离线运行，不会拉起子进程或发起网络请求。HTTP 上游默认阻断非回环明文传输（`INSECURE_TRANSPORT`），STDIO 上游仅传递最小基础环境变量与显式声明环境，`allowBridge` 默认仅放行 `["progress"]`。
+- **前台零守护进程承诺**：执行 `ad run` 时，本地源码包始终在当前进程原地直跑，绝不隐式拉起后台守护进程；若直接调用 `mcp.<name>/<tool>` 或本地 Skill 内部 `ctx.actions.invoke("mcp.*")`，命令行会优先探测已在线的 `local-shared` 并顺路复用其热连接池，未在线则在当前进程内直连外部上游并在退出时干净关闭。
 
 ---
 
@@ -99,7 +111,7 @@ npx skills remove <skill-name>
   - 当前项目生效：`<project-root>/.claude/skills/<skill-name>`
 - **Cursor 与 Windsurf**：
   - 技能文件目录：`<project-root>/.cursor/skills/<skill-name>`
-  - MCP 协议原生挂载：本地在 `mcp.json` 中配置 `"command": "ad", "args": ["mcp", "--all"]`，远端服务可通过专属虚拟视图 MCP 端点接入。
+  - MCP 协议原生挂载：多客户端本机推荐在 `mcp.json` 中统一配置 `"command": "ad", "args": ["mcp", "--connect", "local-shared"]`（工具较多时附加 `"--exposure", "gateway"`）；独立全局挂载可使用 `["mcp", "--all"]`，远端服务可通过专属虚拟视图 MCP 端点接入。
 - **Antigravity 与 Gemini CLI**：
   - 用户全局生效：`~/.gemini/antigravity-cli/skills/<skill-name>`
   - 工作区生效：`<workspace-root>/.gemini/skills/<skill-name>`
@@ -109,11 +121,14 @@ npx skills remove <skill-name>
 
 ### MCP 协议原生挂载
 
-智能体客户端与开发环境支持 MCP 协议时，可通过本地进程或远程服务接入工具能力：
+智能体客户端与开发环境支持 MCP 协议时，可通过本机共享聚合服务、独立本地进程或远程服务接入工具能力：
 
-- **本地 STDIO 挂载**：在客户端配置文件（如 `mcp.json`）中指定启动命令与参数。例如 `"command": "ad", "args": ["mcp", "--all"]`。
-- **远程专属虚拟视图挂载**：在多权限环境下，智能体可通过 HTTP 或 SSE 连接微服务的专属视图端点。例如 `http://host:port/views/:viewName/mcp`。请求头需携带视图对应的鉴权 Token。
-- **纯净工具集隔离保障**：专属视图端点在工具发现与执行阶段均由统一策略守卫把关。端点仅向智能体显示授权白名单内的工具集。这杜绝了工具列表抖动与元数据泄露。
+- **本机共享服务瘦桥接（多 IDE 推荐）**：所有本机 IDE 统一配置 `"command": "ad", "args": ["mcp", "--connect", "local-shared"]`。瘦桥接自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），维持持久通知长流并在本地 Skill 热换代或上游同步时实时推送 `list_changed`。按需拉起的 `local-shared` 在全部通知流与在途任务归零后经默认 60 秒宽限期优雅退出；后端意外重启时，桥接仅对尚未发出的新请求透明重连并补发 `list_changed`，在途 `tools/call` 断链则立即返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
+- **检索网关模式防上下文膨胀**：接管大量外部 MCP 与 Skill 时，可在 `ad mcp` 或 `ad serve` 上追加 `--exposure gateway`（默认 `flat` 平铺）。网关模式恒定仅暴露四个受视图策略约束的正交元工具：`search_actions`（支持关键词、包名、标签过滤与游标分页，默认 20 条、上限 50 条）、`describe_action`、`run_action`（支持实时进度、日志推送与上游多模态 `content` 原生透传）与 `read_playbook`。
+- **源码工作区持久化与热换代**：对存放源码型 Skill 或普通 Action 包的目录执行 `ad link <dir> --workspace` 后，`local-shared` 在 `--reload version`（默认）或 `--reload dev` 下通过单宿主按包代次隔离的 `node:worker_threads` 无感换代，端口、MCP 会话与外部长连接不中断。临时启动亦可在 `ad serve` 或 `ad mcp` 中多次传入 `-d <dir>` 加载单包或工作区目录。
+- **独立本地 STDIO 挂载**：在客户端配置文件（如 `mcp.json`）中直接指定 `"command": "ad", "args": ["mcp", "--all"]` 或项目目录内的 `["mcp"]`。
+- **远程专属虚拟视图与双代次双向通信**：智能体可通过 HTTP 接入微服务根端点 `/mcp` 或专属视图端点 `/views/:viewName/mcp`（请求头携带 `Authorization: Bearer <token>`）。服务端同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp` SSE、`DELETE /mcp`、与 `viewName` 严格绑定的有状态 `Mcp-Session-Id` 会话池与工具/资源/提示词全量句柄对账），并将 Action 的 `ctx.progress` 与 `ctx.log` 实时推送给客户端。
+- **纯净工具集隔离保障**：专属视图端点在工具发现与执行阶段均由统一策略守卫把关，拒绝跨视图复用 `Mcp-Session-Id`，并默认在回环监听时启用 `Host`/`Origin` 防 DNS Rebinding 校验。这杜绝了工具列表抖动与元数据泄露。
 
 ---
 

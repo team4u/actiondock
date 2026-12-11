@@ -128,6 +128,19 @@ ActionDock 采用确定性的结构化错误体系。HTTP 接口与 CLI 的 `--j
 
 ---
 
+### 外部 MCP 上游与双向共享网关
+
+| 错误代码 | HTTP 状态码 | 产生原因 | 排查与修复建议 |
+| :--- | :---: | :--- | :--- |
+| `UPSTREAM_NOT_FOUND` | 404 | 指定外部 MCP 上游未在 `~/.actiondock/upstreams.json` 中登记。 | 请求未发出。执行 `ad upstream add <name>` 登记上游，或执行 `ad upstream list` 查看已登记列表。 |
+| `UPSTREAM_SNAPSHOT_MISSING` | 503 | 上游工具快照 `~/.actiondock/upstream-snapshots/<name>.json` 缺失或损坏。 | 请求未发出。执行 `ad upstream sync`（或 `ad upstream sync <name>`）拉取并重建工具快照。 |
+| `UPSTREAM_TOOL_CONFLICT` | 409 | 同一外部 MCP 上游的工具名经确定性归一化后发生重名碰撞。 | 同步阶段拦截。在 `upstreams.json` 中调整 `toolFilter` 排除冲突工具后重新执行 `ad upstream sync`。 |
+| `UPSTREAM_UNAVAILABLE` | 502 | 外部 HTTP 建连、MCP 握手或 STDIO 子进程启动失败。 | 请求未送达上游。核验地址、命令、网络连通性与加密凭据（`ad upstream list`、`ad config list -P mcp.<name>`）后重试。 |
+| `UPSTREAM_TOOL_ERROR` | 502 | 外部 MCP 上游明确返回 `isError: true` 业务错误。 | 查阅透传错误文本并执行 `ad describe mcp.<name>/<action>` 核对入参契约，不自动重试。 |
+| `SERVICE_RESULT_UNKNOWN` | 502 | 远端服务、外部 MCP 上游或 `local-shared` 在请求已发出后发生断链或响应超时，结果状态未知。 | 远端执行状态未知，严禁自动重试或静默重放有副作用调用；先在远端系统核验状态再决定是否人工重试。 |
+
+---
+
 ### 网络、鉴权与通用服务
 
 | 错误代码 | HTTP 状态码 | 产生原因 | 排查与修复建议 |
@@ -137,4 +150,5 @@ ActionDock 采用确定性的结构化错误体系。HTTP 接口与 CLI 的 `--j
 | `SERVER_ERROR` | 500 | HTTP 服务内部未捕获的常规错误。 | 校验服务端日志排查详细错误。 |
 | `TIMEOUT` | 504 | 远程网络调用等待服务端响应超时。 | 校验网络连通性或调大远程客户端超时。 |
 | `NETWORK_ERROR` | 502 | 无法连接远程服务。 | 校验服务端监听地址、端口与网络连通性。 |
+| `INSECURE_TRANSPORT` | 400 | 携带凭据请求非回环明文 HTTP 服务，或配置了非回环明文外部 HTTP MCP 上游且未显式豁免。 | 优先改用 HTTPS；仅在内网受控环境通过 `--allow-insecure-http` 或 `allowInsecureHttp: true` 显式豁免。 |
 | `CAPABILITY_UNAVAILABLE` | 409 | 请求了目标服务未启用或不支持的能力。 | 校验服务端能力声明与调用模式。 |

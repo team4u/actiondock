@@ -36,6 +36,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 - **虚拟投影视图独立令牌**：每个虚拟视图可声明独立的鉴权令牌。访问命名空间端点必须提供匹配的令牌。访问根路径端点时，服务端自动识别令牌归属的视图。
 - **防时序侧信道攻击**：令牌校验采用常数时间比对算法（`crypto.timingSafeEqual`）。系统遍历已注册视图执行比对，防范时序侧信道攻击。
 - **未授权拦截**：配置了令牌但客户端未提供凭据时，服务端拒绝请求。服务端返回 401 与 `UNAUTHORIZED` 错误。
+- **回环防 DNS Rebinding 与 MCP CORS 头**：当服务端监听回环地址（`127.0.0.1`、`localhost`、`::1`）时，自动校验请求 `Host` 与非空 `Origin`（拒绝非回环 `Host`、畸形 `Origin` 与 `null` 来源，放行回环来源及显式 `corsOrigins` 白名单），同时覆盖 REST 路由与 `/mcp` 端点。CORS 响应头放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version`，并设置 `Access-Control-Expose-Headers: Mcp-Session-Id`。`local-shared` 模式强制禁用查询参数令牌。
 
 ### 视图授权语义
 
@@ -76,11 +77,19 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     "ok": true,
     "status": "healthy",
     "version": "2.8.0",
+    "instanceId": "8f2a9c10-...",
     "timestamp": "2026-09-12T10:00:00.000Z",
     "uptime": 3600.5
   }
   ```
-  （若服务端启动时开启了 `--expose-debug-info`，响应中额外包含 `projectRoot` 字段）。
+  配置实例标识时返回 `instanceId`，供本机共享服务发现流程结合 `PID` 做防复用验活（若服务端启动时开启了 `--expose-debug-info`，响应中额外包含 `projectRoot` 字段）。
+
+### 本机运维控制端点 (`POST /_control/reload` 与 `POST /_control/stop`)
+
+面向 `ad serve reload`、`ad serve stop` 与 `ad upstream sync` 的受保护控制接口：
+
+- 请求方式：`POST /_control/reload`（触发热换代与外部上游刷新）与 `POST /_control/stop`（触发优雅排空停机）。
+- 安全边界：仅允许回环来源访问，强制校验管理级 Bearer 令牌，拒绝查询参数令牌、受限视图令牌以及 `/views/:viewName/_control/*` 路径。
 
 ### 环境体检诊断 (`GET /api/v2/doctor`)
 
@@ -598,17 +607,25 @@ ActionDock 核心客户端对远端配置响应执行统一归一化处理：
 
 ## 模型上下文协议网关端点
 
-ActionDock 服务端内嵌支持标准 MCP 协议端点，便于 AI 智能体通过网络直接发现并调度工具能力：
+ActionDock 服务端内嵌支持双代次双向 MCP 协议端点，同时兼容 2026 协议与 2025 存量客户端：
 
-### 统一根 MCP 端点 (`POST /mcp`)
+- **双代次自动分流**：
+  - 2026 协议：支持 `subscriptions/listen` 订阅目录变更与 `responseMode: "auto"` 自动 SSE 升级。
+  - 2025 协议：支持 `POST /mcp` 初始化与调用、`GET /mcp` SSE 推送长流、`DELETE /mcp` 主动销毁会话，以及基于 `Mcp-Session-Id` 的有状态会话池与工具/资源/提示词全量句柄对账。
+- **实时双向推送**：工具执行期间自动将 `ctx.progress` 转发为 `notifications/progress`（客户端提供 `_meta.progressToken` 时），并将 `ctx.log` 经 `ctx.mcpReq.log` 按客户端 `logging/setLevel` 推送。
+- **暴露模式**：支持 `--exposure flat`（默认，平铺全部授权工具）与 `--exposure gateway`（四元工具检索网关：`search_actions`、`describe_action`、`run_action`、`read_playbook`），并原生透传外部上游多模态 `content` 数组。
+- **回环保护与 CORS**：回环监听时启用 `Host`/`Origin` 防 DNS Rebinding 校验，并合并输出 `Access-Control-Expose-Headers: Mcp-Session-Id`。
 
-- 请求方式：`POST`（支持 Streamable HTTP 与 SSE 通信）
+### 统一根 MCP 端点 (`POST / GET / DELETE /mcp`)
+
+- 请求方式：`POST`、`GET`（2025 SSE 推送流）与 `DELETE`（2025 会话销毁）。
 - 鉴权说明：需携带当前生效的 Bearer 令牌。
 - 策略约束：继承全局策略或匹配的视图策略。`tools/list` 仅返回授权范围内的工具。`tools/call` 严格校验授权。
 
-### 虚拟视图专属 MCP 端点 (`POST /views/:viewName/mcp`)
+### 虚拟视图专属 MCP 端点 (`POST / GET / DELETE /views/:viewName/mcp`)
 
-- 请求方式：`POST`（支持 Streamable HTTP 与 SSE 通信）
+- 请求方式：`POST`、`GET` 与 `DELETE`。
 - 鉴权说明：需携带与 `:viewName` 视图匹配的 Bearer 令牌。
+- 会话与视图强绑定：携带 `Mcp-Session-Id` 时服务端严格校验会话归属的 `viewName`，跨视图复用会话直接返回 403 或 404。
 - 策略约束：严格限定在视图的授权范围内。单动作授权包的规程不得通过 MCP 资源与提示暴露，未授权工具不可调用。
 - 视图禁用状态：若目标视图配置了 `enableMcp: false`，服务端拒绝连接并返回 404 与 `NOT_FOUND` 错误。
