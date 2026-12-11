@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
@@ -418,15 +418,25 @@ async function linkSinglePackageUnderLock(
 export async function linkPackage(
   targetPath: string = process.cwd(),
   customHome?: string,
-  options?: { recursive?: boolean }
+  options?: { recursive?: boolean; workspace?: boolean }
 ): Promise<LinkResult> {
   const filePath = getRegistryFilePath(customHome);
   ensureRegistryDir(filePath);
   const absPath = resolve(targetPath);
+
+  if (options?.workspace) {
+    if (!existsSync(absPath) || !statSync(absPath).isDirectory()) {
+      throw new ActionDockError(
+        MANIFEST_NOT_FOUND,
+        `Cannot link workspace: directory does not exist or is not a directory: '${absPath}'`
+      );
+    }
+  }
+
   const directHasConfig = existsSync(join(absPath, "actiondock.json"));
 
-  // 如果当前目录直接包含 actiondock.json 且未强制递归，按单包链接
-  if (directHasConfig && !options?.recursive) {
+  // 如果当前目录直接包含 actiondock.json 且未强制递归或工作区模式，按单包链接
+  if (directHasConfig && !options?.recursive && !options?.workspace) {
     const config = loadProjectConfig(absPath);
     return await withRegistryLock(filePath, () =>
       linkSinglePackageUnderLock(customHome, config, absPath, (oldEntry) =>
@@ -437,10 +447,11 @@ export async function linkPackage(
 
   // 尝试扫描子目录发现多个 ActionDock 子项目（Workspace 模式）；
   // 门槛以「发现子项目根目录」为准而非「配置可加载」，即使全部子项目配置损坏
-  // 也仍注册 workspace（与旧版行为一致，避免边缘场景下静默落入父级回退分支）
+  // 也仍注册 workspace（与旧版行为一致，避免边缘场景下静默落入父级回退分支）；
+  // 显式传 workspace: true 时允许预链接尚未包含任何子包的空目录作为工作区。
   const discoveredRoots = discoverProjects(absPath);
 
-  if (discoveredRoots.length > 0) {
+  if (discoveredRoots.length > 0 || options?.workspace) {
     return await withRegistryLock(filePath, async () => {
       const registry = await loadRegistryAsync(customHome);
       const candidates: Array<{ config: ProjectConfig; root: string }> = [];
