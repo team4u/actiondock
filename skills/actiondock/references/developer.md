@@ -337,8 +337,9 @@ await ctx.actions.invoke("pricing/quote", input, { binding: "fallback" });
 在 `ad serve --reload dev` 或 `ad serve --shared`（默认 `--reload version`）模式下，服务端保持单进程、单 `ActionDockHost` 与单 SQLite 持有者，仅将本地源码包的加载与执行隔离在按包代次划分的 `node:worker_threads` 工作线程中，彻底解决 Node.js ESM 模块缓存不可卸载问题：
 
 - **开发期与分发期双模式触发**：
-  - 开发调试时可使用 `ad serve -d <dir> --reload dev`（`-d` 可重复指定单包或工作区目录），对 `actiondock.json`、`actions/`、`playbooks/` 与 `package.json` 启用防抖监听（默认 300 毫秒），保存源码即触发目标包热换代，无需递增版本号。
+  - 开发调试时可使用 `ad serve -d <dir> --reload dev`（`-d` 可重复指定单包或工作区目录；仅需 MCP 协议面时可加 `--mcp-only` 关闭 `/api/v2/*`），对 `actiondock.json`、`actions/`、`playbooks/` 与 `package.json` 启用防抖监听（默认 300 毫秒），保存源码即触发目标包热换代，无需递增版本号。需要独立隔离的 STDIO 调试进程时使用 `ad mcp -d .` 或 `ad mcp --standalone`（不带目标参数的 `ad mcp` 默认桥接至 `local-shared`）。
   - 分发运行期使用 `--reload version`（`local-shared` 默认），通过 `ad link <dir> --workspace` 登记源码型 Skill 或普通 Action 包工作区，仅在请求节流巡检（默认不小于 2 秒）检测到版本或清单摘要变动、目录增删或收到 `ad serve reload` 时换代，同时监听 `upstreams.json` 与 `upstream-snapshots/` 热更新 `mcp.*`。
+  - 编程式挂载 HTTP MCP 统一使用 `@actiondock/core/server` 的 `startActionDockServer`（可配置 `mcpOnly: true`）配合 `@actiondock/mcp` 导出的 `createDualEraMcpHttpHandler`，单实例在根路径及 `/views/<view>` 下同时提供 `/mcp`、`/mcp/flat` 与 `/mcp/gateway` 并共享同一 `InMemoryServerEventBus`。
 - **单包零阻塞换代与故障隔离**：
   - 换代仅影响发生变化的包，监听端口、MCP 会话、外部 MCP 长连接池与其余健康包均不中断；新请求路由至新代次 `Worker`，旧代次 `Worker` 在排空在途慢任务后调用 `worker.terminate()` 释放 V8 与 ESM 内存，同时向 MCP 客户端推送工具、资源与提示词变更通知。
   - 若某包在更新时出现 `actiondock.json` 损坏或语法错误，新代次预检失败后自动保留旧健康代次继续服务；同一包连续 `Worker` 崩溃达到阈值（默认 3 次）后进入熔断态并暴露明确诊断。

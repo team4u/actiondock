@@ -72,9 +72,13 @@ cat input.json | ad run sample.greet --input-file -
 ad test
 ```
 
-- 启动为 MCP 协议服务：
+- 接入 MCP 协议 STDIO 入口（默认桥接本机共享聚合服务 `local-shared`，也支持 `-p`/`-s` 远端桥接或 `-d .`/`--standalone` 独立隔离进程）：
 ```bash
+# 默认桥接本机 local-shared（支持附加 --exposure gateway）
 ad mcp
+
+# 以独立隔离 STDIO 进程挂载当前工程目录
+ad mcp -d .
 ```
 
 - 导出为便携式 Agent Skill 资产：
@@ -115,7 +119,7 @@ ad pack
 
 - 严格目标定位：通过 `-P, --package <id|path>` 指定目标包。系统严格区分物理路径与注册表包标识符。若目标不存在，系统不向当前或父级目录回退，直接退出并报告参数校验错误。
 - 多目标检索契约：执行多目标检索（如 `ad info` 或 `ad list`）且无匹配项时，机器模式返回空数组结构。命令以状态码 0 退出，不因空搜索产生中断。
-- 服务端细粒度白名单：通过 `ad serve` 启动微服务时，支持通过 `-P, --package <package-id>` 与 `-A, --action <action-ref>` 分别指定包白名单与动作白名单。参数支持短名与全限定名，可多次指定或逗号分隔。同时配置两者时系统取权限交集。服务端阻断未授权动作的调阅与执行，返回 403 错误（错误码 `ACTION_FORBIDDEN`）。系统同步过滤历史执行记录与 MCP 协议工具暴露。
+- 服务端细粒度白名单与多暴露模式：`ad serve` 是唯一的 HTTP 与 MCP 服务端（支持 `--mcp-only` 禁用 `/api/v2/*` 且与 `--shared` 互斥），同时暴露 `/mcp`、`/mcp/flat`、`/mcp/gateway` 及视图子路径并共享同一事件总线。启动时可通过 `-P, --package <package-id>` 与 `-A, --action <action-ref>` 分别指定包白名单与动作白名单（`-A` 仅接受全限定名），两份白名单取并集授权。服务端阻断未授权动作的调阅与执行，返回 403 错误（错误码 `ACTION_FORBIDDEN`）。系统同步过滤历史执行记录与 MCP 协议工具暴露。
 
 ### Action 执行入参契约
 
@@ -194,8 +198,9 @@ $data | ConvertTo-Json -Depth 100 | ad run complex-action --input-file -
 | `ad export skill` | 导出 Agent Skill 资产（默认单包源码浅导出，支持 `--standalone` 免全局工具自包含导出与 `--bundle-deps` 物化依赖） |
 | `ad link` / `unlink` | 注册或注销工作区全局路由与符号链接 |
 | `ad profile` | 管理远程执行节点凭证与环境配置 |
-| `ad serve` | 启动远程 HTTP/HTTPS 执行调度微服务。支持 `-P` 与 `-A` 白名单权限控制，原生支持 `--https` 证书。 |
-| `ad mcp` | 以 STDIO 或 HTTP 协议启动 MCP 服务 |
+| `ad upstream` | 统一接管外部 HTTP 与 STDIO MCP 服务为 `mcp.*` 虚拟包（`add` / `import` / `sync` / `list` / `remove`） |
+| `ad serve` | 唯一的 HTTP/HTTPS 与双代次 MCP 服务端，同时暴露 `/mcp`、`/mcp/flat`、`/mcp/gateway` 及视图端点（支持 `--mcp-only`、`--shared`、`--reload`、`--exposure`、`-P`/`-A` 白名单、`--https` 与 `ps`/`reload`/`stop`/`logs`） |
+| `ad mcp` | 唯一的 MCP STDIO 入口（默认桥接本机 `local-shared`，支持 `-p`/`-s` 远端桥接与 `-d`/`-P`/`--all`/`--standalone` 独立隔离进程，支持 `--exposure flat\|gateway`） |
 
 ---
 

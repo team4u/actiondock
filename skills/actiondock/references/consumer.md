@@ -111,7 +111,7 @@ npx skills remove <skill-name>
   - 当前项目生效：`<project-root>/.claude/skills/<skill-name>`
 - **Cursor 与 Windsurf**：
   - 技能文件目录：`<project-root>/.cursor/skills/<skill-name>`
-  - MCP 协议原生挂载：多客户端本机推荐在 `mcp.json` 中统一配置 `"command": "ad", "args": ["mcp", "--connect", "local-shared"]`（工具较多时附加 `"--exposure", "gateway"`）；独立全局挂载可使用 `["mcp", "--all"]`，远端服务可通过专属虚拟视图 MCP 端点接入。
+  - MCP 协议原生挂载：多客户端本机推荐在 `mcp.json` 中统一配置 `"command": "ad", "args": ["mcp"]`（工具较多时配置 `["mcp", "--exposure", "gateway"]`）；接入远端服务或专属虚拟视图可使用 `["mcp", "-p", "<profile>"]` 或 `["mcp", "-s", "<url>"]`；独立本地隔离挂载可使用 `["mcp", "-d", "<dir>"]`、`["mcp", "-P", "<pkg>"]`、`["mcp", "--all"]` 或 `["mcp", "--standalone"]`。
 - **Antigravity 与 Gemini CLI**：
   - 用户全局生效：`~/.gemini/antigravity-cli/skills/<skill-name>`
   - 工作区生效：`<workspace-root>/.gemini/skills/<skill-name>`
@@ -123,12 +123,13 @@ npx skills remove <skill-name>
 
 智能体客户端与开发环境支持 MCP 协议时，可通过本机共享聚合服务、独立本地进程或远程服务接入工具能力：
 
-- **本机共享服务瘦桥接（多 IDE 推荐）**：所有本机 IDE 统一配置 `"command": "ad", "args": ["mcp", "--connect", "local-shared"]`。瘦桥接自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），维持持久通知长流并在本地 Skill 热换代或上游同步时实时推送 `list_changed`。按需拉起的 `local-shared` 在全部通知流与在途任务归零后经默认 60 秒宽限期优雅退出（桥接路径固定为默认值，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）；后端意外重启时，桥接仅对尚未发出的新请求透明重连并补发 `list_changed`，在途 `tools/call` 断链则立即返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
+- **本机共享服务瘦桥接（多 IDE 默认入口）**：所有本机 IDE 统一配置 `"command": "ad", "args": ["mcp"]`（或 `["mcp", "--exposure", "gateway"]`）。未传 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone` 时，无论当前工作目录为何，瘦桥接均自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），维持持久通知长流并在本地 Skill 热换代或上游同步时实时推送 `list_changed`。不同 IDE 可通过 `/mcp/flat` 与 `/mcp/gateway` 同时复用同一 `local-shared` 实例。按需拉起的 `local-shared` 在全部通知流与在途任务归零后经默认 60 秒宽限期优雅退出（需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）；后端意外重启时，桥接仅对尚未发出的新请求透明重连并补发 `list_changed`，在途 `tools/call` 断链则立即返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
+- **远端服务与虚拟视图 STDIO 桥接**：客户端若仅支持 STDIO 而目标部署在远端 `ad serve`（含 `/views/<view>` 专属虚拟视图），可配置 `"command": "ad", "args": ["mcp", "-p", "<profile>"]` 或 `["mcp", "-s", "<url>", "--exposure", "gateway"]`。桥接跳过本机运行态与启动锁，对非回环明文 HTTP 强制拦截（`INSECURE_TRANSPORT`），在远端不支持 `/mcp/gateway` 返回 404 时显式报错不降级，并严禁与 `-d`/`-P`/`--all`/`--standalone`/`--data-dir` 混用。
 - **检索网关模式防上下文膨胀**：接管大量外部 MCP 与 Skill 时，可在 `ad mcp` 或 `ad serve` 上追加 `--exposure gateway`（默认 `flat` 平铺）。网关模式恒定仅暴露四个受视图策略约束的正交元工具：`search_actions`（支持关键词、包名、标签过滤与游标分页，默认 20 条、上限 50 条）、`describe_action`、`run_action`（支持实时进度、日志推送与上游多模态 `content` 原生透传）与 `read_playbook`。
 - **源码工作区持久化与热换代**：对存放源码型 Skill 或普通 Action 包的目录执行 `ad link <dir> --workspace` 后，`local-shared` 在 `--reload version`（默认）或 `--reload dev` 下通过单宿主按包代次隔离的 `node:worker_threads` 无感换代，端口、MCP 会话与外部长连接不中断。临时启动亦可在 `ad serve` 或 `ad mcp` 中多次传入 `-d <dir>` 加载单包或工作区目录。
-- **独立本地 STDIO 挂载**：在客户端配置文件（如 `mcp.json`）中直接指定 `"command": "ad", "args": ["mcp", "--all"]` 或项目目录内的 `["mcp"]`。
-- **远程专属虚拟视图与双代次双向通信**：智能体可通过 HTTP 接入微服务根端点 `/mcp` 或专属视图端点 `/views/:viewName/mcp`（请求头携带 `Authorization: Bearer <token>`）。服务端同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp` SSE、`DELETE /mcp`、与 `viewName` 严格绑定的有状态 `Mcp-Session-Id` 会话池与工具/资源/提示词全量句柄对账），并将 Action 的 `ctx.progress` 与 `ctx.log` 实时推送给客户端。
-- **纯净工具集隔离保障**：专属视图端点在工具发现与执行阶段均由统一策略守卫把关，拒绝跨视图复用 `Mcp-Session-Id`，并默认在回环监听时启用 `Host`/`Origin` 防 DNS Rebinding 校验。这杜绝了工具列表抖动与元数据泄露。
+- **本地独立隔离 STDIO 挂载**：需要与当前客户端同生共死且不接入 `local-shared` 时，在 `mcp.json` 中显式指定 `["mcp", "-d", "<dir>"]`（或配合 `cwd` 使用 `["mcp", "-d", "."]` / `["mcp", "--standalone"]`）、`["mcp", "-P", "<pkg>"]` 或 `["mcp", "--all"]`。
+- **远程 HTTP 直连、纯 MCP 模式与双代次双向通信**：支持远程 HTTP MCP 的客户端可直接接入 `ad serve`（仅需 MCP 时可加 `--mcp-only` 关闭 `/api/v2/*`）的根端点 `/mcp`、`/mcp/flat`、`/mcp/gateway` 或专属视图端点 `/views/:viewName/mcp`、`/views/:viewName/mcp/flat`、`/views/:viewName/mcp/gateway`（请求头携带 `Authorization: Bearer <token>`）。服务端共享同一 `InMemoryServerEventBus`，同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp*` SSE、`DELETE /mcp*`、与 `(viewName, exposure)` 严格绑定的有状态 `Mcp-Session-Id` 会话池与工具/资源/提示词全量句柄对账），并将 Action 的 `ctx.progress` 与 `ctx.log` 实时推送给客户端。
+- **纯净工具集隔离保障**：专属视图端点在工具发现与执行阶段均由统一策略守卫把关，跨视图或跨暴露模式复用 `Mcp-Session-Id` 直接返回 403，并默认在回环监听时启用 `Host`/`Origin` 防 DNS Rebinding 校验。这杜绝了工具列表抖动与元数据泄露。
 
 ---
 

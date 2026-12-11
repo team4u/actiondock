@@ -1,11 +1,11 @@
 # HTTP 微服务与 API 调度
 
-将 ActionDock 作为微服务部署时，可使用 `ad serve` 启动 HTTP 服务。
-外部智能体、流水线或前端系统可通过网络调度服务。
+`ad serve` 是 ActionDock 唯一的 HTTP 与 MCP 服务端命令。
+外部智能体、流水线、MCP 客户端或前端系统可通过网络调度服务。
 
 服务端基于 Node.js 模块构建。
-服务提供自省、同步调用、异步任务管理与实时事件流推送。
-部署后可通过 RESTful API 远程调用，也可通过本地 Profile 统一管控。
+服务提供自省、同步调用、异步任务管理、实时事件流推送以及双代次双向 MCP 协议端点（传入 `--mcp-only` 可仅开放 `/health`、回环 `/_control/*` 与 `/mcp*` 而禁用 `/api/v2/*`）。
+部署后可通过 RESTful API 远程调用、通过本地 Profile 统一管控，或经 `ad mcp -p <profile>` / `ad mcp -s <url>` 桥接为本地 STDIO。
 
 ---
 
@@ -29,10 +29,11 @@ ad serve --port 5177 --token "sk-actiondock-secret" -P '*'
 ActionDock 区分「默认隔离的公网或临时服务」与「本机共享聚合服务 `local-shared`」：
 
 - 默认隔离语义：凡未显式传入 `--shared` 的 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用；公网固定服务仅配置精确 `actionAllowlist` 并关闭默认视图与管理接口。
-- 本机共享模式（`--shared`）：显式执行 `ad serve --shared`（或由 `ad mcp --connect local-shared` 按需拉起）时，未指定 `--port` 则强制绑定 `127.0.0.1:0`（内核分配空闲端口），自动生成高熵随机令牌并强制关闭查询参数令牌，将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。
-- 空闲自退（`--auto-idle <duration>`）：开启后，通知长流连接与在途请求、运行任务全部归零即开始计时，期间再来活动则重新计时，持续归零满宽限期后优雅退出。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时为默认 60 秒。手动执行 `ad serve --shared` 默认不开启；由 `ad mcp --connect` 按需拉起的实例固定使用默认 60 秒，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例。
+- 纯 MCP 模式（`--mcp-only`）：仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 端点（根路径及 `/views/<view>/mcp*`），所有 `/api/v2/*` 路由统一返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托）。
+- 本机共享模式（`--shared`）：显式执行 `ad serve --shared`（或由默认 `ad mcp` 按需拉起）时，未指定 `--port` 则强制绑定 `127.0.0.1:0`（内核分配空闲端口），自动生成高熵随机令牌并强制关闭查询参数令牌，将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。
+- 空闲自退（`--auto-idle <duration>`）：开启后，通知长流连接与在途请求、运行任务全部归零即开始计时，期间再来活动则重新计时，持续归零满宽限期后优雅退出。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时为默认 60 秒。手动执行 `ad serve --shared` 默认不开启；由默认 `ad mcp` 按需拉起的实例固定使用默认 60 秒，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例。
 - 单宿主 Worker 线程热换代（`--reload dev|version|off`）：开启 `dev`（默认 300 毫秒防抖监听源码目录）或 `version`（`--shared` 默认，请求节流巡检版本摘要与目录增删，并监听 `upstreams.json` 与 `upstream-snapshots/`）时，主线程保持唯一 `ActionDockHost` 与 SQLite 持有者，仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads`。换代不中断监听端口、MCP 会话与外部 MCP 长连接，旧代次排空在途调用后立即终止回收内存。
-- 多目录展开与暴露模式：`-d, --dir <path>` 支持重复传入单包或工作区目录（同时加载源码型 Skill 与普通 Action 包），路径不存在或未发现任何包时立即报错退出；`--exposure gateway|flat` 可切换内嵌 MCP 端点为四元工具检索网关或默认平铺模式。
+- 多目录展开与多暴露模式：`-d, --dir <path>` 支持重复传入单包或工作区目录（同时加载源码型 Skill 与普通 Action 包），路径不存在或未发现任何包时立即报错退出；`--exposure gateway|flat` 配置 `/mcp` 根路径的默认暴露模式，服务端同时开放 `/mcp/flat` 与 `/mcp/gateway`（及 `/views/<view>/mcp*`）并共享同一 `InMemoryServerEventBus`，允许不同客户端并发混用两种模式。
 - 日志与控制子命令：前台 `ad serve` 仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。日常运维可通过以下子命令控制：
 
 ```bash
@@ -158,7 +159,7 @@ ActionDock 支持在单个端口上划分多个具备独立策略的虚拟视图
   - 查询管理员视图配置信息：`GET /views/admin/api/v2/config`
   服务端路由分发前规范化子路径，消除多斜杠与跳转，防范目录穿透。
 - 专属 MCP 协议端点：
-  专属 MCP 端点挂载在 `/views/:viewName/mcp` 路径下。外部智能体可通过专属 URL 接入，工具集合受限于视图权限声明。
+  专属 MCP 端点挂载在 `/views/:viewName/mcp`、`/views/:viewName/mcp/flat` 与 `/views/:viewName/mcp/gateway` 路径下。外部智能体可通过专属 URL 直接接入，或通过 `ad mcp -s <url>/views/:viewName` 桥接为本地 STDIO，工具集合受限于视图权限声明。
 - 视图不存在拦截：
   若请求的 `:viewName` 未注册，服务端直接返回 HTTP 404 与 `NOT_FOUND` 错误。
 
@@ -208,8 +209,8 @@ ActionDock 服务端支持 TLS 加密，提供两种证书模式：
 - 常数时间比对防范时序攻击：使用常数时间算法验证请求令牌。系统遍历已注册视图比对全部令牌，防范时序侧信道攻击。
 - 请求体上限防御：默认限制单个 JSON 请求体大小为 1MB（可通过 `--max-body 10mb` 调整）。超限自动拦截并返回 413 状态码。
 - 鉴权传参方式：受保护接口推荐在请求头携带 `Authorization: Bearer <token>`。若需通过查询参数 `?token=<token>` 传参，需开启 `--allow-query-token` 开关。`local-shared` 共享实例与控制端点强制关闭查询参数令牌。
-- 回环防 DNS Rebinding 与 MCP CORS 保护：服务监听回环地址时，默认对 REST 路由与 `/mcp` 端点执行零依赖 `Host` 与 `Origin` 校验（仅放行回环主机与显式 `corsOrigins` 白名单，拒绝畸形与 `null` 来源）；CORS 响应头自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。
-- 2025 有状态 MCP 会话视图强绑定：携带 `Mcp-Session-Id` 的请求完成令牌鉴权后，服务端严格校验会话归属的 `viewName`，跨视图复用会话直接返回 403 或 404。
+- 回环防 DNS Rebinding 与 MCP CORS 保护：服务监听回环地址时，默认对 REST 路由与 `/mcp*` 端点执行零依赖 `Host` 与 `Origin` 校验（仅放行回环主机与显式 `corsOrigins` 白名单，拒绝畸形与 `null` 来源）；CORS 响应头自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。
+- 2025 有状态 MCP 会话视图与暴露模式强绑定：携带 `Mcp-Session-Id` 的请求完成令牌鉴权后，服务端严格校验会话归属的 `(viewName, exposure)`，跨视图或跨暴露模式（`/mcp/flat` 与 `/mcp/gateway` 之间）复用会话直接返回 403，未知或过期会话返回 404。
 
 ---
 
@@ -382,7 +383,8 @@ ActionDock HTTP 微服务提供了一整套标准端点：
 
 | 能力分类 | 主要端点 | 核心用途 |
 | :--- | :--- | :--- |
-| **系统探针** | `GET /api/v2/health` | 容器健康探查与存活检测（未配置 Token 时免鉴权，配置 Token 后需鉴权） |
+| **根健康探针** | `GET /health` | 实例存活探查与 `instanceId` 校验（`--mcp-only` 下同样可用） |
+| **系统探针** | `GET /api/v2/health` | 容器健康探查与存活检测（`--mcp-only` 下返回 404；未配置 Token 时免鉴权，配置 Token 后需鉴权） |
 | **环境诊断** | `GET /api/v2/doctor` | 查看宿主运行时状态与存储驱动健康度 |
 | **全局自省** | `GET /api/v2/info` | 调阅已加载包大纲、Action 列表与意图检索 |
 | **Action 清单** | `GET /api/v2/actions` | 列出当前全部可用 Action 摘要 |
@@ -394,9 +396,9 @@ ActionDock HTTP 微服务提供了一整套标准端点：
 | **任务取消** | `POST /api/v2/runs/:id/cancel` | 中止正在执行的任务并清理子进程树 |
 | **事件推送** | `GET /api/v2/runs/:id/events` | 基于 SSE 订阅实时日志与状态流（支持断点续传） |
 | **规程查询** | `GET /api/v2/playbooks` | 列出推荐的操作规程与关联 Action |
-| **统一 MCP 端点** | `POST / GET / DELETE /mcp` | 内嵌双代次双向 MCP 端点（2026 `subscriptions/listen` 与自动 SSE 升级、2025 `GET /mcp` SSE 与有状态会话、实时 `ctx.progress`/`ctx.log`、支持 `--exposure gateway`），受生效策略白名单约束 |
-| **虚拟视图 API** | `ALL /views/:viewName/api/v2/*` | 访问指定虚拟视图下的 HTTP API，实施该视图专属的白名单与管理权限 |
-| **虚拟视图 MCP 端点** | `POST / GET / DELETE /views/:viewName/mcp` | 访问指定虚拟视图专属的双代次 MCP 端点，工具列表、调用与 `Mcp-Session-Id` 会话严格隔离在该视图权限范围内 |
+| **统一 MCP 端点** | `POST / GET / DELETE /mcp`、`/mcp/flat`、`/mcp/gateway` | 内嵌双代次双向 MCP 端点（共享同一 `InMemoryServerEventBus`、2026 `subscriptions/listen` 与自动 SSE 升级、2025 `GET /mcp*` SSE 与 `(viewName, exposure)` 强绑定会话、实时 `ctx.progress`/`ctx.log`），受生效策略白名单约束 |
+| **虚拟视图 API** | `ALL /views/:viewName/api/v2/*` | 访问指定虚拟视图下的 HTTP API（`--mcp-only` 下返回 404），实施该视图专属的白名单与管理权限 |
+| **虚拟视图 MCP 端点** | `POST / GET / DELETE /views/:viewName/mcp`、`/mcp/flat`、`/mcp/gateway` | 访问指定虚拟视图专属的双代次 MCP 端点，工具列表、调用与 `Mcp-Session-Id` 会话严格隔离在该视图与暴露模式范围内 |
 | **本机控制端点** | `POST /_control/reload`、`POST /_control/stop` | 回环保护且 Bearer 鉴权的管理控制端点，供 `ad serve reload`/`stop` 与 `ad upstream sync` 触发实时热换代与优雅停机 |
 
 ---

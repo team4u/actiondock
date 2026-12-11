@@ -99,7 +99,7 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 | `TARGET_CAPABILITY_UNAVAILABLE` | 请求了目标宿主未启用的能力（如单次执行中请求异步任务）。 | 校验目标服务支持的能力清单，使用匹配的调用模式。 |
 | `UNSUPPORTED_BUILD_MODE` | 传入了已废弃的编译选项（如 `--target`、`--bytecode`、`--standalone`）。 | 移除废弃参数，使用标准的 Node.js 目录构建或 `--mode node` 模式。 |
 | `UNAUTHORIZED` | 访问受保护的 HTTP 或 MCP 服务时未提供有效令牌。 | CLI 直连校验目标参数。内部命名远端调用校验执行宿主上绑定所指 Profile 及其令牌环境变量。不向 `ctx.actions.invoke` 传递 token，不通过降级绕过授权。 |
-| `INSECURE_TRANSPORT` | 携带认证令牌向非本地回环的明文 HTTP 服务发起请求，或配置了非回环明文 `http://` 外部 MCP 上游且未显式豁免时，安全策略阻断请求。 | 远端服务推荐以 `--https` 启用安全传输，或在客户端通过 `-k, --insecure` 或 `--allow-insecure-http` 显式豁免；外部 MCP 上游优先改用 `https://`，仅在内网受控场景配置 `allowInsecureHttp: true`（或 `--allow-insecure-http`）。 |
+| `INSECURE_TRANSPORT` | 携带认证令牌向非本地回环的明文 HTTP 服务发起请求（含 `ad mcp -p`/`-s` 远端桥接），或配置了非回环明文 `http://` 外部 MCP 上游且未显式豁免时，安全策略阻断请求。 | 远端服务推荐以 `--https` 启用安全传输，或在客户端通过 `-k, --insecure` 或 `--allow-insecure-http` 显式豁免；外部 MCP 上游优先改用 `https://`，仅在内网受控场景配置 `allowInsecureHttp: true`（或 `--allow-insecure-http`）。 |
 | `TARGET_CLOSED` | 尝试在已显式调用过 close() 关闭的远程目标门面实例上调用操作方法。 | 校验目标门面的生命周期管理，确保在所有异步调用完成前不要提前调用关闭。 |
 
 ---
@@ -159,7 +159,11 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
   - 适用现象：调用 `mcp.<name>/<action>` 报告 `UPSTREAM_NOT_FOUND`、`UPSTREAM_SNAPSHOT_MISSING`、`UPSTREAM_UNAVAILABLE`，或工程 `uses` 引用了 `mcp.*` 但在目标机不可用。
   - 恢复流程：执行 `ad doctor` 定位缺失的上游、缺失或损坏的快照。缺失上游时执行 `ad upstream add <name>` 登记；缺凭据或凭据轮换时执行 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 写入加密库（连接池按凭据摘要自动退役旧连接并重连，无需重启 `local-shared`）；缺快照或上游新增工具时执行 `ad upstream sync <name>`。
   - 安全红线：若工具调用已发出后因网络或子进程异常返回 `SERVICE_RESULT_UNKNOWN`，必须先在远端系统核验实际执行结果，严禁自动重跑写操作；遇到上游反向请求被拒时，先评估风险再决定是否在 `upstreams.json` 的 `allowBridge` 中显式放行。
-- 本机共享服务与双向 MCP 端点排查：
-  - 适用现象：`ad mcp --connect local-shared` 异常、本地 Skill 修改后未生效、单包热换代熔断，或 HTTP `/mcp` 端点返回 403。
-  - 排查流程：执行 `ad serve ps` 确认 `local-shared` 存活与端口状态，执行 `ad serve logs` 查看有界轮转日志；需要手工刷新时执行 `ad serve reload`，异常卡死时执行 `ad serve stop` 后由桥接自动重建。
-  - 常见拦截原因：若某包 `actiondock.json` 损坏或入口语法错误，单包故障隔离会保留旧健康代次并在日志中报告诊断；若连续 3 次 Worker 崩溃进入熔断态，修复代码后执行 `ad serve reload` 恢复。HTTP `/mcp` 返回 403 或 404 时，核验请求 `Host`/`Origin` 是否符合回环防 DNS Rebinding 规则，以及 2025 有状态会话 `Mcp-Session-Id` 是否跨 `viewName` 复用。
+- 本机共享服务、远端桥接与双向 MCP 端点排查：
+  - 适用现象：默认 `ad mcp` 桥接异常、`ad mcp -p`/`-s` 远端桥接报错、参数冲突、本地 Skill 修改后未生效、单包热换代熔断，或 HTTP `/mcp*` 端点返回 403 或 404。
+  - 排查流程：本机共享服务执行 `ad serve ps` 确认 `local-shared` 存活与端口状态，执行 `ad serve logs` 查看有界轮转日志；需要手工刷新时执行 `ad serve reload`，异常卡死时执行 `ad serve stop` 后由默认 `ad mcp` 自动重建。
+  - 常见拦截原因：
+    - 若某包 `actiondock.json` 损坏或入口语法错误，单包故障隔离会保留旧健康代次并在日志中报告诊断；若连续 3 次 Worker 崩溃进入熔断态，修复代码后执行 `ad serve reload` 恢复。
+    - HTTP `/mcp*` 返回 403 时，核验请求 `Host`/`Origin` 是否符合回环防 DNS Rebinding 规则，以及 2025 有状态会话 `Mcp-Session-Id` 是否跨 `viewName` 或跨暴露模式（`/mcp/flat` 与 `/mcp/gateway`）复用。
+    - 远端桥接使用 `--exposure gateway` 时若目标服务返回 404，桥接会显式报错而绝不静默降级至 `flat`，请确认远端 `ad serve` 版本支持 `/mcp/gateway` 或改用默认端点。
+    - 命令行参数冲突（退出码 2）：`ad serve` 不允许同时传入 `--mcp-only` 与 `--shared`；`ad mcp` 不允许将远端参数（`-p`/`-s`/`-t`/`-k`/`--allow-insecure-http`）与本地独立参数（`-d`/`-P`/`--all`/`--standalone`/`--data-dir`）混用。

@@ -11,61 +11,85 @@ Cursor、Windsurf 或 Claude Code 藉此获得实时进度推送、日志转发�
 在对应工具的配置文件中添加服务定义。
 配置文件可使用 `~/.cursor/mcp.json` 或 Claude Desktop 的 `claude_desktop_config.json`。
 
-### 本机共享聚合服务统一接入（多客户端推荐）
+### 本机共享聚合服务统一接入（默认，多客户端推荐）
 
-在多 IDE 与多客户端并存的本机开发环境中，推荐所有客户端统一配置 `ad mcp --connect local-shared`。
-瘦 STDIO 桥接会自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），并维持持久通知长流：
+在多 IDE 与多客户端并存的本机开发环境中，所有客户端直接配置默认命令 `ad mcp` 即可。
+只要未传入远端参数（`-p`/`-s`）与本地独立参数（`-d`/`-P`/`--all`/`--standalone`），无论当前工作目录为何，`ad mcp` 均作为瘦 STDIO 桥接自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），并维持持久通知长流：
 
 ```json
 {
   "mcpServers": {
     "actiondock": {
       "command": "ad",
-      "args": ["mcp", "--connect", "local-shared"]
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-当接管的 Skill 与外部 MCP 工具数量较多时，推荐开启 `--exposure gateway` 四元工具检索网关模式，避免海量工具 Schema 撑爆模型上下文：
+当接管的 Skill 与外部 MCP 工具数量较多时，推荐开启 `--exposure gateway` 四元工具检索网关模式，避免海量工具 Schema 撑爆模型上下文。多个客户端可通过 `/mcp/flat` 与 `/mcp/gateway` 同时接入同一 `local-shared` 实例，互不覆盖：
 
 ```json
 {
   "mcpServers": {
     "actiondock-gateway": {
       "command": "ad",
-      "args": ["mcp", "--connect", "local-shared", "--exposure", "gateway"]
+      "args": ["mcp", "--exposure", "gateway"]
     }
   }
 }
 ```
 
-- 按需空闲退出：由 `ad mcp --connect local-shared` 自动拉起的共享服务在所有通知流与在途任务归零后，经默认 60 秒防抖宽限期自动优雅退出；显式执行 `ad serve --shared` 启动的共享服务默认不自动退出。桥接拉起时固定使用默认宽限期且不提供调整入口，需要更长或更短时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例。
+- 按需空闲退出：由默认 `ad mcp` 自动拉起的共享服务在所有通知流与在途任务归零后，经默认 60 秒防抖宽限期自动优雅退出；显式执行 `ad serve --shared` 启动的共享服务默认不自动退出。桥接拉起时固定使用默认宽限期，需要更长或更短时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例。
 - 安全重连与副作用红线：本地源码包热换代时单宿主不重启，桥接直接透传 `list_changed` 通知；若后端意外重启导致端口与令牌变化，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
 
-### 挂载当前项目工程及其已锁定依赖
+### 桥接远端微服务或专属虚拟视图
 
-若已在工程中通过 `ad add` 安装依赖包，可将配置中的工作目录指向工程根目录。
-执行引擎会自动加载该工程及其锁定的跨包能力：
+当目标能力部署在远端 `ad serve`（含 `/views/<view>` 专属虚拟视图）而客户端仅支持本机 STDIO 时，可直接使用全仓统一目标参数 `-p, --profile` 或 `-s, --server` 建立远端桥接：
+
+```json
+{
+  "mcpServers": {
+    "remote-agent-view": {
+      "command": "ad",
+      "args": ["mcp", "-p", "prod", "--exposure", "gateway"]
+    }
+  }
+}
+```
+
+也可以直接指定远端虚拟视图地址与认证参数：
+
+```bash
+ad mcp -s https://actiondock.example.com:5177/views/agent -t "$AGENT_TOKEN" --exposure gateway
+```
+
+- 远端桥接跳过本机 `servers/<name>.json` 与启动锁，并自动按 `--exposure` 拼接 `/mcp`、`/mcp/flat` 或 `/mcp/gateway`（自动避免重复 `/mcp`）。
+- 安全与校验边界：严禁将 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone`/`--data-dir` 混用；非回环明文 `http://` 默认触发 `INSECURE_TRANSPORT` 拦截（仅显式 `--allow-insecure-http` 豁免，内网自签名证书支持 `-k, --insecure`）；若目标服务端不支持 `/mcp/gateway` 返回 404，桥接立即显式报错退出，绝不静默降级至 `flat`；在途 `tools/call` 断链同样严格返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
+
+### 挂载本地独立隔离进程（不接入 `local-shared`）
+
+若需要启动与当前客户端生命周期绑定的独立隔离 STDIO 进程（不接入 `local-shared`），须显式传入 `-d, --dir`、`-P, --package`、`--all` 或 `--standalone`（不可与 `-p`/`-s`/`-t`/`-k`/`--allow-insecure-http` 混用）。
+
+#### 挂载当前项目工程及其已锁定依赖
+
+若已在工程中通过 `ad add` 安装依赖包，使用 `-d <dir>`（或配合 `cwd` 传入 `-d .` / `--standalone`），执行引擎会自动加载该工程及其锁定的跨包能力：
 
 ```json
 {
   "mcpServers": {
     "my-project-tools": {
       "command": "ad",
-      "args": ["mcp"],
-      "cwd": "/absolute/path/to/my-project"
+      "args": ["mcp", "-d", "/absolute/path/to/my-project"]
     }
   }
 }
 ```
 
----
-
-### 全局挂载所有已链接包
+#### 全局挂载所有已链接包
 
 对于通过本地克隆并执行 `ad link` 注册的包，可传入 `--all` 参数。
-该参数将开发者全局路由表中的所有包暴露给集成开发环境：
+该参数在独立 STDIO 进程中将开发者全局路由表中的所有包暴露给集成开发环境：
 
 ```json
 {
@@ -78,19 +102,16 @@ Cursor、Windsurf 或 Claude Code 藉此获得实时进度推送、日志转发�
 }
 ```
 
----
+#### 指定具体包标识或源码目录挂载
 
-### 指定具体包源码目录挂载
-
-通过 `--dir` 或指定工作目录挂载特定的工具包：
+通过 `-P <package-id>` 或 `-d <dir>`（或配合 `cwd` 使用 `--standalone`）在独立进程中挂载特定的工具包：
 
 ```json
 {
   "mcpServers": {
     "github-tools": {
       "command": "ad",
-      "args": ["mcp"],
-      "cwd": "/absolute/path/to/actiondock/examples/github-tools"
+      "args": ["mcp", "-d", "/absolute/path/to/actiondock/examples/github-tools"]
     }
   }
 }
@@ -164,7 +185,7 @@ ad mcp --all
 
 ## 双代次双向通信与实时推送
 
-ActionDock MCP 适配层基于 `@modelcontextprotocol/server` 同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp` 推送流、与 `viewName` 严格绑定的有状态 `Mcp-Session-Id` 会话池、`DELETE /mcp` 与工具/资源/提示词全量句柄对账）：
+ActionDock HTTP 与 MCP 服务端由 `ad serve` 统一承载（仅需暴露 MCP 协议面时可传 `--mcp-only` 关闭 `/api/v2/*`；`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`），在根路径及 `/views/<view>` 下同时提供 `/mcp`、`/mcp/flat` 与 `/mcp/gateway` 并共享同一 `InMemoryServerEventBus`。适配层基于 `@modelcontextprotocol/server` 同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp*` 推送流、与 `(viewName, exposure)` 严格绑定的有状态 `Mcp-Session-Id` 会话池、`DELETE /mcp*` 与工具/资源/提示词全量句柄对账，跨视图或跨暴露模式复用会话返回 403）：
 
 - 实时进度与日志：Action 内部的 `ctx.progress.report(...)` 在客户端提供 `_meta.progressToken` 时自动转发为 `notifications/progress`；`ctx.log.*` 经 `ctx.mcpReq.log` 按会话 `logging/setLevel` 实时推送，业务代码无需改动。
 - 动态目录对账：源码包经单宿主 Worker 线程热换代或执行 `ad upstream sync` 后，服务端自动完成句柄对账并推送 `list_changed` 变更通知。

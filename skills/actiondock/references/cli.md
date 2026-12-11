@@ -426,9 +426,9 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
 
 - 启动 HTTP/HTTPS 微服务 (`ad serve`)：
   ```bash
-  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--mcp-only] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
   ```
-  将本地 ActionDock 项目作为微服务暴露。服务支持 REST、SSE 与双代次双向 MCP 接口。支持通过 `-P, --package` 指定包授权白名单。支持通过 `-A, --action` 指定动作授权白名单。两份白名单取并集授权。越权访问返回 403 `ACTION_FORBIDDEN`。服务原生支持 HTTPS 协议。仅传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产机构证书。
+  `ad serve` 是 ActionDock 唯一的 HTTP 与 MCP 服务端命令（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`）。服务支持 REST、SSE 与双代次双向 MCP 接口，并在根路径与各命名视图下同时暴露 `/mcp`（沿用服务端默认暴露模式）、`/mcp/flat` 与 `/mcp/gateway`。支持通过 `-P, --package` 指定包授权白名单。支持通过 `-A, --action` 指定动作授权白名单。两份白名单取并集授权。越权访问返回 403 `ACTION_FORBIDDEN`。服务原生支持 HTTPS 协议。仅传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产机构证书。
   - 参数说明：
     - `-d, --dir <path>`：指定包目录或包含多个子包的工作区目录，支持多次传入。路径自身含 `actiondock.json` 按单包加载，否则扫描子目录加载全部 Action 包（同时兼容源码型 Skill 与普通 Action 包，不要求存在 `SKILL.md`）。显式传入不存在或未发现任何包的路径时立即报错退出，禁止向上回退或静默加载零个包。
     - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代模式，可选 `dev`、`version`、`off`。`--shared` 默认开启 `version`，普通 `ad serve` 默认 `off`：
@@ -436,10 +436,11 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
       - `version`：不监听零碎源码，仅在请求节流巡检（默认不小于 2 秒）发现包版本或清单摘要变动、挂载目录增删，或执行 `ad serve reload` 时触发换代；同时监听 `upstreams.json` 与 `upstream-snapshots/` 热更新 `mcp.*`。
       - `off`：关闭热换代，保持主线程静态装载。
     - `--shared`：以本机共享聚合模式启动 `local-shared`。未指定 `--port` 时强制绑定 `127.0.0.1:0`（内核分配空闲端口），未指定令牌时自动生成高熵随机令牌，强制关闭查询参数令牌（`allowQueryToken: false`），并将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。凡未显式传入 `--shared` 的普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用。
-    - `--exposure <mode>`：配置内嵌 MCP 端点的工具暴露模式，可选 `flat`（默认，平铺全部授权工具）或 `gateway`（四元工具检索网关模式，恒定仅注册 `search_actions`、`describe_action`、`run_action`、`read_playbook`，均受视图 `EffectiveServerPolicy` 约束）。
+    - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 路由（根路径及 `/views/<view>/mcp*`），对所有 `/api/v2/*` REST 路由返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托），混用时立即报参数错误退出。
+    - `--exposure <mode>`：配置内嵌 `/mcp` 根端点与 `/views/<view>/mcp` 的默认暴露模式，可选 `flat`（默认，平铺全部授权工具）或 `gateway`（四元工具检索网关模式，恒定仅注册 `search_actions`、`describe_action`、`run_action`、`read_playbook`，均受视图 `EffectiveServerPolicy` 约束）。无论默认值如何，服务端均同时开放显式子路径 `/mcp/flat` 与 `/mcp/gateway`（及视图对应子路径），共享同一 `InMemoryServerEventBus` 供不同客户端并行接入。
     - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，期间再来任何连接或请求即取消计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
     - 日志边界：前台运行的 `ad serve` 严格仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（`~/.actiondock/servers/local-shared.log` 与 `.log.1`，单文件上限 5 MiB）。
-    - 回环安全与双代次双向 MCP：服务监听回环地址时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验；CORS 自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。MCP 端点同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp` SSE、`DELETE /mcp`、与 `viewName` 严格绑定的有状态 `Mcp-Session-Id` 会话池及工具/资源/提示词全量句柄对账），并将 `ctx.progress` 实时转发为 `notifications/progress`、将 `ctx.log` 经 `ctx.mcpReq.log` 按客户端 `logging/setLevel` 推送。
+    - 回环安全与双代次双向 MCP：服务监听回环地址时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验；CORS 自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。MCP 端点同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp*` SSE、`DELETE /mcp*`、与 `(viewName, exposure)` 严格绑定的有状态 `Mcp-Session-Id` 会话池及工具/资源/提示词全量句柄对账，跨视图或跨暴露模式复用会话返回 403，未知或过期返回 404），并将 `ctx.progress` 实时转发为 `notifications/progress`、将 `ctx.log` 经 `ctx.mcpReq.log` 按客户端 `logging/setLevel` 推送。
     - `-P, --package <package-id>`：包授权白名单，授予所列整包当前与未来全部动作。可多次指定或使用逗号分隔。`-P '*'` 是显式全量访问标记（不支持其他通配模式），仍不自动开启管理端点。
     - `-A, --action <action-ref>`：动作授权白名单，仅接受 `packageId/actionId` 全限定精确引用。拒绝短名与通配符，可多次指定或使用逗号分隔。只想暴露 `pkg-a/read` 时只写 `-A pkg-a/read`，不要再授权整包。未声明 `-P/-A` 时默认视图没有任何授权，服务无动作可用。
     - `--views-file <path>`：指定包含虚拟投影视图配置的外部 JSON 配置文件路径。支持在单个服务监听端口上划分多个虚拟视图。各视图具备独立权限策略。合并优先级高于 `actiondock.json` 中的 `server.views`。
@@ -482,24 +483,28 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
     - 历史清理边界：受限授权下，`runs/clear` 必须显式指定已获整包授权的包，或精确到已授权动作。无范围的清理、对单动作授权包的整包清理与全局 `runs/clean-expired` 均返回 403。`packageAllowlist: ["*"]` 保留全局清理能力。
     - 最小发现投影：仅持有单动作授权的包在信息与发现接口中仅返回最小身份元数据。元数据包括 `id`、`name`、`version`、`description` 与已授权动作列表。接口不暴露完整动作清单、规程、配置定义或目录路径。整包授权的包返回安全脱敏后的完整结构。动作清单以真实注册能力为准。缺少包内清单时补查目录。查询失败透明报告错误，不用授权声明伪造发现结果。单动作授权不推导整包能力。目标包的其余动作、规程与 `doctor` 诊断均拒绝。MCP 工具列表与资源提示同样不包含未授权内容。
     - 管理端点门禁：通过 `enableManagement` 精细化控制配置与状态端点（`/api/v2/config` 与 `/api/v2/state`）。端点默认关闭，仅对显式授权的视图开放。`packageAllowlist: ["*"]` 不自动开启管理能力。受限授权下 `package=global` 特殊值不能绕过包级授权。
-    - 专属协议端点：各视图提供独立的 MCP 端点 `/views/:viewName/mcp` 与 RESTful 端点 `/views/:viewName/api/v2/*`。端点根据授权策略严格暴露纯净工具集，杜绝元数据泄露。
+    - 专属协议端点：各视图提供独立的 MCP 端点 `/views/:viewName/mcp`、`/views/:viewName/mcp/flat`、`/views/:viewName/mcp/gateway` 与 RESTful 端点 `/views/:viewName/api/v2/*`。端点根据授权策略严格暴露纯净工具集，杜绝元数据泄露。
 
-- 启动 Model Context Protocol 协议服务 (`ad mcp`)：
+- 启动 Model Context Protocol 协议 STDIO 入口 (`ad mcp`)：
   ```bash
-  # 瘦 STDIO 桥接接入本机共享聚合服务（推荐多 IDE 统一入口）
-  ad mcp --connect local-shared [--exposure flat|gateway]
-  # 独立 STDIO 模式启动（-d 可重复传入单包或多包工作区目录）
-  ad mcp [-d, --dir <path>] [--package <package-id>] [--all] [--exposure flat|gateway] [--timeout <duration>]
-  # HTTP 与 SSE 模式启动
-  ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-d, --dir <path>] [--exposure flat|gateway]
+  # 默认本机共享桥接（无论当前目录如何，始终连接或按需拉起 local-shared）
+  ad mcp [--exposure flat|gateway]
+  # 远端 HTTP/MCP 服务桥接（支持 /views/<view> 虚拟视图地址）
+  ad mcp -p <profile> [--exposure flat|gateway]
+  ad mcp -s <url> [-t <token>] [-k, --insecure] [--allow-insecure-http] [--exposure flat|gateway]
+  # 本地独立隔离 STDIO 进程（与当前客户端同生共死，不接入 local-shared）
+  ad mcp [-d, --dir <path>] [-P, --package <package-id>] [--all] [--standalone] [--exposure flat|gateway] [--timeout <duration>] [--data-dir <path>]
   ```
-  - 瘦 STDIO 桥接 (`--connect local-shared`)：自动发现已在线的 `local-shared`（校验 PID 与 `GET /health` 的 `instanceId`），未运行时持异步启动锁在后台按需拉起，并在 STDIO 与回环 HTTP `/mcp` 之间双向透传请求与持久通知流。由桥接按需拉起的 `local-shared` 在所有通知流与在途任务归零后经默认 60 秒防抖宽限期自动退出，该宽限期在桥接路径固定为默认值且 `ad mcp --connect` 不提供调整入口，需要更长或更短时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例而不再拉起；后端意外重启换端口时，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
-  - 检索网关模式 (`--exposure gateway`)：替代默认的 `flat` 平铺模式，恒定仅注册四个受策略约束的元工具，避免海量工具撑爆模型上下文：
+  `ad mcp` 是唯一的 STDIO 入口命令，采用全仓统一目标选项并实施严格三分支分发（参数冲突直接抛出参数错误，绝不按当前目录猜测）：
+  - 默认本机共享桥接（未传 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone`）：无论 `process.cwd()` 指向何处，始终作为瘦 STDIO 桥接自动发现已在线的 `local-shared`（校验 PID 与 `GET /health` 的 `instanceId`），未运行时持异步启动锁在后台按需拉起，并在 STDIO 与回环 HTTP `/mcp`、`/mcp/flat` 或 `/mcp/gateway` 之间双向透传请求与持久通知流。多个 IDE 可在同一 `local-shared` 上并发使用 `flat` 与 `gateway` 暴露模式而互不覆盖。由桥接按需拉起的 `local-shared` 在所有通知流与在途任务归零后经默认 60 秒防抖宽限期自动退出（需要自定义宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）。后端意外重启换端口时，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  - 远端服务桥接（传入 `-p, --profile <name>` 或 `-s, --server <url>`）：跳过本机运行态文件与启动锁，将任意远端 `ad serve`（含 `/views/<view>` 虚拟视图 URL）桥接为本机 STDIO；按 `--exposure` 拼接 `/mcp`、`/mcp/flat` 或 `/mcp/gateway`（自动避免重复 `/mcp`）。严禁与 `-d`/`-P`/`--all`/`--standalone`/`--data-dir` 混用；非回环明文 `http://` 默认拦截并抛出 `INSECURE_TRANSPORT`（仅显式 `--allow-insecure-http` 豁免）；支持 `-k, --insecure` 跳过内网自签名证书校验；若远端不支持 `/mcp/gateway` 而返回 404，桥接立即显式报错且绝不静默降级至 `flat`；在途 `tools/call` 断链同样严守 `SERVICE_RESULT_UNKNOWN` 零重放红线。
+  - 本地独立隔离 STDIO（显式传入 `-d, --dir <path>`、`-P, --package <package-id>`、`--all` 或 `--standalone`）：拉起与当前客户端同生共死的独立 STDIO 进程，不接入也不影响 `local-shared`。严禁与 `-p`/`-s`/`-t`/`-k`/`--allow-insecure-http` 混用。本地单项目调试请显式传入 `ad mcp -d .` 或 `ad mcp --standalone`。
+  - 检索网关模式（`--exposure gateway`）：替代默认的 `flat` 平铺模式，恒定仅注册四个受策略约束的元工具，避免海量工具撑爆模型上下文：
     - `search_actions`：按 `query`、`packageId`、`tag` 检索可见动作与规程摘要，内置游标分页（默认 `limit` 20，上限 50），无过滤条件时优先返回包级概览与首页条目。
     - `describe_action`：查询指定动作的完整入参出参 Schema 与示例。
     - `run_action`：按完全限定引用（`packageId/actionId`）执行动作，支持实时进度、日志推送与上游多模态 `content` 原生透传。
     - `read_playbook`：读取整包授权范围内的操作规程正文。
-  - 命令入口即授权边界：`ad mcp` 的选定执行环境由命令入口显式授权，无需另设一套普通用户模式。STDIO 与 HTTP 模式通过 `--package` 显式声明包授权白名单。`--all` 显式授权选定执行环境中的全部包。未指定 `--package` 时，命令入口也会显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主已装载能力的实际边界，也不是 Action 代码沙箱。 `-d, --dir <path>` 显式指向不存在或不含任何包的目录时立即报错退出。
+  - 命令入口即授权边界：本地独立 STDIO 模式的选定执行环境由命令入口显式授权。`-P, --package` 声明整包授权白名单，`--all` 显式授权选定执行环境中的全部包，`-d` / `--standalone` 显式授权当前选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主已装载能力的实际边界，也不是 Action 代码沙箱。`-d, --dir <path>` 显式指向不存在或不含任何包的目录时立即报错退出。HTTP 形态的 MCP 服务统一由 `ad serve`（或 `ad serve --mcp-only`）提供。
 
 - 管理远端执行环境配置 (`ad profile`)：
   ```bash
@@ -515,7 +520,7 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
   ```
 
 - 远程连接目标通用选项：
-  所有支持远端调用的命令（`run`、`runs`、`state`、`config`、`doctor`、`info`、`list`、`describe`、`playbook`）均已统一支持目标连接参数：
+  所有支持远端调用的命令（`run`、`runs`、`state`、`config`、`doctor`、`info`、`list`、`describe`、`playbook`、`mcp`）均已统一支持目标连接参数：
   `-p, --profile <name>`、`-s, --server <url>`、`-t, --token <token>`、`-k, --insecure`、`--allow-insecure-http`。
 
 - 命令目标与内部依赖绑定的区别：
