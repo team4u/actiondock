@@ -1063,12 +1063,12 @@ export class WorkerPackageExecutor {
   }
 
   /**
-   * 创建并激活目标包的新代次 Worker。
-   * 若开启 `preflight: true` 且预检失败，立刻销毁新 Worker 并抛出异常，旧代次保持完全不受影响。
+   * 阶段一（预备）：创建新代次 Worker 并可选执行预检，但暂不替换当前活跃代次也不退役旧代次。
+   * 供热换代在完成运行时构造、绑定加载与注册表原子替换后再提交，避免外层步骤失败误伤旧代次。
    */
-  async activateGeneration(
+  async prepareGeneration(
     options: ActivateGenerationOptions
-  ): Promise<ActivateGenerationResult> {
+  ): Promise<WorkerGenerationRunner> {
     const nextGen = new WorkerGenerationRunner({
       maxConsecutiveCrashes: this.defaults.maxConsecutiveCrashes,
       drainGraceMs: this.defaults.drainGraceMs,
@@ -1088,22 +1088,45 @@ export class WorkerPackageExecutor {
       }
     }
 
-    const previous = this.activeGenerations.get(options.packageId);
-    this.activeGenerations.set(options.packageId, nextGen);
+    return nextGen;
+  }
+
+  /**
+   * 阶段二（提交）：原子切换活跃代次并在后台非阻塞排水退役旧代次。
+   */
+  commitGeneration(
+    nextGen: WorkerGenerationRunner,
+    options?: { drainGraceMs?: number }
+  ): ActivateGenerationResult {
+    const previous = this.activeGenerations.get(nextGen.packageId);
+    this.activeGenerations.set(nextGen.packageId, nextGen);
 
     let drainPromise: Promise<void> | undefined;
-    if (previous) {
+    if (previous && previous !== nextGen) {
       drainPromise = this.retireGenerationInBackground(
         previous,
-        options.drainGraceMs ?? this.defaults.drainGraceMs
+        options?.drainGraceMs ?? this.defaults.drainGraceMs
       );
     }
 
     return {
       generation: nextGen,
-      previous,
+      previous: previous === nextGen ? undefined : previous,
       drainPromise,
     };
+  }
+
+  /**
+   * 创建并激活目标包的新代次 Worker。
+   * 若开启 `preflight: true` 且预检失败，立刻销毁新 Worker 并抛出异常，旧代次保持完全不受影响。
+   */
+  async activateGeneration(
+    options: ActivateGenerationOptions
+  ): Promise<ActivateGenerationResult> {
+    const nextGen = await this.prepareGeneration(options);
+    return this.commitGeneration(nextGen, {
+      drainGraceMs: options.drainGraceMs,
+    });
   }
 
   /**

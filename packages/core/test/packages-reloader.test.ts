@@ -15,6 +15,7 @@ import {
   type CatalogChangeEvent,
 } from "../src/host/packages-reloader";
 import { HostRuntimeRegistry } from "../src/host/runtime-registry";
+import type { ActionBindings } from "../src/invocation/bindings";
 import { InvocationPolicy } from "../src/invocation/policy";
 import { linkPackage, listLinkedWorkspaces } from "../src/registry/registry";
 import type { Clock } from "../src/storage/clock";
@@ -432,6 +433,154 @@ describe("PackagesReloader fault isolation, triggers, and catalog change events"
       assert.ok(upstreamEvent);
       assert.equal(upstreamEvent.tools, true);
       assert.deepEqual(upstreamEvent.packageIds, ["mcp.demo"]);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("keeps previous Worker generation live and executable when loadBindings or replaceRuntimeAsync fails during reload", async () => {
+    const root = makeTempDir("ad-atomic-swap-");
+    createPackageDir(join(root, "app"), {
+      id: "pkg.atomic",
+      version: "1.0.0",
+      actionCode: `export default { async run() { return { rev: 1 }; } };\n`,
+    });
+
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    let failMode: "none" | "loadBindings" | "invalidRemoteBinding" = "none";
+
+    const reloader = new PackagesReloader({
+      dirs: [root],
+      registry,
+      workerExecutor,
+      reloadMode: "off",
+      inMemory: true,
+      preflight: true,
+      loadBindings: async (): Promise<ActionBindings> => {
+        if (failMode === "loadBindings") {
+          throw new Error("simulated loadBindings failure");
+        }
+        if (failMode === "invalidRemoteBinding") {
+          return {
+            "other/act": { default: { type: "remote", profile: "missing-profile-for-rollback-test" } },
+          };
+        }
+        return {};
+      },
+    });
+
+    try {
+      await reloader.start();
+      const gen1Runner = workerExecutor.getGeneration("pkg.atomic")!;
+      const gen1Id = reloader.getGenerationId("pkg.atomic");
+      assert.ok(gen1Runner);
+
+      const res1 = await registry.getRuntime("pkg.atomic")!.runAction("run", {});
+      assert.equal(res1.ok, true);
+      assert.deepEqual(res1.data, { rev: 1 });
+
+      // Update source to v2, then fail in loadBindings -> Gen 1 MUST remain live (not draining, not terminated)
+      writeFileSync(
+        join(root, "app", "actions", "run.ts"),
+        `export default { async run() { return { rev: 2 }; } };\n`,
+        "utf-8"
+      );
+      failMode = "loadBindings";
+      const failed1 = await reloader.reload("pkg.atomic");
+      assert.equal(failed1.reloaded.length, 0);
+      assert.equal(failed1.failed.length, 1);
+      assert.equal(failed1.failed[0].stage, "load");
+      assert.equal(reloader.getGenerationId("pkg.atomic"), gen1Id);
+      assert.equal(workerExecutor.getGeneration("pkg.atomic"), gen1Runner);
+      assert.equal(gen1Runner.isDraining, false);
+      assert.equal(gen1Runner.isTerminated, false);
+
+      const afterBindingsFail = await registry.getRuntime("pkg.atomic")!.runAction("run", {});
+      assert.equal(afterBindingsFail.ok, true);
+      assert.deepEqual(afterBindingsFail.data, { rev: 1 });
+
+      // Now fail inside registry.replaceRuntimeAsync (invalid remote profile) -> Gen 1 MUST STILL remain live!
+      failMode = "invalidRemoteBinding";
+      const failed2 = await reloader.reload("pkg.atomic");
+      assert.equal(failed2.reloaded.length, 0);
+      assert.equal(failed2.failed.length, 1);
+      assert.equal(workerExecutor.getGeneration("pkg.atomic"), gen1Runner);
+      assert.equal(gen1Runner.isDraining, false);
+      assert.equal(gen1Runner.isTerminated, false);
+
+      const afterReplaceFail = await registry.getRuntime("pkg.atomic")!.runAction("run", {});
+      assert.equal(afterReplaceFail.ok, true);
+      assert.deepEqual(afterReplaceFail.data, { rev: 1 });
+
+      // Clear fault -> reload succeeds, swaps to v2, and retires Gen 1
+      failMode = "none";
+      const okReload = await reloader.reload("pkg.atomic");
+      assert.deepEqual(okReload.reloaded, ["pkg.atomic"]);
+      assert.notEqual(workerExecutor.getGeneration("pkg.atomic"), gen1Runner);
+      const res2 = await registry.getRuntime("pkg.atomic")!.runAction("run", {});
+      assert.equal(res2.ok, true);
+      assert.deepEqual(res2.data, { rev: 2 });
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("lazily attaches watcher to late-created upstream-snapshots/ directory so subsequent snapshot writes trigger reloads", async () => {
+    const customHome = makeTempDir("ad-late-snapshots-");
+    const actiondockDir = join(customHome, ".actiondock");
+    const snapshotsDir = join(actiondockDir, "upstream-snapshots");
+    // Only .actiondock exists at start(); upstream-snapshots/ does NOT exist yet!
+    mkdirSync(actiondockDir, { recursive: true });
+    writeFileSync(join(actiondockDir, "upstreams.json"), JSON.stringify({ version: "1", mcpServers: {} }), "utf-8");
+
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    let callbackCount = 0;
+
+    const reloader = new PackagesReloader({
+      customHome,
+      registry,
+      workerExecutor,
+      reloadMode: "off",
+      debounceMs: 60,
+      watchUpstreams: true,
+      inMemory: true,
+      onUpstreamsChanged: () => {
+        callbackCount += 1;
+        return { tools: true, packageIds: ["mcp.late"] };
+      },
+    });
+
+    try {
+      await reloader.start();
+      assert.equal(callbackCount, 0);
+
+      // 1. Late-create upstream-snapshots/ directory after startup
+      mkdirSync(snapshotsDir, { recursive: true });
+      await waitUntil(() => callbackCount >= 1, 4000);
+      const countAfterCreate = callbackCount;
+
+      // 2. Write a new snapshot file inside the late-created directory -> MUST be detected by lazily attached watcher!
+      await new Promise((r) => setTimeout(r, 100));
+      writeFileSync(
+        join(snapshotsDir, "late-server.json"),
+        JSON.stringify({ syncedAt: new Date().toISOString(), tools: [{ id: "ping" }] }),
+        "utf-8"
+      );
+      await waitUntil(() => callbackCount > countAfterCreate, 4000);
+      const countAfterFirstWrite = callbackCount;
+
+      // 3. Subsequent update to snapshot file inside upstream-snapshots/ -> ALSO detected!
+      await new Promise((r) => setTimeout(r, 100));
+      writeFileSync(
+        join(snapshotsDir, "late-server.json"),
+        JSON.stringify({ syncedAt: new Date().toISOString(), tools: [{ id: "ping" }, { id: "pong" }] }),
+        "utf-8"
+      );
+      await waitUntil(() => callbackCount > countAfterFirstWrite, 4000);
     } finally {
       await reloader.close();
       await workerExecutor.close();

@@ -472,6 +472,7 @@ export class PackagesReloader {
   private readonly linkedWorkspaceWatchers = new Map<string, FSWatcher>();
   private readonly registryWatchers: FSWatcher[] = [];
   private readonly upstreamWatchers: FSWatcher[] = [];
+  private upstreamSnapshotsWatcher?: FSWatcher;
   private readonly packageDebounceTimers = new Map<string, NodeJS.Timeout>();
   private dirScanDebounceTimer?: NodeJS.Timeout;
   private upstreamDebounceTimer?: NodeJS.Timeout;
@@ -643,7 +644,13 @@ export class PackagesReloader {
    * 显式触发一次上游变更刷新（同时供外部命令回调或防抖监听器复用）。
    */
   async triggerUpstreamReload(): Promise<void> {
-    if (this.closed || !this.options.onUpstreamsChanged) {
+    if (this.closed) {
+      return;
+    }
+    if (this.watchUpstreams) {
+      this.ensureUpstreamSnapshotsWatcher();
+    }
+    if (!this.options.onUpstreamsChanged) {
       return;
     }
     try {
@@ -714,6 +721,13 @@ export class PackagesReloader {
       } catch {}
     }
     this.upstreamWatchers.length = 0;
+
+    if (this.upstreamSnapshotsWatcher) {
+      try {
+        this.upstreamSnapshotsWatcher.close();
+      } catch {}
+      this.upstreamSnapshotsWatcher = undefined;
+    }
 
     for (const state of this.managed.values()) {
       this.closePackageWatchers(state);
@@ -1083,9 +1097,9 @@ export class PackagesReloader {
   ): Promise<{ ok: true } | { ok: false; diagnostic: PackageDiagnostic }> {
     const generationId = `gen-${randomUUID().slice(0, 8)}`;
 
-    let activated;
+    let nextGeneration: WorkerGenerationRunner;
     try {
-      activated = await this.workerExecutor.activateGeneration({
+      nextGeneration = await this.workerExecutor.prepareGeneration({
         packageId: pkg.packageId,
         packageRoot: pkg.packageRoot,
         generationId,
@@ -1110,11 +1124,11 @@ export class PackagesReloader {
       return { ok: false, diagnostic: diag };
     }
 
-    const nextGeneration = activated.generation;
     const actionResolver = nextGeneration.createActionResolver();
     const localActionLoader = nextGeneration.createLocalActionLoader();
 
     let nextRuntime: PackageRuntime;
+    let previousRuntime: PackageRuntime | undefined;
     try {
       nextRuntime = this.options.createRuntime
         ? this.options.createRuntime({
@@ -1143,17 +1157,15 @@ export class PackagesReloader {
         ? await this.options.loadBindings(nextRuntime)
         : await loadActionBindingsAsync(pkg.packageRoot);
 
-      const previousRuntime = await this.registry.replaceRuntimeAsync(
+      previousRuntime = await this.registry.replaceRuntimeAsync(
         pkg.packageId,
         nextRuntime,
         true,
         bindings
       );
-
-      if (previousRuntime && previousRuntime !== nextRuntime) {
-        void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
-      }
     } catch (err: any) {
+      // 运行时装配、绑定加载或注册表替换失败：仅销毁新预备 Worker，
+      // 旧健康代次在 registry 与 workerExecutor 中均保持未退役、可继续执行状态
       await nextGeneration.terminateNow();
       const diag: PackageDiagnostic = {
         packageId: pkg.packageId,
@@ -1169,6 +1181,14 @@ export class PackagesReloader {
         path: pkg.packageRoot,
       });
       return { ok: false, diagnostic: diag };
+    }
+
+    // 注册表原子切换成功后才提交新代次并后台排水退役旧代次 Worker 与旧运行时
+    this.workerExecutor.commitGeneration(nextGeneration, {
+      drainGraceMs: this.drainGraceMs,
+    });
+    if (previousRuntime && previousRuntime !== nextRuntime) {
+      void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
     }
 
     this.diagnostics.delete(pkg.packageId);
@@ -1357,35 +1377,60 @@ export class PackagesReloader {
 
   private setupUpstreamWatchers(): void {
     const actiondockDir = join(getActionDockHome(this.customHome), ".actiondock");
-    const snapshotsDir = join(actiondockDir, "upstream-snapshots");
 
     this.tryWatchDir(
       actiondockDir,
       false,
       (_eventType, filename) => {
         if (!filename) {
+          this.ensureUpstreamSnapshotsWatcher();
           this.scheduleUpstreamReload();
           return;
         }
         const name = String(filename);
-        if (name === "upstreams.json" || name === "upstream-snapshots") {
+        if (name === "upstream-snapshots") {
+          this.ensureUpstreamSnapshotsWatcher();
+          this.scheduleUpstreamReload();
+        } else if (name === "upstreams.json") {
           this.scheduleUpstreamReload();
         }
       },
       this.upstreamWatchers
     );
 
-    this.tryWatchDir(
-      snapshotsDir,
-      false,
-      (_eventType, filename) => {
+    this.ensureUpstreamSnapshotsWatcher();
+  }
+
+  /**
+   * 惰性挂载 `upstream-snapshots/` 目录监听器：
+   * 若启动时该目录尚未创建，待首次 `ad upstream sync` 创建目录后自动补挂，
+   * 确保后续写入 `upstream-snapshots/<name>.json` 持续被监听。
+   */
+  private ensureUpstreamSnapshotsWatcher(): void {
+    if (this.closed || this.upstreamSnapshotsWatcher) {
+      return;
+    }
+    const snapshotsDir = join(getActionDockHome(this.customHome), ".actiondock", "upstream-snapshots");
+    try {
+      const watcher = watch(snapshotsDir, { persistent: false }, (_eventType, filename) => {
+        if (this.closed) return;
         if (filename && String(filename).includes(".tmp.")) {
           return;
         }
         this.scheduleUpstreamReload();
-      },
-      this.upstreamWatchers
-    );
+      });
+      watcher.on("error", () => {
+        if (this.upstreamSnapshotsWatcher === watcher) {
+          this.upstreamSnapshotsWatcher = undefined;
+        }
+        try {
+          watcher.close();
+        } catch {}
+      });
+      this.upstreamSnapshotsWatcher = watcher;
+    } catch {
+      // 目录尚未创建时等待父目录 .actiondock 事件触发后再次补挂
+    }
   }
 
   private tryWatchDir(
