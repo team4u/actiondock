@@ -123,7 +123,7 @@ npx skills remove <skill-name>
 
 智能体客户端与开发环境支持 MCP 协议时，可通过本机共享聚合服务、独立本地进程或远程服务接入工具能力：
 
-- **本机共享服务瘦桥接（多 IDE 推荐）**：所有本机 IDE 统一配置 `"command": "ad", "args": ["mcp", "--connect", "local-shared"]`。瘦桥接自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），维持持久通知长流并在本地 Skill 热换代或上游同步时实时推送 `list_changed`。按需拉起的 `local-shared` 在全部通知流与在途任务归零后经默认 60 秒宽限期优雅退出；后端意外重启时，桥接仅对尚未发出的新请求透明重连并补发 `list_changed`，在途 `tools/call` 断链则立即返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
+- **本机共享服务瘦桥接（多 IDE 推荐）**：所有本机 IDE 统一配置 `"command": "ad", "args": ["mcp", "--connect", "local-shared"]`。瘦桥接自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），维持持久通知长流并在本地 Skill 热换代或上游同步时实时推送 `list_changed`。按需拉起的 `local-shared` 在全部通知流与在途任务归零后经默认 60 秒宽限期优雅退出（桥接路径固定为默认值，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）；后端意外重启时，桥接仅对尚未发出的新请求透明重连并补发 `list_changed`，在途 `tools/call` 断链则立即返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
 - **检索网关模式防上下文膨胀**：接管大量外部 MCP 与 Skill 时，可在 `ad mcp` 或 `ad serve` 上追加 `--exposure gateway`（默认 `flat` 平铺）。网关模式恒定仅暴露四个受视图策略约束的正交元工具：`search_actions`（支持关键词、包名、标签过滤与游标分页，默认 20 条、上限 50 条）、`describe_action`、`run_action`（支持实时进度、日志推送与上游多模态 `content` 原生透传）与 `read_playbook`。
 - **源码工作区持久化与热换代**：对存放源码型 Skill 或普通 Action 包的目录执行 `ad link <dir> --workspace` 后，`local-shared` 在 `--reload version`（默认）或 `--reload dev` 下通过单宿主按包代次隔离的 `node:worker_threads` 无感换代，端口、MCP 会话与外部长连接不中断。临时启动亦可在 `ad serve` 或 `ad mcp` 中多次传入 `-d <dir>` 加载单包或工作区目录。
 - **独立本地 STDIO 挂载**：在客户端配置文件（如 `mcp.json`）中直接指定 `"command": "ad", "args": ["mcp", "--all"]` 或项目目录内的 `["mcp"]`。

@@ -30,6 +30,7 @@ ActionDock 区分「默认隔离的公网或临时服务」与「本机共享聚
 
 - 默认隔离语义：凡未显式传入 `--shared` 的 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用；公网固定服务仅配置精确 `actionAllowlist` 并关闭默认视图与管理接口。
 - 本机共享模式（`--shared`）：显式执行 `ad serve --shared`（或由 `ad mcp --connect local-shared` 按需拉起）时，未指定 `--port` 则强制绑定 `127.0.0.1:0`（内核分配空闲端口），自动生成高熵随机令牌并强制关闭查询参数令牌，将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。
+- 空闲自退（`--auto-idle <duration>`）：开启后，通知长流连接与在途请求、运行任务全部归零即开始计时，期间再来活动则重新计时，持续归零满宽限期后优雅退出。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时为默认 60 秒。手动执行 `ad serve --shared` 默认不开启；由 `ad mcp --connect` 按需拉起的实例固定使用默认 60 秒，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例。
 - 单宿主 Worker 线程热换代（`--reload dev|version|off`）：开启 `dev`（默认 300 毫秒防抖监听源码目录）或 `version`（`--shared` 默认，请求节流巡检版本摘要与目录增删，并监听 `upstreams.json` 与 `upstream-snapshots/`）时，主线程保持唯一 `ActionDockHost` 与 SQLite 持有者，仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads`。换代不中断监听端口、MCP 会话与外部 MCP 长连接，旧代次排空在途调用后立即终止回收内存。
 - 多目录展开与暴露模式：`-d, --dir <path>` 支持重复传入单包或工作区目录（同时加载源码型 Skill 与普通 Action 包），路径不存在或未发现任何包时立即报错退出；`--exposure gateway|flat` 可切换内嵌 MCP 端点为四元工具检索网关或默认平铺模式。
 - 日志与控制子命令：前台 `ad serve` 仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。日常运维可通过以下子命令控制：

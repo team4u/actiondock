@@ -40,7 +40,7 @@ Cursor、Windsurf 或 Claude Code 藉此获得实时进度推送、日志转发�
 }
 ```
 
-- 按需空闲退出：由 `ad mcp --connect local-shared` 自动拉起的共享服务在所有通知流与在途任务归零后，经默认 60 秒防抖宽限期自动优雅退出；显式执行 `ad serve --shared` 启动的共享服务默认不自动退出。
+- 按需空闲退出：由 `ad mcp --connect local-shared` 自动拉起的共享服务在所有通知流与在途任务归零后，经默认 60 秒防抖宽限期自动优雅退出；显式执行 `ad serve --shared` 启动的共享服务默认不自动退出。桥接拉起时固定使用默认宽限期且不提供调整入口，需要更长或更短时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例。
 - 安全重连与副作用红线：本地源码包热换代时单宿主不重启，桥接直接透传 `list_changed` 通知；若后端意外重启导致端口与令牌变化，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
 
 ### 挂载当前项目工程及其已锁定依赖

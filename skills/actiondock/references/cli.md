@@ -426,7 +426,7 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
 
 - 启动 HTTP/HTTPS 微服务 (`ad serve`)：
   ```bash
-  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
   ```
   将本地 ActionDock 项目作为微服务暴露。服务支持 REST、SSE 与双代次双向 MCP 接口。支持通过 `-P, --package` 指定包授权白名单。支持通过 `-A, --action` 指定动作授权白名单。两份白名单取并集授权。越权访问返回 403 `ACTION_FORBIDDEN`。服务原生支持 HTTPS 协议。仅传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产机构证书。
   - 参数说明：
@@ -437,6 +437,7 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
       - `off`：关闭热换代，保持主线程静态装载。
     - `--shared`：以本机共享聚合模式启动 `local-shared`。未指定 `--port` 时强制绑定 `127.0.0.1:0`（内核分配空闲端口），未指定令牌时自动生成高熵随机令牌，强制关闭查询参数令牌（`allowQueryToken: false`），并将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。凡未显式传入 `--shared` 的普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用。
     - `--exposure <mode>`：配置内嵌 MCP 端点的工具暴露模式，可选 `flat`（默认，平铺全部授权工具）或 `gateway`（四元工具检索网关模式，恒定仅注册 `search_actions`、`describe_action`、`run_action`、`read_playbook`，均受视图 `EffectiveServerPolicy` 约束）。
+    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，期间再来任何连接或请求即取消计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
     - 日志边界：前台运行的 `ad serve` 严格仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（`~/.actiondock/servers/local-shared.log` 与 `.log.1`，单文件上限 5 MiB）。
     - 回环安全与双代次双向 MCP：服务监听回环地址时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验；CORS 自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。MCP 端点同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp` SSE、`DELETE /mcp`、与 `viewName` 严格绑定的有状态 `Mcp-Session-Id` 会话池及工具/资源/提示词全量句柄对账），并将 `ctx.progress` 实时转发为 `notifications/progress`、将 `ctx.log` 经 `ctx.mcpReq.log` 按客户端 `logging/setLevel` 推送。
     - `-P, --package <package-id>`：包授权白名单，授予所列整包当前与未来全部动作。可多次指定或使用逗号分隔。`-P '*'` 是显式全量访问标记（不支持其他通配模式），仍不自动开启管理端点。
@@ -492,7 +493,7 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
   # HTTP 与 SSE 模式启动
   ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-d, --dir <path>] [--exposure flat|gateway]
   ```
-  - 瘦 STDIO 桥接 (`--connect local-shared`)：自动发现已在线的 `local-shared`（校验 PID 与 `GET /health` 的 `instanceId`），未运行时持异步启动锁在后台按需拉起，并在 STDIO 与回环 HTTP `/mcp` 之间双向透传请求与持久通知流。由桥接按需拉起的 `local-shared` 在所有通知流与在途任务归零后经默认 60 秒防抖宽限期自动退出；后端意外重启换端口时，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  - 瘦 STDIO 桥接 (`--connect local-shared`)：自动发现已在线的 `local-shared`（校验 PID 与 `GET /health` 的 `instanceId`），未运行时持异步启动锁在后台按需拉起，并在 STDIO 与回环 HTTP `/mcp` 之间双向透传请求与持久通知流。由桥接按需拉起的 `local-shared` 在所有通知流与在途任务归零后经默认 60 秒防抖宽限期自动退出，该宽限期在桥接路径固定为默认值且 `ad mcp --connect` 不提供调整入口，需要更长或更短时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例而不再拉起；后端意外重启换端口时，桥接仅对尚未发出的新请求自动重连、重放缓存的 `initialize` 与 `logging/setLevel` 并向客户端补发 `list_changed` 通知；任何已发出在途的 `tools/call` 遭遇断链时立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
   - 检索网关模式 (`--exposure gateway`)：替代默认的 `flat` 平铺模式，恒定仅注册四个受策略约束的元工具，避免海量工具撑爆模型上下文：
     - `search_actions`：按 `query`、`packageId`、`tag` 检索可见动作与规程摘要，内置游标分页（默认 `limit` 20，上限 50），无过滤条件时优先返回包级概览与首页条目。
     - `describe_action`：查询指定动作的完整入参出参 Schema 与示例。

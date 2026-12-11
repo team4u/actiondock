@@ -478,13 +478,13 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
   # HTTP 传输微服务模式
   ad mcp serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [--token-env <env>] [--allow-insecure-no-auth] [--allow-insecure-http] [--allow-query-token] [--cors-origin <origin>] [--max-body <size>] [-d, --dir <path>] [--package <package-id>] [--all] [--exposure flat|gateway] [--timeout <duration>]
   ```
-  - 瘦 STDIO 桥接（`--connect local-shared`）：自动发现或持异步锁按需拉起 `local-shared`，维持持久通知长流（按需拉起时活跃数归零经默认 60 秒宽限期自动退出）。后端意外重启换端口时，仅对尚未发出的新请求重连并补发 `list_changed`；在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  - 瘦 STDIO 桥接（`--connect local-shared`）：自动发现或持异步锁按需拉起 `local-shared`，维持持久通知长流（按需拉起时活跃数归零经默认 60 秒宽限期自动退出；该宽限期在桥接路径固定为默认值，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）。后端意外重启换端口时，仅对尚未发出的新请求重连并补发 `list_changed`；在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
   - 暴露模式（`--exposure flat|gateway`）：默认 `flat` 平铺全部授权工具；`gateway` 仅注册 `search_actions`（分页默认 20 / 上限 50）、`describe_action`、`run_action` 与 `read_playbook` 四个受策略约束的元工具。
   - 命令入口即授权边界：命令入口显式授权执行环境。`--package` 声明整包授权白名单。`--all` 显式授权全部包。未指定 `--package` 时，命令入口显式授权本次选定环境。直接调用 MCP 库且未声明白名单时，工具清单为空。入口授权不改变执行宿主的实际边界，不是代码沙箱。显式 `-d` 指向不存在或空目录时立即报错退出。
 
 - 启动远程调度 HTTP/HTTPS 微服务 (`ad serve`)：
   ```bash
-  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
   ```
   服务支持 HTTPS 模式、双代次双向 MCP（2026 与 2025）、回环 `Host`/`Origin` 防 DNS Rebinding 保护与单宿主 Worker 线程热换代。传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产证书。
   - 参数说明：
@@ -506,6 +506,7 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
     - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代（`dev` | `version` | `off`；`--shared` 默认 `version`，普通服务默认 `off`）。
     - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。
     - `--exposure <mode>`：切换内嵌 MCP 端点的暴露模式（`flat` | `gateway`，默认 `flat`）。
+    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，期间再来任何连接或请求即取消计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
     - `-d, --dir <path>`：指定单包目录或包含多个子包的工作区目录，可多次传入（同时支持源码型 Skill 与普通 Action 包）。显式路径不存在或未发现任何包时立即报错退出。
     - `--data-dir <path>`：指定运行时 SQLite 数据库存储目录。
 

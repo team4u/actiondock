@@ -129,7 +129,7 @@ Action 业务继续使用 `ctx.process`。
   - `ad run` 严守前台零后台残留承诺：本地源码包始终原地直跑；目标或 `ctx.actions.invoke` 指向 `mcp.*` 时，仅在本机 `local-shared` 已在线时顺路复用其热连接池，未在线则原地直连并在命令退出时关闭，绝不隐式拉起后台守护进程。
 - 集成工具 MCP 服务挂载：
   - 多 IDE 与多客户端本机推荐统一配置 `"command": "ad"`，参数为 `["mcp", "--connect", "local-shared"]`。
-  - 瘦 STDIO 桥接自动发现或按需拉起本机共享聚合服务 `local-shared`，维持持久通知长流（按需拉起时在全部连接与任务归零后经默认 60 秒宽限期优雅退出）。
+  - 瘦 STDIO 桥接自动发现或按需拉起本机共享聚合服务 `local-shared`，维持持久通知长流（按需拉起时在全部连接与任务归零后经默认 60 秒宽限期优雅退出；需调整宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例）。
   - 接管大量 Skill 与外部 MCP 时，可附加 `["--exposure", "gateway"]` 启用四元工具检索网关（`search_actions`、`describe_action`、`run_action`、`read_playbook`）替代默认 `flat` 平铺模式，防止上下文膨胀。
   - 独立单项目挂载可使用 `["mcp"]`，全局挂载全部链接包可使用 `["mcp", "--all"]`，临时挂载单包或多包工作区目录可重复传入 `-d <dir>`。
 
