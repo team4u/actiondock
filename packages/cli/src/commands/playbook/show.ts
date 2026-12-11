@@ -42,76 +42,57 @@ export function registerPlaybookShowCommand(pbCmd: Command, context?: CliContext
   )
     .option("--json", "Output as JSON")
     .action(async (id: string, rawOptions: any, cmd: any) => {
-      const options = getEffectiveOptions(rawOptions, cmd);
-      if (!id) {
-        throw new ArgumentError("Playbook ID is required for show");
-      }
+    const options = getEffectiveOptions(rawOptions, cmd);
+    if (!id) {
+      throw new ArgumentError("Playbook ID is required for show");
+    }
 
-      // 1. 远端服务分支
-      const target = resolveTargetFromOptions(options, context);
+    const target = resolveTargetFromOptions(options, context);
+    let showTarget = id;
+    if (target.type !== "remote" && options.package && !id.includes("/")) {
+      requirePackageRoot(options.package);
+      showTarget = `${options.package}/${id}`;
+    }
 
+    let detail: any;
+    try {
       if (target.type === "remote") {
-        try {
-          const detail = await fetchRemotePlaybookShow(target.serverUrl!, id, target.token, {
-            allowInsecureHttp: Boolean(options.allowInsecureHttp),
-            insecure: target.insecure,
-          });
-          renderResult(detail, {
-            json: options.json,
-            humanFormatter: () => renderPlaybookDetail(detail),
-            context,
-          });
-          return;
-        } catch (err: any) {
-          if (err?.code === PACKAGE_ID_CONFLICT) {
-            throw err;
-          }
-          const hint = "Tip: Run 'ad playbook list' to discover available playbooks.";
-          throw new ArgumentError(`${err.message}\n${hint}`, err?.details, err?.code, hint);
-        }
-      }
-
-      // 2. 本地项目模式
-      let showTarget = id;
-      if (options.package && !id.includes("/")) {
-        requirePackageRoot(options.package);
-        showTarget = `${options.package}/${id}`;
-      }
-
-      let resolved;
-      try {
+        detail = await fetchRemotePlaybookShow(target.serverUrl!, id, target.token, {
+          allowInsecureHttp: Boolean(options.allowInsecureHttp),
+          insecure: target.insecure,
+        });
+      } else {
         const graph = new PackageGraphBuilder({
           root: resolveLocalPackageRoot() || undefined,
           customHome: context?.customHome,
           allowDevLinks: true,
         }).buildSync();
-        resolved = resolvePlaybook(showTarget, { graph });
-      } catch (err: any) {
-        if (err?.code === PACKAGE_ID_CONFLICT) {
-          throw err;
-        }
-        const hint = "Tip: Run 'ad playbook list' to discover available playbooks.";
-        throw new ArgumentError(`${err.message}\n${hint}`, err?.details, err?.code, hint);
+        const resolved = resolvePlaybook(showTarget, { graph });
+        const pb = resolved.playbook;
+        detail = {
+          id: pb.id,
+          packageId: resolved.packageId,
+          description: pb.description,
+          actions: pb.actions,
+          filePath: pb.filePath,
+          content: pb.content,
+          hints: [
+            "Tip: Follow steps sequentially. Invoke constituent actions using 'ad run <action> [options] -- <assignments...>'.",
+          ],
+        };
       }
+    } catch (err: any) {
+      if (err?.code === PACKAGE_ID_CONFLICT) {
+        throw err;
+      }
+      const hint = "Tip: Run 'ad playbook list' to discover available playbooks.";
+      throw new ArgumentError(`${err.message}\n${hint}`, err?.details, err?.code, hint);
+    }
 
-      const pb = resolved.playbook;
-      const hints = [
-        "Tip: Follow steps sequentially. Invoke constituent actions using 'ad run <action> [options] -- <assignments...>'.",
-      ];
-      const detail = {
-        id: pb.id,
-        packageId: resolved.packageId,
-        description: pb.description,
-        actions: pb.actions,
-        filePath: pb.filePath,
-        content: pb.content,
-        hints,
-      };
-
-      renderResult(detail, {
-        json: options.json,
-        humanFormatter: () => renderPlaybookDetail(detail),
-        context,
-      });
+    renderResult(detail, {
+      json: options.json,
+      humanFormatter: () => renderPlaybookDetail(detail),
+      context,
     });
+  });
 }

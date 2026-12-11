@@ -13,7 +13,7 @@ import {
   type WatchAggregation,
   type WatchRunSource,
 } from "../src/services/run-watch";
-import { normalizeRequestIds } from "../src/commands/runs";
+import { normalizeRequestIds } from "../src/commands/runs/index";
 import { runCliAsync } from "./helpers/run-cli";
 
 const cliPath = resolve(import.meta.dirname, "../bin/ad.js");

@@ -85,67 +85,53 @@ export function getUpstreamPackageSummary(
   };
 }
 
+function readPackageInspectData(root: string) {
+  const config = loadProjectConfig(root);
+  const manifest = loadManifest(root);
+  const playbooks = loadPlaybooks(root, config.playbooksDir);
+  const actions = manifest?.actions ? Object.keys(manifest.actions) : [];
+  return {
+    config,
+    manifest,
+    playbooks,
+    base: {
+      id: config.id,
+      name: config.name || config.id,
+      version: config.version || "0.0.0",
+      description: config.description,
+      actionsCount: actions.length,
+      playbooksCount: playbooks.size,
+      actions,
+      playbooks: Array.from(playbooks.keys()),
+      configDeclared: config.config ? Object.keys(config.config) : [],
+    },
+  };
+}
+
 /**
  * 装配单个工程的详情自省信息（清单、动作映射与 Playbook 映射）。
  *
  * @param root 工程根目录
  */
 export async function getProjectDetailInfo(root: string): Promise<ProjectDetailInfo> {
-  const config = loadProjectConfig(root);
-  const manifest = loadManifest(root);
-  const actionsMap = new Map<string, { id: string; description?: string }>();
-  if (manifest?.actions) {
-    for (const [id, item] of Object.entries(manifest.actions)) {
-      actionsMap.set(id, {
-        id,
-        description: item.description,
-      });
-    }
-  }
-  const playbooks = loadPlaybooks(root, config.playbooksDir);
-
+  const { config, manifest, playbooks, base } = readPackageInspectData(root);
+  const actionsMap = new Map(
+    Object.entries(manifest?.actions || {}).map(([id, item]) => [id, { id, description: item.description }])
+  );
   return {
-    id: config.id,
-    name: config.name || config.id,
-    version: config.version || "0.0.0",
-    description: config.description,
+    ...base,
     projectRoot: root,
     actionsDir: config.actionsDir || "actions",
     playbooksDir: config.playbooksDir || "playbooks",
-    actionsCount: actionsMap.size,
-    playbooksCount: playbooks.size,
-    actions: Array.from(actionsMap.keys()),
-    playbooks: Array.from(playbooks.keys()),
-    configDeclared: config.config ? Object.keys(config.config) : [],
     configDef: config.config,
     actionsMap,
     playbooksMap: playbooks,
   };
 }
 
-/**
- * 装配单个包的摘要聚合信息（不含动作与 Playbook 明细映射）。
- *
- * @param root 包根目录
- */
+/** 装配单个包的摘要聚合信息（不含动作与 Playbook 明细映射）。 */
 export function getPackageSummary(root: string): AggregatedPackage {
-  const config = loadProjectConfig(root);
-  const manifest = loadManifest(root);
-  const manifestActionIds = manifest?.actions ? Object.keys(manifest.actions) : [];
-  const playbooks = loadPlaybooks(root, config.playbooksDir);
-
-  return {
-    id: config.id,
-    name: config.name || config.id,
-    version: config.version || "0.0.0",
-    description: config.description,
-    path: root,
-    actionsCount: manifestActionIds.length,
-    playbooksCount: playbooks.size,
-    actions: manifestActionIds,
-    playbooks: Array.from(playbooks.keys()),
-    configDeclared: config.config ? Object.keys(config.config) : [],
-  };
+  return { ...readPackageInspectData(root).base, path: root };
 }
 
 /**

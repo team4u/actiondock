@@ -66,6 +66,7 @@ import {
   resolveServerPort,
   resolveServerToken,
 } from "../utils";
+import { collectRepeatableOption } from "./runs/shared";
 
 type McpExposureMode = "flat" | "gateway";
 
@@ -148,18 +149,10 @@ async function resolveServeTls(
     return undefined;
   }
 
-  const certPath =
-    options.tlsCert ||
-    (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_CERT : undefined);
-  const keyPath =
-    options.tlsKey ||
-    (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_KEY : undefined);
-  const caPath =
-    options.tlsCa ||
-    (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_CA : undefined);
-  const passphrase =
-    options.tlsPassphrase ||
-    (typeof process !== "undefined" ? process.env?.ACTIONDOCK_TLS_PASSPHRASE : undefined);
+  const certPath = options.tlsCert || process.env?.ACTIONDOCK_TLS_CERT;
+  const keyPath = options.tlsKey || process.env?.ACTIONDOCK_TLS_KEY;
+  const caPath = options.tlsCa || process.env?.ACTIONDOCK_TLS_CA;
+  const passphrase = options.tlsPassphrase || process.env?.ACTIONDOCK_TLS_PASSPHRASE;
 
   if (certPath && keyPath) {
     try {
@@ -644,7 +637,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     .option(
       "--cors-origin <origin>",
       "Allowed CORS origin (can be specified multiple times)",
-      (val: string, prev: string[] = []) => [...prev, val],
+      collectRepeatableOption,
       []
     )
     .option("--max-body <size>", "Maximum allowed JSON request body size (e.g. 1mb, 500kb)", "1mb")

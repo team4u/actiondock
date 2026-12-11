@@ -222,6 +222,23 @@ function resolveCanonicalViewName(
   return fallbackKey.trim() || fallbackKey;
 }
 
+function forEachViewEntry(
+  views: Record<string, ServerViewOptions> | ServerViewOptions[] | undefined,
+  visit: (item: ServerViewOptions, fallbackKey: string, isArray: boolean) => void
+): void {
+  if (!views || typeof views !== "object") return;
+  if (Array.isArray(views)) {
+    for (let i = 0; i < views.length; i++) {
+      const item = views[i];
+      if (item && typeof item === "object") visit(item, `view_${i}`, true);
+    }
+  } else {
+    for (const [key, item] of Object.entries(views)) {
+      if (item && typeof item === "object") visit(item, key, false);
+    }
+  }
+}
+
 /**
  * 合并项目配置与独立配置文件中的虚拟视图定义。
  * 命令行 --views-file 优先级高于项目配置文件 actiondock.json 中的 server.views。
@@ -238,20 +255,12 @@ export function mergeServerViews(
   configViews?: Record<string, ServerViewOptions> | ServerViewOptions[],
   fileViews?: Record<string, ServerViewOptions> | ServerViewOptions[]
 ): Record<string, ServerViewOptions> | ServerViewOptions[] | undefined {
-  if (!configViews && !fileViews) {
-    return undefined;
-  }
-  if (!configViews) {
-    return fileViews;
-  }
-  if (!fileViews) {
-    return configViews;
-  }
+  if (!configViews) return fileViews;
+  if (!fileViews) return configViews;
 
   const merged: Record<string, ServerViewOptions> = {};
-  const addEntry = (item: ServerViewOptions | undefined, fallbackKey: string): void => {
-    if (!item || typeof item !== "object") return;
-    const canonicalName = resolveCanonicalViewName(item, fallbackKey);
+  const addEntry = (item: ServerViewOptions, fallbackKey: string, isArray: boolean): void => {
+    const canonicalName = resolveCanonicalViewName(item, isArray ? item.name || fallbackKey : fallbackKey);
     const incoming: ServerViewOptions =
       item.name === canonicalName ? item : { ...item, name: canonicalName };
     merged[canonicalName] = merged[canonicalName]
@@ -259,18 +268,8 @@ export function mergeServerViews(
       : incoming;
   };
 
-  if (Array.isArray(configViews)) {
-    configViews.forEach((item, index) => addEntry(item, item?.name || `view_${index}`));
-  } else {
-    Object.entries(configViews).forEach(([k, v]) => addEntry(v, k));
-  }
-
-  if (Array.isArray(fileViews)) {
-    fileViews.forEach((item, index) => addEntry(item, item?.name || `view_${index}`));
-  } else {
-    Object.entries(fileViews).forEach(([k, v]) => addEntry(v, k));
-  }
-
+  forEachViewEntry(configViews, addEntry);
+  forEachViewEntry(fileViews, addEntry);
   return merged;
 }
 
@@ -283,32 +282,12 @@ export function mergeServerViews(
 export function extractNamespacedViews(
   views?: Record<string, ServerViewOptions> | ServerViewOptions[]
 ): ServerViewSummary[] {
-  if (!views) return [];
   const result: ServerViewSummary[] = [];
-
-  if (Array.isArray(views)) {
-    for (let i = 0; i < views.length; i++) {
-      const item = views[i];
-      if (!item) continue;
-      const name = item.name?.trim() || `view_${i}`;
-      if (name === "default") continue;
-      result.push({
-        name,
-        enableMcp: item.enableMcp,
-      });
-    }
-  } else if (typeof views === "object") {
-    for (const [key, item] of Object.entries(views)) {
-      if (!item) continue;
-      const name = item.name?.trim() || key.trim();
-      if (name === "default") continue;
-      result.push({
-        name,
-        enableMcp: item.enableMcp,
-      });
-    }
-  }
-
+  forEachViewEntry(views, (item, fallbackKey) => {
+    const name = item.name?.trim() || fallbackKey.trim();
+    if (name === "default") return;
+    result.push({ name, enableMcp: item.enableMcp });
+  });
   return result;
 }
 

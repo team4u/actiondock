@@ -33,6 +33,7 @@ import {
   resolveServerToken,
   resolveTimeoutMs,
 } from "../utils";
+import { collectRepeatableOption } from "./runs/shared";
 
 type McpExposureMode = "flat" | "gateway";
 
@@ -212,38 +213,30 @@ async function resolveMcpServeOptions(options: any): Promise<McpServeOptions> {
   };
 }
 
+/** 挂载 mcp 与 mcp serve 共享的 6 个目标选项（保留 --package 无 -P 短参与原选项顺序）。 */
+function applyMcpTargetOptions(command: Command): Command {
+  return command
+    .option("--exposure <mode>", "MCP tool exposure mode: flat or gateway (default: flat)", "flat")
+    .option("-d, --dir <path>", "Project root or workspace directory (can be specified multiple times or comma-separated)", parseListOption, [])
+    .option("--package <package-id>", "Specific linked package ID(s) to serve (can be specified multiple times or comma-separated)", parseListOption, [])
+    .option("--all", "Serve all linked packages from global registry")
+    .option("--timeout <duration>", "Execution timeout (e.g. 30s, 5m, 500ms)")
+    .option("--data-dir <path>", "Custom database storage directory");
+}
+
 /**
  * 注册 mcp 命令（STDIO、瘦共享桥接 `--connect` 与 HTTP 传输服务模式）。
  */
 export function registerMcpCommands(program: Command, context?: CliContext): void {
-  const mcpCommand = program
-    .command("mcp")
-    .description("Model Context Protocol (MCP) server for ActionDock Actions (STDIO default)")
-    .option(
-      "--connect <name>",
-      "Connect as a thin STDIO bridge to a reusable local shared server (e.g. local-shared)"
-    )
-    .option(
-      "--exposure <mode>",
-      "MCP tool exposure mode: flat or gateway (default: flat)",
-      "flat"
-    )
-    .option(
-      "-d, --dir <path>",
-      "Project root or workspace directory (can be specified multiple times or comma-separated)",
-      parseListOption,
-      []
-    )
-    .option(
-      "--package <package-id>",
-      "Specific linked package ID(s) to serve (can be specified multiple times or comma-separated)",
-      parseListOption,
-      []
-    )
-    .option("--all", "Serve all linked packages from global registry")
-    .option("--timeout <duration>", "Execution timeout (e.g. 30s, 5m, 500ms)")
-    .option("--data-dir <path>", "Custom database storage directory")
-    .action(async (rawOptions: any, cmd: any) => {
+  const mcpCommand = applyMcpTargetOptions(
+    program
+      .command("mcp")
+      .description("Model Context Protocol (MCP) server for ActionDock Actions (STDIO default)")
+      .option(
+        "--connect <name>",
+        "Connect as a thin STDIO bridge to a reusable local shared server (e.g. local-shared)"
+      )
+  ).action(async (rawOptions: any, cmd: any) => {
       const options = getEffectiveOptions(rawOptions, cmd);
       const exposure = parseExposureMode(options.exposure);
 
@@ -322,44 +315,25 @@ export function registerMcpCommands(program: Command, context?: CliContext): voi
       }
     });
 
-  mcpCommand
-    .command("serve")
-    .description("Start the ActionDock MCP server over HTTP transport")
-    .option("-p, --port <port>", "Port to listen on (default: 5178)", "5178")
-    .option("-H, --host <host>", "Host address to bind to (default: 127.0.0.1)", "127.0.0.1")
-    .option("-t, --token <token>", "Authentication token for securing the endpoint (or set ACTIONDOCK_TOKEN)")
-    .option("--token-env <env>", "Environment variable name containing the authentication token")
-    .option("--allow-insecure-no-auth", "Allow non-loopback host binding without authentication token (INSECURE)")
-    .option("--allow-insecure-http", "Allow insecure HTTP connections with auth token (INSECURE)")
-    .option("--allow-query-token", "Allow passing authentication token via URL query parameter (INSECURE)")
-    .option(
-      "--cors-origin <origin>",
-      "Allowed CORS origin (can be specified multiple times)",
-      (val: string, prev: string[] = []) => [...prev, val],
-      []
-    )
-    .option("--max-body <size>", "Maximum allowed JSON request body size (e.g. 1mb, 500kb)", "1mb")
-    .option(
-      "--exposure <mode>",
-      "MCP tool exposure mode: flat or gateway (default: flat)",
-      "flat"
-    )
-    .option(
-      "-d, --dir <path>",
-      "Project root or workspace directory (can be specified multiple times or comma-separated)",
-      parseListOption,
-      []
-    )
-    .option(
-      "--package <package-id>",
-      "Specific linked package ID(s) to serve (can be specified multiple times or comma-separated)",
-      parseListOption,
-      []
-    )
-    .option("--all", "Serve all linked packages from global registry")
-    .option("--timeout <duration>", "Execution timeout (e.g. 30s, 5m, 500ms)")
-    .option("--data-dir <path>", "Custom database storage directory")
-    .action(async (rawOptions: any, cmd: any) => {
+  applyMcpTargetOptions(
+    mcpCommand
+      .command("serve")
+      .description("Start the ActionDock MCP server over HTTP transport")
+      .option("-p, --port <port>", "Port to listen on (default: 5178)", "5178")
+      .option("-H, --host <host>", "Host address to bind to (default: 127.0.0.1)", "127.0.0.1")
+      .option("-t, --token <token>", "Authentication token for securing the endpoint (or set ACTIONDOCK_TOKEN)")
+      .option("--token-env <env>", "Environment variable name containing the authentication token")
+      .option("--allow-insecure-no-auth", "Allow non-loopback host binding without authentication token (INSECURE)")
+      .option("--allow-insecure-http", "Allow insecure HTTP connections with auth token (INSECURE)")
+      .option("--allow-query-token", "Allow passing authentication token via URL query parameter (INSECURE)")
+      .option(
+        "--cors-origin <origin>",
+        "Allowed CORS origin (can be specified multiple times)",
+        collectRepeatableOption,
+        []
+      )
+      .option("--max-body <size>", "Maximum allowed JSON request body size (e.g. 1mb, 500kb)", "1mb")
+  ).action(async (rawOptions: any, cmd: any) => {
       const options = getEffectiveOptions(rawOptions, cmd);
       const port = resolveServerPort(options.port, 5178, true);
       const host = resolveServerHost(options.host);

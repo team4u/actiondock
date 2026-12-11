@@ -11,13 +11,13 @@ import type { CliContext } from "../types";
 import { getEffectiveOptions, requirePackageRoot } from "../utils";
 
 /**
- * 挂载 validate 子命令至指定 Commander 节点。
- * 
- * @param parent 目标 Commander 命令节点
+ * 注册顶层统一 validate 命令：校验 Action 的 Schema 与方法定义完整性。
+ *
+ * @param program Commander 根程序对象
  * @param context 命令行上下文
  */
-export function attachValidateCommand(parent: Command, context?: CliContext): Command {
-  return parent
+export function registerValidateCommand(program: Command, context?: CliContext): void {
+  program
     .command("validate [id]")
     .description("Validate action schemas and definitions")
     .option("-P, --package <id>", "Target package ID or path")
@@ -127,14 +127,4 @@ export function attachValidateCommand(parent: Command, context?: CliContext): Co
         );
       }
     });
-}
-
-/**
- * 注册顶层统一 validate 命令：校验 Action 的 Schema 与方法定义完整性。
- * 
- * @param program Commander 根程序对象
- * @param context 命令行上下文
- */
-export function registerValidateCommand(program: Command, context?: CliContext): void {
-  attachValidateCommand(program, context);
 }

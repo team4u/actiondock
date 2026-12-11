@@ -54,14 +54,11 @@ export function registerConfigSetCommand(
           );
         }
 
-        if (options.profile || options.server) {
-          throw new ArgumentError(
-            "'--browser' is only supported for local targets and cannot be used with remote targets."
-          );
-        }
-
-        const resolvedTarget = resolveTargetFromOptions(options, context);
-        if (resolvedTarget.type === "remote") {
+        if (
+          options.profile ||
+          options.server ||
+          resolveTargetFromOptions(options, context).type === "remote"
+        ) {
           throw new ArgumentError(
             "'--browser' is only supported for local targets and cannot be used with remote targets."
           );

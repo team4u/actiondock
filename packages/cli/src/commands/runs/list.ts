@@ -67,11 +67,7 @@ export function registerRunsListCommand(runsCmd: Command, context?: CliContext):
         options,
         context,
         async (service, resolved) => {
-          // limit 下推查询层：intent 过滤发生在内存（过滤后仍需截断到用户值），
-          // 下推时附加合理裕量，保证过滤后可截断数量不少于用户请求
-          const FETCH_HEADROOM = 200;
-          const queryLimit = effectiveIntent ? limit + FETCH_HEADROOM : limit;
-          const records = await service.runs.list({
+          const filterQuery = {
             packageId: options.package,
             actionId: options.action,
             status: options.status,
@@ -82,25 +78,24 @@ export function registerRunsListCommand(runsCmd: Command, context?: CliContext):
             rootRunId: options.rootRunId,
             parentRunId: options.parentRunId,
             requestIds: requestIds.length > 0 ? requestIds : undefined,
+          };
+          // limit 下推查询层：intent 过滤发生在内存（过滤后仍需截断到用户值），
+          // 下推时附加合理裕量，保证过滤后可截断数量不少于用户请求
+          const FETCH_HEADROOM = 200;
+          const records = await service.runs.list({
+            ...filterQuery,
             offset: effectiveIntent ? 0 : offset,
-            limit: queryLimit,
+            limit: effectiveIntent ? limit + FETCH_HEADROOM : limit,
             withTotal: Boolean(options.withTotal),
           });
 
           // 若处于本地无项目环境且无任何软链接包，则直接输出友好提示
-          if (resolved.type === "local" && !scope.targetPackageRoot) {
-            const linked = listLinkedPackages(context?.customHome);
-            if (linked.length === 0) {
-              const emptyPayload = options.withTotal
-                ? { total: 0, items: [], limit, offset }
-                : [];
-              renderResult(emptyPayload, {
-                json: options.json,
-                humanFormatter: () => NO_PROJECT_NO_LINKED_MESSAGE,
-                context,
-              });
-              return;
-            }
+          if (resolved.type === "local" && !scope.targetPackageRoot && listLinkedPackages(context?.customHome).length === 0) {
+            renderResult(
+              options.withTotal ? { total: 0, items: [], limit, offset } : [],
+              { json: options.json, humanFormatter: () => NO_PROJECT_NO_LINKED_MESSAGE, context }
+            );
+            return;
           }
 
           const filterRes = filterWithFallbackInfo(
@@ -116,22 +111,9 @@ export function registerRunsListCommand(runsCmd: Command, context?: CliContext):
 
           let total: number | undefined;
           if (options.withTotal) {
-            if (typeof service.runs.count === "function") {
-              total = await service.runs.count({
-                packageId: options.package,
-                actionId: options.action,
-                status: options.status,
-                channel: options.channel,
-                view: options.view,
-                since: options.since,
-                until: options.until,
-                rootRunId: options.rootRunId,
-                parentRunId: options.parentRunId,
-                requestIds: requestIds.length > 0 ? requestIds : undefined,
-              });
-            } else {
-              total = records.length;
-            }
+            total = typeof service.runs.count === "function"
+              ? await service.runs.count(filterQuery)
+              : records.length;
           }
 
           const payload = options.withTotal
