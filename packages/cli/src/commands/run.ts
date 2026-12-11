@@ -11,13 +11,28 @@ import {
   resolveTarget,
 } from "@actiondock/core/profile";
 import {
+  discoverReusableServer,
+  LOCAL_SHARED_SERVER_NAME,
   type InvocationControl,
 } from "@actiondock/core/server";
+import { parseActionRef } from "@actiondock/core/graph";
+import {
+  isUpstreamMcpPassthroughPayload,
+  isUpstreamPackageId,
+  UPSTREAM_NOT_FOUND,
+  type ErrorCode,
+  type UpstreamCallToolOptions,
+  type UpstreamCallToolResult,
+  type UpstreamListToolsOptions,
+  type UpstreamListToolsResult,
+  type UpstreamMcpConnector,
+} from "@actiondock/core/upstream";
 import {
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
   ActionDockError,
   NOT_FOUND,
+  connectActionDock,
   findProjectRoot,
   renderExecutionFailure,
   resolveExecutionHint,
@@ -40,9 +55,101 @@ import {
   resolveInput,
   resolveLocalPackageRoot,
   resolveTimeoutMs,
+  resolveUpstreamPackageEntry,
   parseConfigOverrideAssignment,
   withService,
 } from "../utils";
+
+/**
+ * 构造前景 `ad run` 专用的智能外部 MCP 连接器：
+ * - 严禁拉起任何后台守护进程（严格遵守前台命令零残留原则）；
+ * - 若本机 `local-shared` 已在线且验活通过，顺路经 `connectActionDock` 复用其热连接池；
+ * - 否则在当前进程内懒加载 `DefaultUpstreamMcpConnector` 直连执行，并在命令退出时干净关闭。
+ */
+function createSmartRunUpstreamConnector(options: {
+  customHome?: string;
+  allowSharedReuse: boolean;
+}): UpstreamMcpConnector {
+  let inProcessConnector: UpstreamMcpConnector | undefined;
+
+  const getInProcessConnector = async (): Promise<UpstreamMcpConnector> => {
+    if (!inProcessConnector) {
+      const { DefaultUpstreamMcpConnector } = await import("@actiondock/mcp");
+      inProcessConnector = new DefaultUpstreamMcpConnector({
+        customHome: options.customHome,
+      });
+    }
+    return inProcessConnector;
+  };
+
+  return {
+    async listTools(opts: UpstreamListToolsOptions): Promise<UpstreamListToolsResult> {
+      const conn = await getInProcessConnector();
+      return await conn.listTools(opts);
+    },
+
+    async callTool(opts: UpstreamCallToolOptions): Promise<UpstreamCallToolResult> {
+      if (options.allowSharedReuse) {
+        const shared = await discoverReusableServer(LOCAL_SHARED_SERVER_NAME, {
+          customHome: options.customHome,
+        });
+        if (shared.alive) {
+          const remote = await connectActionDock({
+            serverUrl: shared.record.url,
+            token: shared.record.token,
+          });
+          try {
+            const res = await remote.execution.run(
+              `${opts.packageId}/${opts.actionId}`,
+              opts.arguments ?? {},
+              {
+                signal: opts.signal,
+                timeoutMs: opts.timeoutMs,
+                requestId: opts.requestId,
+              }
+            );
+            if (!res.ok) {
+              throw new ActionDockError(
+                res.error.code as ErrorCode,
+                res.error.message,
+                res.error.details
+              );
+            }
+            if (isUpstreamMcpPassthroughPayload(res.data)) {
+              return { content: res.data.content };
+            }
+            return { structuredContent: res.data };
+          } finally {
+            await remote.close().catch(() => {});
+          }
+        }
+      }
+
+      const conn = await getInProcessConnector();
+      return await conn.callTool(opts);
+    },
+
+    async evict(upstreamName: string): Promise<void> {
+      await inProcessConnector?.evict?.(upstreamName);
+    },
+
+    async close(): Promise<void> {
+      if (inProcessConnector) {
+        const toClose = inProcessConnector;
+        inProcessConnector = undefined;
+        await toClose.close();
+      }
+    },
+  };
+}
+
+function resolveTargetPackageIdFromRef(ref: string): string | undefined {
+  try {
+    return parseActionRef(ref).packageId;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface RawExecutionRenderOptions {
   textField?: string;
@@ -188,8 +295,19 @@ async function resolveLocalExecutionScope(args: {
   let prepareLocalPackage: LocalPackagePreparer | undefined;
 
   try {
-    const resolvedRoot = resolveLocalPackageRoot(options.package);
-    if (options.package && !resolvedRoot) {
+    const resolvedRoot = resolveLocalPackageRoot(options.package, context?.customHome);
+    const upstreamEntry =
+      options.package && !resolvedRoot
+        ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+        : undefined;
+    if (options.package && !resolvedRoot && !upstreamEntry) {
+      if (isUpstreamPackageId(options.package)) {
+        throw new ActionDockError(
+          UPSTREAM_NOT_FOUND,
+          `Upstream MCP package '${options.package}' is not registered`,
+          { packageId: options.package }
+        );
+      }
       throw packageNotFoundError(options.package);
     }
     targetPackageRoot = resolvedRoot || undefined;
@@ -468,6 +586,11 @@ export async function executeAction(
     let executionSignal: AbortSignal | undefined = effectiveSignal;
 
     // 仅在 local 本地分支执行当前工程依赖准备与包寻址（remote 分支不进行本机包查找与环境准备）
+    const targetRefPkgId = resolveTargetPackageIdFromRef(targetRef);
+    const isDirectUpstreamCall = Boolean(
+      resolvedTopologyType === "local" && targetRefPkgId && isUpstreamPackageId(targetRefPkgId)
+    );
+
     if (resolvedTopologyType === "local") {
       const localScope = await resolveLocalExecutionScope({
         options,
@@ -483,25 +606,78 @@ export async function executeAction(
       executionSignal = localScope.executionSignal;
     }
 
-    // 通过 Service 统一执行，结果渲染收敛至 renderExecutionOutcome
-    await withService(
-      options,
-      context,
-      async (service) => {
-        await renderExecutionOutcome({
-          service,
-          targetRef,
-          input: input as JsonValue,
-          options,
-          context,
-          executionSignal,
-          timeoutMs,
-          configOverrides,
-          isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+    const allowSharedReuse = !options.dataDir && !context?.dataDir;
+
+    // 前景 ad run 直接调用 mcp.<name>/<action> 时：
+    // 若 local-shared 已在线且验活通过，顺路经 connectActionDock 复用其热连接池（绝不拉起后台守护进程）；
+    // 否则回落至当前进程内直连执行并在退出时干净关闭连接。
+    if (isDirectUpstreamCall && allowSharedReuse) {
+      const shared = await discoverReusableServer(LOCAL_SHARED_SERVER_NAME, {
+        customHome: context?.customHome,
+      });
+      if (shared.alive) {
+        const remoteService = await connectActionDock({
+          serverUrl: shared.record.url,
+          token: shared.record.token,
         });
-      },
-      { localRoot: targetPackageRoot || undefined, scanLinkedPackages: true, ownDataDir: true, allowInstall, prepareLocalPackage }
-    );
+        try {
+          await renderExecutionOutcome({
+            service: remoteService,
+            targetRef,
+            input: input as JsonValue,
+            options,
+            context,
+            executionSignal,
+            timeoutMs,
+            configOverrides,
+            isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+          });
+        } finally {
+          await remoteService.close();
+        }
+        return;
+      }
+    }
+
+    const smartConnector =
+      resolvedTopologyType === "local"
+        ? createSmartRunUpstreamConnector({
+            customHome: context?.customHome,
+            allowSharedReuse,
+          })
+        : undefined;
+
+    // 通过 Service 统一执行，结果渲染收敛至 renderExecutionOutcome
+    try {
+      await withService(
+        options,
+        context,
+        async (service) => {
+          await renderExecutionOutcome({
+            service,
+            targetRef,
+            input: input as JsonValue,
+            options,
+            context,
+            executionSignal,
+            timeoutMs,
+            configOverrides,
+            isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+          });
+        },
+        {
+          localRoot: targetPackageRoot || undefined,
+          scanLinkedPackages: true,
+          ownDataDir: true,
+          allowInstall,
+          prepareLocalPackage,
+          upstreamConnector: smartConnector,
+          loadUpstreams: true,
+        }
+      );
+    } finally {
+      await smartConnector?.close();
+    }
   } catch (err: any) {
     // sigint 取消源、中断链路特征错误码或 SigintError 本身，均统一归并为 SigintError
     // 原 if 中额外的「cancellationSource 为 sigint 且 AbortError/aborted/ACTION_CANCELLED」

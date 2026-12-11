@@ -17,7 +17,11 @@ import {
   renderRegistryTree,
   renderResult,
 } from "../renderer";
-import { getProjectDetailInfo, scanLocalAggregatedPackages } from "../services";
+import {
+  getProjectDetailInfo,
+  getUpstreamPackageDetailInfo,
+  scanLocalAggregatedPackages,
+} from "../services";
 import type { AggregatedPackage, CliContext, ProjectDetailInfo } from "../types";
 import {
   applyTargetOptions,
@@ -25,6 +29,7 @@ import {
   resolveFallbackStrategy,
   resolveIntent,
   resolveTargetFromOptions,
+  resolveUpstreamPackageEntry,
 } from "../utils";
 
 /**
@@ -224,7 +229,10 @@ async function renderIntentFilterResult(
   // 人类终端交互：精确匹配单个包展开详情
   if (filterRes.matchedCount === 1) {
     const matchedPkg = filterRes.items[0];
-    const detail = await getProjectDetailInfo(matchedPkg.path);
+    const upstreamEntry = resolveUpstreamPackageEntry(matchedPkg.id, outOpts.context?.customHome);
+    const detail = upstreamEntry
+      ? getUpstreamPackageDetailInfo(upstreamEntry, outOpts.context?.customHome)
+      : await getProjectDetailInfo(matchedPkg.path);
     renderProjectDetailOutput(detail, outOpts);
     return;
   }
@@ -304,11 +312,17 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
         return;
       }
 
-      // 显式指定 Package 参数分支
+      // 显式指定 Package 参数分支（支持磁盘包与 mcp.<name> 外部上游虚拟包）
       if (options.package) {
-        const directRoot = resolvePackageRoot(options.package);
+        const directRoot = resolvePackageRoot(options.package, undefined, context?.customHome);
         if (directRoot) {
           const detail = await getProjectDetailInfo(directRoot);
+          renderProjectDetailOutput(detail, outOpts);
+          return;
+        }
+        const upstreamEntry = resolveUpstreamPackageEntry(options.package, context?.customHome);
+        if (upstreamEntry) {
+          const detail = getUpstreamPackageDetailInfo(upstreamEntry, context?.customHome);
           renderProjectDetailOutput(detail, outOpts);
           return;
         }
@@ -326,9 +340,15 @@ export function registerInfoCommand(program: Command, context?: CliContext): voi
 
       // 有关键字过滤场景：单一位置参数且非显式 --intent 时优先尝试包寻址
       if (patterns.length === 1 && !options.intent) {
-        const directRoot = resolvePackageRoot(patterns[0]);
+        const directRoot = resolvePackageRoot(patterns[0], undefined, context?.customHome);
         if (directRoot) {
           const detail = await getProjectDetailInfo(directRoot);
+          renderProjectDetailOutput(detail, outOpts);
+          return;
+        }
+        const upstreamEntry = resolveUpstreamPackageEntry(patterns[0], context?.customHome);
+        if (upstreamEntry) {
+          const detail = getUpstreamPackageDetailInfo(upstreamEntry, context?.customHome);
           renderProjectDetailOutput(detail, outOpts);
           return;
         }

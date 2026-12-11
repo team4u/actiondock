@@ -12,6 +12,7 @@ import {
   resolveFallbackStrategy,
   resolveIntent,
   resolveLocalPackageRoot,
+  resolveUpstreamPackageEntry,
   withService,
 } from "../utils";
 
@@ -38,9 +39,13 @@ export function attachListCommand(parent: Command, context?: CliContext): Comman
       const effectiveIntent = resolveIntent(options.intent, patterns);
       const { isMachine, shouldFallback } = resolveFallbackStrategy(options);
 
-      // 目标拓扑解析（仅 local 分支需要包寻址）
-      const targetPackageRoot = resolveLocalPackageRoot(options.package);
-      if (options.package && !targetPackageRoot) {
+      // 目标拓扑解析（仅 local 分支需要包寻址；支持磁盘包与 mcp.<name> 外部上游虚拟包）
+      const targetPackageRoot = resolveLocalPackageRoot(options.package, context?.customHome);
+      const upstreamEntry =
+        options.package && !targetPackageRoot
+          ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+          : undefined;
+      if (options.package && !targetPackageRoot && !upstreamEntry) {
         throw packageNotFoundError(options.package);
       }
 
@@ -119,7 +124,7 @@ export function attachListCommand(parent: Command, context?: CliContext): Comman
           const title =
             resolved.type === "remote"
               ? `Actions ${remoteTargetSuffix(resolved)}`
-              : targetPackageRoot
+              : targetPackageRoot || upstreamEntry
               ? `Actions in ${options.package || "current project"}`
               : "Available Actions";
 

@@ -8,6 +8,7 @@ import {
   loadProjectConfig,
   type ActionDockService,
   type ConfigValueView,
+  type ProjectConfig,
 } from "@actiondock/core";
 import type { ConfigSource } from "@actiondock/core";
 
@@ -77,11 +78,10 @@ export async function resolveMergedConfigEntry(
  * @param root 工程根目录
  * @param service 已创建的 Service 服务实例
  */
-export async function buildMergedConfigEntries(
-  root: string,
+export async function buildMergedConfigEntriesForConfig(
+  projConfig: Pick<ProjectConfig, "id" | "config">,
   service: ActionDockService
 ): Promise<MergedConfigEntry[]> {
-  const projConfig = loadProjectConfig(root);
   const declared = projConfig.config || {};
 
   const projectConfigList: ConfigValueView[] = (await service.management?.config.list(projConfig.id)) ?? [];
@@ -136,4 +136,12 @@ export async function buildMergedConfigEntries(
   }
 
   return entries;
+}
+
+export async function buildMergedConfigEntries(
+  root: string,
+  service: ActionDockService
+): Promise<MergedConfigEntry[]> {
+  const projConfig = loadProjectConfig(root);
+  return buildMergedConfigEntriesForConfig(projConfig, service);
 }

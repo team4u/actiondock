@@ -4,13 +4,26 @@ import {
   redactConfigValue,
   resolveConfigDeclaration,
 } from "@actiondock/core/project";
+import {
+  buildUpstreamProjectConfig,
+  getUpstreamsConfigPath,
+} from "@actiondock/core/upstream";
 import type { ConfigSource } from "@actiondock/core";
 import type { Command } from "commander";
 import { notInProjectError } from "../../errors";
 import { renderConfigSchema, renderResult } from "../../renderer";
-import { buildMergedConfigEntries } from "../../services/config-merge";
+import {
+  buildMergedConfigEntries,
+  buildMergedConfigEntriesForConfig,
+} from "../../services/config-merge";
 import type { CliContext } from "../../types";
-import { applyTargetOptions, getEffectiveOptions, requirePackageRoot, withService } from "../../utils";
+import {
+  applyTargetOptions,
+  getEffectiveOptions,
+  requirePackageRoot,
+  resolveUpstreamPackageEntry,
+  withService,
+} from "../../utils";
 
 /**
  * 注册 config schema 子命令：检查声明配置的解析状态。
@@ -37,10 +50,19 @@ export function registerConfigSchemaCommand(configCmd: Command, context?: CliCon
     .action(async (identifier: string | undefined, rawOptions: any, cmd: any) => {
       const options = getEffectiveOptions(rawOptions, cmd);
       const targetPkg = identifier || options.package;
-      const { root, projConfig } = requirePackageRoot(targetPkg, {
-        loadConfig: true,
-        hint: "Usage: ad config schema [package-id] or cd into a project directory.",
-      });
+      const upstreamEntry = targetPkg
+        ? resolveUpstreamPackageEntry(targetPkg, context?.customHome)
+        : undefined;
+      const resolvedScope = upstreamEntry
+        ? {
+            root: `${getUpstreamsConfigPath(context?.customHome)}#${upstreamEntry.name}`,
+            projConfig: buildUpstreamProjectConfig(upstreamEntry),
+          }
+        : requirePackageRoot(targetPkg, {
+            loadConfig: true,
+            hint: "Usage: ad config schema [package-id] or cd into a project directory.",
+          });
+      const { root, projConfig } = resolvedScope;
 
       const declared = projConfig.config || {};
 
@@ -55,7 +77,9 @@ export function registerConfigSchemaCommand(configCmd: Command, context?: CliCon
         options,
         context,
         async (service) => {
-          const merged = await buildMergedConfigEntries(root, service);
+          const merged = upstreamEntry
+            ? await buildMergedConfigEntriesForConfig(projConfig, service)
+            : await buildMergedConfigEntries(root, service);
           const mergedByKey = new Map(merged.map((entry) => [entry.key, entry]));
 
           const projectConfigList = (await service.management?.config.list(projConfig.id)) ?? [];
@@ -157,7 +181,7 @@ export function registerConfigSchemaCommand(configCmd: Command, context?: CliCon
             process.exitCode = 1;
           }
         },
-        { localRoot: root }
+        { localRoot: upstreamEntry ? undefined : root }
       );
     });
 }

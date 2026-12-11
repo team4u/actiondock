@@ -7,6 +7,9 @@ import {
 import {
   resolvePackageRoot,
 } from "@actiondock/core/registry";
+import {
+  buildUpstreamProjectConfig,
+} from "@actiondock/core/upstream";
 import type { Command } from "commander";
 import { ArgumentError, packageNotFoundError } from "../../errors";
 import { formatSingleConfigDisplay, renderResult } from "../../renderer";
@@ -16,6 +19,7 @@ import {
   applyTargetOptions,
   getEffectiveOptions,
   resolveTargetFromOptions,
+  resolveUpstreamPackageEntry,
   withService,
 } from "../../utils";
 import { fetchRemoteConfigSafe } from "./remote-helper";
@@ -83,15 +87,19 @@ export function registerConfigGetCommand(configCmd: Command, context?: CliContex
         return;
       }
 
-      // 本地分支
-      const root = resolvePackageRoot(options.package);
+      // 本地分支（支持磁盘包与 mcp.<name> 外部上游虚拟包）
+      const root = resolvePackageRoot(options.package, undefined, context?.customHome);
+      const upstreamEntry =
+        !options.global && !root && options.package
+          ? resolveUpstreamPackageEntry(options.package, context?.customHome)
+          : undefined;
 
       await withService(
         options,
         context,
         async (service) => {
-          if (options.global || !root) {
-            if (!options.global && options.package && !root) {
+          if (options.global || (!root && !upstreamEntry)) {
+            if (!options.global && options.package && !root && !upstreamEntry) {
               throw packageNotFoundError(options.package);
             }
 
@@ -113,7 +121,9 @@ export function registerConfigGetCommand(configCmd: Command, context?: CliContex
             return;
           }
 
-          const projConfig = loadProjectConfig(root);
+          const projConfig = upstreamEntry
+            ? buildUpstreamProjectConfig(upstreamEntry)
+            : loadProjectConfig(root!);
           const declaredItem = projConfig.config?.[key];
 
           const merged = await resolveMergedConfigEntry(
