@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { defineAction } from "@actiondock/sdk";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createActionDockMcpServer } from "../src/adapter";
 import { resolveExecutionTimeout } from "../src/execution-mode";
 import { toMcpSchema } from "../src/schemas";
+import { connectMcpInMemory } from "./helpers/in-memory-client";
+
+const createNoopStorage = (onClose: () => void = () => {}) =>
+  ({
+    getRun: () => undefined,
+    listRuns: () => [],
+    updateRun: () => {},
+    createRun: () => {},
+    close: onClose,
+  }) as any;
 
 describe("MCP adapter pure contract semantics", () => {
   it("does not inject execution wrapper into tool schema, keeping schema faithful", async () => {
@@ -46,44 +55,16 @@ describe("MCP adapter pure contract semantics", () => {
     const server = await createActionDockMcpServer({
       actions: new Map([["biz-action", action]]),
       packageAllowlist: ["*"],
-      storage: {
-        getRun: () => undefined,
-        listRuns: () => [],
-        updateRun: () => {},
-        createRun: () => {},
-        close: () => {},
-      } as any,
+      storage: createNoopStorage(),
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let callResult: any = null;
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "biz-action",
-            arguments: { async: true, tag: "keep", count: 42 },
-          },
-        });
-      } else if (msg.id === 2) {
-        callResult = msg.result;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "c", version: "1.0" } },
-    });
-
-    await new Promise((r) => setTimeout(r, 150));
+    const { request } = await connectMcpInMemory(server, { clientName: "c", clientVersion: "1.0" });
+    const callResult = (
+      await request("tools/call", {
+        name: "biz-action",
+        arguments: { async: true, tag: "keep", count: 42 },
+      })
+    ).result;
 
     assert.notStrictEqual(callResult, undefined);
     assert.ok(!(callResult.isError));
@@ -104,20 +85,11 @@ describe("MCP adapter pure contract semantics", () => {
 });
 
 describe("MCP adapter storage lifecycle semantics", () => {
-  const buildMockStorage = (onClose: () => void) =>
-    ({
-      getRun: () => undefined,
-      listRuns: () => [],
-      updateRun: () => {},
-      createRun: () => {},
-      close: onClose,
-    }) as any;
-
   it("default: external storage is not closed by server.close()", async () => {
     let closed = false;
     const server = await createActionDockMcpServer({
       actions: new Map(),
-      storage: buildMockStorage(() => {
+      storage: createNoopStorage(() => {
         closed = true;
       }),
     });
@@ -129,7 +101,7 @@ describe("MCP adapter storage lifecycle semantics", () => {
     let closed = false;
     const server = await createActionDockMcpServer({
       actions: new Map(),
-      storage: buildMockStorage(() => {
+      storage: createNoopStorage(() => {
         closed = true;
       }),
       ownStorageLifecycle: true,
@@ -170,15 +142,6 @@ describe("MCP adapter storage lifecycle semantics", () => {
 });
 
 describe("MCP adapter execution timeout passing", () => {
-  const buildMockStorage = () =>
-    ({
-      getRun: () => undefined,
-      listRuns: () => [],
-      updateRun: () => {},
-      createRun: () => {},
-      close: () => {},
-    }) as any;
-
   it("passes server configured timeoutMs to service.execution.run", async () => {
     const receivedOptions: any[] = [];
     const action = defineAction({
@@ -190,7 +153,7 @@ describe("MCP adapter execution timeout passing", () => {
     const server = await createActionDockMcpServer({
       actions: new Map([["timeout-probe", action]]),
       packageAllowlist: ["*"],
-      storage: buildMockStorage(),
+      storage: createNoopStorage(),
       timeoutMs: 5000,
     });
 
@@ -202,36 +165,14 @@ describe("MCP adapter execution timeout passing", () => {
       return originalRun(_ref, _input, options);
     };
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "timeout-probe",
-            arguments: {},
-          },
-        });
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "timeout-client", version: "1.0" },
-      },
+    const { request } = await connectMcpInMemory(server, {
+      clientName: "timeout-client",
+      clientVersion: "1.0",
     });
-
-    await new Promise((r) => setTimeout(r, 200));
+    await request("tools/call", {
+      name: "timeout-probe",
+      arguments: {},
+    });
 
     assert.strictEqual(receivedOptions.length, 1);
     assert.strictEqual(receivedOptions[0]?.timeoutMs, 5000);

@@ -19,7 +19,7 @@ import {
 import { Readable, Writable } from "node:stream";
 import { createGzip } from "node:zlib";
 import { tmpdir } from "node:os";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 import {
   initProject,
 } from "@actiondock/core";
@@ -43,13 +43,11 @@ import {
 } from "../src";
 import {
   assertValidManifestActionIds,
-  serializePlanManifest,
 } from "../src/manifest";
 import {
   collectRelativeFiles,
   getInternalDependencyVersion,
   replaceDirAtomic,
-  moveDirAtomic,
 } from "../src/fs-utils";
 import {
   createTarGzArchiveAsync,
@@ -63,6 +61,13 @@ import {
   readZipEntries,
   readZipEntryModes,
 } from "./archive-reader";
+import {
+  flushDeferredCleanup,
+  linkRootNodeModules,
+  safeCleanDir,
+  writeFixturePackage,
+  writeJson,
+} from "./helpers/fixture-project";
 
 /** 捕获 console.warn 输出：返回回调执行结果与捕获的警告文本 */
 async function captureConsoleWarn<T>(fn: () => Promise<T>): Promise<{ output: string; result: T }> {
@@ -98,27 +103,35 @@ function collectFiles(dir: string): Map<string, Buffer> {
   return files;
 }
 
-const deferredCleanupDirs = new Set<string>();
-
-/** 快速非阻塞清理目录，遇到 Windows 短暂句柄占用时安全捕获并推迟回收，杜绝用例生命周期中的阻塞延迟 */
-function safeCleanDir(targetDir?: string): void {
-  if (!targetDir || !existsSync(targetDir)) return;
-  try {
-    rmSync(targetDir, { recursive: true, force: true, maxRetries: 1, retryDelay: 10 });
-  } catch {
-    deferredCleanupDirs.add(targetDir);
-  }
+function updateJsonFile<T = Record<string, any>>(filePath: string, mutate: (data: T) => void): void {
+  const data = JSON.parse(readFileSync(filePath, "utf-8")) as T;
+  mutate(data);
+  writeJson(filePath, data);
 }
 
-function flushDeferredCleanup(): void {
-  for (const dir of deferredCleanupDirs) {
-    if (existsSync(dir)) {
-      try {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 1, retryDelay: 10 });
-      } catch {}
-    }
-  }
-  deferredCleanupDirs.clear();
+async function createLinkedExternalPackage(options: {
+  prefix: string;
+  id: string;
+  name: string;
+  actionId: string;
+  actionFile: string;
+  actionSource: string;
+  description?: string;
+}): Promise<string> {
+  const extDir = mkdtempSync(join(tmpdir(), options.prefix));
+  initProject(extDir, { id: options.id, name: options.name });
+  writeFileSync(join(extDir, "actions", options.actionFile), options.actionSource, "utf-8");
+  updateJsonFile(join(extDir, "actiondock.json"), (cfg) => {
+    cfg.actions = {
+      [options.actionId]: {
+        entry: `actions/${options.actionFile}`,
+        ...(options.description ? { description: options.description } : {}),
+        uses: [],
+      },
+    };
+  });
+  await linkPackage(extDir);
+  return extDir;
 }
 
 describe("@actiondock/builder 测试套件", () => {
@@ -142,14 +155,7 @@ describe("@actiondock/builder 测试套件", () => {
     caseIndex++;
     tempDir = join(suiteBaseDir, `case-${caseIndex}`);
     mkdirSync(tempDir, { recursive: true });
-
-    // 软链接根 node_modules 保证测试期间依赖解析
-    const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-    if (existsSync(rootNodeModules)) {
-      try {
-        symlinkSync(rootNodeModules, join(tempDir, "node_modules"), "junction");
-      } catch {}
-    }
+    linkRootNodeModules(tempDir);
 
     // 初始化基础项目结构
     initProject(tempDir, {
@@ -554,10 +560,9 @@ export default defineAction({
       assert.ok(!(selectivePaths).includes("lib/unused.ts"));
 
       // 2. actiondock.json 声明 files 为目录，目录内有效文件全部收集
-      const configPath = join(tempDir, "actiondock.json");
-      const cfg = JSON.parse(readFileSync(configPath, "utf-8"));
-      cfg.files = ["lib"];
-      writeFileSync(configPath, JSON.stringify(cfg, null, 2), "utf-8");
+      updateJsonFile(join(tempDir, "actiondock.json"), (cfg) => {
+        cfg.files = ["lib"];
+      });
 
       const dirPlan = SelectionPlanner.plan({
         projectRoot: tempDir,
@@ -593,27 +598,15 @@ export default defineAction({
     });
 
     it("支持跨包 actiondock.json 声明传递依赖闭包的递归展开", async () => {
-      const extDir = mkdtempSync(join(tmpdir(), "ad-dep-closure-"));
+      const extDir = await createLinkedExternalPackage({
+        prefix: "ad-dep-closure-",
+        id: "test.closure-dep",
+        name: "Closure Dep",
+        actionId: "dep-action",
+        actionFile: "dep-action.ts",
+        actionSource: `export default { id: "dep-action", run: () => "ok" };`,
+      });
       try {
-        initProject(extDir, {
-          id: "test.closure-dep",
-          name: "Closure Dep",
-        });
-        writeFileSync(
-          join(extDir, "actions", "dep-action.ts"),
-          `export default { id: "dep-action", run: () => "ok" };`
-        );
-        const extConfigPath = join(extDir, "actiondock.json");
-        const extCfg = JSON.parse(readFileSync(extConfigPath, "utf-8"));
-        extCfg.actions = {
-          "dep-action": {
-            entry: "actions/dep-action.ts",
-            uses: [],
-          },
-        };
-        writeFileSync(extConfigPath, JSON.stringify(extCfg, null, 2), "utf-8");
-        await linkPackage(extDir);
-
         const manifest: ActionDockManifest = {
           schemaVersion: 1,
           id: "test.builder-fixture",
@@ -733,25 +726,19 @@ export default defineAction({
     });
 
     it("含外部链接依赖的项目构建产物不混入外部包 entry 源文件", async () => {
-      const extDir = mkdtempSync(join(tmpdir(), "ad-ext-entry-test-"));
+      const extDir = await createLinkedExternalPackage({
+        prefix: "ad-ext-entry-test-",
+        id: "test.ext-entry",
+        name: "External Entry",
+        actionId: "calc",
+        actionFile: "calc.ts",
+        actionSource: `export default { id: "calc", run: () => 42 };`,
+        description: "Calc action",
+      });
       try {
-        initProject(extDir, { id: "test.ext-entry", name: "External Entry" });
-        writeFileSync(
-          join(extDir, "actions", "calc.ts"),
-          `export default { id: "calc", run: () => 42 };`
-        );
-        const extCfgPath = join(extDir, "actiondock.json");
-        const extCfg = JSON.parse(readFileSync(extCfgPath, "utf-8"));
-        extCfg.actions = {
-          calc: { entry: "actions/calc.ts", description: "Calc action", uses: [] },
-        };
-        writeFileSync(extCfgPath, JSON.stringify(extCfg, null, 2), "utf-8");
-        await linkPackage(extDir);
-
-        const mainManifestPath = join(tempDir, "actiondock.json");
-        const mainManifest = JSON.parse(readFileSync(mainManifestPath, "utf-8"));
-        mainManifest.actions["sample.greet"].uses = ["test.ext-entry/calc"];
-        writeFileSync(mainManifestPath, JSON.stringify(mainManifest, null, 2), "utf-8");
+        updateJsonFile(join(tempDir, "actiondock.json"), (mainManifest) => {
+          mainManifest.actions["sample.greet"].uses = ["test.ext-entry/calc"];
+        });
 
         const buildRes = await buildProject({
           projectRoot: tempDir,
@@ -798,13 +785,9 @@ export default defineAction({
       );
       writeFileSync(join(transitiveDir, "index.js"), "module.exports = 'transitive';", "utf-8");
 
-      const pkgPath = join(tempDir, "package.json");
-      const pkgData = JSON.parse(readFileSync(pkgPath, "utf-8"));
-      pkgData.dependencies = {
-        ...pkgData.dependencies,
-        "vendor-nested-dep": "^1.0.0",
-      };
-      writeFileSync(pkgPath, JSON.stringify(pkgData, null, 2), "utf-8");
+      updateJsonFile(join(tempDir, "package.json"), (pkgData) => {
+        pkgData.dependencies = { ...pkgData.dependencies, "vendor-nested-dep": "^1.0.0" };
+      });
 
       const buildRes = await buildProject({
         projectRoot: tempDir,
@@ -843,13 +826,9 @@ export default defineAction({
       );
 
       // 在项目 package.json 中加入该依赖
-      const pkgPath = join(tempDir, "package.json");
-      const pkgData = JSON.parse(readFileSync(pkgPath, "utf-8"));
-      pkgData.dependencies = {
-        ...pkgData.dependencies,
-        "lifecycle-dep": "^1.0.0",
-      };
-      writeFileSync(pkgPath, JSON.stringify(pkgData, null, 2), "utf-8");
+      updateJsonFile(join(tempDir, "package.json"), (pkgData) => {
+        pkgData.dependencies = { ...pkgData.dependencies, "lifecycle-dep": "^1.0.0" };
+      });
 
       let error: any;
       try {
@@ -884,10 +863,9 @@ export default defineAction({
     it("npm 实名与本地拼接名不一致时 PackResult 采用 npm 原始产物名", async () => {
       // 将项目 package.json 的 name 改为与 pkgSlug 不同的形式：
       // npm pack 产物名基于 package.json name（大写转小写、下划线转连字符），与本地拼接的 pkgSlug-version.tgz 不一致
-      const pkgPath = join(tempDir, "package.json");
-      const pkgData = JSON.parse(readFileSync(pkgPath, "utf-8"));
-      pkgData.name = "Test_Builder.Fixture";
-      writeFileSync(pkgPath, JSON.stringify(pkgData, null, 2), "utf-8");
+      updateJsonFile(join(tempDir, "package.json"), (pkgData) => {
+        pkgData.name = "Test_Builder.Fixture";
+      });
 
       const packResult = await packProject({
         projectRoot: tempDir,
@@ -1860,19 +1838,12 @@ export default defineAction({
         });
 
         mkdirSync(join(pkg2Dir, "playbooks"), { recursive: true });
-        writeFileSync(
-          join(pkg2Dir, "playbooks", "deploy.md"),
-          `# 部署规程`,
-          "utf-8"
-        );
-        const pkg2Manifest = JSON.parse(readFileSync(join(pkg2Dir, "actiondock.json"), "utf-8"));
-        pkg2Manifest.playbooks = {
-          deploy: {
-            entry: "playbooks/deploy.md",
-            description: "自动化部署标准流程",
-          },
-        };
-        writeFileSync(join(pkg2Dir, "actiondock.json"), JSON.stringify(pkg2Manifest, null, 2));
+        writeFileSync(join(pkg2Dir, "playbooks", "deploy.md"), `# 部署规程`, "utf-8");
+        updateJsonFile(join(pkg2Dir, "actiondock.json"), (pkg2Manifest) => {
+          pkg2Manifest.playbooks = {
+            deploy: { entry: "playbooks/deploy.md", description: "自动化部署标准流程" },
+          };
+        });
 
         const compositeRes = await exportCompositeSkill({
           bundleName: "test-composite-suite",
@@ -2066,14 +2037,9 @@ export default defineAction({
         );
 
         // 外部包显式补全清单声明后，规划应正常通过
-        const extConfigPath = join(extDir, "actiondock.json");
-        const extCfg = JSON.parse(readFileSync(extConfigPath, "utf-8"));
-        extCfg.actions = extCfg.actions || {};
-        extCfg.actions["calc"] = {
-          entry: "actions/calc.ts",
-          uses: [],
-        };
-        writeFileSync(extConfigPath, JSON.stringify(extCfg, null, 2), "utf-8");
+        updateJsonFile(join(extDir, "actiondock.json"), (extCfg) => {
+          extCfg.actions = { ...extCfg.actions, calc: { entry: "actions/calc.ts", uses: [] } };
+        });
 
         const validPlan = planner.plan({
           projectRoot: tempDir,
@@ -2098,33 +2064,21 @@ export default defineAction({
     it("preserves custom actionsDir and playbooksDir in BuildPlan and exported config", async () => {
       const customDir = mkdtempSync(join(tmpdir(), "custom-dirs-pkg-"));
       try {
-        writeFileSync(
-          join(customDir, "actiondock.json"),
-          JSON.stringify({
-            schemaVersion: 2,
-            id: "custom-dirs-pkg",
-            name: "Custom Dirs",
-            version: "1.0.0",
-            actionsDir: "src/my-actions",
-            playbooksDir: "docs/my-playbooks",
-            actions: {
-              task: { entry: "src/my-actions/task.ts" },
+        writeFixturePackage(customDir, {
+          id: "custom-dirs-pkg",
+          name: "Custom Dirs",
+          actionsDir: "src/my-actions",
+          playbooksDir: "docs/my-playbooks",
+          actions: {
+            task: {
+              entry: "src/my-actions/task.ts",
+              source: `import { defineAction } from "@actiondock/sdk"; export default defineAction({ id: "task", run: () => "done" });`,
             },
-            playbooks: {
-              guide: { entry: "docs/my-playbooks/guide.md" },
-            },
-          })
-        );
-        mkdirSync(join(customDir, "src", "my-actions"), { recursive: true });
-        mkdirSync(join(customDir, "docs", "my-playbooks"), { recursive: true });
-        writeFileSync(
-          join(customDir, "src", "my-actions", "task.ts"),
-          `import { defineAction } from "@actiondock/sdk"; export default defineAction({ id: "task", run: () => "done" });`
-        );
-        writeFileSync(
-          join(customDir, "docs", "my-playbooks", "guide.md"),
-          `# Guide\n`
-        );
+          },
+          playbooks: {
+            guide: { entry: "docs/my-playbooks/guide.md", content: "# Guide\n" },
+          },
+        });
 
         const planner = new SelectionPlanner({ projectRoot: customDir });
         const plan = planner.plan({ projectRoot: customDir });
@@ -2208,28 +2162,23 @@ export default defineAction({
     });
 
     it("往返测试：export skill --bundle 与单包源码导出对每个导出包运行 loadActions 零错误", async () => {
-      const extDir = mkdtempSync(join(tmpdir(), "ext-roundtrip-"));
+      const extDir = await createLinkedExternalPackage({
+        prefix: "ext-roundtrip-",
+        id: "test.ext-tools",
+        name: "External Tools",
+        actionId: "calc",
+        actionFile: "calc.ts",
+        actionSource: `import { defineAction } from "@actiondock/sdk"; export default defineAction({ id: "calc", run: () => 42 });`,
+        description: "Calculate action",
+      });
       try {
-        initProject(extDir, { id: "test.ext-tools", name: "External Tools" });
-        writeFileSync(
-          join(extDir, "actions", "calc.ts"),
-          `import { defineAction } from "@actiondock/sdk"; export default defineAction({ id: "calc", run: () => 42 });`
-        );
-        const extManifest = JSON.parse(readFileSync(join(extDir, "actiondock.json"), "utf-8"));
-        extManifest.actions = {
-          calc: { entry: "actions/calc.ts", description: "Calculate action" },
-        };
-        writeFileSync(join(extDir, "actiondock.json"), JSON.stringify(extManifest, null, 2));
-        await linkPackage(extDir);
-
         // 主包 sample.greet 声明依赖外部包的 test.ext-tools/calc
-        const mainManifestPath = join(tempDir, "actiondock.json");
-        const mainManifest = JSON.parse(readFileSync(mainManifestPath, "utf-8"));
-        mainManifest.actions["sample.greet"] = {
-          entry: "actions/greet.ts",
-          uses: ["test.ext-tools/calc"],
-        };
-        writeFileSync(mainManifestPath, JSON.stringify(mainManifest, null, 2));
+        updateJsonFile(join(tempDir, "actiondock.json"), (mainManifest) => {
+          mainManifest.actions["sample.greet"] = {
+            entry: "actions/greet.ts",
+            uses: ["test.ext-tools/calc"],
+          };
+        });
 
         // 1. 验证复合导出在未传 bundleDeps: true 时不拉入外部包
         const bundleOutNoDeps = join(tempDir, "dist", "roundtrip-bundle-no-deps");
@@ -2438,25 +2387,19 @@ export default defineAction({
 
   describe("SkillExporter: 复合导出边界行为与防御", () => {
     it("单包浅导出支持过滤裁剪，bundleDeps 为 true 且传入过滤选项时拒绝", async () => {
-      const extDir = mkdtempSync(join(tmpdir(), "ad-filter-composite-"));
+      const extDir = await createLinkedExternalPackage({
+        prefix: "ad-filter-composite-",
+        id: "test.ext-filter-dep",
+        name: "Ext Filter Dep",
+        actionId: "calc",
+        actionFile: "calc.ts",
+        actionSource: `export default { id: "calc", run: () => 42 };`,
+        description: "Calc action",
+      });
       try {
-        initProject(extDir, { id: "test.ext-filter-dep", name: "Ext Filter Dep" });
-        writeFileSync(
-          join(extDir, "actions", "calc.ts"),
-          `export default { id: "calc", run: () => 42 };`
-        );
-        const extCfgPath = join(extDir, "actiondock.json");
-        const extCfg = JSON.parse(readFileSync(extCfgPath, "utf-8"));
-        extCfg.actions = {
-          calc: { entry: "actions/calc.ts", description: "Calc action", uses: [] },
-        };
-        writeFileSync(extCfgPath, JSON.stringify(extCfg, null, 2), "utf-8");
-        await linkPackage(extDir);
-
-        const mainManifestPath = join(tempDir, "actiondock.json");
-        const mainManifest = JSON.parse(readFileSync(mainManifestPath, "utf-8"));
-        mainManifest.actions["sample.greet"].uses = ["test.ext-filter-dep/calc"];
-        writeFileSync(mainManifestPath, JSON.stringify(mainManifest, null, 2), "utf-8");
+        updateJsonFile(join(tempDir, "actiondock.json"), (mainManifest) => {
+          mainManifest.actions["sample.greet"].uses = ["test.ext-filter-dep/calc"];
+        });
 
         // 验证单包浅导出（未传 bundleDeps）时，actions 过滤参数能够正常裁剪并成功导出
         const filteredActionsRes = await exportSkill({

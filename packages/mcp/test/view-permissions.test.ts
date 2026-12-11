@@ -4,47 +4,13 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineAction } from "@actiondock/sdk";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createPackageRuntime } from "@actiondock/core/package";
 import { createActionDockHost } from "@actiondock/core/server";
 import { linkPackage } from "@actiondock/core/registry";
 import { createActionDockMcpServer } from "../src/adapter";
 import { mapAndFilterActions } from "../src/tool-mapper";
 import { resolveService } from "../src/service-resolver";
-
-async function connect(server: Awaited<ReturnType<typeof createActionDockMcpServer>>) {
-  const [client, transport] = InMemoryTransport.createLinkedPair();
-  let sequence = 0;
-  const pending = new Map<number, (message: any) => void>();
-  client.onmessage = (message: any) => pending.get(message.id)?.(message);
-  await server.connect(transport);
-  const request = (method: string, params: Record<string, unknown> = {}): Promise<any> => {
-    const id = ++sequence;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`MCP request timed out: ${method}`));
-      }, 3000);
-      pending.set(id, (message) => {
-        clearTimeout(timer);
-        pending.delete(id);
-        resolve(message);
-      });
-      Promise.resolve(client.send({ jsonrpc: "2.0", id, method, params })).catch((error) => {
-        clearTimeout(timer);
-        pending.delete(id);
-        reject(error);
-      });
-    });
-  };
-  await request("initialize", {
-    protocolVersion: "2026-07-08",
-    capabilities: {},
-    clientInfo: { name: "permission-test", version: "1.0" },
-  });
-  await client.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-  return request;
-}
+import { connectMcpInMemory } from "./helpers/in-memory-client";
 
 const permission = {
   packageAllowlist: ["mcp.pkg.a"],
@@ -126,7 +92,7 @@ describe("MCP 包与动作并集授权", () => {
   it("未声明任何授权时真实 MCP 工具列表为空", async () => {
     const server = await createActionDockMcpServer({ service: host });
     try {
-      const request = await connect(server);
+      const { request } = await connectMcpInMemory(server, { protocolVersion: "2026-07-08", clientName: "permission-test", clientVersion: "1.0" });
       assert.deepEqual((await request("tools/list")).result.tools, []);
     } finally { await server.close(); }
   });
@@ -134,7 +100,7 @@ describe("MCP 包与动作并集授权", () => {
   it("真实工具列表包含整包及额外单动作，主包选择不截断授权", async () => {
     const server = await createActionDockMcpServer({ service: host, packageId: "mcp.pkg.a", ...permission });
     try {
-      const request = await connect(server);
+      const { request } = await connectMcpInMemory(server, { protocolVersion: "2026-07-08", clientName: "permission-test", clientVersion: "1.0" });
       const names = (await request("tools/list")).result.tools.map((tool: any) => tool.name);
       assert.equal(names.length, 3);
       assert.ok(names.includes("mcp_pkg_a_read"));
@@ -146,7 +112,7 @@ describe("MCP 包与动作并集授权", () => {
   it("额外授权动作可执行，禁止工具调用不能触发底层执行", async () => {
     const server = await createActionDockMcpServer({ service: host, ...permission });
     try {
-      const request = await connect(server);
+      const { request } = await connectMcpInMemory(server, { protocolVersion: "2026-07-08", clientName: "permission-test", clientVersion: "1.0" });
       const result = (await request("tools/call", { name: "mcp_pkg_b_read", arguments: {} })).result;
       assert.notEqual(result.isError, true);
       assert.equal(JSON.parse(result.content[0].text).data.side, "b");
@@ -160,7 +126,7 @@ describe("MCP 包与动作并集授权", () => {
   it("单动作授权不开放所属包的规程资源与提示", async () => {
     const server = await createActionDockMcpServer({ service: host, ...permission });
     try {
-      const request = await connect(server);
+      const { request } = await connectMcpInMemory(server, { protocolVersion: "2026-07-08", clientName: "permission-test", clientVersion: "1.0" });
       const resources = (await request("resources/list")).result.resources;
       const prompts = (await request("prompts/list")).result.prompts;
       assert.ok(resources.some((resource: any) => resource.uri.includes("a-sop")));
@@ -173,7 +139,7 @@ describe("MCP 包与动作并集授权", () => {
   it("独立全量标记开放全部已装载工具与规程", async () => {
     const server = await createActionDockMcpServer({ service: host, packageAllowlist: ["*"] });
     try {
-      const request = await connect(server);
+      const { request } = await connectMcpInMemory(server, { protocolVersion: "2026-07-08", clientName: "permission-test", clientVersion: "1.0" });
       assert.equal((await request("tools/list")).result.tools.length, 4);
       assert.ok((await request("prompts/list")).result.prompts.some((prompt: any) => prompt.name.includes("b-sop")));
     } finally { await server.close(); }
@@ -212,7 +178,7 @@ describe("MCP 包与动作并集授权", () => {
       customHome: registryHome,
     });
     try {
-      const request = await connect(server);
+      const { request } = await connectMcpInMemory(server, { protocolVersion: "2026-07-08", clientName: "permission-test", clientVersion: "1.0" });
       const names = (await request("tools/list")).result.tools.map((tool: any) => tool.name);
       assert.deepEqual(names.sort(), ["echo", "read"]);
     } finally { await server.close(); await server.service.close(); }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,10 +10,7 @@ import {
 } from "../src/skill";
 import { exportSkill } from "../src/exporter";
 import type { ProjectConfig } from "@actiondock/core";
-
-function writeJson(filePath: string, value: unknown): void {
-  writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n", "utf-8");
-}
+import { safeCleanDir, writeFixturePackage } from "./helpers/fixture-project";
 
 function createFixturePackage(
   pkgDir: string,
@@ -21,10 +18,7 @@ function createFixturePackage(
   actionId: string,
   options?: { playbookId?: string; description?: string }
 ): void {
-  mkdirSync(join(pkgDir, "actions"), { recursive: true });
-  writeJson(join(pkgDir, "actiondock.json"), {
-    $schema: "https://actiondock.dev/schema/v2/actiondock.json",
-    schemaVersion: 2,
+  writeFixturePackage(pkgDir, {
     id: pkgId,
     name: "fixture-package",
     version: "0.1.0",
@@ -34,28 +28,13 @@ function createFixturePackage(
         entry: "actions/task.ts",
         description: `${actionId} description`,
         inputSchema: { type: "object", properties: {} },
+        source: "export default async () => ({});\n",
       },
     },
     ...(options?.playbookId
-      ? {
-          playbooks: {
-            [options.playbookId]: {
-              entry: `playbooks/${options.playbookId}.md`,
-              description: `${options.playbookId} description`,
-            },
-          },
-        }
+      ? { playbooks: { [options.playbookId]: { description: `${options.playbookId} description` } } }
       : {}),
   });
-  writeFileSync(join(pkgDir, "actions", "task.ts"), "export default async () => ({});\n", "utf-8");
-  if (options?.playbookId) {
-    mkdirSync(join(pkgDir, "playbooks"), { recursive: true });
-    writeFileSync(
-      join(pkgDir, "playbooks", `${options.playbookId}.md`),
-      `# ${options.playbookId}\n`,
-      "utf-8"
-    );
-  }
 }
 
 const CUSTOM_DECLARATION = `---
@@ -98,9 +77,7 @@ describe("Single package SKILL.custom.md custom declaration", () => {
   });
 
   afterEach(() => {
-    if (existsSync(tempDir)) {
-      rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
+    safeCleanDir(tempDir);
   });
 
   it("generateSourceSkillMd injects custom sections into matching slots and overrides description", () => {

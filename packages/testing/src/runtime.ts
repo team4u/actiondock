@@ -204,16 +204,6 @@ export class TestConfigStore implements TestConfig {
 }
 
 /**
- * 测试状态存储实现：直接复用 MemoryStateStore 的 MemoryStorage 委托实现，
- * 与导出的公共状态存储保持单一事实源。
- */
-class TestStateStore extends MemoryStateStore {
-  constructor(storage: MemoryStorage, namespace = "") {
-    super(undefined, namespace, undefined, storage);
-  }
-}
-
-/**
  * 测试事件接收器实现。
  * 记录执行期间产生的所有事件并支持历史检索。
  */
@@ -402,18 +392,6 @@ class TestActionRegistry {
     this.revision++;
   }
 
-  get(id: string): ActionDefinition | undefined {
-    return this.core.getAction(id);
-  }
-
-  get size(): number {
-    return this.core.map.size;
-  }
-
-  entries(): IterableIterator<[string, ActionDefinition]> {
-    return this.core.map.entries();
-  }
-
   values(): IterableIterator<ActionDefinition> {
     return this.core.map.values();
   }
@@ -445,7 +423,7 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
     (options.platform?.process instanceof MockProcessExecutor
       ? options.platform.process
       : new MockProcessExecutor());
-  const rawStorage =
+  const storage =
     options.storage ??
     (options.platform?.storage
       ? (options.platform.storage.createStorage(packageId) as MemoryStorage)
@@ -453,7 +431,6 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
           packageId,
           clock,
         }));
-  const storage = rawStorage;
   // 外部注入的 storage 生命周期由注入方管理，仅以非接管视图转发读写，
   // 避免 service.close() 级联关闭误伤外部实例（共享 core 单一实现）
   const safeStorage = createNonClosingStorageView(storage);
@@ -486,7 +463,7 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
     options.configOverrides
   );
 
-  const testState = new TestStateStore(storage);
+  const testState = new MemoryStateStore(undefined, "", undefined, storage);
 
   if (options.platform?.invocationTargets) {
     throw new ActionDockError(INVALID_ARGUMENT,
@@ -602,8 +579,7 @@ export function createTestRuntime(options: TestRuntimeOptions = {}): TestRuntime
     if (!ticket.result) {
       throw new Error(`Execution ticket for run '${ticket.runId}' has no result Promise`);
     }
-    const res = (await ticket.result) as ExecutionResult<O>;
-    return res;
+    return (await ticket.result) as ExecutionResult<O>;
   };
 
   const run = async <I = unknown, O = unknown>(

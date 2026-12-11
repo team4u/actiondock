@@ -1,0 +1,100 @@
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+const ROOT_NODE_MODULES = resolve(import.meta.dirname, "../../../../node_modules");
+const deferredCleanupDirs = new Set<string>();
+
+/** 快速非阻塞清理目录，遇到 Windows 短暂句柄占用时安全捕获并推迟回收 */
+export function safeCleanDir(targetDir?: string): void {
+  if (!targetDir || !existsSync(targetDir)) return;
+  try {
+    rmSync(targetDir, { recursive: true, force: true, maxRetries: 1, retryDelay: 10 });
+  } catch {
+    deferredCleanupDirs.add(targetDir);
+  }
+}
+
+export function flushDeferredCleanup(): void {
+  for (const dir of deferredCleanupDirs) {
+    if (existsSync(dir)) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 1, retryDelay: 10 });
+      } catch {}
+    }
+  }
+  deferredCleanupDirs.clear();
+}
+
+export function linkRootNodeModules(targetDir: string): void {
+  if (!existsSync(ROOT_NODE_MODULES)) return;
+  const dest = join(targetDir, "node_modules");
+  if (existsSync(dest)) return;
+  try {
+    symlinkSync(ROOT_NODE_MODULES, dest, "junction");
+  } catch {}
+}
+
+export function writeJson(filePath: string, value: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n", "utf-8");
+}
+
+export interface FixturePackageSpec {
+  id: string;
+  name?: string;
+  version?: string;
+  description?: string;
+  actions: Record<string, { entry?: string; description?: string; uses?: string[]; inputSchema?: Record<string, unknown>; source?: string }>;
+  playbooks?: Record<string, { entry?: string; description?: string; actions?: string[]; content?: string }>;
+  dependencies?: Record<string, string>;
+  files?: string[];
+  assets?: string[];
+  actionsDir?: string;
+  playbooksDir?: string;
+  packageJson?: Record<string, unknown>;
+  bindings?: Record<string, unknown>;
+  profiles?: Record<string, unknown>;
+}
+
+export function writeFixturePackage(pkgDir: string, spec: FixturePackageSpec): string {
+  const actions: Record<string, unknown> = {};
+  for (const [id, action] of Object.entries(spec.actions)) {
+    const entry = action.entry ?? `actions/${id}.js`;
+    actions[id] = { entry, description: action.description, uses: action.uses, inputSchema: action.inputSchema };
+    const actionPath = join(pkgDir, entry);
+    mkdirSync(dirname(actionPath), { recursive: true });
+    writeFileSync(actionPath, action.source ?? "export default { run: async () => ({ ok: true }) };\n", "utf-8");
+  }
+
+  let playbooks: Record<string, unknown> | undefined;
+  if (spec.playbooks) {
+    playbooks = {};
+    for (const [id, pb] of Object.entries(spec.playbooks)) {
+      const entry = pb.entry ?? `playbooks/${id}.md`;
+      playbooks[id] = { entry, description: pb.description, actions: pb.actions };
+      const pbPath = join(pkgDir, entry);
+      mkdirSync(dirname(pbPath), { recursive: true });
+      writeFileSync(pbPath, pb.content ?? `# ${id}\n`, "utf-8");
+    }
+  }
+
+  writeJson(join(pkgDir, "actiondock.json"), {
+    schemaVersion: 2,
+    id: spec.id,
+    name: spec.name,
+    version: spec.version ?? "1.0.0",
+    description: spec.description,
+    actionsDir: spec.actionsDir,
+    playbooksDir: spec.playbooksDir,
+    dependencies: spec.dependencies,
+    files: spec.files,
+    assets: spec.assets,
+    actions,
+    playbooks,
+  });
+
+  if (spec.packageJson) writeJson(join(pkgDir, "package.json"), spec.packageJson);
+  if (spec.bindings) writeJson(join(pkgDir, ".actiondock", "bindings.json"), { bindings: spec.bindings });
+  if (spec.profiles) writeJson(join(pkgDir, ".actiondock", "profiles.json"), { profiles: spec.profiles });
+  return pkgDir;
+}

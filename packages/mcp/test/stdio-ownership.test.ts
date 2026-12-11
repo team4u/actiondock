@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { after, describe, it } from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, it } from "node:test";
 import { defineAction } from "@actiondock/sdk";
-import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createActionDockMcpServer } from "../src/adapter";
 import { startMcpStdio } from "../src/stdio";
+import { connectMcpInMemory } from "./helpers/in-memory-client";
 
 /**
  * STDIO 传输所有权契约回归：
@@ -18,22 +15,6 @@ import { startMcpStdio } from "../src/stdio";
  * cleanup 路径：手动 emit stdin 的 end 事件等价于 MCP 客户端断开。
  */
 describe("MCP STDIO service ownership", () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), "mcp-stdio-own-"));
-
-  process.on("exit", () => {
-    try {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 });
-    } catch {
-      // 忽略清理异常
-    }
-  });
-
-  after(() => {
-    try {
-      rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
-  });
-
   it("does not close an externally injected service when stdin ends", { timeout: 10000 }, async () => {
     let closeCalls = 0;
     const fakeService: any = {
@@ -132,22 +113,6 @@ describe("MCP STDIO service ownership", () => {
 });
 
 describe("MCP adapter tool description anchoring", () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), "mcp-multi-pkg-"));
-
-  process.on("exit", () => {
-    try {
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 });
-    } catch {
-      // 忽略清理异常
-    }
-  });
-
-  after(() => {
-    try {
-      rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
-  });
-
   it("omits full-id prefix when all actions share one package even if first action lacks packageId", async () => {
     // 构造首元素无 packageId 而其余元素同属一个包的场景：
     // 旧实现以 actions[0].packageId 为锚会误判多包并加 [full-id] 前缀
@@ -170,31 +135,8 @@ describe("MCP adapter tool description anchoring", () => {
       ]),
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
-    let toolsList: any = null;
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-      } else if (msg.id === 2) {
-        toolsList = msg.result.tools;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "anchor-test", version: "1.0.0" },
-      },
-    });
-
-    await new Promise((r) => setTimeout(r, 150));
+    const { request } = await connectMcpInMemory(server, { clientName: "anchor-test" });
+    const toolsList = (await request("tools/list")).result.tools;
 
     assert.notStrictEqual(toolsList, undefined);
     // 单包场景：描述不得带 [full-id] 误导性前缀
@@ -217,9 +159,6 @@ describe("MCP adapter tool description anchoring", () => {
       actions: new Map([["cancel.probe", echo]]),
     });
 
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-
     const stderrChunks: string[] = [];
     const origWrite = process.stderr.write.bind(process.stderr);
     (process.stderr as any).write = (chunk: any, ...rest: any[]) => {
@@ -228,33 +167,12 @@ describe("MCP adapter tool description anchoring", () => {
     };
 
     let callResult: any = null;
-    clientTransport.onmessage = (msg: any) => {
-      if (msg.id === 1) {
-        clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-        clientTransport.send({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: "cancel.probe", arguments: {} },
-        });
-      } else if (msg.id === 2) {
-        callResult = msg.result;
-      }
-    };
-
-    clientTransport.send({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2026-07-28",
-        capabilities: {},
-        clientInfo: { name: "cancel-test", version: "1.0.0" },
-      },
-    });
-
-    await new Promise((r) => setTimeout(r, 200));
-    (process.stderr as any).write = origWrite;
+    try {
+      const { request } = await connectMcpInMemory(server, { clientName: "cancel-test" });
+      callResult = (await request("tools/call", { name: "cancel.probe", arguments: {} })).result;
+    } finally {
+      (process.stderr as any).write = origWrite;
+    }
 
     // 工具仍可正常执行（降级不阻断执行）
     assert.notStrictEqual(callResult, undefined);

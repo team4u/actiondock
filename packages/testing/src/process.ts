@@ -122,7 +122,6 @@ export interface MockProcessExecutorOptions {
   clock?: Clock;
 }
 
-
 /**
  * 模拟进程执行器实现。
  * 遵循 ProcessExecutor / ProcessAPI 接口契约，支持预设命令响应、跟踪调用历史、
@@ -298,12 +297,6 @@ export class MockProcessExecutor implements ProcessExecutor {
     return this.processManager.list(this.owner, input, call);
   }
 
-
-
-
-
-
-
   /**
    * 向受管进程输入流写入原始字节数据。
    */
@@ -331,7 +324,6 @@ export class MockProcessExecutor implements ProcessExecutor {
   async read(id: string, input: ProcessReadInput, call?: CallOptions): Promise<ReadResult> {
     return this.processManager.read(this.owner, id, input, call);
   }
-
 
   /**
    * 终止指定的受管进程资源。
