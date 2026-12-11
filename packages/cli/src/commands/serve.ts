@@ -497,6 +497,7 @@ function printServeReadyBanner(args: {
   allowQueryToken: boolean;
   enableManagement: boolean;
   enableMcp: boolean;
+  mcpOnly: boolean;
   corsOrigins?: string[];
   exposeDebugInfo: boolean;
   projectRoot?: string;
@@ -519,6 +520,7 @@ function printServeReadyBanner(args: {
     allowQueryToken,
     enableManagement,
     enableMcp,
+    mcpOnly,
     corsOrigins,
     exposeDebugInfo,
     projectRoot,
@@ -552,6 +554,8 @@ function printServeReadyBanner(args: {
   );
   if (isShared) {
     writeStdout(`  * Mode:            Shared Local Aggregator (${serverName || LOCAL_SHARED_SERVER_NAME}, reusable=true)`, context);
+  } else if (mcpOnly) {
+    writeStdout(`  * Mode:            MCP Only (/api/v2/* REST disabled)`, context);
   }
   if (resolvedPackageIds.length > 0) {
     writeStdout(`  * Packages:        ${resolvedPackageIds.join(", ")}`, context);
@@ -566,7 +570,7 @@ function printServeReadyBanner(args: {
   }
   writeStdout(`  * Reload Mode:     ${reloadMode}`, context);
   if (enableMcp) {
-    writeStdout(`  * MCP Exposure:    ${exposure}`, context);
+    writeStdout(`  * MCP Exposure:    ${exposure} (default for /mcp)`, context);
   }
   if (tls) {
     const tlsDesc = tls.certPath ? `Enabled (${tls.certPath})` : "Enabled (Self-Signed)";
@@ -582,12 +586,16 @@ function printServeReadyBanner(args: {
   writeStdout(`  * CORS Origins:    ${corsOrigins ? corsOrigins.join(", ") : "Disabled (Default)"}`, context);
   writeStdout(`  * Max Body Size:   ${maxBodyOption || "1mb"}`, context);
   writeStdout(
-    `  * Health Endpoint: ${scheme}://${actualEndpointHost}:${server.port}/api/v2/health`,
+    `  * Health Endpoint: ${scheme}://${actualEndpointHost}:${server.port}${mcpOnly ? "/health" : "/api/v2/health"}`,
     context
   );
   if (enableMcp) {
     writeStdout(
       `  * MCP Endpoint:    ${scheme}://${actualEndpointHost}:${server.port}/mcp`,
+      context
+    );
+    writeStdout(
+      `  * MCP Variants:    ${scheme}://${actualEndpointHost}:${server.port}/mcp/flat, ${scheme}://${actualEndpointHost}:${server.port}/mcp/gateway`,
       context
     );
   }
@@ -643,6 +651,10 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     .option("--max-body <size>", "Maximum allowed JSON request body size (e.g. 1mb, 500kb)", "1mb")
     .option("--expose-debug-info", "Expose project root path in health and info responses")
     .option("--no-mcp", "Disable unified MCP protocol endpoint at /mcp")
+    .option(
+      "--mcp-only",
+      "Serve only /health, loopback /_control/*, and MCP endpoints (/mcp, /mcp/flat, /mcp/gateway); return 404 on /api/v2/*"
+    )
     .option("--allow-query-token", "Allow passing authentication token via URL query parameter (?token=xxx)")
     .option("--management", "Enable config and state management API endpoints (disabled by default for security)")
     .option("--https", "Enable native HTTPS transport (auto-generates self-signed certificate if none provided)")
@@ -715,6 +727,15 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       const corsOrigins = normalizeCorsOrigins(options.corsOrigin);
       const exposeDebugInfo = Boolean(options.exposeDebugInfo);
       const enableMcp = options.mcp !== false;
+      const mcpOnly = Boolean(options.mcpOnly);
+      if (mcpOnly && isShared) {
+        throw new ArgumentError(
+          "--mcp-only cannot be combined with --shared: local-shared serves both CLI REST delegation ('ad run mcp.*') and MCP bridges"
+        );
+      }
+      if (mcpOnly && !enableMcp) {
+        throw new ArgumentError("--mcp-only cannot be combined with --no-mcp");
+      }
       const reloadMode = parseReloadMode(options.reload, isShared);
       const exposure = parseExposureMode(options.exposure);
       const autoIdle = parseAutoIdleGraceMs(options.autoIdle);
@@ -936,13 +957,14 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
 
           dualEra = createDualEraMcpHttpHandler({
             bus: eventBus,
-            serverFactory: async ({ viewName, era }) => {
+            defaultExposure: exposure,
+            serverFactory: async ({ viewName, era, exposure: requestExposure }) => {
               const view = viewPolicies.get(viewName) ?? { viewName };
               return createActionDockMcpServer({
                 service: hostInstance!,
                 packageAllowlist: view.packageAllowlist,
                 actionAllowlist: view.actionAllowlist,
-                exposure,
+                exposure: requestExposure,
                 protocolEra: era,
                 origin: createServerRunOrigin(view, "mcp"),
               });
@@ -1056,6 +1078,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           maxBodyBytes,
           exposeDebugInfo,
           enableMcp,
+          mcpOnly,
           enableManagement,
           mcpHandlerFactory,
           tls,
@@ -1119,7 +1142,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
 
         if (rotatingLogWriter) {
           logInfo(
-            `Started ActionDock server '${serverName || "default"}' (${instanceId}) at ${serverInstance.url} [shared=${isShared}, reload=${reloadMode}, exposure=${exposure}]`
+            `Started ActionDock server '${serverName || "default"}' (${instanceId}) at ${serverInstance.url} [shared=${isShared}, mcpOnly=${mcpOnly}, reload=${reloadMode}, exposure=${exposure}]`
           );
         } else {
           printServeReadyBanner({
@@ -1130,6 +1153,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             allowQueryToken,
             enableManagement,
             enableMcp,
+            mcpOnly,
             corsOrigins,
             exposeDebugInfo,
             projectRoot,

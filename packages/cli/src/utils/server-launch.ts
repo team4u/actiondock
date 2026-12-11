@@ -10,20 +10,19 @@ import type { CliContext } from "../types";
 import { parseByteSize } from "./utils";
 
 /**
- * 服务类命令（ad serve、ad mcp serve、ad mcp、ad run）的共享启动脚手架（单一事实源）。
+ * 服务类命令（ad serve、ad mcp、ad run）的共享启动脚手架（单一事实源）。
  *
  * 收敛端口/主机/token 解析（含 ACTIONDOCK_TOKEN 环境变量回退）、
  * maxBodyBytes 与 timeoutMs 的 try-catch 包装、corsOrigins 归一化、
- * 停止信号注册与横幅打印，消除 serve.ts 与 mcp.ts 的逐行重复。
+ * 停止信号注册与横幅打印。
  */
 
 /**
  * 解析监听端口：解析失败时回退缺省端口。
  *
  * @param rawPort 命令行原始端口串
- * @param defaultPort 缺省端口（ad serve 为 5177，ad mcp serve 为 5178）
- * @param falsyFallsBack 是否对零值也回退（mcp serve 旧行为为 parseInt || default，
- *   端口 0 会回退缺省；ad serve 为 NaN 判定，端口 0 保留）
+ * @param defaultPort 缺省端口（ad serve 为 5177）
+ * @param falsyFallsBack 是否对零值也回退（默认 false，保留端口 0 以支持临时端口分配）
  */
 export function resolveServerPort(
   rawPort: string,
@@ -90,13 +89,13 @@ export function normalizeCorsOrigins(corsOrigin: string[] | undefined): string[]
 }
 
 /**
- * 注册 SIGINT/SIGTERM 停止信号处理器（serve 与 mcp serve 共享同一语义）。
+ * 注册 SIGINT/SIGTERM 停止信号处理器。
  *
  * 停止失败必须可见：写入 stderr 一行并标记失败退出码；
  * 无论成功与否最终强制进程退出。
  *
  * @param server 目标服务实例（提供 stop 方法）
- * @param serverName 横幅与停止消息中的服务名（如 ActionDock server / MCP HTTP server）
+ * @param serverName 横幅与停止消息中的服务名（如 ActionDock server）
  */
 export function registerStopSignalHandler(
   server: { stop(): Promise<unknown> | unknown },

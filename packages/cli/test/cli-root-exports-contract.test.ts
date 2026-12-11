@@ -85,18 +85,29 @@ describe("CLI 根导出注册器、帮助文案与公开签名契约", () => {
     assert.match(stateKeysHelp, /--no-fallback\s+Disable fallback\n/);
     assert.match(stateKeysHelp, /--json\s+Output as JSON/);
 
-    // mcp 与 mcp serve 共享 6 个目标选项（含 --exposure，无 -P 短参，保留 --data-dir 位置）
+    // 统一后的 ad mcp 契约：已移除 mcp serve 子命令与 --connect，复用 applyTargetOptions + 独立 STDIO 参数
     const mcpCmd = program.commands.find((c) => c.name() === "mcp")!;
     const mcpHelp = mcpCmd.helpInformation();
-    const mcpServeHelp = mcpCmd.commands.find((c) => c.name() === "serve")!.helpInformation();
-    assert.match(mcpHelp, /--connect <name>/);
-    for (const h of [mcpHelp, mcpServeHelp]) {
-      assert.match(h, /--exposure <mode>/);
-      assert.match(h, /-d, --dir <path>/);
-      assert.match(h, /\s+--package <package-id>/);
-      assert.doesNotMatch(h, /-P, --package/);
-      assert.match(h, /--data-dir <path>/);
-    }
+    assert.strictEqual(mcpCmd.commands.find((c) => c.name() === "serve"), undefined);
+    assert.doesNotMatch(mcpHelp, /--connect/);
+    assert.match(mcpHelp, /-p, --profile <name>/);
+    assert.match(mcpHelp, /-s, --server <url>/);
+    assert.match(mcpHelp, /-t, --token <token>/);
+    assert.match(mcpHelp, /-k, --insecure/);
+    assert.match(mcpHelp, /--allow-insecure-http/);
+    assert.match(mcpHelp, /-P, --package <package-id>/);
+    assert.match(mcpHelp, /-d, --dir <path>/);
+    assert.match(mcpHelp, /--all/);
+    assert.match(mcpHelp, /--standalone/);
+    assert.match(mcpHelp, /--exposure <mode>/);
+    assert.match(mcpHelp, /--timeout <duration>/);
+    assert.match(mcpHelp, /--data-dir <path>/);
+
+    // 统一后的 ad serve 契约：支持 --mcp-only 与 --shared
+    const serveHelp = program.commands.find((c) => c.name() === "serve")!.helpInformation();
+    assert.match(serveHelp, /--mcp-only/);
+    assert.match(serveHelp, /--shared/);
+    assert.match(serveHelp, /--exposure <mode>/);
 
     // 真实调用裸 Command 注册的子命令验证 --json 与 --data-dir 可直接解析执行
     const outputs: string[] = [];

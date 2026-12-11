@@ -381,4 +381,111 @@ export default defineAction({
     assert.notStrictEqual(exitInfo.signal, "HANG_TIMEOUT");
     assert.strictEqual(exitInfo.code, 0);
   });
+
+  it("supports ad mcp --standalone inside a project root without touching local-shared", { timeout: 15000 }, async () => {
+    const cliScript = resolve(import.meta.dirname, "../../cli/dist/index.js");
+    const fakeHome = mkdtempSync(join(tmpdir(), "mcp-stdio-standalone-home-"));
+
+    try {
+      const child = spawn(process.execPath, [cliScript, "mcp", "--standalone"], {
+        cwd: tempDir,
+        env: { ...process.env, ACTIONDOCK_HOME: fakeHome },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      const receivedLines: string[] = [];
+      const stderrChunks: string[] = [];
+      child.stderr.on("data", (chunk) => {
+        stderrChunks.push(chunk.toString());
+      });
+
+      let buffer = "";
+      child.stdout.on("data", (chunk) => {
+        buffer += chunk.toString();
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (line.trim()) {
+            receivedLines.push(line.trim());
+          }
+        }
+      });
+
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 40,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "standalone-test", version: "1.0.0" },
+          },
+        }) + "\n"
+      );
+
+      await new Promise<void>((resolveWait, rejectWait) => {
+        const timeout = setTimeout(
+          () => rejectWait(new Error(`Timeout waiting for init response; stderr=${stderrChunks.join("")}`)),
+          5000
+        );
+        const check = setInterval(() => {
+          if (receivedLines.some((l) => l.includes(`"id":40`))) {
+            clearTimeout(timeout);
+            clearInterval(check);
+            resolveWait();
+          }
+        }, 50);
+      });
+
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 41,
+          method: "tools/call",
+          params: { name: "noisy.greet", arguments: { name: "Standalone" } },
+        }) + "\n"
+      );
+
+      await new Promise<void>((resolveWait, rejectWait) => {
+        const timeout = setTimeout(
+          () => rejectWait(new Error(`Timeout waiting for call response; stderr=${stderrChunks.join("")}`)),
+          5000
+        );
+        const check = setInterval(() => {
+          if (receivedLines.some((l) => l.includes(`"id":41`))) {
+            clearTimeout(timeout);
+            clearInterval(check);
+            resolveWait();
+          }
+        }, 50);
+      });
+
+      child.stdin.end();
+      const exitInfo = await new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
+        const timeout = setTimeout(() => resolveExit({ code: null, signal: "HANG_TIMEOUT" }), 8000);
+        child.once("exit", (code, signal) => {
+          clearTimeout(timeout);
+          resolveExit({ code, signal });
+        });
+      });
+
+      assert.notStrictEqual(exitInfo.signal, "HANG_TIMEOUT");
+      assert.strictEqual(exitInfo.code, 0);
+
+      for (const line of receivedLines) {
+        const parsed = JSON.parse(line);
+        assert.strictEqual(parsed.jsonrpc, "2.0");
+      }
+      const callResp = JSON.parse(receivedLines.find((l) => l.includes(`"id":41`))!);
+      assert.ok(callResp.result.content[0].text.includes("Hello Standalone"));
+      assert.ok(stderrChunks.join("").includes("RAW POLLUTING LOG THAT MUST NOT CORRUPT MCP PROTOCOL"));
+      assert.strictEqual(existsSync(join(fakeHome, ".actiondock", "servers", "local-shared.json")), false);
+    } finally {
+      if (existsSync(fakeHome)) {
+        rmSync(fakeHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    }
+  });
 });

@@ -187,7 +187,7 @@ async function waitForSharedAlive(customHome: string, timeoutMs = 15_000) {
   throw new Error("Timed out waiting for local-shared to become alive");
 }
 
-describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, and ad mcp --connect", () => {
+describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/reload/stop/logs) and ad mcp (shared / remote / standalone)", () => {
   let tempDir: string;
   let fakeHome: string;
   let spawnedProcs: ChildProcess[] = [];
@@ -492,99 +492,152 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
     assert.equal(stopRes.exitCode, 0, stopRes.stderr.toString());
   });
 
-  it("supports ad mcp --connect local-shared --exposure gateway auto-starting detached shared server and serving 4 gateway meta-tools", async () => {
+  it("supports default ad mcp (no --connect) and concurrent --exposure gateway + --exposure flat sharing the same local-shared instance", async () => {
     // Pre-link a package so auto-started local-shared exposes it
     const pkgDir = join(tempDir, "linked-skill");
     writeSamplePackage(pkgDir, { id: "team.linked-skill", version: "1.0.0", returnValue: "linked-pong" });
     const linkRes = await runCli(["link", pkgDir], { cwd: tempDir, customHome: fakeHome });
     assert.equal(linkRes.exitCode, 0, linkRes.stderr.toString());
 
-    // Start ad mcp --connect local-shared --exposure gateway (local-shared is NOT running yet!)
-    const bridgeProc = spawn(
-      process.execPath,
-      [cliPath, "mcp", "--connect", "local-shared", "--exposure", "gateway"],
-      {
-        cwd: tempDir,
+    // Create an unlinked project in cwd to prove bare `ad mcp` NEVER guesses from process.cwd()
+    const unlinkedCwdPkg = join(tempDir, "cwd-unlinked-pkg");
+    writeSamplePackage(unlinkedCwdPkg, { id: "local.cwd-only", version: "1.0.0", returnValue: "cwd-only" });
+
+    const spawnMcpClient = (args: string[], cwd: string) => {
+      const proc = spawn(process.execPath, [cliPath, ...args], {
+        cwd,
         env: { ...process.env, ACTIONDOCK_HOME: fakeHome },
         stdio: ["pipe", "pipe", "pipe"],
-      }
-    );
-    spawnedProcs.push(bridgeProc);
+      });
+      spawnedProcs.push(proc);
 
-    const responses: any[] = [];
-    let stdoutBuf = "";
-    bridgeProc.stdout!.setEncoding("utf8");
-    bridgeProc.stdout!.on("data", (chunk: string) => {
-      stdoutBuf += chunk;
-      while (true) {
-        const nl = stdoutBuf.indexOf("\n");
-        if (nl === -1) break;
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (!line) continue;
-        try {
-          responses.push(JSON.parse(line));
-        } catch {}
-      }
-    });
+      const responses: any[] = [];
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      proc.stdout!.setEncoding("utf8");
+      proc.stderr!.setEncoding("utf8");
+      proc.stderr!.on("data", (chunk: string) => {
+        stderrBuf += chunk;
+      });
+      proc.stdout!.on("data", (chunk: string) => {
+        stdoutBuf += chunk;
+        while (true) {
+          const nl = stdoutBuf.indexOf("\n");
+          if (nl === -1) break;
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            responses.push(JSON.parse(line));
+          } catch {}
+        }
+      });
 
-    const waitForResponse = async (id: string | number, timeoutMs = 20_000) => {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        const found = responses.find((m) => m.id === id);
-        if (found) return found;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      throw new Error(`Timed out waiting for JSON-RPC response id=${id}`);
+      const sendRpc = (msg: Record<string, unknown>) => {
+        proc.stdin!.write(JSON.stringify(msg) + "\n");
+      };
+
+      const waitForResponse = async (id: string | number, timeoutMs = 20_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const found = responses.find((m) => m.id === id);
+          if (found) return found;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        throw new Error(`Timed out waiting for JSON-RPC response id=${id}; stderr=${stderrBuf}`);
+      };
+
+      const close = async () => {
+        proc.stdin!.end();
+        await new Promise<void>((resolveExit) => {
+          if (proc.exitCode !== null || proc.signalCode !== null) return resolveExit();
+          const t = setTimeout(resolveExit, 3000);
+          proc.once("exit", () => {
+            clearTimeout(t);
+            resolveExit();
+          });
+        });
+      };
+
+      return { proc, sendRpc, waitForResponse, close };
     };
 
-    const sendRpc = (msg: Record<string, unknown>) => {
-      bridgeProc.stdin!.write(JSON.stringify(msg) + "\n");
-    };
+    // 1. Start gateway client inside unlinkedCwdPkg (local-shared is NOT running yet!)
+    const gatewayClient = spawnMcpClient(["mcp", "--exposure", "gateway"], unlinkedCwdPkg);
 
     // Wait until local-shared is auto-started and registered
-    const record = await waitForSharedAlive(fakeHome, 20_000);
-    assert.equal(record.reusable, true);
+    const record1 = await waitForSharedAlive(fakeHome, 20_000);
+    assert.equal(record1.reusable, true);
 
-    // 1. Initialize handshake over STDIO bridge
-    sendRpc({
+    gatewayClient.sendRpc({
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
       params: {
         protocolVersion: "2025-03-26",
         capabilities: {},
-        clientInfo: { name: "test-ide", version: "1.0.0" },
+        clientInfo: { name: "ide-gateway", version: "1.0.0" },
       },
     });
-    const initResp = await waitForResponse(1);
-    assert.equal(initResp.error, undefined);
-    assert.ok(initResp.result?.serverInfo);
+    const gwInit = await gatewayClient.waitForResponse(1);
+    assert.equal(gwInit.error, undefined);
+    assert.ok(gwInit.result?.serverInfo);
+    gatewayClient.sendRpc({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-    sendRpc({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    });
+    // Gateway client sees strictly the 4 gateway meta-tools
+    gatewayClient.sendRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    const gwList = await gatewayClient.waitForResponse(2);
+    assert.equal(gwList.error, undefined);
+    assert.deepEqual(
+      (gwList.result.tools || []).map((t: any) => t.name).sort(),
+      ["describe_action", "read_playbook", "run_action", "search_actions"]
+    );
 
-    // 2. tools/list must expose strictly the 4 gateway meta-tools
-    sendRpc({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/list",
-      params: {},
-    });
-    const listResp = await waitForResponse(2);
-    assert.equal(listResp.error, undefined);
-    const toolNames = (listResp.result.tools || []).map((t: any) => t.name).sort();
-    assert.deepEqual(toolNames, [
-      "describe_action",
-      "read_playbook",
-      "run_action",
-      "search_actions",
-    ]);
+    // 2. Concurrently start flat client AND bare default client inside unlinkedCwdPkg
+    const flatClient = spawnMcpClient(["mcp", "--exposure", "flat"], unlinkedCwdPkg);
+    const defaultClient = spawnMcpClient(["mcp"], unlinkedCwdPkg);
 
-    // 3. Call run_action via gateway to execute linked skill
-    sendRpc({
+    for (const [idx, client] of [flatClient, defaultClient].entries()) {
+      client.sendRpc({
+        jsonrpc: "2.0",
+        id: 10 + idx,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: `ide-flat-${idx}`, version: "1.0.0" },
+        },
+      });
+      const initResp = await client.waitForResponse(10 + idx);
+      assert.equal(initResp.error, undefined);
+      client.sendRpc({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+      client.sendRpc({ jsonrpc: "2.0", id: 20 + idx, method: "tools/list", params: {} });
+      const listResp = await client.waitForResponse(20 + idx);
+      assert.equal(listResp.error, undefined);
+      const names: string[] = (listResp.result.tools || []).map((t: any) => t.name);
+      // Must expose linked package from local-shared, NOT unlinked cwd package
+      assert.ok(
+        names.some((n) => n.includes("ping")),
+        `expected flat tool from linked-skill, got: ${JSON.stringify(names)}`
+      );
+      assert.ok(
+        !names.includes("run_action"),
+        `flat/default client must not be overwritten by gateway client: ${JSON.stringify(names)}`
+      );
+      assert.ok(
+        !names.some((n) => n.includes("cwd-only")),
+        `bare ad mcp must connect to local-shared instead of cwd project`
+      );
+    }
+
+    // Verify all clients share the exact same local-shared instance (same PID and instanceId)
+    const record2 = await waitForSharedAlive(fakeHome, 5_000);
+    assert.equal(record2.pid, record1.pid);
+    assert.equal(record2.instanceId, record1.instanceId);
+
+    // Execute via gateway AND flat concurrently on the same local-shared server
+    gatewayClient.sendRpc({
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
@@ -596,18 +649,26 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
         },
       },
     });
-    const callResp = await waitForResponse(3);
-    assert.equal(callResp.error, undefined);
-    assert.ok(!callResp.result.isError);
-    const text = callResp.result.content[0].text;
-    assert.ok(text.includes("linked-pong"), `unexpected gateway run_action output: ${text}`);
+    const gwCall = await gatewayClient.waitForResponse(3);
+    assert.equal(gwCall.error, undefined);
+    assert.ok(!gwCall.result.isError);
+    assert.ok(gwCall.result.content[0].text.includes("linked-pong"));
 
-    // Close bridge stdin -> bridge exits cleanly
-    bridgeProc.stdin!.end();
-    await new Promise<void>((resolveExit) => {
-      bridgeProc.once("exit", () => resolveExit());
-      setTimeout(resolveExit, 3000);
+    flatClient.sendRpc({
+      jsonrpc: "2.0",
+      id: 30,
+      method: "tools/call",
+      params: {
+        name: "ping",
+        arguments: {},
+      },
     });
+    const flatCall = await flatClient.waitForResponse(30);
+    assert.equal(flatCall.error, undefined);
+    assert.ok(!flatCall.result.isError);
+    assert.ok(flatCall.result.content[0].text.includes("linked-pong"));
+
+    await Promise.all([gatewayClient.close(), flatClient.close(), defaultClient.close()]);
 
     // Verify detached auto-started local-shared wrote bounded rotating log file
     const logPath = resolveServerLogPath(LOCAL_SHARED_SERVER_NAME, fakeHome);
@@ -619,5 +680,359 @@ describe("Wave 3A CLI: ad serve --shared, -d workspaces, ps/reload/stop/logs, an
       customHome: fakeHome,
     });
     assert.equal(stopRes.exitCode, 0, stopRes.stderr.toString());
+  });
+
+  it("supports ad serve --mcp-only (404 on /api/v2/*, /health + /mcp* active) and rejects --mcp-only with --shared or --no-mcp", async () => {
+    // 1. Mutual exclusion: --mcp-only + --shared must throw ArgumentError (exit code 2)
+    const sharedConflict = await runCli(["serve", "--mcp-only", "--shared"], {
+      cwd: tempDir,
+      customHome: fakeHome,
+    });
+    assert.equal(sharedConflict.exitCode, 2);
+    assert.match(sharedConflict.stderr.toString(), /--mcp-only.*--shared|local-shared/i);
+
+    // 2. Mutual exclusion: --mcp-only + --no-mcp must throw ArgumentError (exit code 2)
+    const noMcpConflict = await runCli(["serve", "--mcp-only", "--no-mcp"], {
+      cwd: tempDir,
+      customHome: fakeHome,
+    });
+    assert.equal(noMcpConflict.exitCode, 2);
+    assert.match(noMcpConflict.stderr.toString(), /--mcp-only.*--no-mcp/i);
+
+    // 3. Launch ad serve --mcp-only with workspace packages and a named virtual view
+    const workspaceDir = join(tempDir, "mcp-only-ws");
+    writeSamplePackage(join(workspaceDir, "alpha"), { id: "team.alpha", version: "1.0.0", returnValue: "alpha-ok" });
+    writeSamplePackage(join(workspaceDir, "beta"), { id: "team.beta", version: "1.0.0", returnValue: "beta-ok" });
+
+    const viewsJson = JSON.stringify({
+      alphaOnly: {
+        token: "view-alpha-token",
+        packageAllowlist: ["team.alpha"],
+      },
+    });
+
+    const serveProc = spawn(
+      process.execPath,
+      [
+        cliPath,
+        "serve",
+        "--mcp-only",
+        "--port",
+        "0",
+        "--token",
+        "root-mcp-token",
+        "-d",
+        workspaceDir,
+        "-P",
+        "*",
+        "--views",
+        viewsJson,
+      ],
+      {
+        cwd: tempDir,
+        env: { ...process.env, ACTIONDOCK_HOME: fakeHome },
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
+    spawnedProcs.push(serveProc);
+
+    let banner = "";
+    let stderrBuf = "";
+    serveProc.stdout!.on("data", (d) => {
+      banner += d.toString();
+    });
+    serveProc.stderr!.on("data", (d) => {
+      stderrBuf += d.toString();
+    });
+
+    const serverUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const deadline = Date.now() + 15_000;
+      const poll = setInterval(() => {
+        const match = banner.match(/Listening on:\s+(http:\/\/127\.0\.0\.1:\d+)/);
+        if (match && banner.includes("Server is ready")) {
+          clearInterval(poll);
+          resolveUrl(match[1]);
+        } else if (Date.now() > deadline) {
+          clearInterval(poll);
+          rejectUrl(new Error(`Timed out waiting for mcp-only banner; stdout=${banner}; stderr=${stderrBuf}`));
+        }
+      }, 50);
+    });
+
+    // Verify banner displays MCP Only, /health, /mcp, /mcp/flat, /mcp/gateway
+    assert.match(banner, /MCP Only/);
+    assert.match(banner, /\/health/);
+    assert.match(banner, /\/mcp\/flat/);
+    assert.match(banner, /\/mcp\/gateway/);
+
+    // /health works (200), while /api/v2/health and /api/v2/info return 404
+    const healthRes = await fetch(`${serverUrl}/health`, {
+      headers: { Authorization: "Bearer root-mcp-token", Connection: "close" },
+    });
+    assert.equal(healthRes.status, 200);
+    await healthRes.arrayBuffer();
+
+    for (const restPath of ["/api/v2/health", "/api/v2/info", "/api/v2/actions"]) {
+      const res = await fetch(`${serverUrl}${restPath}`, {
+        headers: { Authorization: "Bearer root-mcp-token", Connection: "close" },
+      });
+      assert.equal(res.status, 404, `mcp-only mode must return 404 on ${restPath}`);
+      await res.arrayBuffer();
+    }
+
+    // 4. Bridge to ad serve --mcp-only via `ad mcp -s <url> -t <token> --exposure gateway`
+    const runBridgeRpc = async (
+      mcpArgs: string[],
+      requests: Array<Record<string, unknown>>
+    ): Promise<any[]> => {
+      const proc = spawn(process.execPath, [cliPath, ...mcpArgs], {
+        cwd: tempDir,
+        env: { ...process.env, ACTIONDOCK_HOME: fakeHome },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      spawnedProcs.push(proc);
+
+      const responses: any[] = [];
+      let buf = "";
+      let errOut = "";
+      proc.stdout!.setEncoding("utf8");
+      proc.stderr!.setEncoding("utf8");
+      proc.stderr!.on("data", (c: string) => {
+        errOut += c;
+      });
+      proc.stdout!.on("data", (c: string) => {
+        buf += c;
+        while (true) {
+          const nl = buf.indexOf("\n");
+          if (nl === -1) break;
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            responses.push(JSON.parse(line));
+          } catch {}
+        }
+      });
+
+      const waitId = async (id: number) => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const hit = responses.find((m) => m.id === id);
+          if (hit) return hit;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`Timeout waiting for response id=${id}; stderr=${errOut}`);
+      };
+
+      const out: any[] = [];
+      for (const req of requests) {
+        proc.stdin!.write(JSON.stringify(req) + "\n");
+        if (typeof req.id === "number") {
+          out.push(await waitId(req.id));
+        }
+      }
+
+      proc.stdin!.end();
+      await new Promise<void>((resolveExit) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) return resolveExit();
+        const t = setTimeout(resolveExit, 3000);
+        proc.once("exit", () => {
+          clearTimeout(t);
+          resolveExit();
+        });
+      });
+      return out;
+    };
+
+    const gwResps = await runBridgeRpc(
+      ["mcp", "-s", serverUrl, "-t", "root-mcp-token", "--exposure", "gateway"],
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "remote-gw", version: "1.0.0" },
+          },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+      ]
+    );
+    assert.equal(gwResps[0].error, undefined);
+    assert.deepEqual(
+      (gwResps[1].result.tools || []).map((t: any) => t.name).sort(),
+      ["describe_action", "read_playbook", "run_action", "search_actions"]
+    );
+
+    // 5. Configure a profile pointing to virtual view `/views/alphaOnly` and connect via `ad mcp -p alpha-view`
+    const addProfileRes = await runCli(
+      [
+        "profile",
+        "add",
+        "alpha-view",
+        "--server",
+        `${serverUrl}/views/alphaOnly`,
+        "--token",
+        "view-alpha-token",
+      ],
+      { cwd: tempDir, customHome: fakeHome }
+    );
+    assert.equal(addProfileRes.exitCode, 0, addProfileRes.stderr.toString());
+
+    const viewResps = await runBridgeRpc(
+      ["mcp", "-p", "alpha-view"],
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "remote-view", version: "1.0.0" },
+          },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "ping", arguments: {} },
+        },
+      ]
+    );
+    assert.equal(viewResps[0].error, undefined);
+    const viewTools = viewResps[1].result.tools || [];
+    assert.equal(viewTools.length, 1, `alphaOnly view should expose only 1 tool, got: ${JSON.stringify(viewTools)}`);
+    assert.equal(viewResps[2].error, undefined);
+    assert.ok(viewResps[2].result.content[0].text.includes("alpha-ok"));
+
+    // Confirm no local-shared server was ever started during remote bridge tests
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: fakeHome }), undefined);
+  });
+
+  it("enforces strict flag conflict errors and rejects removed --connect / mcp serve loudly", async () => {
+    const conflictCases: Array<{ args: string[]; pattern: RegExp }> = [
+      // Removed flags / subcommands
+      { args: ["mcp", "--connect", "local-shared"], pattern: /unknown option.*--connect/i },
+      { args: ["mcp", "serve"], pattern: /too many arguments/i },
+      // Remote target combined with local standalone flags or --data-dir
+      { args: ["mcp", "-p", "prod", "-d", tempDir], pattern: /Conflicting options/i },
+      { args: ["mcp", "-s", "http://127.0.0.1:5177", "-P", "team.alpha"], pattern: /Conflicting options/i },
+      { args: ["mcp", "-s", "http://127.0.0.1:5177", "--all"], pattern: /Conflicting options/i },
+      { args: ["mcp", "-p", "prod", "--standalone"], pattern: /Conflicting options/i },
+      { args: ["mcp", "-s", "http://127.0.0.1:5177", "--data-dir", join(tempDir, "d")], pattern: /Conflicting options.*--data-dir/i },
+      // Local standalone combined with remote transport flags
+      { args: ["mcp", "-d", tempDir, "-t", "secret"], pattern: /Conflicting options/i },
+      { args: ["mcp", "--standalone", "-k"], pattern: /Conflicting options/i },
+      { args: ["mcp", "--all", "--allow-insecure-http"], pattern: /Conflicting options/i },
+      // Remote transport flags without -p/-s
+      { args: ["mcp", "-t", "secret"], pattern: /require -p\/--profile or -s\/--server/i },
+    ];
+
+    for (const tc of conflictCases) {
+      const res = await runCli(tc.args, { cwd: tempDir, customHome: fakeHome });
+      assert.equal(
+        res.exitCode,
+        2,
+        `Expected exitCode 2 for 'ad ${tc.args.join(" ")}', got ${res.exitCode}; stderr=${res.stderr.toString()}`
+      );
+      assert.match(
+        res.stderr.toString(),
+        tc.pattern,
+        `Unexpected stderr for 'ad ${tc.args.join(" ")}': ${res.stderr.toString()}`
+      );
+    }
+  });
+
+  it("runs ad mcp --standalone and ad mcp -d . as isolated STDIO without touching local-shared", async () => {
+    const pkgDir = join(tempDir, "standalone-pkg");
+    writeSamplePackage(pkgDir, { id: "team.standalone", version: "1.0.0", returnValue: "isolated-ok" });
+
+    for (const args of [["mcp", "--standalone"], ["mcp", "-d", "."]]) {
+      const proc = spawn(process.execPath, [cliPath, ...args], {
+        cwd: pkgDir,
+        env: { ...process.env, ACTIONDOCK_HOME: fakeHome },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      spawnedProcs.push(proc);
+
+      const responses: any[] = [];
+      let buf = "";
+      let errOut = "";
+      proc.stdout!.setEncoding("utf8");
+      proc.stderr!.setEncoding("utf8");
+      proc.stderr!.on("data", (c: string) => {
+        errOut += c;
+      });
+      proc.stdout!.on("data", (c: string) => {
+        buf += c;
+        while (true) {
+          const nl = buf.indexOf("\n");
+          if (nl === -1) break;
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            responses.push(JSON.parse(line));
+          } catch {}
+        }
+      });
+
+      const waitId = async (id: number) => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const hit = responses.find((m) => m.id === id);
+          if (hit) return hit;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`Timeout waiting for id=${id} (${args.join(" ")}); stderr=${errOut}`);
+      };
+
+      proc.stdin!.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "standalone-test", version: "1.0.0" },
+          },
+        }) + "\n"
+      );
+      const initResp = await waitId(1);
+      assert.equal(initResp.error, undefined);
+      proc.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+      proc.stdin!.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "ping", arguments: {} },
+        }) + "\n"
+      );
+      const callResp = await waitId(2);
+      assert.equal(callResp.error, undefined);
+      assert.ok(callResp.result.content[0].text.includes("isolated-ok"));
+
+      proc.stdin!.end();
+      await new Promise<void>((resolveExit) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) return resolveExit();
+        const t = setTimeout(resolveExit, 5000);
+        proc.once("exit", () => {
+          clearTimeout(t);
+          resolveExit();
+        });
+      });
+
+      // Isolated STDIO must NEVER touch or start local-shared
+      assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: fakeHome }), undefined);
+    }
   });
 });
