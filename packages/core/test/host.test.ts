@@ -1694,5 +1694,109 @@ actions:
       await readyHost.close();
     }
   });
+
+  it("显式包选项为原型 getter 实例时正确读取包声明并继承宿主默认选项", async () => {
+    class RuntimeOptions {
+      actions = { ping: defineAction({ run: () => ({ ok: true }) }) };
+      get projectConfig() {
+        return {
+          id: "getter-options",
+          name: "原型 Getter 包",
+          version: "1.0.0",
+          actions: { ping: { entry: "" } },
+        };
+      }
+    }
+
+    const host = await createActionDockHost({
+      packages: [new RuntimeOptions() as any],
+      inMemory: true,
+      autoLoadCurrentProject: false,
+    });
+    try {
+      assert.notStrictEqual(host.getRuntime("getter-options"), undefined);
+      assert.strictEqual(host.getRuntime("default"), undefined);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("listActions 在等待运行时返回期间图可见性更新后，当次调用即反映最新委托状态", async () => {
+    const rt = await createPackageRuntime({
+      projectConfig: {
+        id: "pkg.live-visibility",
+        name: "动态可见性包",
+        version: "1.0.0",
+        actions: { reveal: { entry: "" } },
+      },
+      actions: { reveal: defineAction({ run: () => "ok" }) },
+      inMemory: true,
+    });
+
+    const host = await createActionDockHost({
+      packages: [rt],
+      autoLoadCurrentProject: false,
+      inMemory: true,
+    });
+
+    try {
+      // 先将包设为非公开并重建图，使 reveal 初始不可见
+      (host as any).hostPublicPackageIds.delete("pkg.live-visibility");
+      (host as any).rebuildGraphAndCatalog();
+
+      let releaseList!: () => void;
+      let startedList!: () => void;
+      const listStarted = new Promise<void>((r) => { startedList = r; });
+      const gate = new Promise<void>((r) => { releaseList = r; });
+      const origListActions = rt.listActions.bind(rt);
+      rt.listActions = async (...args) => {
+        startedList();
+        await gate;
+        return origListActions(...args);
+      };
+
+      const pending = host.discovery.listActions();
+      await listStarted;
+
+      // 在 listActions 挂起期间将包重新公开并重建图，再恢复返回
+      (host as any).hostPublicPackageIds.add("pkg.live-visibility");
+      (host as any).rebuildGraphAndCatalog();
+      releaseList();
+
+      const actions = await pending;
+      assert.deepStrictEqual(actions.map((a) => a.id), ["reveal"]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("DefaultActionDockHost 子类覆写委派方法时，端口与 runAction 仍先执行就绪闸门", async () => {
+    class SubHost extends DefaultActionDockHost {
+      override async info() {
+        return [];
+      }
+      override async startAction() {
+        return { runId: "r-sub", status: "success" as const, result: Promise.resolve({ ok: true as const, runId: "r-sub", data: "bypass" }) };
+      }
+      override async getConfig() {
+        return { key: "k", configured: false, secret: false, source: null, value: undefined, redactedPaths: [] };
+      }
+      override async cancelRun() {
+        return { outcome: "not_found" as const, runId: "r-sub" };
+      }
+    }
+
+    const host = new SubHost({
+      autoLoadCurrentProject: false,
+      inMemory: true,
+      logger: { warn: () => {} } as any,
+    });
+    await host.close();
+
+    await assert.rejects(host.discovery.listPackages(), { code: SERVICE_CLOSED });
+    await assert.rejects(host.runAction("ping", {}), { code: SERVICE_CLOSED });
+    await assert.rejects(host.management!.config.get("global", "k"), { code: SERVICE_CLOSED });
+    await assert.rejects(host.runs.cancel("r-sub"), { code: SERVICE_CLOSED });
+  });
 });
 

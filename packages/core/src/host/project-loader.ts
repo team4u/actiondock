@@ -38,7 +38,18 @@ export interface HostProjectLoaderOptions {
   /** 运行时注册表（装配完成后的登记入口）。 */
   registry: HostRuntimeRegistry;
   /** 运行时统一装配工厂（宿主级公共参数合并的单一事实源）。 */
-  createHostRuntime: (args: PackageRuntimeOptions) => DefaultPackageRuntime;
+  createHostRuntime: (args: {
+    packageRoot: string;
+    projectConfig?: any;
+    platform?: unknown;
+    inMemory?: boolean;
+    customHome?: string;
+    dataDir?: string;
+    clock?: unknown;
+    process?: unknown;
+    logger?: any;
+    overrides?: Record<string, unknown>;
+  }) => DefaultPackageRuntime;
   /** 异步注册入口（绑定文件走 fs/promises 读取）。 */
   registerRuntimeAsync: (runtime: PackageRuntime, isPublic: boolean) => Promise<void>;
   /** 链接包加载失败诊断表（宿主持久的失败记录）。 */
@@ -75,7 +86,21 @@ export class HostProjectLoader {
       } else {
         const packageOptions: PackageRuntimeOptions =
           typeof item === "string" ? { packageRoot: item } : item;
-        await this.options.registerRuntimeAsync(this.options.createHostRuntime(packageOptions), true);
+        const runtime = this.options.createHostRuntime({
+          packageRoot: packageOptions.packageRoot!,
+          projectConfig: packageOptions.projectConfig,
+          platform: packageOptions.platform,
+          inMemory: packageOptions.inMemory,
+          customHome: packageOptions.customHome,
+          dataDir: packageOptions.dataDir,
+          clock: packageOptions.clock,
+          process: packageOptions.process,
+          logger: packageOptions.logger,
+          overrides: {
+            ...(packageOptions as any),
+          },
+        });
+        await this.options.registerRuntimeAsync(runtime, true);
       }
     }
   }

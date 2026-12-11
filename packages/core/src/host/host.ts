@@ -12,7 +12,6 @@ import { applyActionSummaryFilters } from "../package/types";
 import type {
   PackageInfo,
   PackageRuntime,
-  PackageRuntimeOptions,
   ActionSpec,
   ActionSummary,
   ListActionsOptions,
@@ -31,6 +30,7 @@ import {
   type RunOptions,
 } from "../invocation/types";
 import { InMemoryEventSink, type EventSink } from "../runtime/events";
+import type { PackageIdentity } from "../runtime/identity";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import {
   ActionDockError,
@@ -260,13 +260,13 @@ export class DefaultActionDockHost implements ActionDockHost {
     });
 
     const ensureReady = () => this.ensureInitialized();
-    this.discovery = createDiscoveryPort(this);
+    this.discovery = createDiscoveryPort(this, ensureReady);
     this.execution = createExecutionPort(this, ensureReady);
     this.runs = createRunsPort(this, ensureReady);
     this.events = createEventsPort(ensureReady, (runId, opts) => this.subscribeEvents(runId, opts));
 
     if (options.enableManagement !== false) {
-      this.management = createManagementPort(this);
+      this.management = createManagementPort(this, ensureReady);
     }
   }
 
@@ -439,22 +439,37 @@ export class DefaultActionDockHost implements ActionDockHost {
    * 统一装配宿主级参数创建包运行时（单一事实源：注册显式包/工程闭包/链接包三路共用）。
    * 只接收各调用点的差异项，宿主级公共参数在此统一合并。
    */
-  private createHostRuntime(args: PackageRuntimeOptions): DefaultPackageRuntime {
+  private createHostRuntime(args: {
+    packageRoot: string;
+    projectConfig?: any;
+    identity?: PackageIdentity;
+    platform?: unknown;
+    inMemory?: boolean;
+    customHome?: string;
+    dataDir?: string;
+    clock?: unknown;
+    process?: unknown;
+    logger?: any;
+    overrides?: Record<string, unknown>;
+  }): DefaultPackageRuntime {
     return new DefaultPackageRuntime({
+      packageRoot: args.packageRoot,
+      projectConfig: args.projectConfig,
+      identity: args.identity,
       hostSessionId: this.hostSessionId,
       globalStorageProvider: () => this.getGlobalStorage(),
-      platform: this.options.platform,
-      inMemory: this.options.inMemory,
-      customHome: this.options.customHome,
-      dataDir: this.options.dataDir,
-      clock: this.options.clock,
-      process: this.options.process,
-      logger: this.options.logger,
+      platform: (args.platform ?? this.options.platform) as any,
+      inMemory: args.inMemory ?? this.options.inMemory,
+      customHome: args.customHome ?? this.options.customHome,
+      dataDir: args.dataDir ?? this.options.dataDir,
+      clock: (args.clock ?? this.options.clock) as any,
+      process: (args.process ?? this.options.process) as any,
+      logger: args.logger ?? this.options.logger,
       eventSink: this.eventSink,
       maxCallDepth: this.maxCallDepth,
       maxSubRuns: this.maxSubRuns,
       recoverOrphans: this.recoverOrphans,
-      ...args,
+      ...(args.overrides || {}),
     } as any);
   }
 
@@ -634,9 +649,9 @@ export class DefaultActionDockHost implements ActionDockHost {
     // 外层完成可见性筛选与跨包限定名改写后，统一委托共享过滤函数完成检索
     const results: ActionSummary[] = [];
     const runtimes = this.listRuntimes();
-    const { hostPublicPackageIds, graph } = this.registry.visibility();
     for (const runtime of runtimes) {
       const runtimeSummaries = await runtime.listActions();
+      const { hostPublicPackageIds, graph } = this.registry.visibility();
       for (const item of runtimeSummaries) {
         if (!isRootCallVisible(runtime.packageId, item.id, hostPublicPackageIds, graph)) {
           continue;
@@ -695,7 +710,9 @@ export class DefaultActionDockHost implements ActionDockHost {
     options: RunOptions = {}
   ): Promise<ExecutionResult> {
     const origin = snapshotRunOrigin(options.origin);
-    const ticket = await this.startAction(ref, input, { ...options, origin });
+    const effectiveOptions = { ...options, origin };
+    await this.ensureInitialized();
+    const ticket = await this.startAction(ref, input, effectiveOptions);
     if (!ticket.result) {
       throw new ActionDockError(EXECUTION_FAILED, `Execution ticket for run '${ticket.runId}' has no result Promise`);
     }

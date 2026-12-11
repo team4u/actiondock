@@ -329,6 +329,11 @@ export class HostRuntimeRegistry {
     this.bindRuntime(runtime);
   }
 
+  /** 同步注册：仅限同步公共端口 registerRuntime，绑定文件走同步读取。 */
+  registerSync(loadBindings: (runtime: PackageRuntime) => ActionBindings, runtime: PackageRuntime, isPublic: boolean): void {
+    this.registerWithBindings(runtime, isPublic, loadBindings(runtime));
+  }
+
   /** 清理全部登记与路由（关闭与回滚路径共用）；返回需宿主关闭的外部运行时集合。 */
   drainForTeardown(): { extraRuntimes: PackageRuntime[]; allRuntimes: PackageRuntime[] } {
     const extras = Array.from(this.extraRuntimes).filter(

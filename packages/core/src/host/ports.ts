@@ -24,14 +24,29 @@ import type {
 import { createAbortError } from "../utils/abort-error";
 import type { ActionDockHost, HostEventsPort } from "./types";
 
+/** 包装端口委托方法：统一在调用可被子类覆写的宿主方法前完成就绪闸门。 */
+function withReady<Args extends unknown[], R>(
+  ensureReady: () => Promise<void>,
+  fn: (...args: Args) => Promise<R>
+): (...args: Args) => Promise<R> {
+  return async (...args: Args): Promise<R> => {
+    await ensureReady();
+    return fn(...args);
+  };
+}
+
 /** 构造发现端口（包、动作与规程的调阅路由）。 */
-export function createDiscoveryPort(host: ActionDockHost): DiscoveryPort {
+export function createDiscoveryPort(
+  host: ActionDockHost,
+  ensureReady: () => Promise<void>
+): DiscoveryPort {
+  const ready = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => withReady(ensureReady, fn);
   return {
-    listPackages: () => host.info(),
-    listActions: (opts) => host.listActions(opts),
-    describeAction: (ref) => host.describeAction(ref),
-    listPlaybooks: (opts) => host.listPlaybooks(opts),
-    describePlaybook: (id) => host.describePlaybook(id),
+    listPackages: ready(() => host.info()),
+    listActions: ready((opts) => host.listActions(opts)),
+    describeAction: ready((ref) => host.describeAction(ref)),
+    listPlaybooks: ready((opts) => host.listPlaybooks(opts)),
+    describePlaybook: ready((id) => host.describePlaybook(id)),
   };
 }
 
@@ -84,6 +99,7 @@ export function createRunsPort(
   host: ActionDockHost,
   ensureReady: () => Promise<void>
 ): RunsPort {
+  const ready = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => withReady(ensureReady, fn);
   return {
     async list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
       await ensureReady();
@@ -103,9 +119,9 @@ export function createRunsPort(
       return withAbortSignal(() => host.getRun(runId, effectiveSignal), effectiveSignal);
     },
 
-    cancel: (runId: string, reason?: string): Promise<CancelResult> => host.cancelRun(runId, reason),
-    clear: (opts) => host.clearRuns(opts),
-    cleanExpired: (policy?: RunsRetentionPolicy): Promise<number> => host.cleanExpiredRuns(policy),
+    cancel: ready((runId: string, reason?: string): Promise<CancelResult> => host.cancelRun(runId, reason)),
+    clear: ready((opts) => host.clearRuns(opts)),
+    cleanExpired: ready((policy?: RunsRetentionPolicy): Promise<number> => host.cleanExpiredRuns(policy)),
   };
 }
 
@@ -127,34 +143,44 @@ export function createEventsPort(
 }
 
 /** 构造管理端口（配置 CRUD 与状态 CRUD 的包级路由）。 */
-export function createManagementPort(host: ActionDockHost): { config: ConfigPort; state: StatePort } {
+export function createManagementPort(
+  host: ActionDockHost,
+  ensureReady: () => Promise<void>
+): { config: ConfigPort; state: StatePort } {
+  const ready = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => withReady(ensureReady, fn);
   return {
     config: {
-      get: (packageId, key) => host.getConfig(packageId, key),
-      set: (packageId, key, value) => host.setConfig(packageId, key, value),
-      delete: (packageId, key) => host.deleteConfig(packageId, key),
-      list: (packageId) => host.listConfig(packageId),
+      get: ready((packageId, key) => host.getConfig(packageId, key)),
+      set: ready((packageId, key, value) => host.setConfig(packageId, key, value)),
+      delete: ready((packageId, key) => host.deleteConfig(packageId, key)),
+      list: ready((packageId) => host.listConfig(packageId)),
     },
 
     state: {
-      get: <T extends JsonValue = JsonValue>(
+      async get<T extends JsonValue = JsonValue>(
         packageId: string,
         actionId: string,
         key: string,
         opts?: StateScopeOptions
-      ): Promise<T | undefined> => host.getState<T>(packageId, actionId, key, opts),
-      set: <T extends JsonValue = JsonValue>(
+      ): Promise<T | undefined> {
+        await ensureReady();
+        return host.getState<T>(packageId, actionId, key, opts);
+      },
+      async set<T extends JsonValue = JsonValue>(
         packageId: string,
         actionId: string,
         key: string,
         value: T,
         opts?: StateScopeOptions
-      ): Promise<void> => host.setState<T>(packageId, actionId, key, value, opts),
-      delete: (packageId, actionId, key, opts) => host.deleteState(packageId, actionId, key, opts),
-      list: (packageId, actionId, opts) => host.listStateKeys(packageId, actionId, opts),
-      clear: (packageId, actionId, opts) => host.clearState(packageId, actionId, opts),
-      listEntries: (packageId: string, opts?: any): Promise<StateEntry[]> =>
-        host.listStateEntries(packageId, opts),
+      ): Promise<void> {
+        await ensureReady();
+        return host.setState<T>(packageId, actionId, key, value, opts);
+      },
+      delete: ready((packageId, actionId, key, opts) => host.deleteState(packageId, actionId, key, opts)),
+      list: ready((packageId, actionId, opts) => host.listStateKeys(packageId, actionId, opts)),
+      clear: ready((packageId, actionId, opts) => host.clearState(packageId, actionId, opts)),
+      listEntries: ready((packageId: string, opts?: any): Promise<StateEntry[]> =>
+        host.listStateEntries(packageId, opts)),
     },
   };
 }
