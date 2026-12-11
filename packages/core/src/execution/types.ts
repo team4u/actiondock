@@ -165,6 +165,6 @@ export interface ExecutionService {
   /** 设置子任务动作调用委托器 */
   setActionInvoker?(invoker?: ActionInvoker): void;
 
-  /** 优雅关闭服务并等待活跃任务收尾 */
-  close(options?: { graceMs?: number }): Promise<void>;
+  /** 优雅关闭服务并等待活跃任务收尾（drain 为 true 时先在宽限期内自然排水，超时再中止残留任务） */
+  close(options?: { graceMs?: number; drain?: boolean }): Promise<void>;
 }

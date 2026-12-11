@@ -134,6 +134,13 @@ export class ActiveRunRegistry {
     }
   }
 
+  /** 进入排水态：拒绝新任务预留但保留在途任务控制器与心跳，等待其自然完成 */
+  beginDrain(): ActiveRun[] {
+    this.closing = true;
+    this.reservedSlots = 0;
+    return this.entries();
+  }
+
   /** 进入关闭态：停止心跳定时器、清空预留票据并终止全部在途控制器 */
   beginClose(): ActiveRun[] {
     this.closing = true;
