@@ -1,16 +1,12 @@
-import { existsSync } from "node:fs";
-import type { ActionRef, RuntimeError } from "@actiondock/sdk";
+import type { ActionRef } from "@actiondock/sdk";
 import type {
-  PackageInfo,
   PackageRuntime,
   ActionSpec,
   PlaybookSpec,
   PlaybookSummary,
 } from "../package/types";
 import {
-  DefaultActionCatalog,
-  DefaultPackageGraph,
-  parseActionRef,
+  parseActionRefLoose,
   resolveAction,
   resolvePlaybook,
   type ActionCatalog,
@@ -20,17 +16,9 @@ import {
 import { InvocationPolicy } from "../invocation/policy";
 import { ActionDockError, PACKAGE_NOT_FOUND, UNDECLARED_ACTION_DEPENDENCY } from "../errors";
 
-/**
- * 宽松解析引用：优先结构化解析，失败时按对象或裸短标识符回退。
- * 委派纯领域解析 parseActionRef 单一事实源。
- */
-export function parseRefLoose(ref: ActionRef | string): ActionRef {
-  try {
-    return parseActionRef(ref);
-  } catch {
-    return typeof ref === "object" && ref !== null ? ref : { actionId: String(ref) };
-  }
-}
+type VisibilityScope = { hostPublicPackageIds: ReadonlySet<string>; graph: PackageGraph };
+
+const rootVisibilityPolicy = new InvocationPolicy();
 
 /**
  * 根调用可见性判定：非公开包且存在依赖图时，交由图委托规则裁决。
@@ -41,13 +29,21 @@ export function isRootCallVisible(
   hostPublicPackageIds: ReadonlySet<string>,
   graph?: PackageGraph
 ): boolean {
-  const policy = new InvocationPolicy();
   return (
-    policy.checkRootVisibility(packageId, actionId, {
+    rootVisibilityPolicy.checkRootVisibility(packageId, actionId, {
       hostPublicPackageIds,
       graph,
     }) === undefined
   );
+}
+
+/** 判定包的 Playbook 是否对根调用可见（公开包或根工程直接依赖）。 */
+function isPlaybookPackageVisible(packageId: string, visibility: VisibilityScope): boolean {
+  if (visibility.hostPublicPackageIds.has(packageId)) {
+    return true;
+  }
+  const rootNode = visibility.graph.root ? visibility.graph.getNode(visibility.graph.root.id) : undefined;
+  return Boolean(rootNode?.directDependencies.has(packageId));
 }
 
 /**
@@ -69,16 +65,12 @@ export function packageNotFoundMessage(
  */
 export async function listVisiblePlaybooks(
   runtimes: readonly PackageRuntime[],
-  visibility: { hostPublicPackageIds: ReadonlySet<string>; graph?: PackageGraph }
+  visibility: VisibilityScope
 ): Promise<PlaybookSummary[]> {
   const results: PlaybookSummary[] = [];
   for (const runtime of runtimes) {
-    const isPublic = visibility.hostPublicPackageIds.has(runtime.packageId);
-    if (!isPublic && visibility.graph) {
-      const rootNode = visibility.graph.root ? visibility.graph.getNode(visibility.graph.root.id) : undefined;
-      if (!rootNode?.directDependencies.has(runtime.packageId)) {
-        continue;
-      }
+    if (!isPlaybookPackageVisible(runtime.packageId, visibility)) {
+      continue;
     }
     const runtimePlaybooks = await runtime.listPlaybooks();
     for (const item of runtimePlaybooks) {
@@ -97,51 +89,19 @@ export async function listVisiblePlaybooks(
 }
 
 /**
- * 基于 Runtime 列表构造无依赖关系的兜底包图。
- *
- * 无任何可见包图可用时的降级事实源：每个包独立成节点，无直接与传递依赖边。
- */
-function buildFallbackGraph(runtimes: readonly PackageRuntime[]): PackageGraph {
-  return new DefaultPackageGraph(
-    new Map(
-      runtimes.map((a) => [
-        a.packageId,
-        {
-          identity: a.identity,
-          packageId: a.packageId,
-          root: a.packageRoot || "",
-          manifest: a.projectConfig,
-          manifestDigest: "",
-          version: a.projectConfig?.version || "0.1.0",
-          npmPackage: a.packageId,
-          directDependencies: new Set<string>(),
-          transitiveDependencies: new Set<string>(),
-        },
-      ])
-    )
-  );
-}
-
-/**
  * 静态查询指定 Playbook 规范：基于 resolvePlaybook 统一纯领域解析。
  */
 export async function describeVisiblePlaybook(
   runtimes: readonly PackageRuntime[],
   id: string,
-  visibility: { hostPublicPackageIds: ReadonlySet<string>; graph?: PackageGraph }
+  visibility: VisibilityScope
 ): Promise<PlaybookSpec> {
-  const graph: PackageGraph = visibility.graph || buildFallbackGraph(runtimes);
-
-  const resolved = resolvePlaybook(id, { graph });
-  const isPublic = visibility.hostPublicPackageIds.has(resolved.packageId);
-  if (!isPublic && visibility.graph) {
-    const rootNode = visibility.graph.root ? visibility.graph.getNode(visibility.graph.root.id) : undefined;
-    if (!rootNode?.directDependencies.has(resolved.packageId)) {
-      throw new ActionDockError(
-        UNDECLARED_ACTION_DEPENDENCY,
-        `UNDECLARED_ACTION_DEPENDENCY: Playbook '${id}' belongs to undeclared transitive package '${resolved.packageId}'`
-      );
-    }
+  const resolved = resolvePlaybook(id, { graph: visibility.graph });
+  if (!isPlaybookPackageVisible(resolved.packageId, visibility)) {
+    throw new ActionDockError(
+      UNDECLARED_ACTION_DEPENDENCY,
+      `UNDECLARED_ACTION_DEPENDENCY: Playbook '${id}' belongs to undeclared transitive package '${resolved.packageId}'`
+    );
   }
 
   const runtime = runtimes.find((a) => a.packageId === resolved.packageId);
@@ -155,65 +115,30 @@ export async function describeVisiblePlaybook(
 }
 
 /**
- * 聚合全部已注册包的元数据信息。
- */
-export async function collectPackageInfos(runtimes: readonly PackageRuntime[]): Promise<PackageInfo[]> {
-  return Promise.all(runtimes.map((runtime) => runtime.info()));
-}
-
-/**
- * 构造失配类错误响应载荷（ACTION_NOT_FOUND / AMBIGUOUS_ACTION_REF 等）。
- */
-export function buildRuntimeError(
-  code: string,
-  message: string,
-  details?: Record<string, unknown>
-): RuntimeError {
-  const error: RuntimeError = { code, message };
-  if (details !== undefined) {
-    error.details = details;
-  }
-  return error;
-}
-
-/**
  * 静态查询指定 Action 规范：基于 resolveAction 统一纯领域解析。
  */
 export async function describeActionAcrossRuntimes(
   ref: ActionRef | string,
   runtimes: readonly PackageRuntime[],
-  visibility: { hostPublicPackageIds: ReadonlySet<string>; graph?: PackageGraph },
+  visibility: VisibilityScope,
   failedLinkedPackages: ReadonlyMap<string, { path: string; error: string }>,
-  catalog?: ActionCatalog,
-  graph?: PackageGraph
+  catalog: ActionCatalog,
+  graph: PackageGraph
 ): Promise<ActionSpec> {
-  const parsed = parseRefLoose(ref);
+  const parsed = parseActionRefLoose(ref);
   if (parsed.packageId && failedLinkedPackages.has(parsed.packageId)) {
     throw new ActionDockError(
       PACKAGE_NOT_FOUND,
       packageNotFoundMessage(parsed.packageId, failedLinkedPackages)
     );
   }
-  const effectiveGraph =
-    graph || visibility.graph || buildFallbackGraph(runtimes);
-  const effectiveCatalog =
-    catalog ||
-    new DefaultActionCatalog(effectiveGraph, (pkgId) =>
-      (runtimes.find((a) => a.packageId === pkgId) as any)?.actionsMap
-    );
 
   let resolved: ResolvedAction;
   try {
-    resolved = resolveAction(ref, {
-      graph: effectiveGraph,
-      catalog: effectiveCatalog,
-    });
+    resolved = resolveAction(ref, { graph, catalog });
   } catch (err: any) {
-    if (err.code === PACKAGE_NOT_FOUND) {
-      const parsed = parseRefLoose(ref);
-      if (parsed.packageId) {
-        throw new ActionDockError(PACKAGE_NOT_FOUND, packageNotFoundMessage(parsed.packageId, failedLinkedPackages));
-      }
+    if (err.code === PACKAGE_NOT_FOUND && parsed.packageId) {
+      throw new ActionDockError(PACKAGE_NOT_FOUND, packageNotFoundMessage(parsed.packageId, failedLinkedPackages));
     }
     throw err;
   }
@@ -223,7 +148,7 @@ export async function describeActionAcrossRuntimes(
       resolved.package.id,
       resolved.ref.actionId,
       visibility.hostPublicPackageIds,
-      effectiveGraph
+      graph
     )
   ) {
     throw new ActionDockError(
@@ -245,28 +170,4 @@ export async function describeActionAcrossRuntimes(
     ...spec,
     packageId: runtime.packageId,
   };
-}
-
-/** existsSync 的可注入探测依赖（纯函数模块保持可测试性） */
-export type ExistsProbe = (path: string) => boolean;
-
-/**
- * 解析宿主自动加载工程根目录：显式指定优先，其次当前进程工作目录探测。
- */
-export function resolveProjectRoot(
-  options: { projectRoot?: string },
-  detect: () => string | null,
-  exists: ExistsProbe = existsSync
-): string | null {
-  let root = options.projectRoot;
-  if (!root) {
-    const detected = detect();
-    if (detected) {
-      root = detected;
-    }
-  }
-  if (!root || !exists(root)) {
-    return null;
-  }
-  return root;
 }

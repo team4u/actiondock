@@ -7,8 +7,9 @@
  * - 全局注册表链接包扫描（损坏诊断与身份冲突透传）；
  * Host 仅保留生命周期编排，通过本协作对象完成全部工程装配。
  */
+import { existsSync } from "node:fs";
 import { basename } from "node:path";
-import { DefaultPackageRuntime } from "../package/runtime";
+import type { DefaultPackageRuntime } from "../package/runtime";
 import type {
   PackageRuntime,
   PackageRuntimeOptions,
@@ -28,39 +29,16 @@ import {
   PROJECT_RECOVERY_REQUIRED,
 } from "../errors";
 import type { HostRuntimeRegistry } from "./runtime-registry";
-import { resolveProjectRoot } from "./routing";
+import type { ActionDockHostOptions } from "./types";
 
 /** 加载器构造选项：宿主注入的装配依赖。 */
 export interface HostProjectLoaderOptions {
-  /** 宿主原始选项视图（包列表、平台与存储参数透传）。 */
-  hostOptions: {
-    packages?: unknown[];
-    projectRoot?: string;
-    customHome?: string;
-    dataDir?: string;
-    inMemory?: boolean;
-    autoLoadCurrentProject?: boolean;
-    scanLinkedPackages?: boolean;
-    platform?: any;
-    clock?: any;
-    process?: any;
-    logger?: any;
-  };
+  /** 宿主初始化配置视图。 */
+  hostOptions: ActionDockHostOptions;
   /** 运行时注册表（装配完成后的登记入口）。 */
   registry: HostRuntimeRegistry;
   /** 运行时统一装配工厂（宿主级公共参数合并的单一事实源）。 */
-  createHostRuntime: (args: {
-    packageRoot: string;
-    projectConfig?: any;
-    platform?: unknown;
-    inMemory?: boolean;
-    customHome?: string;
-    dataDir?: string;
-    clock?: unknown;
-    process?: unknown;
-    logger?: any;
-    overrides?: Record<string, unknown>;
-  }) => DefaultPackageRuntime;
+  createHostRuntime: (args: PackageRuntimeOptions) => DefaultPackageRuntime;
   /** 异步注册入口（绑定文件走 fs/promises 读取）。 */
   registerRuntimeAsync: (runtime: PackageRuntime, isPublic: boolean) => Promise<void>;
   /** 链接包加载失败诊断表（宿主持久的失败记录）。 */
@@ -87,31 +65,17 @@ export class HostProjectLoader {
    * 初始化链路专用：绑定文件读取走 fs/promises，不阻塞事件循环。
    */
   async registerExplicitPackages(): Promise<void> {
-    const options = this.options.hostOptions;
-    if (!options.packages || !Array.isArray(options.packages)) {
+    const packages = this.options.hostOptions.packages;
+    if (!packages || !Array.isArray(packages)) {
       return;
     }
-    for (const item of options.packages) {
+    for (const item of packages) {
       if (isPackageRuntime(item)) {
         await this.options.registerRuntimeAsync(item, true);
       } else {
         const packageOptions: PackageRuntimeOptions =
-          typeof item === "string" ? { packageRoot: item } : (item as PackageRuntimeOptions);
-        const runtime = this.options.createHostRuntime({
-          packageRoot: packageOptions.packageRoot!,
-          projectConfig: (packageOptions as any).projectConfig,
-          platform: packageOptions.platform ?? options.platform,
-          inMemory: packageOptions.inMemory ?? options.inMemory,
-          customHome: packageOptions.customHome ?? options.customHome,
-          dataDir: packageOptions.dataDir ?? options.dataDir,
-          clock: packageOptions.clock ?? options.clock,
-          process: packageOptions.process ?? options.process,
-          logger: packageOptions.logger ?? options.logger,
-          overrides: {
-            ...(packageOptions as any),
-          },
-        });
-        await this.options.registerRuntimeAsync(runtime, true);
+          typeof item === "string" ? { packageRoot: item } : item;
+        await this.options.registerRuntimeAsync(this.options.createHostRuntime(packageOptions), true);
       }
     }
   }
@@ -122,14 +86,14 @@ export class HostProjectLoader {
    * 失败语义区分场景：
    * - 显式传入 projectRoot 时，任何解析失败（损坏 actiondock.json、文件系统错误等）
    *   必须向上抛出，由调用方感知，严禁吞没；
-   * - 自动探测场景（未传 projectRoot，由 findProjectRoot 发现）失败时记录实例诊断
-   *   failedAutoLoad 并在创建时输出单行告警，保持宿主其余能力可用但绝不无声。
+   * - 自动探测场景（未传 projectRoot，由 findProjectRoot 发现）失败时输出单行告警，
+   *   保持宿主其余能力可用但绝不无声。
    */
   async loadCurrentProject(): Promise<void> {
     const options = this.options.hostOptions;
     const explicitRoot = options.projectRoot;
-    const root = resolveProjectRoot(options as any, () => findProjectRoot());
-    if (!root) {
+    const root = explicitRoot || findProjectRoot();
+    if (!root || !existsSync(root)) {
       return;
     }
 
@@ -175,13 +139,6 @@ export class HostProjectLoader {
           const runtime = this.options.createHostRuntime({
             packageRoot: pkg.root,
             projectConfig: pkg.manifest,
-            platform: options.platform,
-            inMemory: options.inMemory,
-            customHome: options.customHome,
-            dataDir: options.dataDir,
-            clock: options.clock,
-            process: options.process,
-            logger: options.logger,
           });
           await this.options.registerRuntimeAsync(runtime, isDirectOrRoot);
         }
@@ -199,23 +156,10 @@ export class HostProjectLoader {
         // 显式指定的工程根目录解析失败必须抛出：调用方明确指定了位置，损坏配置不允许被吞没
         throw err;
       }
-      // 自动探测场景：记录实例诊断并输出单行告警，避免损坏工程被无声跳过
+      // 自动探测场景：输出单行告警，避免损坏工程被无声跳过
       const detail = err?.message || String(err);
-      this.onAutoLoadFailure(root, detail);
+      console.warn(`[Host] Failed to auto-load project at '${root}': ${detail}`);
     }
-  }
-
-  /** 自动探测失败诊断回调（由构造注入决定记录去向）。 */
-  private onAutoLoadFailure(root: string, detail: string): void {
-    this.autoLoadFailureListener?.({ projectRoot: root, error: detail });
-    console.warn(`[Host] Failed to auto-load project at '${root}': ${detail}`);
-  }
-
-  private autoLoadFailureListener?: (failure: { projectRoot: string; error: string }) => void;
-
-  /** 注册自动探测失败诊断监听（宿主持久化 failedAutoLoad）。 */
-  onAutoLoadFailed(listener: (failure: { projectRoot: string; error: string }) => void): void {
-    this.autoLoadFailureListener = listener;
   }
 
   /**
@@ -262,13 +206,6 @@ export class HostProjectLoader {
         const runtime = this.options.createHostRuntime({
           packageRoot: linked.path,
           projectConfig: config,
-          platform: options.platform,
-          inMemory: options.inMemory,
-          customHome: options.customHome,
-          dataDir: options.dataDir,
-          clock: options.clock,
-          process: options.process,
-          logger: options.logger,
         });
         await this.options.registerRuntimeAsync(runtime, true);
       } catch (err: any) {
@@ -286,7 +223,7 @@ export class HostProjectLoader {
 }
 
 /** 判定显式包列表项是否为已构造的运行时实例。 */
-function isPackageRuntime(item: unknown): item is PackageRuntime {
+export function isPackageRuntime(item: unknown): item is PackageRuntime {
   return (
     typeof item === "object" &&
     item !== null &&

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { defineAction, type ActionContext } from "@actiondock/sdk";
 import { createActionDockHost } from "../src/host/host";
+import type { ActionDockHost } from "../src/host/types";
 import { createPackageRuntime, DefaultPackageRuntime } from "../src/package/runtime";
 import { DefaultExecutionService as ActionRunner } from "../src/execution/service";
 import { SqliteRuntimeStorage } from "../src/storage/sqlite";
@@ -374,7 +375,7 @@ describe("架构核心契约测试：信任边界与局部执行规范", () => {
       },
     });
 
-    const host = (service as any).host;
+    const host = service as ActionDockHost;
     const runtime = host.getRuntime("pkg.lifecycle-contract")!;
     assert.notStrictEqual(runtime, undefined);
     assert.strictEqual((runtime as any).isClosed, false);
@@ -414,7 +415,7 @@ describe("架构核心契约测试：信任边界与局部执行规范", () => {
       },
     });
 
-    const host = (service as any).host;
+    const host = service as ActionDockHost;
     const runtime = host.getRuntime("pkg.shared-global")!;
     assert.notStrictEqual(runtime, undefined);
 
