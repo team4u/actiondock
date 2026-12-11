@@ -3,19 +3,45 @@ import { after, before, describe, it } from "node:test";
 import { defineAction } from "@actiondock/sdk";
 import { createActionDockMcpServer } from "@actiondock/mcp";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import { createPackageRuntime } from "../src/package";
-import { createActionDockHost } from "../src/host";
 import {
   filterActionsByPolicy,
-  filterPackagesByPolicy,
   isActionAllowedByPolicy,
   isManagementAllowedByPolicy,
   isPackageAllowedByPolicy,
   matchViewByToken,
   normalizeServerViews,
   safeEqual,
-  startActionDockServer,
+  type ActionDockServerInstance,
 } from "../src/server";
+import {
+  createMemoryHost,
+  sendMcpHttpRequest,
+  startTestHttpServer,
+} from "./helpers/runtime-fixtures";
+
+function createViewHost(includeMathConfig: boolean) {
+  return createMemoryHost([
+    {
+      id: "pkg.math",
+      name: "Math Package",
+      manifestActions: {
+        calc: { entry: "", description: "计算" },
+        advanced: { entry: "", description: "高级功能" },
+      },
+      ...(includeMathConfig ? { config: { precision: { type: "number" as const, default: 2 } } } : {}),
+      actions: {
+        calc: defineAction({ run: (input: { x: number; y: number }) => ({ result: input.x + input.y }) }),
+        advanced: defineAction({ run: () => ({ ok: "advanced" }) }),
+      },
+    },
+    {
+      id: "pkg.admin",
+      name: "Admin Package",
+      manifestActions: { manage: { entry: "", description: "管理动作" } },
+      actions: { manage: defineAction({ run: () => ({ managed: true }) }) },
+    },
+  ]);
+}
 
 describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () => {
   describe("统一策略守卫与视图归一化单元测试", () => {
@@ -149,99 +175,49 @@ describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () 
   });
 
   describe("多视图 HTTP 服务集成与智能鉴权分发", () => {
-    let server: any;
+    let server: ActionDockServerInstance | undefined;
     let baseUrl: string;
     const recordedMcpCalls: Array<{ path: string; viewName?: string; token?: string }> = [];
 
     before(async () => {
-      const calcAction = defineAction({
-        run: (input: { x: number; y: number }) => ({ result: input.x + input.y }),
-      });
-      const advancedAction = defineAction({
-        run: () => ({ ok: "advanced" }),
-      });
-      const manageAction = defineAction({
-        run: () => ({ managed: true }),
-      });
-
-      const mathPkg = await createPackageRuntime({
-        projectConfig: {
-          id: "pkg.math",
-          name: "Math Package",
-          version: "1.0.0",
-          actions: {
-            calc: { entry: "", description: "计算" },
-            advanced: { entry: "", description: "高级功能" },
+      const service = await createViewHost(true);
+      try {
+        server = await startTestHttpServer(service, {
+          token: "master-token",
+          enableManagement: false,
+          packageAllowlist: ["*"],
+          mcpHandler: (req, view) => {
+            recordedMcpCalls.push({
+              path: new URL(req.url).pathname,
+              viewName: view?.viewName,
+              token: view?.token,
+            });
+            return new Response(JSON.stringify({ mcp: true, view: view?.viewName }), {
+              headers: { "Content-Type": "application/json" },
+            });
           },
-          config: {
-            precision: { type: "number", default: 2 },
+          views: {
+            admin: {
+              token: "admin-token",
+              packageAllowlist: ["*"],
+              enableManagement: true,
+            },
+            "math-only": {
+              token: "math-token",
+              // 只授予 pkg.math/calc 精确动作，不授整包能力
+              actionAllowlist: ["pkg.math/calc"],
+              enableManagement: false,
+            },
+            "no-mcp": {
+              token: "no-mcp-token",
+              enableMcp: false,
+            },
           },
-        },
-        actions: {
-          calc: calcAction,
-          advanced: advancedAction,
-        },
-        inMemory: true,
-      });
-
-      const adminPkg = await createPackageRuntime({
-        projectConfig: {
-          id: "pkg.admin",
-          name: "Admin Package",
-          version: "1.0.0",
-          actions: {
-            manage: { entry: "", description: "管理动作" },
-          },
-        },
-        actions: {
-          manage: manageAction,
-        },
-        inMemory: true,
-      });
-
-      const host = await createActionDockHost({
-        packages: [mathPkg, adminPkg],
-        autoLoadCurrentProject: false,
-        inMemory: true,
-      });
-
-      const service = host;
-
-      server = await startActionDockServer({
-        port: 0,
-        host: "127.0.0.1",
-        service,
-        token: "master-token",
-        enableManagement: false,
-        packageAllowlist: ["*"],
-        mcpHandler: (req, view) => {
-          recordedMcpCalls.push({
-            path: new URL(req.url).pathname,
-            viewName: view?.viewName,
-            token: view?.token,
-          });
-          return new Response(JSON.stringify({ mcp: true, view: view?.viewName }), {
-            headers: { "Content-Type": "application/json" },
-          });
-        },
-        views: {
-          admin: {
-            token: "admin-token",
-            packageAllowlist: ["*"],
-            enableManagement: true,
-          },
-          "math-only": {
-            token: "math-token",
-            // 只授予 pkg.math/calc 精确动作，不授整包能力
-            actionAllowlist: ["pkg.math/calc"],
-            enableManagement: false,
-          },
-          "no-mcp": {
-            token: "no-mcp-token",
-            enableMcp: false,
-          },
-        },
-      });
+        });
+      } catch (err) {
+        await service.close();
+        throw err;
+      }
 
       baseUrl = server.url;
     });
@@ -438,128 +414,66 @@ describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () 
   });
 
   describe("真实 MCP 协议集成：多视图 tools/list 隔离与鉴权端到端验证", () => {
-    let mcpServer: any;
+    let mcpServer: ActionDockServerInstance | undefined;
     let mcpBaseUrl: string;
 
-    const parseMcpPayload = (rawText: string): any => {
-      if (rawText.startsWith("event:")) {
-        const dataLine = rawText.split("\n").find((l) => l.startsWith("data:"));
-        return JSON.parse(dataLine ? dataLine.slice(5).trim() : rawText);
-      }
-      return JSON.parse(rawText);
-    };
-
-    const callMcp = async (
-      url: string,
-      token: string,
-      payload: any,
-      sessionId?: string | null
-    ) => {
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      };
-      if (sessionId) {
-        headers["mcp-session-id"] = sessionId;
-      }
-      const res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
+    const listMcpTools = async (url: string, token: string, idPrefix: string, clientName: string) => {
+      const init = await sendMcpHttpRequest(url, token, {
+        jsonrpc: "2.0",
+        id: `${idPrefix}-init`,
+        method: "initialize",
+        params: {
+          protocolVersion: "2026-07-28",
+          capabilities: {},
+          clientInfo: { name: clientName, version: "1.0.0" },
+        },
       });
-      const newSessionId = res.headers.get("mcp-session-id") || sessionId || null;
-      const rawText = await res.text();
-      let data: any = null;
-      try {
-        data = parseMcpPayload(rawText);
-      } catch {}
-      return { status: res.status, data, sessionId: newSessionId, rawText };
+      assert.strictEqual(init.status, 200);
+
+      const tools = await sendMcpHttpRequest(
+        url,
+        token,
+        { jsonrpc: "2.0", id: `${idPrefix}-tools`, method: "tools/list", params: {} },
+        { sessionId: init.sessionId }
+      );
+      assert.strictEqual(tools.status, 200);
+      return (tools.data?.result?.tools?.map((t: any) => t.name) || []) as string[];
     };
 
     before(async () => {
-      const calcAction = defineAction({
-        run: (input: { x: number; y: number }) => ({ result: input.x + input.y }),
-      });
-      const advancedAction = defineAction({
-        run: () => ({ ok: "advanced" }),
-      });
-      const manageAction = defineAction({
-        run: () => ({ managed: true }),
-      });
-
-      const mathPkg = await createPackageRuntime({
-        projectConfig: {
-          id: "pkg.math",
-          name: "Math Package",
-          version: "1.0.0",
-          actions: {
-            calc: { entry: "", description: "计算" },
-            advanced: { entry: "", description: "高级功能" },
-          },
-        },
-        actions: {
-          calc: calcAction,
-          advanced: advancedAction,
-        },
-        inMemory: true,
-      });
-
-      const adminPkg = await createPackageRuntime({
-        projectConfig: {
-          id: "pkg.admin",
-          name: "Admin Package",
-          version: "1.0.0",
-          actions: {
-            manage: { entry: "", description: "管理动作" },
-          },
-        },
-        actions: {
-          manage: manageAction,
-        },
-        inMemory: true,
-      });
-
-      const host = await createActionDockHost({
-        packages: [mathPkg, adminPkg],
-        autoLoadCurrentProject: false,
-        inMemory: true,
-      });
-
-      const service = host;
-
-      mcpServer = await startActionDockServer({
-        port: 0,
-        host: "127.0.0.1",
-        service,
-        token: "global-master-token",
-        packageAllowlist: ["*"],
-        mcpHandlerFactory: (policy) => {
-          const handler = createMcpHandler(
-            () => {
-              return createActionDockMcpServer({
+      const service = await createViewHost(false);
+      try {
+        mcpServer = await startTestHttpServer(service, {
+          token: "global-master-token",
+          packageAllowlist: ["*"],
+          mcpHandlerFactory: (policy) => {
+            const handler = createMcpHandler(() =>
+              createActionDockMcpServer({
                 service,
                 packageAllowlist: policy?.packageAllowlist,
                 actionAllowlist: policy?.actionAllowlist,
-              });
-            }
-          );
-          return async (req: Request) => handler.fetch(req);
-        },
-        views: {
-          admin: {
-            token: "admin-token",
-            packageAllowlist: ["*"],
-            enableManagement: true,
+              })
+            );
+            return async (req: Request) => handler.fetch(req);
           },
-          restricted: {
-            token: "restricted-token",
-            // 只授予 pkg.math/calc 精确动作，不授整包能力
-            actionAllowlist: ["pkg.math/calc"],
-            enableManagement: false,
+          views: {
+            admin: {
+              token: "admin-token",
+              packageAllowlist: ["*"],
+              enableManagement: true,
+            },
+            restricted: {
+              token: "restricted-token",
+              // 只授予 pkg.math/calc 精确动作，不授整包能力
+              actionAllowlist: ["pkg.math/calc"],
+              enableManagement: false,
+            },
           },
-        },
-      });
+        });
+      } catch (err) {
+        await service.close();
+        throw err;
+      }
 
       mcpBaseUrl = mcpServer.url;
     });
@@ -571,69 +485,26 @@ describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () 
     });
 
     it("通过 POST /views/admin/mcp 调用 tools/list，验证管理员视图返回全部工具", async () => {
-      const init = await callMcp(`${mcpBaseUrl}/views/admin/mcp`, "admin-token", {
-        jsonrpc: "2.0",
-        id: "admin-init",
-        method: "initialize",
-        params: {
-          protocolVersion: "2026-07-28",
-          capabilities: {},
-          clientInfo: { name: "admin-client", version: "1.0.0" },
-        },
-      });
-      assert.strictEqual(init.status, 200);
-
-      const tools = await callMcp(
-        `${mcpBaseUrl}/views/admin/mcp`,
-        "admin-token",
-        {
-          jsonrpc: "2.0",
-          id: "admin-tools",
-          method: "tools/list",
-          params: {},
-        },
-        init.sessionId
-      );
-      assert.strictEqual(tools.status, 200);
-      const toolNames = tools.data?.result?.tools?.map((t: any) => t.name) || [];
-      assert.ok((toolNames).includes("calc"));
-      assert.ok((toolNames).includes("advanced"));
-      assert.ok((toolNames).includes("manage"));
+      const toolNames = await listMcpTools(`${mcpBaseUrl}/views/admin/mcp`, "admin-token", "admin", "admin-client");
+      assert.ok(toolNames.includes("calc"));
+      assert.ok(toolNames.includes("advanced"));
+      assert.ok(toolNames.includes("manage"));
     });
 
     it("通过 POST /views/restricted/mcp 调用 tools/list，验证严格按照白名单隔离且不包含未授权工具", async () => {
-      const init = await callMcp(`${mcpBaseUrl}/views/restricted/mcp`, "restricted-token", {
-        jsonrpc: "2.0",
-        id: "restricted-init",
-        method: "initialize",
-        params: {
-          protocolVersion: "2026-07-28",
-          capabilities: {},
-          clientInfo: { name: "restricted-client", version: "1.0.0" },
-        },
-      });
-      assert.strictEqual(init.status, 200);
-
-      const tools = await callMcp(
+      const toolNames = await listMcpTools(
         `${mcpBaseUrl}/views/restricted/mcp`,
         "restricted-token",
-        {
-          jsonrpc: "2.0",
-          id: "restricted-tools",
-          method: "tools/list",
-          params: {},
-        },
-        init.sessionId
+        "restricted",
+        "restricted-client"
       );
-      assert.strictEqual(tools.status, 200);
-      const toolNames = tools.data?.result?.tools?.map((t: any) => t.name) || [];
-      assert.ok((toolNames).includes("calc"));
-      assert.ok(!(toolNames).includes("advanced"));
-      assert.ok(!(toolNames).includes("manage"));
+      assert.ok(toolNames.includes("calc"));
+      assert.ok(!toolNames.includes("advanced"));
+      assert.ok(!toolNames.includes("manage"));
     });
 
     it("携带 admin token 请求 restricted 视图 MCP 端点时返回 401 拦截", async () => {
-      const res = await callMcp(`${mcpBaseUrl}/views/restricted/mcp`, "admin-token", {
+      const res = await sendMcpHttpRequest(`${mcpBaseUrl}/views/restricted/mcp`, "admin-token", {
         jsonrpc: "2.0",
         id: "cross-auth",
         method: "tools/list",
@@ -644,7 +515,7 @@ describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () 
     });
 
     it("携带 restricted token 请求 admin 视图 MCP 端点时返回 401 拦截", async () => {
-      const res = await callMcp(`${mcpBaseUrl}/views/admin/mcp`, "restricted-token", {
+      const res = await sendMcpHttpRequest(`${mcpBaseUrl}/views/admin/mcp`, "restricted-token", {
         jsonrpc: "2.0",
         id: "cross-auth-rev",
         method: "tools/list",
@@ -655,34 +526,10 @@ describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () 
     });
 
     it("根路径 /mcp 携带 restricted-token 智能隔离为仅含白名单工具", async () => {
-      const init = await callMcp(`${mcpBaseUrl}/mcp`, "restricted-token", {
-        jsonrpc: "2.0",
-        id: "root-init",
-        method: "initialize",
-        params: {
-          protocolVersion: "2026-07-28",
-          capabilities: {},
-          clientInfo: { name: "client", version: "1.0.0" },
-        },
-      });
-      assert.strictEqual(init.status, 200);
-
-      const tools = await callMcp(
-        `${mcpBaseUrl}/mcp`,
-        "restricted-token",
-        {
-          jsonrpc: "2.0",
-          id: "root-tools",
-          method: "tools/list",
-          params: {},
-        },
-        init.sessionId
-      );
-      assert.strictEqual(tools.status, 200);
-      const toolNames = tools.data?.result?.tools?.map((t: any) => t.name) || [];
-      assert.ok((toolNames).includes("calc"));
-      assert.ok(!(toolNames).includes("advanced"));
-      assert.ok(!(toolNames).includes("manage"));
+      const toolNames = await listMcpTools(`${mcpBaseUrl}/mcp`, "restricted-token", "root", "client");
+      assert.ok(toolNames.includes("calc"));
+      assert.ok(!toolNames.includes("advanced"));
+      assert.ok(!toolNames.includes("manage"));
     });
   });
 
@@ -748,47 +595,24 @@ describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () 
     });
 
     it("HTTP 服务端防范路径混淆、多斜杠与畸形编码穿透", async () => {
-      const calcAction = defineAction({
-        run: () => ({ ok: true }),
-      });
-      const mathPkg = await createPackageRuntime({
-        projectConfig: {
+      const host = await createMemoryHost([
+        {
           id: "pkg.math",
           name: "Math Package",
-          version: "1.0.0",
-          actions: {
-            calc: { entry: "" },
-          },
+          manifestActions: { calc: { entry: "" } },
+          actions: { calc: defineAction({ run: () => ({ ok: true }) }) },
         },
-        actions: { calc: calcAction },
-        inMemory: true,
-      });
-      const host = await createActionDockHost({
-        packages: [mathPkg],
-        autoLoadCurrentProject: false,
-        inMemory: true,
-      });
-      const service = host;
-
-      const secServer = await startActionDockServer({
-        port: 0,
-        host: "127.0.0.1",
-        service,
-        token: "master-token",
-        packageAllowlist: ["*"],
-        views: {
-          "特殊 视图": {
-            token: "special-token",
-            packageAllowlist: ["pkg.math"],
-          },
-          target: {
-            token: "target-token",
-            packageAllowlist: ["pkg.math"],
-          },
-        },
-      });
-
+      ]);
+      let secServer: ActionDockServerInstance | undefined;
       try {
+        secServer = await startTestHttpServer(host, {
+          token: "master-token",
+          packageAllowlist: ["*"],
+          views: {
+            "特殊 视图": { token: "special-token", packageAllowlist: ["pkg.math"] },
+            target: { token: "target-token", packageAllowlist: ["pkg.math"] },
+          },
+        });
         const secUrl = secServer.url;
 
         // 1. 特殊字符（包含空格与中文）URL 编码视图访问成功
@@ -809,7 +633,11 @@ describe("虚拟投影视图（Virtual Views）与统一策略守卫验证", () 
         });
         assert.strictEqual(doubleSlashRes.status, 200);
       } finally {
-        await secServer.stop();
+        if (secServer) {
+          await secServer.stop();
+        } else {
+          await host.close();
+        }
       }
     });
   });

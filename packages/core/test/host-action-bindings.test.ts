@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineAction, type ActionContext, type ExecutionEvent } from "@actiondock/sdk";
-import { createActionDock } from "../src/service";
-import { createActionDockHost, type ActionDockHost } from "../src/host";
-import { startActionDockServer, type ActionDockServerInstance } from "../src/server";
-import { addProfile, useProfile, removeProfile } from "../src/profile/manager";
+import type { ActionDockHost, ActionDockHostOptions } from "../src/host";
+import type { ActionDockServerInstance, ServerOptions } from "../src/server";
+import { useProfile, removeProfile } from "../src/profile/manager";
 import {
   ActionDockError,
   ACTION_CALL_CYCLE,
@@ -15,110 +13,108 @@ import {
   NOT_FOUND,
   UNDECLARED_ACTION_DEPENDENCY,
 } from "../src/errors";
+import {
+  createMemoryHost,
+  startRemoteProfileServer,
+  type MemoryPackageSpec,
+} from "./helpers/runtime-fixtures";
+import { createTempDir, removeDir } from "./helpers/temp-package";
 
-interface TestContext {
-  server?: ActionDockServerInstance;
-  host?: ActionDockHost;
-  tempHome?: string;
+interface BindingEnv {
+  tempHome: string;
   tempPkgDir?: string;
+  startRemote: (opts: {
+    remotePackage: MemoryPackageSpec;
+    server: Omit<ServerOptions, "service">;
+    profileName: string;
+  }) => Promise<ActionDockServerInstance>;
+  createHost: (
+    packages: MemoryPackageSpec[],
+    options?: Omit<ActionDockHostOptions, "packages" | "customHome">
+  ) => Promise<ActionDockHost>;
 }
 
-async function cleanupContext(ctx: TestContext): Promise<void> {
-  if (ctx.host) {
+async function withBindingEnv(
+  run: (env: BindingEnv) => Promise<void>,
+  options: { withPkgDir?: boolean } = {}
+): Promise<void> {
+  const tempHome = createTempDir("ad-host-bindings-home-");
+  const tempPkgDir = options.withPkgDir ? createTempDir("ad-host-bindings-pkg-") : undefined;
+  const hosts: ActionDockHost[] = [];
+  const servers: ActionDockServerInstance[] = [];
+
+  const env: BindingEnv = {
+    tempHome,
+    tempPkgDir,
+    async startRemote({ remotePackage, server, profileName }) {
+      const started = await startRemoteProfileServer({
+        remotePackage,
+        server,
+        profile: { name: profileName, customHome: tempHome },
+      });
+      servers.push(started.server);
+      return started.server;
+    },
+    async createHost(packages, hostOptions = {}) {
+      const host = await createMemoryHost(packages, { ...hostOptions, customHome: tempHome });
+      hosts.push(host);
+      return host;
+    },
+  };
+
+  try {
+    await run(env);
+  } finally {
+    for (const host of [...hosts].reverse()) {
+      try {
+        await host.close();
+      } catch {}
+    }
+    for (const server of [...servers].reverse()) {
+      try {
+        await server.stop();
+      } catch {}
+    }
     try {
-      await ctx.host.close();
+      removeDir(tempHome);
     } catch {}
-  }
-  if (ctx.server) {
     try {
-      await ctx.server.stop();
-    } catch {}
-  }
-  if (ctx.tempHome && existsSync(ctx.tempHome)) {
-    try {
-      rmSync(ctx.tempHome, { recursive: true, force: true });
-    } catch {}
-  }
-  if (ctx.tempPkgDir && existsSync(ctx.tempPkgDir)) {
-    try {
-      rmSync(ctx.tempPkgDir, { recursive: true, force: true });
+      removeDir(tempPkgDir);
     } catch {}
   }
 }
 
 describe("Host 端到端 Action 绑定与远端调用测试 (host-action-bindings)", () => {
-  it("同一根 Action 依次调用同一完全限定引用本地 fallback 与 office primary，返回不同值证明双目标", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
-            id: "pkg.math",
-            name: "Remote Math Service",
-            version: "1.0.0",
+  it("同一根 Action 依次调用同一完全限定引用本地 fallback 与 office primary，返回不同值证明双目标", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.math",
+          name: "Remote Math Service",
+          actions: {
+            calc: defineAction({
+              run: (input: { val: number }) => ({ result: input.val * 10, target: "remote-office" }),
+            }),
           },
-          actions: [
-            {
-              id: "calc",
-              action: defineAction({
-                run: (input: { val: number }) => ({
-                  result: input.val * 10,
-                  target: "remote-office",
-                }),
-              }),
-            },
-          ],
-          inMemory: true,
         },
+        server: { token: "secret-office-token", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
       });
 
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "secret-office-token",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "secret-office-token",
-        },
-        ctx.tempHome
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.math",
-              name: "Local Math Package",
-              version: "1.0.0",
-            },
+            id: "pkg.math",
+            name: "Local Math Package",
             actions: {
               calc: defineAction({
-                run: (input: { val: number }) => ({
-                  result: input.val + 1,
-                  target: "local-fallback",
-                }),
+                run: (input: { val: number }) => ({ result: input.val + 1, target: "local-fallback" }),
               }),
             },
-            inMemory: true,
           },
           {
-            projectConfig: {
-              id: "pkg.caller",
-              name: "Caller Package",
-              version: "1.0.0",
-            },
+            id: "pkg.caller",
+            name: "Caller Package",
             actions: {
               "dual-call": defineAction({
                 uses: ["pkg.math/calc"],
@@ -128,108 +124,59 @@ describe("Host 端到端 Action 绑定与远端调用测试 (host-action-binding
                     { val: input.val },
                     { binding: "office" }
                   );
-                  const localRes = await actCtx.actions(
-                    "pkg.math/calc",
-                    { val: input.val },
-                    { binding: "local" }
-                  );
+                  const localRes = await actCtx.actions("pkg.math/calc", { val: input.val }, { binding: "local" });
                   return { officeRes, localRes };
                 },
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.caller": {
-            "pkg.math/calc": {
-              local: { type: "local" },
-              office: { type: "remote", profile: "office" },
+        {
+          actionBindings: {
+            "pkg.caller": {
+              "pkg.math/calc": {
+                local: { type: "local" },
+                office: { type: "remote", profile: "office" },
+              },
             },
           },
-        },
-      });
+        }
+      );
 
-      const execResult = await ctx.host.execution.run("pkg.caller/dual-call", { val: 5 });
+      const execResult = await host.execution.run("pkg.caller/dual-call", { val: 5 });
       assert.strictEqual(execResult.ok, true, JSON.stringify(execResult));
       assert.deepStrictEqual((execResult as any).data, {
         officeRes: { result: 50, target: "remote-office" },
         localRes: { result: 6, target: "local-fallback" },
       });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("支持本地 Action 与 remote-only Action 混合调用，远端依赖无需本地源码与 Runtime", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
-            id: "pkg.cloud-only",
-            name: "Cloud Only Package",
-            version: "1.0.0",
+  it("支持本地 Action 与 remote-only Action 混合调用，远端依赖无需本地源码与 Runtime", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.cloud-only",
+          name: "Cloud Only Package",
+          actions: {
+            query: defineAction({
+              run: (input: { text: string }) => ({ echo: `remote:${input.text}`, fromRemote: true }),
+            }),
           },
-          actions: [
-            {
-              id: "query",
-              action: defineAction({
-                run: (input: { text: string }) => ({
-                  echo: `remote:${input.text}`,
-                  fromRemote: true,
-                }),
-              }),
-            },
-          ],
-          inMemory: true,
         },
+        server: { token: "token-cloud", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
       });
 
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-cloud",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-cloud",
-        },
-        ctx.tempHome
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.local-only",
-              name: "Local Service Package",
-              version: "1.0.0",
-            },
-            actions: {
-              ping: defineAction({
-                run: () => ({ pong: true, fromLocal: true }),
-              }),
-            },
-            inMemory: true,
+            id: "pkg.local-only",
+            name: "Local Service Package",
+            actions: { ping: defineAction({ run: () => ({ pong: true, fromLocal: true }) }) },
           },
           {
-            projectConfig: {
-              id: "pkg.client",
-              name: "Mixed Client Package",
-              version: "1.0.0",
-            },
+            id: "pkg.client",
+            name: "Mixed Client Package",
             actions: {
               orchestrate: defineAction({
                 uses: ["pkg.local-only/ping", "pkg.cloud-only/query"],
@@ -244,743 +191,371 @@ describe("Host 端到端 Action 绑定与远端调用测试 (host-action-binding
                 },
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.client": {
-            "pkg.cloud-only/query": {
-              office: { type: "remote", profile: "office" },
+        {
+          actionBindings: {
+            "pkg.client": {
+              "pkg.cloud-only/query": { office: { type: "remote", profile: "office" } },
             },
           },
-        },
-      });
+        }
+      );
 
-      assert.strictEqual(ctx.host.getRuntime("pkg.cloud-only"), undefined);
+      assert.strictEqual(host.getRuntime("pkg.cloud-only"), undefined);
 
-      const execResult = await ctx.host.execution.run("pkg.client/orchestrate", {});
+      const execResult = await host.execution.run("pkg.client/orchestrate", {});
       assert.strictEqual(execResult.ok, true);
       assert.deepStrictEqual((execResult as any).data, {
         local: { pong: true, fromLocal: true },
         remote: { echo: "remote:hello", fromRemote: true },
       });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("省略 binding 旧调用保持本地执行；default 显式 remote 配置生效", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
+  it("省略 binding 旧调用保持本地执行；default 显式 remote 配置生效", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.service",
+          name: "Remote Target Service",
+          actions: { identify: defineAction({ run: () => ({ location: "remote-cluster" }) }) },
+        },
+        server: { token: "token-identify", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
+      });
 
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
+      const invokeIdentify = defineAction({
+        uses: ["pkg.service/identify"],
+        run: async (_input: unknown, actCtx: ActionContext) => actCtx.actions.invoke("pkg.service/identify", {}),
+      });
+
+      const host = await env.createHost(
+        [
+          {
             id: "pkg.service",
-            name: "Remote Target Service",
-            version: "1.0.0",
+            name: "Local Service Package",
+            actions: { identify: defineAction({ run: () => ({ location: "local-node" }) }) },
           },
-          actions: [
-            {
-              id: "identify",
-              action: defineAction({
-                run: () => ({ location: "remote-cluster" }),
-              }),
-            },
-          ],
-          inMemory: true,
-        },
-      });
-
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-identify",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
+          { id: "pkg.caller-no-default", name: "Caller Without Default", actions: { call: invokeIdentify } },
+          { id: "pkg.caller-with-remote-default", name: "Caller With Remote Default", actions: { call: invokeIdentify } },
+        ],
         {
-          serverUrl: ctx.server.url,
-          token: "token-identify",
-        },
-        ctx.tempHome
+          actionBindings: {
+            "pkg.caller-no-default": {
+              "pkg.service/identify": { office: { type: "remote", profile: "office" } },
+            },
+            "pkg.caller-with-remote-default": {
+              "pkg.service/identify": {
+                default: { type: "remote", profile: "office" },
+                fallback: { type: "local" },
+              },
+            },
+          },
+        }
       );
 
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
-          {
-            projectConfig: {
-              id: "pkg.service",
-              name: "Local Service Package",
-              version: "1.0.0",
-            },
-            actions: {
-              identify: defineAction({
-                run: () => ({ location: "local-node" }),
-              }),
-            },
-            inMemory: true,
-          },
-          {
-            projectConfig: {
-              id: "pkg.caller-no-default",
-              name: "Caller Without Default",
-              version: "1.0.0",
-            },
-            actions: {
-              call: defineAction({
-                uses: ["pkg.service/identify"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.service/identify", {});
-                },
-              }),
-            },
-            inMemory: true,
-          },
-          {
-            projectConfig: {
-              id: "pkg.caller-with-remote-default",
-              name: "Caller With Remote Default",
-              version: "1.0.0",
-            },
-            actions: {
-              call: defineAction({
-                uses: ["pkg.service/identify"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.service/identify", {});
-                },
-              }),
-            },
-            inMemory: true,
-          },
-        ],
-        actionBindings: {
-          "pkg.caller-no-default": {
-            "pkg.service/identify": {
-              office: { type: "remote", profile: "office" },
-            },
-          },
-          "pkg.caller-with-remote-default": {
-            "pkg.service/identify": {
-              default: { type: "remote", profile: "office" },
-              fallback: { type: "local" },
-            },
-          },
-        },
-      });
-
-      const resNoDefault = await ctx.host.execution.run("pkg.caller-no-default/call", {});
+      const resNoDefault = await host.execution.run("pkg.caller-no-default/call", {});
       assert.strictEqual(resNoDefault.ok, true);
       assert.deepStrictEqual((resNoDefault as any).data, { location: "local-node" });
 
-      const resRemoteDefault = await ctx.host.execution.run("pkg.caller-with-remote-default/call", {});
+      const resRemoteDefault = await host.execution.run("pkg.caller-with-remote-default/call", {});
       assert.strictEqual(resRemoteDefault.ok, true);
       assert.deepStrictEqual((resRemoteDefault as any).data, { location: "remote-cluster" });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("显式请求 missing binding 时直接抛出 NOT_FOUND，不发生自动回退", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
+  it("显式请求 missing binding 时直接抛出 NOT_FOUND，不发生自动回退", () =>
+    withBindingEnv(async (env) => {
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.target",
-              name: "Target Package",
-              version: "1.0.0",
-            },
-            actions: {
-              greet: defineAction({
-                run: () => ({ message: "local greet" }),
-              }),
-            },
-            inMemory: true,
+            id: "pkg.target",
+            name: "Target Package",
+            actions: { greet: defineAction({ run: () => ({ message: "local greet" }) }) },
           },
           {
-            projectConfig: {
-              id: "pkg.caller",
-              name: "Caller Package",
-              version: "1.0.0",
-            },
+            id: "pkg.caller",
+            name: "Caller Package",
             actions: {
               testMissing: defineAction({
                 uses: ["pkg.target/greet"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke(
-                    "pkg.target/greet",
-                    {},
-                    { binding: "non-existent-binding" }
-                  );
-                },
+                run: async (_input: unknown, actCtx: ActionContext) =>
+                  actCtx.actions.invoke("pkg.target/greet", {}, { binding: "non-existent-binding" }),
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.caller": {
-            "pkg.target/greet": {
-              default: { type: "local" },
+        {
+          actionBindings: {
+            "pkg.caller": {
+              "pkg.target/greet": { default: { type: "local" } },
             },
           },
-        },
-      });
+        }
+      );
 
-      const res = await ctx.host.execution.run("pkg.caller/testMissing", {});
+      const res = await host.execution.run("pkg.caller/testMissing", {});
       assert.strictEqual(res.ok, false);
       assert.strictEqual(res.error.code, NOT_FOUND);
       assert.deepStrictEqual(res.error.details, {
         action: "pkg.target/greet",
         binding: "non-existent-binding",
       });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("uses 未声明（含跨包及同包远端调用）在执行前均被严格拒绝，同包短名声明正常放行", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
+  it("uses 未声明（含跨包及同包远端调用）在执行前均被严格拒绝，同包短名声明正常放行", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.app",
+          name: "Remote App Package",
+          actions: { worker: defineAction({ run: () => ({ remoteDone: true }) }) },
+        },
+        server: { token: "token-uses", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
+      });
 
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
+      const host = await env.createHost(
+        [
+          {
+            id: "pkg.target",
+            name: "External Target",
+            actions: { act: defineAction({ run: () => ({ done: true }) }) },
+          },
+          {
             id: "pkg.app",
-            name: "Remote App Package",
-            version: "1.0.0",
-          },
-          actions: [
-            {
-              id: "worker",
-              action: defineAction({
-                run: () => ({ remoteDone: true }),
-              }),
-            },
-          ],
-          inMemory: true,
-        },
-      });
-
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-uses",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-uses",
-        },
-        ctx.tempHome
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
-          {
-            projectConfig: {
-              id: "pkg.target",
-              name: "External Target",
-              version: "1.0.0",
-            },
-            actions: {
-              act: defineAction({
-                run: () => ({ done: true }),
-              }),
-            },
-            inMemory: true,
-          },
-          {
-            projectConfig: {
-              id: "pkg.app",
-              name: "Application Package",
-              version: "1.0.0",
-            },
+            name: "Application Package",
             actions: {
               "unauth-cross": defineAction({
                 uses: [],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke(
-                    "pkg.target/act",
-                    {},
-                    { binding: "office" }
-                  );
-                },
+                run: async (_input: unknown, actCtx: ActionContext) =>
+                  actCtx.actions.invoke("pkg.target/act", {}, { binding: "office" }),
               }),
               "unauth-same-remote": defineAction({
                 uses: [],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke(
-                    "pkg.app/worker",
-                    {},
-                    { binding: "office" }
-                  );
-                },
+                run: async (_input: unknown, actCtx: ActionContext) =>
+                  actCtx.actions.invoke("pkg.app/worker", {}, { binding: "office" }),
               }),
               "auth-same-remote-short": defineAction({
                 uses: ["worker"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke(
-                    "pkg.app/worker",
-                    {},
-                    { binding: "office" }
-                  );
-                },
+                run: async (_input: unknown, actCtx: ActionContext) =>
+                  actCtx.actions.invoke("pkg.app/worker", {}, { binding: "office" }),
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.app": {
-            "pkg.target/act": {
-              office: { type: "remote", profile: "office" },
-            },
-            "pkg.app/worker": {
-              office: { type: "remote", profile: "office" },
+        {
+          actionBindings: {
+            "pkg.app": {
+              "pkg.target/act": { office: { type: "remote", profile: "office" } },
+              "pkg.app/worker": { office: { type: "remote", profile: "office" } },
             },
           },
-        },
-      });
+        }
+      );
 
-      const resCross = await ctx.host.execution.run("pkg.app/unauth-cross", {});
+      const resCross = await host.execution.run("pkg.app/unauth-cross", {});
       assert.strictEqual(resCross.ok, false);
       assert.strictEqual(resCross.error.code, UNDECLARED_ACTION_DEPENDENCY);
 
-      const resSameUndeclared = await ctx.host.execution.run("pkg.app/unauth-same-remote", {});
+      const resSameUndeclared = await host.execution.run("pkg.app/unauth-same-remote", {});
       assert.strictEqual(resSameUndeclared.ok, false);
       assert.strictEqual(resSameUndeclared.error.code, UNDECLARED_ACTION_DEPENDENCY);
 
-      const resSameShort = await ctx.host.execution.run("pkg.app/auth-same-remote-short", {});
+      const resSameShort = await host.execution.run("pkg.app/auth-same-remote-short", {});
       assert.strictEqual(resSameShort.ok, true);
       assert.deepStrictEqual((resSameShort as any).data, { remoteDone: true });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("不同调用方对同一目标 Action 完全限定引用绑定配置严格隔离", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
+  it("不同调用方对同一目标 Action 完全限定引用绑定配置严格隔离", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.shared",
+          name: "Remote Shared Service",
+          actions: { execute: defineAction({ run: () => ({ routedTo: "remote-cluster" }) }) },
+        },
+        server: { token: "token-shared", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
+      });
 
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
+      const invokeShared = defineAction({
+        uses: ["pkg.shared/execute"],
+        run: async (_input: unknown, actCtx: ActionContext) => actCtx.actions.invoke("pkg.shared/execute", {}),
+      });
+
+      const host = await env.createHost(
+        [
+          {
             id: "pkg.shared",
-            name: "Remote Shared Service",
-            version: "1.0.0",
+            name: "Local Shared Service",
+            actions: { execute: defineAction({ run: () => ({ routedTo: "local-instance" }) }) },
           },
-          actions: [
-            {
-              id: "execute",
-              action: defineAction({
-                run: () => ({ routedTo: "remote-cluster" }),
-              }),
-            },
-          ],
-          inMemory: true,
-        },
-      });
-
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-shared",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
+          { id: "pkg.client-a", name: "Client A", actions: { runAction: invokeShared } },
+          { id: "pkg.client-b", name: "Client B", actions: { runAction: invokeShared } },
+        ],
         {
-          serverUrl: ctx.server.url,
-          token: "token-shared",
-        },
-        ctx.tempHome
+          actionBindings: {
+            "pkg.client-a": {
+              "pkg.shared/execute": { default: { type: "remote", profile: "office" } },
+            },
+            "pkg.client-b": {
+              "pkg.shared/execute": { default: { type: "local" } },
+            },
+          },
+        }
       );
 
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
-          {
-            projectConfig: {
-              id: "pkg.shared",
-              name: "Local Shared Service",
-              version: "1.0.0",
-            },
-            actions: {
-              execute: defineAction({
-                run: () => ({ routedTo: "local-instance" }),
-              }),
-            },
-            inMemory: true,
-          },
-          {
-            projectConfig: {
-              id: "pkg.client-a",
-              name: "Client A",
-              version: "1.0.0",
-            },
-            actions: {
-              runAction: defineAction({
-                uses: ["pkg.shared/execute"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.shared/execute", {});
-                },
-              }),
-            },
-            inMemory: true,
-          },
-          {
-            projectConfig: {
-              id: "pkg.client-b",
-              name: "Client B",
-              version: "1.0.0",
-            },
-            actions: {
-              runAction: defineAction({
-                uses: ["pkg.shared/execute"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.shared/execute", {});
-                },
-              }),
-            },
-            inMemory: true,
-          },
-        ],
-        actionBindings: {
-          "pkg.client-a": {
-            "pkg.shared/execute": {
-              default: { type: "remote", profile: "office" },
-            },
-          },
-          "pkg.client-b": {
-            "pkg.shared/execute": {
-              default: { type: "local" },
-            },
-          },
-        },
-      });
-
-      const resA = await ctx.host.execution.run("pkg.client-a/runAction", {});
+      const resA = await host.execution.run("pkg.client-a/runAction", {});
       assert.strictEqual(resA.ok, true);
       assert.deepStrictEqual((resA as any).data, { routedTo: "remote-cluster" });
 
-      const resB = await ctx.host.execution.run("pkg.client-b/runAction", {});
+      const resB = await host.execution.run("pkg.client-b/runAction", {});
       assert.strictEqual(resB.ok, true);
       assert.deepStrictEqual((resB as any).data, { routedTo: "local-instance" });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("支持从 packageRoot/.actiondock/bindings.json 加载文件绑定并在修改后保持初始快照，且 API 配置优先覆盖文件", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-      ctx.tempPkgDir = mkdtempSync(join(tmpdir(), "ad-host-bindings-pkg-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
+  it("支持从 packageRoot/.actiondock/bindings.json 加载文件绑定并在修改后保持初始快照，且 API 配置优先覆盖文件", () =>
+    withBindingEnv(
+      async (env) => {
+        await env.startRemote({
+          remotePackage: {
             id: "pkg.remote-svc",
             name: "Remote Target",
-            version: "1.0.0",
+            actions: { action: defineAction({ run: () => ({ executedAt: "remote-office" }) }) },
           },
-          actions: [
+          server: { token: "token-file-test", enableManagement: false, packageAllowlist: ["*"] },
+          profileName: "office",
+        });
+
+        const bindingsDir = join(env.tempPkgDir!, ".actiondock");
+        mkdirSync(bindingsDir, { recursive: true });
+        const bindingsFilePath = join(bindingsDir, "bindings.json");
+        writeFileSync(
+          bindingsFilePath,
+          JSON.stringify({
+            bindings: {
+              "pkg.remote-svc/action": {
+                default: { type: "remote", profile: "office" },
+              },
+            },
+          }),
+          "utf-8"
+        );
+
+        const callRemoteAction = defineAction({
+          uses: ["pkg.remote-svc/action"],
+          run: async (_input: unknown, actCtx: ActionContext) => actCtx.actions.invoke("pkg.remote-svc/action", {}),
+        });
+
+        const host = await env.createHost(
+          [
             {
-              id: "action",
-              action: defineAction({
-                run: () => ({ executedAt: "remote-office" }),
-              }),
-            },
-          ],
-          inMemory: true,
-        },
-      });
-
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-file-test",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-file-test",
-        },
-        ctx.tempHome
-      );
-
-      const bindingsDir = join(ctx.tempPkgDir, ".actiondock");
-      mkdirSync(bindingsDir, { recursive: true });
-      const bindingsFilePath = join(bindingsDir, "bindings.json");
-      writeFileSync(
-        bindingsFilePath,
-        JSON.stringify({
-          bindings: {
-            "pkg.remote-svc/action": {
-              default: { type: "remote", profile: "office" },
-            },
-          },
-        }),
-        "utf-8"
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
-          {
-            packageRoot: ctx.tempPkgDir,
-            projectConfig: {
               id: "pkg.file-caller",
               name: "File Configured Caller",
-              version: "1.0.0",
+              packageRoot: env.tempPkgDir,
+              actions: { runCall: callRemoteAction },
             },
-            actions: {
-              runCall: defineAction({
-                uses: ["pkg.remote-svc/action"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.remote-svc/action", {});
-                },
-              }),
-            },
-            inMemory: true,
-          },
-          {
-            packageRoot: ctx.tempPkgDir,
-            projectConfig: {
+            {
               id: "pkg.api-override-caller",
               name: "API Override Caller",
-              version: "1.0.0",
-            },
-            actions: {
-              runCall: defineAction({
-                uses: ["pkg.remote-svc/action"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.remote-svc/action", {});
-                },
-              }),
-            },
-            inMemory: true,
-          },
-        ],
-        actionBindings: {
-          "pkg.api-override-caller": {
-            "pkg.remote-svc/action": {
-              default: { type: "local" },
-            },
-          },
-        },
-      });
-
-      writeFileSync(bindingsFilePath, JSON.stringify({ bindings: {} }), "utf-8");
-
-      const resFile = await ctx.host.execution.run("pkg.file-caller/runCall", {});
-      assert.strictEqual(resFile.ok, true);
-      assert.deepStrictEqual((resFile as any).data, { executedAt: "remote-office" });
-
-      const resApiOverride = await ctx.host.execution.run("pkg.api-override-caller/runCall", {});
-      assert.strictEqual(resApiOverride.ok, false);
-      assert.strictEqual(resApiOverride.error.code, "PACKAGE_NOT_FOUND");
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
-
-  it("API 配置对象在 Host 初始化及调用后被外部修改，运行时快照不受任何影响", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
-            id: "pkg.target-immut",
-            name: "Immut Target",
-            version: "1.0.0",
-          },
-          actions: [
-            {
-              id: "serve",
-              action: defineAction({
-                run: () => ({ immutOk: true }),
-              }),
+              packageRoot: env.tempPkgDir,
+              actions: { runCall: callRemoteAction },
             },
           ],
-          inMemory: true,
-        },
-      });
+          {
+            actionBindings: {
+              "pkg.api-override-caller": {
+                "pkg.remote-svc/action": { default: { type: "local" } },
+              },
+            },
+          }
+        );
 
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-immut",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
+        writeFileSync(bindingsFilePath, JSON.stringify({ bindings: {} }), "utf-8");
 
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-immut",
+        const resFile = await host.execution.run("pkg.file-caller/runCall", {});
+        assert.strictEqual(resFile.ok, true);
+        assert.deepStrictEqual((resFile as any).data, { executedAt: "remote-office" });
+
+        const resApiOverride = await host.execution.run("pkg.api-override-caller/runCall", {});
+        assert.strictEqual(resApiOverride.ok, false);
+        assert.strictEqual(resApiOverride.error.code, "PACKAGE_NOT_FOUND");
+      },
+      { withPkgDir: true }
+    ));
+
+  it("API 配置对象在 Host 初始化及调用后被外部修改，运行时快照不受任何影响", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.target-immut",
+          name: "Immut Target",
+          actions: { serve: defineAction({ run: () => ({ immutOk: true }) }) },
         },
-        ctx.tempHome
-      );
+        server: { token: "token-immut", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
+      });
 
       const targetBinding = { type: "remote" as const, profile: "office" };
       const groupBinding = { default: targetBinding };
       const actionGroup = { "pkg.target-immut/serve": groupBinding };
-      const mutableBindings = {
-        "pkg.mut-caller": actionGroup,
-      };
+      const mutableBindings = { "pkg.mut-caller": actionGroup };
 
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.mut-caller",
-              name: "Mutable Caller",
-              version: "1.0.0",
-            },
+            id: "pkg.mut-caller",
+            name: "Mutable Caller",
             actions: {
               call: defineAction({
                 uses: ["pkg.target-immut/serve"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.target-immut/serve", {});
-                },
+                run: async (_input: unknown, actCtx: ActionContext) =>
+                  actCtx.actions.invoke("pkg.target-immut/serve", {}),
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: mutableBindings,
-      });
+        { actionBindings: mutableBindings }
+      );
 
       (targetBinding as any).profile = "tampered-profile";
       (groupBinding as any).default = { type: "local" };
       (actionGroup as any)["pkg.target-immut/serve"] = {};
       delete (mutableBindings as any)["pkg.mut-caller"];
 
-      const res = await ctx.host.execution.run("pkg.mut-caller/call", {});
+      const res = await host.execution.run("pkg.mut-caller/call", {});
       assert.strictEqual(res.ok, true);
       assert.deepStrictEqual((res as any).data, { immutOk: true });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("业务代码显式 catch 特定远端错误后 fallback 本地成功，非框架自动回退", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
+  it("业务代码显式 catch 特定远端错误后 fallback 本地成功，非框架自动回退", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.flaky",
+          name: "Remote Flaky Service",
+          actions: {
+            operate: defineAction({
+              run: () => {
+                throw new ActionDockError("REMOTE_TEMP_DOWN" as any, "Remote subsystem temporarily down");
+              },
+            }),
+          },
+        },
+        server: { token: "token-flaky", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
+      });
 
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
+      const host = await env.createHost(
+        [
+          {
             id: "pkg.flaky",
-            name: "Remote Flaky Service",
-            version: "1.0.0",
-          },
-          actions: [
-            {
-              id: "operate",
-              action: defineAction({
-                run: () => {
-                  throw new ActionDockError(
-                    "REMOTE_TEMP_DOWN" as any,
-                    "Remote subsystem temporarily down"
-                  );
-                },
-              }),
-            },
-          ],
-          inMemory: true,
-        },
-      });
-
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-flaky",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-flaky",
-        },
-        ctx.tempHome
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
-          {
-            projectConfig: {
-              id: "pkg.flaky",
-              name: "Local Flaky Service",
-              version: "1.0.0",
-            },
-            actions: {
-              operate: defineAction({
-                run: () => ({ status: "local-fallback-success" }),
-              }),
-            },
-            inMemory: true,
+            name: "Local Flaky Service",
+            actions: { operate: defineAction({ run: () => ({ status: "local-fallback-success" }) }) },
           },
           {
-            projectConfig: {
-              id: "pkg.resilient-client",
-              name: "Resilient Client",
-              version: "1.0.0",
-            },
+            id: "pkg.resilient-client",
+            name: "Resilient Client",
             actions: {
               execute: defineAction({
                 uses: ["pkg.flaky/operate"],
@@ -988,19 +563,11 @@ describe("Host 端到端 Action 绑定与远端调用测试 (host-action-binding
                   let caughtErrorCode = "";
                   let output: any;
                   try {
-                    output = await actCtx.actions.invoke(
-                      "pkg.flaky/operate",
-                      {},
-                      { binding: "office" }
-                    );
+                    output = await actCtx.actions.invoke("pkg.flaky/operate", {}, { binding: "office" });
                   } catch (err: any) {
                     if (err instanceof ActionDockError && String(err.code) === "REMOTE_TEMP_DOWN") {
                       caughtErrorCode = err.code;
-                      output = await actCtx.actions.invoke(
-                        "pkg.flaky/operate",
-                        {},
-                        { binding: "local" }
-                      );
+                      output = await actCtx.actions.invoke("pkg.flaky/operate", {}, { binding: "local" });
                     } else {
                       throw err;
                     }
@@ -1009,89 +576,54 @@ describe("Host 端到端 Action 绑定与远端调用测试 (host-action-binding
                 },
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.resilient-client": {
-            "pkg.flaky/operate": {
-              local: { type: "local" },
-              office: { type: "remote", profile: "office" },
+        {
+          actionBindings: {
+            "pkg.resilient-client": {
+              "pkg.flaky/operate": {
+                local: { type: "local" },
+                office: { type: "remote", profile: "office" },
+              },
             },
           },
-        },
-      });
+        }
+      );
 
-      const res = await ctx.host.execution.run("pkg.resilient-client/execute", {});
+      const res = await host.execution.run("pkg.resilient-client/execute", {});
       assert.strictEqual(res.ok, true);
       assert.deepStrictEqual((res as any).data, {
         output: { status: "local-fallback-success" },
         caughtErrorCode: "REMOTE_TEMP_DOWN",
       });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("远端调用受 maxSubRuns 配额约束并在调用结束后及时释放槽位", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
-            id: "pkg.quota-remote",
-            name: "Quota Remote",
-            version: "1.0.0",
+  it("远端调用受 maxSubRuns 配额约束并在调用结束后及时释放槽位", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.quota-remote",
+          name: "Quota Remote",
+          actions: {
+            "slow-task": defineAction({
+              run: async (input: { durationMs: number }) => {
+                if (input.durationMs > 0) {
+                  await new Promise((r) => setTimeout(r, input.durationMs));
+                }
+                return { finished: true, ms: input.durationMs };
+              },
+            }),
           },
-          actions: [
-            {
-              id: "slow-task",
-              action: defineAction({
-                run: async (input: { durationMs: number }) => {
-                  if (input.durationMs > 0) {
-                    await new Promise((r) => setTimeout(r, input.durationMs));
-                  }
-                  return { finished: true, ms: input.durationMs };
-                },
-              }),
-            },
-          ],
-          inMemory: true,
         },
+        server: { token: "token-quota", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
       });
 
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-quota",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-quota",
-        },
-        ctx.tempHome
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        maxSubRuns: 1,
-        packages: [
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.quota-caller",
-              name: "Quota Caller",
-              version: "1.0.0",
-            },
+            id: "pkg.quota-caller",
+            name: "Quota Caller",
             actions: {
               testQuota: defineAction({
                 uses: ["pkg.quota-remote/slow-task"],
@@ -1116,309 +648,175 @@ describe("Host 端到端 Action 绑定与远端调用测试 (host-action-binding
                   }
 
                   const firstResult = await firstInvocationPromise;
-
                   const thirdResult = await actCtx.actions.invoke(
                     "pkg.quota-remote/slow-task",
                     { durationMs: 0 },
                     { binding: "office" }
                   );
 
-                  return {
-                    firstResult,
-                    secondRejectedCode,
-                    thirdResult,
-                  };
+                  return { firstResult, secondRejectedCode, thirdResult };
                 },
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.quota-caller": {
-            "pkg.quota-remote/slow-task": {
-              office: { type: "remote", profile: "office" },
+        {
+          maxSubRuns: 1,
+          actionBindings: {
+            "pkg.quota-caller": {
+              "pkg.quota-remote/slow-task": { office: { type: "remote", profile: "office" } },
             },
           },
-        },
-      });
+        }
+      );
 
-      const res = await ctx.host.execution.run("pkg.quota-caller/testQuota", {});
+      const res = await host.execution.run("pkg.quota-caller/testQuota", {});
       assert.strictEqual(res.ok, true);
       assert.deepStrictEqual((res as any).data, {
         firstResult: { finished: true, ms: 40 },
         secondRejectedCode: ACTION_SUBRUN_LIMIT,
         thirdResult: { finished: true, ms: 0 },
       });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("命名远端调用不应假报本地同名 Action 环路死锁", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
-            id: "pkg.recursive",
-            name: "Recursive Remote",
-            version: "1.0.0",
+  it("命名远端调用不应假报本地同名 Action 环路死锁", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.recursive",
+          name: "Recursive Remote",
+          actions: {
+            step: defineAction({
+              run: (input: { depth: number }) => ({ executedOnRemote: true, depth: input.depth }),
+            }),
           },
-          actions: [
-            {
-              id: "step",
-              action: defineAction({
-                run: (input: { depth: number }) => ({
-                  executedOnRemote: true,
-                  depth: input.depth,
-                }),
-              }),
-            },
-          ],
-          inMemory: true,
         },
+        server: { token: "token-recursive", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
       });
 
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-recursive",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-recursive",
-        },
-        ctx.tempHome
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.recursive",
-              name: "Recursive Local",
-              version: "1.0.0",
-            },
+            id: "pkg.recursive",
+            name: "Recursive Local",
             actions: {
               step: defineAction({
                 uses: ["step"],
                 run: async (input: { depth: number; target: "local" | "remote" }, actCtx: ActionContext) => {
-                  if (input.target === "remote") {
-                    return await actCtx.actions.invoke(
-                      "pkg.recursive/step",
-                      { depth: input.depth + 1 },
-                      { binding: "office" }
-                    );
-                  }
-                  return await actCtx.actions.invoke(
-                    "pkg.recursive/step",
-                    { depth: input.depth + 1 },
-                    { binding: "local" }
-                  );
+                  const binding = input.target === "remote" ? "office" : "local";
+                  return actCtx.actions.invoke("pkg.recursive/step", { depth: input.depth + 1 }, { binding });
                 },
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.recursive": {
-            "pkg.recursive/step": {
-              local: { type: "local" },
-              office: { type: "remote", profile: "office" },
+        {
+          actionBindings: {
+            "pkg.recursive": {
+              "pkg.recursive/step": {
+                local: { type: "local" },
+                office: { type: "remote", profile: "office" },
+              },
             },
           },
-        },
-      });
+        }
+      );
 
-      const remoteRes = await ctx.host.execution.run("pkg.recursive/step", { depth: 0, target: "remote" });
+      const remoteRes = await host.execution.run("pkg.recursive/step", { depth: 0, target: "remote" });
       assert.strictEqual(remoteRes.ok, true);
       assert.deepStrictEqual((remoteRes as any).data, { executedOnRemote: true, depth: 1 });
 
-      const localRes = await ctx.host.execution.run("pkg.recursive/step", { depth: 0, target: "local" });
+      const localRes = await host.execution.run("pkg.recursive/step", { depth: 0, target: "local" });
       assert.strictEqual(localRes.ok, false);
       assert.strictEqual(localRes.error.code, ACTION_CALL_CYCLE);
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 
-  it("profile 由 Host 初始化时从 customHome 读取并冻结连接信息，不跟随后续 profile use 或 remove 变动", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
-            id: "pkg.profile-target",
-            name: "Profile Target",
-            version: "1.0.0",
-          },
-          actions: [
-            {
-              id: "ping",
-              action: defineAction({
-                run: () => ({ profileConn: "stable" }),
-              }),
-            },
-          ],
-          inMemory: true,
+  it("profile 由 Host 初始化时从 customHome 读取并冻结连接信息，不跟随后续 profile use 或 remove 变动", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.profile-target",
+          name: "Profile Target",
+          actions: { ping: defineAction({ run: () => ({ profileConn: "stable" }) }) },
         },
+        server: { token: "token-profile-test", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
       });
 
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-profile-test",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
-        {
-          serverUrl: ctx.server.url,
-          token: "token-profile-test",
-        },
-        ctx.tempHome
-      );
-
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.profile-caller",
-              name: "Profile Caller",
-              version: "1.0.0",
-            },
+            id: "pkg.profile-caller",
+            name: "Profile Caller",
             actions: {
               testCall: defineAction({
                 uses: ["pkg.profile-target/ping"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.profile-target/ping", {}, { binding: "office" });
-                },
+                run: async (_input: unknown, actCtx: ActionContext) =>
+                  actCtx.actions.invoke("pkg.profile-target/ping", {}, { binding: "office" }),
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.profile-caller": {
-            "pkg.profile-target/ping": {
-              office: { type: "remote", profile: "office" },
-            },
-          },
-        },
-      });
-
-      useProfile("local", ctx.tempHome);
-      removeProfile("office", ctx.tempHome);
-
-      const res = await ctx.host.execution.run("pkg.profile-caller/testCall", {});
-      assert.strictEqual(res.ok, true);
-      assert.deepStrictEqual((res as any).data, { profileConn: "stable" });
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
-
-  it("远端执行成功后可从父运行事件日志查到 remoteRunId 关联", async () => {
-    const ctx: TestContext = {};
-    try {
-      ctx.tempHome = mkdtempSync(join(tmpdir(), "ad-host-bindings-home-"));
-
-      const remoteService = await createActionDock({
-        runtimeOptions: {
-          projectConfig: {
-            id: "pkg.audit-target",
-            name: "Audit Target",
-            version: "1.0.0",
-          },
-          actions: [
-            {
-              id: "work",
-              action: defineAction({
-                run: () => ({ auditSuccess: true }),
-              }),
-            },
-          ],
-          inMemory: true,
-        },
-      });
-
-      ctx.server = await startActionDockServer({
-        port: 0,
-        hostname: "127.0.0.1",
-        token: "token-audit",
-        service: remoteService,
-        enableManagement: false,
-        packageAllowlist: ["*"],
-      });
-
-      addProfile(
-        "office",
         {
-          serverUrl: ctx.server.url,
-          token: "token-audit",
-        },
-        ctx.tempHome
+          actionBindings: {
+            "pkg.profile-caller": {
+              "pkg.profile-target/ping": { office: { type: "remote", profile: "office" } },
+            },
+          },
+        }
       );
 
-      ctx.host = await createActionDockHost({
-        customHome: ctx.tempHome,
-        autoLoadCurrentProject: false,
-        inMemory: true,
-        packages: [
+      useProfile("local", env.tempHome);
+      removeProfile("office", env.tempHome);
+
+      const res = await host.execution.run("pkg.profile-caller/testCall", {});
+      assert.strictEqual(res.ok, true);
+      assert.deepStrictEqual((res as any).data, { profileConn: "stable" });
+    }));
+
+  it("远端执行成功后可从父运行事件日志查到 remoteRunId 关联", () =>
+    withBindingEnv(async (env) => {
+      await env.startRemote({
+        remotePackage: {
+          id: "pkg.audit-target",
+          name: "Audit Target",
+          actions: { work: defineAction({ run: () => ({ auditSuccess: true }) }) },
+        },
+        server: { token: "token-audit", enableManagement: false, packageAllowlist: ["*"] },
+        profileName: "office",
+      });
+
+      const host = await env.createHost(
+        [
           {
-            projectConfig: {
-              id: "pkg.audit-caller",
-              name: "Audit Caller",
-              version: "1.0.0",
-            },
+            id: "pkg.audit-caller",
+            name: "Audit Caller",
             actions: {
               runAudit: defineAction({
                 uses: ["pkg.audit-target/work"],
-                run: async (_input: unknown, actCtx: ActionContext) => {
-                  return await actCtx.actions.invoke("pkg.audit-target/work", {}, { binding: "office" });
-                },
+                run: async (_input: unknown, actCtx: ActionContext) =>
+                  actCtx.actions.invoke("pkg.audit-target/work", {}, { binding: "office" }),
               }),
             },
-            inMemory: true,
           },
         ],
-        actionBindings: {
-          "pkg.audit-caller": {
-            "pkg.audit-target/work": {
-              office: { type: "remote", profile: "office" },
+        {
+          actionBindings: {
+            "pkg.audit-caller": {
+              "pkg.audit-target/work": { office: { type: "remote", profile: "office" } },
             },
           },
-        },
-      });
+        }
+      );
 
-      const ticket = await ctx.host.execution.start("pkg.audit-caller/runAudit", {});
+      const ticket = await host.execution.start("pkg.audit-caller/runAudit", {});
       assert.ok(ticket.runId);
 
       const events: ExecutionEvent[] = [];
       const eventSubscription = (async () => {
         try {
-          for await (const evt of ctx.host!.events(ticket.runId)) {
+          for await (const evt of host.events(ticket.runId)) {
             events.push(evt);
             if (evt.type === "finish") {
               break;
@@ -1444,8 +842,5 @@ describe("Host 端到端 Action 绑定与远端调用测试 (host-action-binding
           logEvents
         )}`
       );
-    } finally {
-      await cleanupContext(ctx);
-    }
-  });
+    }));
 });

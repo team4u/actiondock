@@ -8,15 +8,19 @@ import { MemoryStorage } from "@actiondock/testing";
 import { createActionDockMcpServer } from "@actiondock/mcp";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { DefaultExecutionService } from "../src/execution/service";
-import { createActionDockHost } from "../src/host/host";
-import { createPackageRuntime } from "../src/package/runtime";
 import { snapshotRunOrigin } from "../src/runtime/run-origin";
 import { buildInitialRunRecord, type InitialRunRecordInput } from "../src/runtime/run-persistence";
 import { createPackageIdentity } from "../src/runtime/identity";
-import { createServerRunOrigin, startActionDockServer } from "../src/server";
+import { createServerRunOrigin } from "../src/server";
 import { NodeSqliteDriver } from "../src/storage/sqlite-driver";
 import { SqliteRuntimeStorage } from "../src/storage/sqlite";
 import { renderRunDetail } from "../../cli/src/renderers/runs";
+import {
+  createMemoryHost,
+  parseMcpPayload,
+  sendMcpHttpRequest,
+  startTestHttpServer,
+} from "./helpers/runtime-fixtures";
 
 const expectedOrigin: RunOrigin = {
   channel: "http",
@@ -42,42 +46,32 @@ function makeRecord(id: string, origin?: RunOrigin): RunRecord {
 }
 
 async function createFixture(t: TestContext) {
-  const app = await createPackageRuntime({
-    projectConfig: {
+  const host = await createMemoryHost([
+    {
       id: "pkg.origin",
       name: "Origin tests",
-      version: "1.0.0",
-      actions: {
+      manifestActions: {
         echo: { entry: "", description: "Origin echo" },
         invalid: { entry: "" },
         fail: { entry: "" },
       },
+      actions: {
+        echo: defineAction({ run: (input: any) => input }),
+        invalid: defineAction({
+          inputSchema: { type: "object", required: ["requiredValue"] },
+          run: () => ({ ok: true }),
+        }),
+        fail: defineAction({ run: () => { throw new Error("Expected action failure"); } }),
+      },
     },
-    actions: {
-      echo: defineAction({ run: (input: any) => input }),
-      invalid: defineAction({
-        inputSchema: { type: "object", required: ["requiredValue"] },
-        run: () => ({ ok: true }),
-      }),
-      fail: defineAction({ run: () => { throw new Error("Expected action failure"); } }),
-    },
-    inMemory: true,
-  });
-  const host = await createActionDockHost({
-    packages: [app],
-    autoLoadCurrentProject: false,
-    inMemory: true,
-  });
+  ]);
   t.after(() => host.close());
-  return { app, host };
+  return { app: host.getRuntime("pkg.origin")!, host };
 }
 
 async function createHttpFixture(t: TestContext, token: string | undefined = "root-token") {
   const { host, app } = await createFixture(t);
-  const server = await startActionDockServer({
-    service: host,
-    host: "127.0.0.1",
-    port: 0,
+  const server = await startTestHttpServer(host, {
     token,
     enableMcp: false,
     packageAllowlist: ["*"],
@@ -105,20 +99,9 @@ async function postAction(baseUrl: string, token?: string, prefix = "", body: ob
 }
 
 async function callMcp(url: string, token: string, method: string, params: object) {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: method, method, params }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  const text = await response.text();
-  const data = text.split("\n").find((line) => line.startsWith("data:"));
-  assert.equal(response.status, 200, text);
-  return JSON.parse(data ? data.slice(5).trim() : text);
+  const res = await sendMcpHttpRequest(url, token, { jsonrpc: "2.0", id: method, method, params });
+  assert.equal(res.status, 200, res.rawText);
+  return parseMcpPayload(res.rawText);
 }
 
 describe("Run origin snapshots", () => {
@@ -295,34 +278,28 @@ describe("Run origin execution", () => {
   });
 
   it("inherits the root origin across local and cross-package child calls", async (t) => {
-    const host = await createActionDockHost({
-      autoLoadCurrentProject: false,
-      inMemory: true,
-      packages: [
-        {
-          projectConfig: {
-            id: "pkg.caller", name: "Caller", version: "1.0.0",
-            actions: {
-              parent: { entry: "", uses: ["pkg.caller/child", "pkg.worker/leaf"] },
-              child: { entry: "" },
-            },
-          },
-          actions: {
-            parent: defineAction({ run: async (_input, ctx) => {
-              await ctx.actions.invoke("pkg.caller/child", {});
-              return ctx.actions.invoke("pkg.worker/leaf", {});
-            } }),
-            child: defineAction({ run: () => ({ child: true }) }),
-          },
-          inMemory: true,
+    const host = await createMemoryHost([
+      {
+        id: "pkg.caller",
+        name: "Caller",
+        manifestActions: {
+          parent: { entry: "", uses: ["pkg.caller/child", "pkg.worker/leaf"] },
+          child: { entry: "" },
         },
-        {
-          projectConfig: { id: "pkg.worker", name: "Worker", version: "1.0.0" },
-          actions: { leaf: defineAction({ run: () => ({ leaf: true }) }) },
-          inMemory: true,
+        actions: {
+          parent: defineAction({ run: async (_input, ctx) => {
+            await ctx.actions.invoke("pkg.caller/child", {});
+            return ctx.actions.invoke("pkg.worker/leaf", {});
+          } }),
+          child: defineAction({ run: () => ({ child: true }) }),
         },
-      ],
-    });
+      },
+      {
+        id: "pkg.worker",
+        name: "Worker",
+        actions: { leaf: defineAction({ run: () => ({ leaf: true }) }) },
+      },
+    ]);
     t.after(() => host.close());
     const result = await host.execution.run("pkg.caller/parent", {}, { origin: expectedOrigin });
     assert.equal(result.ok, true);
@@ -410,8 +387,8 @@ describe("HTTP run origin", () => {
 describe("MCP run origin", () => {
   it("keeps origins isolated between concurrent root and named view requests", async (t) => {
     const { host } = await createFixture(t);
-    const server = await startActionDockServer({
-      service: host, host: "127.0.0.1", port: 0, token: "root-token",
+    const server = await startTestHttpServer(host, {
+      token: "root-token",
       packageAllowlist: ["*"],
       views: { reader: { token: "reader-token", packageAllowlist: ["*"] }, worker: { token: "worker-token", packageAllowlist: ["*"] } },
       mcpHandlerFactory: (policy) => {
@@ -446,9 +423,7 @@ describe("MCP run origin", () => {
     });
     const response = await handler.fetch(request);
     assert.equal(response.status, 200);
-    const text = await response.text();
-    const data = text.split("\n").find((line) => line.startsWith("data:"));
-    const payload = JSON.parse(data ? data.slice(5).trim() : text);
+    const payload = parseMcpPayload(await response.text());
     const result = JSON.parse(payload.result.content[0].text);
     assert.equal((await host.runs.get(result.runId))?.origin, undefined);
   });
