@@ -9,6 +9,19 @@ import type {
   RuntimeStorage,
 } from "@actiondock/core/package";
 import type { ActionDefinition, RunOrigin } from "@actiondock/sdk";
+import type {
+  PerRequestResponseMode,
+  ServerEventBus,
+  ServerNotifier,
+} from "@modelcontextprotocol/server";
+import type { BridgeProtocolEra, BridgeSessionRegistry } from "./bridge-registry";
+
+/**
+ * MCP 工具暴露模式：
+ * - flat（默认）：将视图授权的全部动作直接映射为独立 MCP Tool；
+ * - gateway：恒定仅注册 search_actions / describe_action / run_action / read_playbook 四个正交元工具。
+ */
+export type McpExposureMode = "flat" | "gateway";
 
 /**
  * ActionDock MCP 适配层初始化选项。
@@ -69,6 +82,18 @@ export interface ActionDockMcpOptions {
    * 运行来源追踪快照（若由受信任的服务端执行绑定）。
    */
   origin?: RunOrigin;
+  /**
+   * 工具暴露模式（默认 flat，传 gateway 启用四元工具检索网关）。
+   */
+  exposure?: McpExposureMode;
+  /**
+   * 当前服务器实例服务的协议时代提示（供反向桥接能力判定使用）。
+   */
+  protocolEra?: BridgeProtocolEra;
+  /**
+   * 显式反向桥接会话注册表（默认使用进程单例 bridgeSessionRegistry）。
+   */
+  bridgeRegistry?: BridgeSessionRegistry;
 }
 
 /**
@@ -83,6 +108,8 @@ export interface HttpSecurityOptions {
   allowInsecureHttp?: boolean;
   corsOrigins?: string[];
   maxBodyBytes?: number;
+  /** 是否启用回环 Host/Origin 防 DNS Rebinding 校验（回环地址默认开启） */
+  enforceLoopbackProtection?: boolean;
   /** 服务端 TLS/HTTPS 安全传输选项 */
   tls?: ServerTlsOptions;
 }
@@ -91,6 +118,18 @@ export interface ActionDockMcpHttpOptions
   extends Omit<ActionDockMcpOptions, "host">,
     Omit<HttpSecurityOptions, "host"> {
   host?: string | ActionDockHost;
+  /** 可选共享事件总线（未传则内部创建 InMemoryServerEventBus 供双代次共享） */
+  bus?: ServerEventBus;
+  /** 2026 modern 响应模式（默认 auto） */
+  responseMode?: PerRequestResponseMode;
+  /** SSE 保活心跳间隔（默认 15000ms） */
+  keepAliveMs?: number;
+  /** 2025 有状态会话空闲超时（默认 30 分钟 = 1800000ms） */
+  idleTimeoutMs?: number;
+  /** 2025 有状态会话最大并发上限（默认 256） */
+  maxSessions?: number;
+  /** 2026 subscriptions/listen 最大订阅上限 */
+  maxSubscriptions?: number;
 }
 
 export interface ActionDockMcpHttpServerInstance {
@@ -98,6 +137,10 @@ export interface ActionDockMcpHttpServerInstance {
   host: string;
   url: string;
   service: ActionDockService;
+  /** 共享事件总线（同时驱动 2026 订阅与 2025 有状态会话对账） */
+  bus?: ServerEventBus;
+  /** 目录变更广播门面 */
+  notify?: ServerNotifier;
   stop: () => Promise<void>;
 }
 

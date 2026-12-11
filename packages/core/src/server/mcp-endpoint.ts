@@ -1,7 +1,17 @@
-import { UNAUTHORIZED, REQUEST_TOO_LARGE } from "../errors";
+import { ACCESS_DENIED, REQUEST_TOO_LARGE, UNAUTHORIZED } from "../errors";
 import { jsonResponse } from "./routes/common";
 import { DEFAULT_MAX_BODY_BYTES, readBodyWithLimit, RequestTooLargeError } from "./body";
-import { resolveCorsHeaders, verifyBearerToken } from "./security";
+import { resolveCorsHeaders, validateLoopbackRequest, verifyBearerToken } from "./security";
+
+/**
+ * 传递给 MCP 委托处理器的请求上下文。
+ */
+export interface McpDelegateContext {
+  /** 当前请求所属视图名称（多视图服务端传入） */
+  viewName?: string;
+  /** 有界读取阶段单次解析得到的 JSON 请求体（无体或非合法 JSON 时为 undefined） */
+  parsedBody?: unknown;
+}
 
 /**
  * 共享 MCP 端点处理器工厂配置选项。
@@ -10,7 +20,9 @@ import { resolveCorsHeaders, verifyBearerToken } from "./security";
  * - token 与 allowQueryToken 决定 Bearer 鉴权（含查询参数放行开关）；
  * - corsOrigins 决定跨域响应头解析；
  * - maxBodyBytes 决定请求体有界读取上限（防 DoS）；
- * - corsApplyMode 决定 MCP 响应的 CORS 头部应用方式。
+ * - corsApplyMode 决定 MCP 响应的 CORS 头部应用方式；
+ * - enforceLoopbackProtection 决定是否启用回环 Host/Origin 防 DNS Rebinding 校验；
+ * - viewName 绑定当前端点的视图标识，供有状态会话隔离使用。
  */
 export interface McpEndpointHandlerOptions {
   /** 服务端预期的 Bearer Token（未配置时默认放行） */
@@ -23,15 +35,25 @@ export interface McpEndpointHandlerOptions {
   maxBodyBytes?: number;
   /** MCP 响应的 CORS 头部应用模式（默认 inherit 透传响应原头部） */
   corsApplyMode?: McpCorsApplyMode;
+  /** 是否启用回环 Host/Origin 防 DNS Rebinding 校验（默认 false，回环监听时应开启） */
+  enforceLoopbackProtection?: boolean;
+  /** 当前 MCP 端点绑定的视图名称 */
+  viewName?: string;
+  /** 回环校验失败响应构造（默认产出 core 网关标准 403 JSON） */
+  forbiddenResponse?: (
+    reason: { code: string; message: string },
+    corsHeaders: Record<string, string>
+  ) => Response;
 }
 
 /**
  * MCP 委托处理器契约。
- * 接收经限流重建后的标准 Request，返回 MCP 协议响应；
- * 返回 null / undefined 表示委托方未处理，交回调用方继续后续路由。
+ * 接收经限流重建后的标准 Request 及可选上下文（viewName、单次解析后的 parsedBody），
+ * 返回 MCP 协议响应；返回 null / undefined 表示委托方未处理，交回调用方继续后续路由。
  */
 export type McpDelegateHandler = (
-  req: Request
+  req: Request,
+  context?: McpDelegateContext
 ) => Promise<Response | null | undefined> | Response | null | undefined;
 
 /**
@@ -59,20 +81,36 @@ function requestTooLargeResponse(corsHeaders: Record<string, string>): Response 
 }
 
 /**
- * 有界读取请求体并重建 Request。
+ * 判断 Content-Type 是否为 JSON 媒体类型（application/json 或 *+json）。
+ */
+function isJsonMediaType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json" || Boolean(mediaType?.endsWith("+json"));
+}
+
+/**
+ * 判断 DELETE 请求是否携带显式请求体（无 Content-Length 或 Content-Length 为 0 且无 Transfer-Encoding 时视为无请求体）。
+ */
+function isBodylessDeleteRequest(req: Request): boolean {
+  if (req.method !== "DELETE") return false;
+  if (!req.body) return true;
+  if (req.headers.has("transfer-encoding")) return false;
+  const contentLength = req.headers.get("content-length")?.trim();
+  return !contentLength || contentLength === "0";
+}
+
+/**
+ * 有界读取请求体，单次解析 JSON 请求体，并重建兼容的 Request。
  *
  * 读取与超限判定统一复用 body 域的 readBodyWithLimit 单一事实源；
  * 超限时返回 null 表示应回退 413 响应，由调用方构造错误响应。
  * 空请求体保持 body 为 undefined，与 core 网关历史行为逐字节一致。
- *
- * @param req 原始请求
- * @param maxBytes 单次请求体允许的最大字节数
- * @returns 重建后的请求；体积超限时返回 null
  */
-async function rebuildRequestWithLimit(
+async function rebuildRequestWithLimitAndParse(
   req: Request,
   maxBytes: number
-): Promise<Request | null> {
+): Promise<{ request: Request; parsedBody?: unknown } | null> {
   let merged: Uint8Array;
   try {
     merged = await readBodyWithLimit(req, { maxBytes });
@@ -83,14 +121,27 @@ async function rebuildRequestWithLimit(
     throw err;
   }
 
+  let parsedBody: unknown;
+  if (merged.byteLength > 0 && isJsonMediaType(req.headers.get("content-type"))) {
+    try {
+      const text = new TextDecoder().decode(merged);
+      parsedBody = JSON.parse(text);
+    } catch {
+      // 非法 JSON 留给下游 MCP 处理器输出标准 JSON-RPC -32700 Parse Error
+      parsedBody = undefined;
+    }
+  }
+
   const bodyInit =
     merged.byteLength > 0 ? new Blob([merged as unknown as BlobPart]) : undefined;
-  return new Request(req.url, {
+  const request = new Request(req.url, {
     method: req.method,
     headers: req.headers,
     body: bodyInit,
     signal: req.signal,
   });
+
+  return { request, parsedBody };
 }
 
 /**
@@ -153,19 +204,46 @@ export function createMcpEndpointHandler(
 ): McpEndpointHandler {
   const {
     token,
-    allowQueryToken,
+    allowQueryToken = false,
     corsOrigins,
     maxBodyBytes,
+    enforceLoopbackProtection = false,
+    viewName,
     unauthorizedResponse,
+    forbiddenResponse,
   } = options;
   const maxBytes = maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-  const verifyOptions = { allowQueryToken };
+  const verifyOptions = { allowQueryToken: allowQueryToken === true };
 
   return async (req: Request): Promise<Response | null | undefined> => {
     const origin = req.headers.get("origin");
     const corsHeaders = resolveCorsHeaders(origin, corsOrigins);
 
-    // Bearer Token 鉴权拦截
+    // 回环 Host/Origin 防 DNS Rebinding 校验（回环监听时启用）
+    if (enforceLoopbackProtection) {
+      const loopbackCheck = validateLoopbackRequest(req, { corsOrigins });
+      if (!loopbackCheck.ok) {
+        return (
+          forbiddenResponse?.(
+            { code: loopbackCheck.code, message: loopbackCheck.message },
+            corsHeaders
+          ) ??
+          jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: ACCESS_DENIED,
+                message: loopbackCheck.message,
+              },
+            },
+            loopbackCheck.status,
+            corsHeaders
+          )
+        );
+      }
+    }
+
+    // Bearer Token 鉴权拦截（强制校验 allowQueryToken === true 才允许查询参数令牌）
     if (!verifyBearerToken(req, token, verifyOptions)) {
       return (
         unauthorizedResponse?.(corsHeaders) ??
@@ -183,17 +261,25 @@ export function createMcpEndpointHandler(
       );
     }
 
-    // 请求体体积限制保护（复用 body 域有界读取单一事实源）
+    // 请求体体积限制保护与 JSON 单次解析（放行无请求体的 GET、HEAD 与 DELETE）
     let mcpReq = req;
-    if (req.body && req.method !== "GET" && req.method !== "HEAD") {
-      const rebuilt = await rebuildRequestWithLimit(req, maxBytes);
+    let parsedBody: unknown;
+    const isBodylessMethod =
+      req.method === "GET" || req.method === "HEAD" || isBodylessDeleteRequest(req);
+    if (!isBodylessMethod && req.body) {
+      const rebuilt = await rebuildRequestWithLimitAndParse(req, maxBytes);
       if (!rebuilt) {
         return requestTooLargeResponse(corsHeaders);
       }
-      mcpReq = rebuilt;
+      mcpReq = rebuilt.request;
+      parsedBody = rebuilt.parsedBody;
     }
 
-    const mcpRes = await delegate(mcpReq);
+    const delegateContext: McpDelegateContext = {
+      ...(viewName !== undefined ? { viewName } : {}),
+      ...(parsedBody !== undefined ? { parsedBody } : {}),
+    };
+    const mcpRes = await delegate(mcpReq, delegateContext);
     if (mcpRes) {
       return applyCorsToResponse(mcpRes, corsHeaders, options.corsApplyMode ?? "inherit");
     }

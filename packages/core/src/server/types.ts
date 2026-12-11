@@ -1,4 +1,5 @@
 import type { ActionDockService } from "../service/types";
+import type { McpDelegateContext } from "./mcp-endpoint";
 
 export interface CoreHttpServerInstance {
   port: number;
@@ -39,8 +40,17 @@ export interface ServerViewOptions {
   enableMcp?: boolean;
   /** 该视图自定义的 MCP 请求处理器钩子（可选，支持请求处理函数或接收视图策略的工厂函数） */
   mcpHandler?:
-    | ((req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined)
-    | ((view: EffectiveServerPolicy) => ((req: Request) => Promise<Response | null | undefined> | Response | null | undefined));
+    | ((
+        req: Request,
+        view?: EffectiveServerPolicy,
+        context?: McpDelegateContext
+      ) => Promise<Response | null | undefined> | Response | null | undefined)
+    | ((
+        view: EffectiveServerPolicy
+      ) => (
+        req: Request,
+        context?: McpDelegateContext
+      ) => Promise<Response | null | undefined> | Response | null | undefined);
 }
 
 /**
@@ -85,6 +95,8 @@ export interface ServerOptions {
   inMemory?: boolean;
   /** 是否允许非回环地址（如 0.0.0.0）在未配置 Token 的情况下启动（不安全） */
   allowInsecureNoAuth?: boolean;
+  /** 是否启用回环 Host/Origin 防 DNS Rebinding 保护（监听回环地址时默认开启） */
+  enforceLoopbackProtection?: boolean;
   /** 允许跨域请求的 CORS Origin 白名单列表 */
   corsOrigins?: string[];
   /** 整包授权列表，与动作授权取并集；空列表不授予权限，独立 * 显式授权全部 */
@@ -99,10 +111,24 @@ export interface ServerOptions {
   enableMcp?: boolean;
   /** 自定义 MCP 请求处理器钩子（若挂载则 /mcp 路由交由其处理，支持处理函数或接收视图策略的工厂函数） */
   mcpHandler?:
-    | ((req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined)
-    | ((view: EffectiveServerPolicy) => ((req: Request) => Promise<Response | null | undefined> | Response | null | undefined));
+    | ((
+        req: Request,
+        view?: EffectiveServerPolicy,
+        context?: McpDelegateContext
+      ) => Promise<Response | null | undefined> | Response | null | undefined)
+    | ((
+        view: EffectiveServerPolicy
+      ) => (
+        req: Request,
+        context?: McpDelegateContext
+      ) => Promise<Response | null | undefined> | Response | null | undefined);
   /** 自定义 MCP 处理器工厂函数（可选，为每个视图创建独立处理器） */
-  mcpHandlerFactory?: (view: EffectiveServerPolicy) => ((req: Request) => Promise<Response | null | undefined> | Response | null | undefined);
+  mcpHandlerFactory?: (
+    view: EffectiveServerPolicy
+  ) => (
+    req: Request,
+    context?: McpDelegateContext
+  ) => Promise<Response | null | undefined> | Response | null | undefined;
   /** 可选注入的统一运行时底层平台 */
   platform?: import("../platform/types").RuntimePlatform;
   /** 是否显式开启配置与状态管理路由能力（默认关闭，关闭时返回 403） */

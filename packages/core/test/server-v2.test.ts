@@ -1047,9 +1047,13 @@ describe("ActionDock HTTP Server v2 架构重构验证", () => {
       assert.ok(allowHeaders!.includes("Idempotency-Key"));
       assert.ok(allowHeaders!.includes("X-Request-Id"));
       assert.ok(allowHeaders!.includes("Last-Event-ID"));
-      assert.strictEqual(allowHeaders, 
-        "Content-Type, Authorization, Idempotency-Key, X-Request-Id, Last-Event-ID"
+      assert.ok(allowHeaders!.includes("Mcp-Session-Id"));
+      assert.ok(allowHeaders!.includes("MCP-Protocol-Version"));
+      assert.strictEqual(
+        allowHeaders,
+        "Content-Type, Authorization, Idempotency-Key, X-Request-Id, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version"
       );
+      assert.strictEqual(res.headers.get("access-control-expose-headers"), "Mcp-Session-Id");
     });
   });
 

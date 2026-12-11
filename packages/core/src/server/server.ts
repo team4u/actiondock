@@ -18,8 +18,17 @@ import {
   jsonResponse,
   type RouteContext,
 } from "./routes";
-import { isLoopbackHost, resolveCorsHeaders, verifyBearerToken } from "./security";
-import { createMcpEndpointHandler, type McpDelegateHandler } from "./mcp-endpoint";
+import {
+  isLoopbackHost,
+  resolveCorsHeaders,
+  validateLoopbackRequest,
+  verifyBearerToken,
+} from "./security";
+import {
+  createMcpEndpointHandler,
+  type McpDelegateContext,
+  type McpDelegateHandler,
+} from "./mcp-endpoint";
 import {
   extractBearerToken,
   matchViewByToken,
@@ -96,9 +105,16 @@ function negotiateMcpDelegate(
   handler: McpViewHook,
   policy: EffectiveServerPolicy
 ): { delegate: McpDelegateHandler; factoryResult?: unknown } {
-  const invoke = handler as (req: Request, view?: EffectiveServerPolicy) => Promise<Response | null | undefined> | Response | null | undefined;
+  const invoke = handler as (
+    req: Request,
+    view?: EffectiveServerPolicy,
+    context?: McpDelegateContext
+  ) => Promise<Response | null | undefined> | Response | null | undefined;
   if (handler.length >= 2) {
-    return { delegate: (req: Request) => invoke(req, policy) };
+    return {
+      delegate: (req: Request, context?: McpDelegateContext) =>
+        invoke(req, policy, { ...context, viewName: context?.viewName ?? policy.viewName }),
+    };
   }
   const factory = handler as unknown as (view: EffectiveServerPolicy) => unknown;
   let factoryResult: unknown;
@@ -108,9 +124,18 @@ function negotiateMcpDelegate(
     factoryResult = null;
   }
   if (typeof factoryResult === "function") {
-    return { delegate: factoryResult as McpDelegateHandler, factoryResult };
+    const fn = factoryResult as McpDelegateHandler;
+    return {
+      delegate: (req: Request, context?: McpDelegateContext) =>
+        fn(req, { ...context, viewName: context?.viewName ?? policy.viewName }),
+      factoryResult,
+    };
   }
-  return { delegate: (req: Request) => invoke(req, policy), factoryResult };
+  return {
+    delegate: (req: Request, context?: McpDelegateContext) =>
+      invoke(req, policy, { ...context, viewName: context?.viewName ?? policy.viewName }),
+    factoryResult,
+  };
 }
 
 /**
@@ -190,7 +215,10 @@ export async function startActionDockServer(
     throw new ActionDockError(SERVICE_ERROR, "Failed to initialize ActionDockService for server");
   }
 
-  // 3. 为每个启用 MCP 的视图独立装配 MCP 处理器
+  const enforceLoopbackProtection =
+    options.enforceLoopbackProtection ?? isLoopbackHost(host);
+
+  // 3. 为每个启用 MCP 的视图独立装配 MCP 处理器（统一启用 merge CORS 与视图/单次解析上下文）
   if (options.enableMcp !== false) {
     for (const v of views.values()) {
       if (v.enableMcp !== false) {
@@ -198,9 +226,12 @@ export async function startActionDockServer(
         if (delegate) {
           v.mcpEndpointHandler = createMcpEndpointHandler(delegate, {
             token: v.policy.token,
-            allowQueryToken: options.allowQueryToken,
+            allowQueryToken: options.allowQueryToken === true,
             corsOrigins: options.corsOrigins,
             maxBodyBytes: options.maxBodyBytes,
+            corsApplyMode: "merge",
+            enforceLoopbackProtection,
+            viewName: v.name,
           });
         }
       }
@@ -214,6 +245,7 @@ export async function startActionDockServer(
     projectRoot,
     customHome,
     service: serviceInstance,
+    enforceLoopbackProtection,
   });
 
   return assembleServerInstance({
@@ -280,7 +312,9 @@ function resolveViewMcpDelegate(
     return negotiateMcpDelegate(view.rawOptions.mcpHandler, view.policy).delegate;
   }
   if (options.mcpHandlerFactory) {
-    return options.mcpHandlerFactory(view.policy);
+    const viewHandler = options.mcpHandlerFactory(view.policy);
+    return (req: Request, context?: McpDelegateContext) =>
+      viewHandler(req, { ...context, viewName: context?.viewName ?? view.name });
   }
   if (options.mcpHandler) {
     const { delegate, factoryResult } = negotiateMcpDelegate(options.mcpHandler, view.policy);
@@ -303,11 +337,40 @@ function createServerFetchHandler(deps: {
   projectRoot: string | null;
   customHome?: string;
   service: ActionDockService;
+  enforceLoopbackProtection: boolean;
 }): (req: Request) => Promise<Response> {
-  const { options, views, defaultView, projectRoot, customHome, service: serviceInstance } = deps;
+  const {
+    options,
+    views,
+    defaultView,
+    projectRoot,
+    customHome,
+    service: serviceInstance,
+    enforceLoopbackProtection,
+  } = deps;
   return async (req: Request): Promise<Response> => {
     const origin = req.headers.get("origin");
     const corsHeaders = resolveCorsHeaders(origin, options.corsOrigins);
+
+    // 回环防 DNS Rebinding 保护：监听回环地址时统一保护 REST 路由与 /mcp 端点
+    if (enforceLoopbackProtection) {
+      const loopbackCheck = validateLoopbackRequest(req, {
+        corsOrigins: options.corsOrigins,
+      });
+      if (!loopbackCheck.ok) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: {
+              code: ACCESS_DENIED,
+              message: loopbackCheck.message,
+            },
+          },
+          loopbackCheck.status,
+          corsHeaders
+        );
+      }
+    }
 
     if (req.method === "OPTIONS") {
       return new Response(null, {
@@ -376,7 +439,11 @@ function createServerFetchHandler(deps: {
           headers: req.headers,
           signal: req.signal,
         };
-        if (req.body && req.method !== "GET" && req.method !== "HEAD") {
+        const hasExplicitBody =
+          req.method !== "DELETE" ||
+          req.headers.has("transfer-encoding") ||
+          (req.headers.has("content-length") && req.headers.get("content-length")?.trim() !== "0");
+        if (req.body && req.method !== "GET" && req.method !== "HEAD" && hasExplicitBody) {
           init.body = req.body;
           init.duplex = "half";
         }
