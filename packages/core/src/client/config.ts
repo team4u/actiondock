@@ -133,12 +133,7 @@ export async function fetchRemoteConfig(
     serverUrl,
     `/api/v2/config${buildQueryString({ package: packageId })}`,
     token,
-    {
-      errorPrefix: "Failed to fetch remote config",
-      allowInsecureHttp: options?.allowInsecureHttp,
-      insecure: options?.insecure,
-      dispatcher: options?.dispatcher,
-    }
+    { ...options, errorPrefix: "Failed to fetch remote config" }
   );
   return normalizeRemoteConfigResponse(raw, { ...options, packageId });
 }
@@ -152,9 +147,12 @@ export async function fetchRemoteConfigItem(
   options?: FetchRemoteConfigOptions
 ): Promise<any> {
   assertConcreteConfigKey(key);
-  const raw = await fetchRemoteJson(serverUrl,
+  const raw = await fetchRemoteJson(
+    serverUrl,
     `/api/v2/config${buildQueryString({ package: packageId, key })}`,
-    token, { ...options, errorPrefix: "Failed to fetch remote configuration item" });
+    token,
+    { ...options, errorPrefix: "Failed to fetch remote configuration item" }
+  );
   // 严格单项契约：新协议必须提供与请求键一致的完整 item；
   // 真正未命中由服务端返回同键 source null 视图，不接受列表或空 items 伪装单项。
   if (!raw || typeof raw !== "object" || raw.configViewVersion !== 1 ||
@@ -175,12 +173,10 @@ export async function setRemoteConfig(
 ): Promise<any> {
   assertConcreteConfigKey(key);
   return fetchRemoteJson(serverUrl, "/api/v2/config", token, {
+    ...options,
     method: "PUT",
     body: { key, value, package: packageId },
     errorPrefix: `Failed to set remote config '${key}'`,
-    allowInsecureHttp: options?.allowInsecureHttp,
-    insecure: options?.insecure,
-    dispatcher: options?.dispatcher,
   });
 }
 
@@ -196,13 +192,7 @@ export async function deleteRemoteConfig(
     serverUrl,
     `/api/v2/config/${encodeURIComponent(key)}${buildQueryString({ package: packageId })}`,
     token,
-    {
-      method: "DELETE",
-      errorPrefix: `Failed to delete remote config '${key}'`,
-      allowInsecureHttp: options?.allowInsecureHttp,
-      insecure: options?.insecure,
-      dispatcher: options?.dispatcher,
-    }
+    { ...options, method: "DELETE", errorPrefix: `Failed to delete remote config '${key}'` }
   );
 }
 
@@ -216,11 +206,6 @@ export async function fetchRemoteConfigEnv(
     serverUrl,
     `/api/v2/config/env${buildQueryString({ package: packageId })}`,
     token,
-    {
-      errorPrefix: "Failed to fetch remote config env checks",
-      allowInsecureHttp: options?.allowInsecureHttp,
-      insecure: options?.insecure,
-      dispatcher: options?.dispatcher,
-    }
+    { ...options, errorPrefix: "Failed to fetch remote config env checks" }
   );
 }

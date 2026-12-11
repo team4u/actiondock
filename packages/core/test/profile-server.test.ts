@@ -762,6 +762,23 @@ Follow these steps to greet a user.
       });
       assert.strictEqual(clearRes.ok, true);
       assert.strictEqual(typeof clearRes.clearedCount, "number");
+
+      // 3. Invalid olderThan and malformed JSON body return structured 400
+      const badDurationRes = await fetch(`${serverUrl}/api/v2/runs/clear`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SECRET_TOKEN}` },
+        body: JSON.stringify({ olderThan: "not-a-duration" }),
+      });
+      assert.strictEqual(badDurationRes.status, 400);
+      assert.strictEqual((await badDurationRes.json()).error.code, "INVALID_ARGUMENT");
+
+      const badJsonRes = await fetch(`${serverUrl}/api/v2/runs/clear`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SECRET_TOKEN}` },
+        body: "{bad-json",
+      });
+      assert.strictEqual(badJsonRes.status, 400);
+      assert.strictEqual((await badJsonRes.json()).error.code, "INVALID_JSON");
     });
 
     test("State Endpoints > supports list, set, get, delete, and clear operations", async () => {
@@ -995,10 +1012,17 @@ Follow these steps to greet a user.
       const pkgId = "test.profile-app";
 
       try {
-        // 客户端代理写入
-        await remoteService.management!.state.set(pkgId, "", "proxy-literal:key", "proxy_literal_value", {
+        // 客户端代理写入（保持 Promise<void> 返回 undefined 契约）
+        const setVoid = await remoteService.management!.state.set(pkgId, "", "proxy-literal:key", "proxy_literal_value", {
           namespace: "",
         });
+        assert.strictEqual(setVoid, undefined);
+
+        // 远端状态端口不支持 listEntries，明确抛出 CAPABILITY_UNAVAILABLE
+        await assert.rejects(
+          remoteService.management!.state.listEntries!(pkgId),
+          (err: any) => err?.code === "CAPABILITY_UNAVAILABLE"
+        );
 
         // 客户端代理普通读取与 detail 读取
         const clientVal = await remoteService.management!.state.get(pkgId, "", "proxy-literal:key", {

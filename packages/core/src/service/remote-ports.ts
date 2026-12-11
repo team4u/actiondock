@@ -52,26 +52,25 @@ import {
 } from "../client";
 import { isRemoteStateKeyNotFound, wrapRemoteError } from "./remote-errors";
 import { streamRemoteEvents } from "./sse-stream";
-import type { StateEntry } from "../storage/types";
-import { isTerminalRunStatus, type TerminalRunStatus } from "../storage/types";
+import { isTerminalRunStatus, type RunsRetentionPolicy, type StateEntry, type TerminalRunStatus } from "../storage/types";
 import {
   ACTIONDOCK_PROTOCOL_VERSION,
   PROTOCOL_UNSUPPORTED,
-  SERVICE_CLOSED,
+  type ConfigPort,
   type ConfigValueView,
+  type DiscoveryPort,
+  type EventsPort,
+  type ExecutionPort,
   type ListRunsOptions,
+  type RunEventSubscriptionOptions,
   type RunReadOptions,
+  type RunsPort,
+  type StatePort,
   type StateScopeOptions,
 } from "./types";
-import type {
-  ConfigPort,
-  DiscoveryPort,
-  EventsPort,
-  ExecutionPort,
-  RunEventSubscriptionOptions,
-  RunsPort,
-  StatePort,
-} from "./types";
+
+const SERVER_MAX_PAGE_SIZE = 500;
+const SERVER_MAX_OFFSET = 100_000;
 
 /**
  * 端口工厂依赖的宿主服务视图：传输参数、关闭状态断言与完成等待能力。
@@ -100,19 +99,37 @@ export interface RemoteServiceCore {
   listRuns?(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]>;
 }
 
+/** 统一关闭守卫与远端错误翻译包装。 */
+async function runWrapped<T>(self: RemoteServiceCore, fn: () => Promise<T>): Promise<T> {
+  self.assertNotClosed();
+  try {
+    return await fn();
+  } catch (err: any) {
+    wrapRemoteError(err);
+  }
+}
+
+function assertValidRunOffset(offset: number): void {
+  if (offset < 0 || offset > SERVER_MAX_OFFSET || !Number.isSafeInteger(offset)) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Invalid offset '${offset}': must be a non-negative safe integer <= ${SERVER_MAX_OFFSET}`
+    );
+  }
+}
+
+function isRemoteRunNotFound(err: any): boolean {
+  const code = String(err?.code || "");
+  return code === "RUN_NOT_FOUND" || code === "NOT_FOUND" || err?.status === 404;
+}
+
 /** 构造远端发现端口（协议版本校验、列表拉取与过滤）。 */
 export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
   return {
     async listPackages(): Promise<PackageInfo[]> {
-      self.assertNotClosed();
-      let raw: any;
-      try {
-        raw = await fetchRemoteInfo(self.serverUrl, self.token, {
-          ...self.transportOptions(),
-        });
-      } catch (err: any) {
-        wrapRemoteError(err);
-      }
+      const raw = await runWrapped(self, () =>
+        fetchRemoteInfo(self.serverUrl, self.token, self.transportOptions())
+      );
 
       const protocolVersion = (raw && typeof raw === "object" && raw.protocolVersion) || ACTIONDOCK_PROTOCOL_VERSION;
       if (protocolVersion && typeof protocolVersion === "string") {
@@ -142,9 +159,7 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
 
     async listActions(opts?: ListActionsOptions): Promise<ActionSummary[]> {
       self.assertNotClosed();
-      const rawList = await fetchRemoteActions(self.serverUrl, self.token, opts?.query, {
-        ...self.transportOptions(),
-      });
+      const rawList = await fetchRemoteActions(self.serverUrl, self.token, opts?.query, self.transportOptions());
       let summaries: ActionSummary[] = rawList.map((item: any) => ({
         id: item.id,
         description: item.description,
@@ -158,9 +173,7 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
         summaries = summaries.filter((s) => s.id.startsWith(opts.prefix!));
       }
       if (opts?.tags && opts.tags.length > 0) {
-        summaries = summaries.filter((s) =>
-          opts.tags!.every((t) => s.tags?.includes(t))
-        );
+        summaries = summaries.filter((s) => opts.tags!.every((t) => s.tags?.includes(t)));
       }
       return summaries;
     },
@@ -168,10 +181,7 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
     async describeAction(ref: ActionRef | string): Promise<ActionSpec> {
       self.assertNotClosed();
       const parsed = parseActionRefLoose(ref);
-      const actionId = formatActionRef(parsed);
-      const raw = await fetchRemoteActionShow(self.serverUrl, actionId, self.token, {
-        ...self.transportOptions(),
-      });
+      const raw = await fetchRemoteActionShow(self.serverUrl, formatActionRef(parsed), self.token, self.transportOptions());
 
       return {
         id: raw.id,
@@ -204,9 +214,7 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
 
     async describePlaybook(id: string): Promise<PlaybookSpec> {
       self.assertNotClosed();
-      const raw = await fetchRemotePlaybookShow(self.serverUrl, id, self.token, {
-        ...self.transportOptions(),
-      });
+      const raw = await fetchRemotePlaybookShow(self.serverUrl, id, self.token, self.transportOptions());
       const parsedPkgId = id.includes("/") ? id.slice(0, id.lastIndexOf("/")) : undefined;
       return {
         id: raw.id,
@@ -222,65 +230,42 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
 
 /** 构造远端执行端口（同步 run 与异步 start 双语义）。 */
 export function createRemoteExecution(self: RemoteServiceCore): ExecutionPort {
-  return {
-    async run(
-      ref: ActionRef,
-      input?: unknown,
-      opts?: RunOptions
-    ): Promise<ExecutionResult> {
-      self.assertNotClosed();
-      const actionId = formatActionRef(parseActionRefLoose(ref));
+  const execute = async (
+    ref: ActionRef,
+    input: unknown,
+    opts: RunOptions | undefined,
+    asyncMode: boolean
+  ): Promise<ExecutionResult> => {
+    self.assertNotClosed();
+    return executeRemoteAction(
+      self.serverUrl,
+      formatActionRef(parseActionRefLoose(ref)),
+      (input ?? {}) as JsonValue,
+      {
+        configOverrides: opts?.config,
+        token: self.token,
+        timeoutMs: opts?.timeoutMs ?? self.timeoutMs,
+        signal: opts?.signal,
+        requestId: opts?.requestId,
+        async: asyncMode,
+        ...self.transportOptions(),
+      }
+    );
+  };
 
-      return executeRemoteAction(
-        self.serverUrl,
-        actionId,
-        (input ?? {}) as JsonValue,
-        {
-          configOverrides: opts?.config,
-          token: self.token,
-          timeoutMs: opts?.timeoutMs ?? self.timeoutMs,
-          signal: opts?.signal,
-          requestId: opts?.requestId,
-          async: false,
-          ...self.transportOptions(),
-        }
-      );
+  return {
+    run(ref: ActionRef, input?: unknown, opts?: RunOptions): Promise<ExecutionResult> {
+      return execute(ref, input, opts, false);
     },
 
-    async start(
-      ref: ActionRef,
-      input?: unknown,
-      opts?: RunOptions
-    ): Promise<ExecutionTicket> {
-      self.assertNotClosed();
-      const actionId = formatActionRef(parseActionRefLoose(ref));
-
-      const res = await executeRemoteAction(
-        self.serverUrl,
-        actionId,
-        (input ?? {}) as JsonValue,
-        {
-          configOverrides: opts?.config,
-          token: self.token,
-          timeoutMs: opts?.timeoutMs ?? self.timeoutMs,
-          signal: opts?.signal,
-          requestId: opts?.requestId,
-          async: true,
-          ...self.transportOptions(),
-        }
-      );
-
+    async start(ref: ActionRef, input?: unknown, opts?: RunOptions): Promise<ExecutionTicket> {
+      const res = await execute(ref, input, opts, true);
       if (!res.ok) {
-        return {
-          runId: res.runId,
-          status: "failed",
-          result: Promise.resolve(res),
-        };
+        return { runId: res.runId, status: "failed", result: Promise.resolve(res) };
       }
 
       const runId = (res as any).runId || (res.data as any)?.runId;
       const status = (res as any).status || (res.data as any)?.status || "running";
-
       return {
         runId,
         status,
@@ -292,19 +277,52 @@ export function createRemoteExecution(self: RemoteServiceCore): ExecutionPort {
 
 /** 构造远端运行记录端口（分页拉取、计数兜底与取消终态诚实化）。 */
 export function createRemoteRuns(self: RemoteServiceCore): RunsPort {
-  return {
-    async list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
-      self.assertNotClosed();
-      const effectiveSignal = options?.signal ?? query?.signal;
-      try {
-        const SERVER_MAX_PAGE_SIZE = 500;
-        const SERVER_MAX_OFFSET = 100_000;
+  const fetchRunsPage = (
+    query: ListRunsOptions | undefined,
+    page: { limit: number; offset: number; withTotal?: boolean },
+    signal: AbortSignal | undefined
+  ) =>
+    fetchRemoteRuns(self.serverUrl, self.token, {
+      packageId: query?.packageId,
+      actionId: query?.actionId,
+      status: query?.status,
+      channel: query?.channel,
+      view: query?.view,
+      since: query?.since,
+      until: query?.until,
+      rootRunId: query?.rootRunId,
+      parentRunId: query?.parentRunId,
+      withTotal: page.withTotal ?? query?.withTotal,
+      intent: query?.intent,
+      limit: page.limit,
+      offset: page.offset,
+      requestIds: query?.requestIds,
+      ...self.transportOptions(),
+      signal,
+    });
 
-        if (query?.offset !== undefined && (query.offset < 0 || query.offset > SERVER_MAX_OFFSET || !Number.isSafeInteger(query.offset))) {
-          throw new ActionDockError(
-            INVALID_ARGUMENT,
-            `Invalid offset '${query.offset}': must be a non-negative safe integer <= ${SERVER_MAX_OFFSET}`
-          );
+  const runRunsQuery = async <T>(
+    query: ListRunsOptions | undefined,
+    options: RunReadOptions | undefined,
+    fn: (signal: AbortSignal | undefined) => Promise<T>
+  ): Promise<T> => {
+    self.assertNotClosed();
+    const effectiveSignal = options?.signal ?? query?.signal;
+    try {
+      return await fn(effectiveSignal);
+    } catch (err: any) {
+      if (effectiveSignal?.aborted || err?.name === "AbortError") {
+        throw createAbortError(effectiveSignal?.reason ?? err);
+      }
+      wrapRemoteError(err);
+    }
+  };
+
+  return {
+    list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
+      return runRunsQuery(query, options, async (effectiveSignal) => {
+        if (query?.offset !== undefined) {
+          assertValidRunOffset(query.offset);
         }
 
         const requestedLimit = query?.limit;
@@ -316,118 +334,45 @@ export function createRemoteRuns(self: RemoteServiceCore): RunsPort {
             throw createAbortError(effectiveSignal.reason);
           }
 
-          if (offset > SERVER_MAX_OFFSET) {
-            throw new ActionDockError(
-              INVALID_ARGUMENT,
-              `Invalid offset '${offset}': must be a non-negative safe integer <= ${SERVER_MAX_OFFSET}`
-            );
-          }
-
           let batchLimit = SERVER_MAX_PAGE_SIZE;
           if (requestedLimit !== undefined) {
             const remaining = requestedLimit - allItems.length;
-            if (remaining <= 0) {
-              break;
-            }
+            if (remaining <= 0) break;
             batchLimit = Math.min(remaining, SERVER_MAX_PAGE_SIZE);
           }
 
-          const res = await fetchRemoteRuns(self.serverUrl, self.token, {
-            packageId: query?.packageId,
-            actionId: query?.actionId,
-            status: query?.status,
-            channel: query?.channel,
-            view: query?.view,
-            since: query?.since,
-            until: query?.until,
-            rootRunId: query?.rootRunId,
-            parentRunId: query?.parentRunId,
-            withTotal: query?.withTotal,
-            intent: query?.intent,
-            limit: batchLimit,
-            offset,
-            requestIds: query?.requestIds,
-            ...self.transportOptions(),
-            signal: effectiveSignal,
-          });
+          const res = await fetchRunsPage(query, { limit: batchLimit, offset }, effectiveSignal);
 
           if (effectiveSignal?.aborted) {
             throw createAbortError(effectiveSignal.reason);
           }
 
           const items = res.items || [];
-          if (items.length === 0) {
-            break;
-          }
+          if (items.length === 0) break;
 
           allItems.push(...items);
           offset += items.length;
 
-          if (requestedLimit !== undefined && allItems.length >= requestedLimit) {
-            break;
-          }
+          if (requestedLimit !== undefined && allItems.length >= requestedLimit) break;
+          if (typeof res.total === "number" && offset >= res.total) break;
+          if (items.length < batchLimit) break;
 
-          if (typeof res.total === "number" && offset >= res.total) {
-            break;
-          }
-
-          if (items.length < batchLimit) {
-            break;
-          }
-
-          if (offset > SERVER_MAX_OFFSET) {
-            throw new ActionDockError(
-              INVALID_ARGUMENT,
-              `Invalid offset '${offset}': must be a non-negative safe integer <= ${SERVER_MAX_OFFSET}`
-            );
-          }
+          assertValidRunOffset(offset);
         }
 
         return allItems;
-      } catch (err: any) {
-        if (effectiveSignal?.aborted || err?.name === "AbortError") {
-          throw createAbortError(effectiveSignal?.reason ?? err);
-        }
-        wrapRemoteError(err);
-      }
+      });
     },
 
-    async count(query?: ListRunsOptions, options?: RunReadOptions): Promise<number> {
-      self.assertNotClosed();
-      const effectiveSignal = options?.signal ?? query?.signal;
-      try {
-        const res = await fetchRemoteRuns(self.serverUrl, self.token, {
-          packageId: query?.packageId,
-          actionId: query?.actionId,
-          status: query?.status,
-          channel: query?.channel,
-          view: query?.view,
-          since: query?.since,
-          until: query?.until,
-          rootRunId: query?.rootRunId,
-          parentRunId: query?.parentRunId,
-          withTotal: true,
-          intent: query?.intent,
-          limit: 1,
-          offset: 0,
-          requestIds: query?.requestIds,
-          ...self.transportOptions(),
-          signal: effectiveSignal,
-        });
+    count(query?: ListRunsOptions, options?: RunReadOptions): Promise<number> {
+      return runRunsQuery(query, options, async (effectiveSignal) => {
+        const res = await fetchRunsPage(query, { limit: 1, offset: 0, withTotal: true }, effectiveSignal);
         if (typeof res.total === "number") {
           return res.total;
         }
-        const all = await self.listRuns!(
-          { ...query, limit: undefined, offset: undefined },
-          options
-        );
+        const all = await self.listRuns!({ ...query, limit: undefined, offset: undefined }, options);
         return all.length;
-      } catch (err: any) {
-        if (effectiveSignal?.aborted || err?.name === "AbortError") {
-          throw createAbortError(effectiveSignal?.reason ?? err);
-        }
-        wrapRemoteError(err);
-      }
+      });
     },
 
     async get(runId: string, options?: RunReadOptions): Promise<RunRecord | undefined> {
@@ -441,8 +386,7 @@ export function createRemoteRuns(self: RemoteServiceCore): RunsPort {
         if (options?.signal?.aborted || err?.name === "AbortError") {
           throw createAbortError(options?.signal?.reason ?? err);
         }
-        const code = String(err?.code || "");
-        if (code === "RUN_NOT_FOUND" || code === "NOT_FOUND" || err?.status === 404) {
+        if (isRemoteRunNotFound(err)) {
           return undefined;
         }
         throw err;
@@ -452,9 +396,7 @@ export function createRemoteRuns(self: RemoteServiceCore): RunsPort {
     async cancel(runId: string, reason?: string): Promise<CancelResult> {
       self.assertNotClosed();
       try {
-        const res = await cancelRemoteRun(self.serverUrl, runId, self.token, reason, {
-          ...self.transportOptions(),
-        });
+        const res = await cancelRemoteRun(self.serverUrl, runId, self.token, reason, self.transportOptions());
         return { outcome: "requested", runId: res.runId };
       } catch (err: any) {
         const code = String(err?.code || "");
@@ -475,37 +417,23 @@ export function createRemoteRuns(self: RemoteServiceCore): RunsPort {
           } catch {}
           throw err;
         }
-        if (code === "RUN_NOT_FOUND" || code === "NOT_FOUND" || err?.status === 404) {
+        if (isRemoteRunNotFound(err)) {
           return { outcome: "not_found", runId };
         }
         throw err;
       }
     },
 
-    async clear(opts?: { packageId?: string; actionId?: string; status?: string; olderThanMs?: number; keep?: number }): Promise<number> {
-      self.assertNotClosed();
-      try {
-        const res = await clearRemoteRuns(self.serverUrl, self.token, {
-          ...opts,
-          ...self.transportOptions(),
-        });
-        return res.clearedCount ?? 0;
-      } catch (err: any) {
-        wrapRemoteError(err);
-      }
+    clear(opts?: { packageId?: string; actionId?: string; status?: string; olderThanMs?: number; keep?: number }): Promise<number> {
+      return runWrapped(self, async () =>
+        (await clearRemoteRuns(self.serverUrl, self.token, { ...opts, ...self.transportOptions() })).clearedCount ?? 0
+      );
     },
 
-    async cleanExpired(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
-      self.assertNotClosed();
-      try {
-        const res = await cleanExpiredRemoteRuns(self.serverUrl, self.token, {
-          ...policy,
-          ...self.transportOptions(),
-        });
-        return res.cleanedCount ?? 0;
-      } catch (err: any) {
-        wrapRemoteError(err);
-      }
+    cleanExpired(policy?: RunsRetentionPolicy): Promise<number> {
+      return runWrapped(self, async () =>
+        (await cleanExpiredRemoteRuns(self.serverUrl, self.token, { ...policy, ...self.transportOptions() })).cleanedCount ?? 0
+      );
     },
   };
 }
@@ -513,10 +441,7 @@ export function createRemoteRuns(self: RemoteServiceCore): RunsPort {
 /** 构造远端事件端口（SSE 流订阅）。 */
 export function createRemoteEvents(self: RemoteServiceCore): EventsPort {
   return {
-    events(
-      runId: string,
-      opts?: RunEventSubscriptionOptions
-    ): AsyncIterable<ExecutionEvent> {
+    events(runId: string, opts?: RunEventSubscriptionOptions): AsyncIterable<ExecutionEvent> {
       self.assertNotClosed();
       async function* stream(): AsyncIterable<ExecutionEvent> {
         self.assertNotClosed();
@@ -533,187 +458,128 @@ export function createRemoteEvents(self: RemoteServiceCore): EventsPort {
   };
 }
 
-/** 构造远端管理端口（配置与状态）。
- * @param getRun 供取消终态反查复用的运行记录读取函数。
- */
+/** 构造远端管理端口（配置与状态）。 */
 export function createRemoteManagement(
   self: RemoteServiceCore
 ): {
   config: ConfigPort;
   state: StatePort;
 } {
+  const stateOpts = (
+    packageId: string,
+    actionId: string | undefined,
+    opts?: StateScopeOptions,
+    extra?: { ttl?: number; prefix?: string; all?: boolean }
+  ) => ({
+    package: packageId || undefined,
+    action: actionId ?? undefined,
+    namespace: opts?.namespace,
+    ...extra,
+    ...self.transportOptions(),
+  });
+
   return {
     config: {
-      async get(packageId: string, key: string): Promise<ConfigValueView> {
-        self.assertNotClosed();
-        assertConcreteConfigKey(key);
-        try {
-          const response = await fetchRemoteConfigItem(self.serverUrl, key, self.token, packageId || undefined, {
-            ...self.transportOptions(),
-          });
+      get(packageId: string, key: string): Promise<ConfigValueView> {
+        return runWrapped(self, async () => {
+          assertConcreteConfigKey(key);
           // 严格单项读取已保证恰一项且键匹配，直接消费，不伪造未命中视图掩盖契约错误。
+          const response = await fetchRemoteConfigItem(
+            self.serverUrl,
+            key,
+            self.token,
+            packageId || undefined,
+            self.transportOptions()
+          );
           return response.items[0];
-        } catch (err: any) {
-          wrapRemoteError(err);
-        }
+        });
       },
 
-      async set(packageId: string, key: string, value: JsonValue): Promise<void> {
-        self.assertNotClosed();
-        assertConcreteConfigKey(key);
-        try {
-          await setRemoteConfig(self.serverUrl, key, value, self.token, packageId || undefined, {
-            ...self.transportOptions(),
-          });
-        } catch (err: any) {
-          wrapRemoteError(err);
-        }
+      set(packageId: string, key: string, value: JsonValue): Promise<void> {
+        return runWrapped(self, async () => {
+          assertConcreteConfigKey(key);
+          await setRemoteConfig(self.serverUrl, key, value, self.token, packageId || undefined, self.transportOptions());
+        });
       },
 
-      async delete(packageId: string, key: string): Promise<boolean> {
-        self.assertNotClosed();
-        assertConcreteConfigKey(key);
-        try {
-          const res = await deleteRemoteConfig(self.serverUrl, key, self.token, packageId || undefined, {
-            ...self.transportOptions(),
-          });
+      delete(packageId: string, key: string): Promise<boolean> {
+        return runWrapped(self, async () => {
+          assertConcreteConfigKey(key);
+          const res = await deleteRemoteConfig(
+            self.serverUrl,
+            key,
+            self.token,
+            packageId || undefined,
+            self.transportOptions()
+          );
           return Boolean(res?.deleted ?? true);
-        } catch (err: any) {
-          wrapRemoteError(err);
-        }
+        });
       },
 
-      async list(packageId: string): Promise<ConfigValueView[]> {
-        self.assertNotClosed();
-        try {
-          const res = await fetchRemoteConfig(self.serverUrl, self.token, packageId || undefined, {
-            ...self.transportOptions(),
-          });
+      list(packageId: string): Promise<ConfigValueView[]> {
+        return runWrapped(self, async () =>
           // 归一化边界已强校验完整视图，直接消费，不再叠加兜底。
-          return res.items;
-        } catch (err: any) {
-          wrapRemoteError(err);
-        }
+          (await fetchRemoteConfig(self.serverUrl, self.token, packageId || undefined, self.transportOptions())).items
+        );
       },
     },
 
     state: {
-      async get<T extends JsonValue = JsonValue>(
+      get<T extends JsonValue = JsonValue>(
         packageId: string,
         actionId: string,
         key: string,
         opts?: StateScopeOptions
       ): Promise<T | undefined> {
-        self.assertNotClosed();
-        try {
-          const res = await getRemoteStateKey(self.serverUrl, key, self.token, {
-            package: packageId || undefined,
-            action: actionId ?? undefined,
-            namespace: opts?.namespace,
-            ...self.transportOptions(),
-          });
-          if (res === undefined) return undefined;
-          if (opts?.detail) {
-            return res as T;
+        return runWrapped(self, async () => {
+          try {
+            const res = await getRemoteStateKey(self.serverUrl, key, self.token, stateOpts(packageId, actionId, opts));
+            if (res === undefined) return undefined;
+            return (opts?.detail ? res : res?.value !== undefined ? res.value : res) as T;
+          } catch (err: any) {
+            if (isRemoteStateKeyNotFound(err)) return undefined;
+            throw err;
           }
-          return (res?.value !== undefined ? res.value : res) as T;
-        } catch (err: any) {
-          if (isRemoteStateKeyNotFound(err)) {
-            return undefined;
-          }
-          wrapRemoteError(err);
-        }
+        });
       },
 
-      async set<T extends JsonValue = JsonValue>(
+      set<T extends JsonValue = JsonValue>(
         packageId: string,
         actionId: string,
         key: string,
         value: T,
         opts?: StateScopeOptions
       ): Promise<void> {
-        self.assertNotClosed();
-        try {
-          await setRemoteStateKey(self.serverUrl, key, value, self.token, {
-            package: packageId || undefined,
-            action: actionId ?? undefined,
-            namespace: opts?.namespace,
-            ttl: opts?.ttl,
-            ...self.transportOptions(),
-          });
-        } catch (err: any) {
-          wrapRemoteError(err);
-        }
+        return runWrapped(self, async () => {
+          await setRemoteStateKey(self.serverUrl, key, value, self.token, stateOpts(packageId, actionId, opts, { ttl: opts?.ttl }));
+        });
       },
 
-      async delete(
-        packageId: string,
-        actionId: string,
-        key: string,
-        opts?: StateScopeOptions
-      ): Promise<boolean> {
-        self.assertNotClosed();
-        try {
-          const res = await deleteRemoteStateKey(self.serverUrl, key, self.token, {
-            package: packageId || undefined,
-            action: actionId ?? undefined,
-            namespace: opts?.namespace,
-            ...self.transportOptions(),
-          });
-          return Boolean(res?.deleted ?? true);
-        } catch (err: any) {
-          if (isRemoteStateKeyNotFound(err)) {
-            return false;
+      delete(packageId: string, actionId: string, key: string, opts?: StateScopeOptions): Promise<boolean> {
+        return runWrapped(self, async () => {
+          try {
+            const res = await deleteRemoteStateKey(self.serverUrl, key, self.token, stateOpts(packageId, actionId, opts));
+            return Boolean(res?.deleted ?? true);
+          } catch (err: any) {
+            if (isRemoteStateKeyNotFound(err)) return false;
+            throw err;
           }
-          wrapRemoteError(err);
-        }
+        });
       },
 
-      async list(
-        packageId: string,
-        actionId?: string,
-        opts?: StateScopeOptions
-      ): Promise<string[]> {
-        self.assertNotClosed();
-        try {
-          const res = await fetchRemoteStateList(self.serverUrl, self.token, {
-            package: packageId || undefined,
-            action: actionId ?? undefined,
-            namespace: opts?.namespace,
-            prefix: opts?.prefix,
-            ...self.transportOptions(),
-          });
-          return res.keys || [];
-        } catch (err: any) {
-          wrapRemoteError(err);
-        }
+      list(packageId: string, actionId?: string, opts?: StateScopeOptions): Promise<string[]> {
+        return runWrapped(self, async () =>
+          (await fetchRemoteStateList(self.serverUrl, self.token, stateOpts(packageId, actionId, opts, { prefix: opts?.prefix }))).keys || []
+        );
       },
 
-      async clear(
-        packageId: string,
-        actionId?: string,
-        opts?: StateScopeOptions
-      ): Promise<number> {
-        self.assertNotClosed();
-        try {
-          const res = await clearRemoteState(self.serverUrl, self.token, {
-            package: packageId || undefined,
-            action: actionId ?? undefined,
-            namespace: opts?.namespace,
-            prefix: opts?.prefix,
-            all: opts?.all,
-            ...self.transportOptions(),
-          });
-          return res.clearedCount ?? 0;
-        } catch (err: any) {
-          wrapRemoteError(err);
-        }
+      clear(packageId: string, actionId?: string, opts?: StateScopeOptions): Promise<number> {
+        return runWrapped(self, async () =>
+          (await clearRemoteState(self.serverUrl, self.token, stateOpts(packageId, actionId, opts, { prefix: opts?.prefix, all: opts?.all }))).clearedCount ?? 0
+        );
       },
 
-      async listEntries(
-        _packageId: string,
-        _opts?: any
-      ): Promise<StateEntry[]> {
+      async listEntries(_packageId: string, _opts?: any): Promise<StateEntry[]> {
         self.assertNotClosed();
         throw new ActionDockError(
           CAPABILITY_UNAVAILABLE,
