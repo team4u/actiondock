@@ -1,92 +1,40 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-
-import { runCliAsync } from "./helpers/run-cli";
-
-let tempHome: string | undefined;
-
-async function runCli(
-  args: string[],
-  cwd?: string,
-  stdinInput?: string | Buffer,
-  env?: Record<string, string>
-) {
-  return await runCliAsync(
-    args,
-    cwd,
-    {
-      ...(tempHome ? { ACTIONDOCK_HOME: tempHome } : {}),
-      ...env,
-    },
-    stdinInput
-  );
-}
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  createCliWorkspace,
+  ECHO_ACTION_SOURCE,
+  type CliWorkspace,
+} from "./helpers/temp-workspace";
 
 describe("CLI Action Input Resolution - JSON and File Inputs", () => {
-  let tempDir: string;
+  let ws: CliWorkspace;
 
-  before(async () => {
-    tempDir = mkdtempSync(join(tmpdir(), "ad-cli-input-json-test-"));
-    tempHome = mkdtempSync(join(tmpdir(), "ad-cli-input-json-home-"));
-
-    const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-    if (existsSync(rootNodeModules)) {
-      try {
-        symlinkSync(rootNodeModules, join(tempDir, "node_modules"), "junction");
-      } catch {}
-    }
-
-    // Initialize project
-    const initProc = await runCli(["init", "--id", "test.input-pkg", "--name", "Input Pkg", "."], tempDir);
-    assert.strictEqual(initProc.exitCode, 0);
-
-    // Create an echo action that returns the exact received input
-    const echoActionSource = `import { defineAction } from "@actiondock/sdk";
-export default defineAction(async (input: any) => {
-  return { received: input };
-});
-`;
-    writeFileSync(join(tempDir, "actions", "echo.ts"), echoActionSource, "utf-8");
-
-    // Register echo action in actiondock.json
-    const configPath = join(tempDir, "actiondock.json");
-    const existingConfig = JSON.parse(
-      existsSync(configPath) ? readFileSync(configPath, "utf-8") : "{}"
-    );
-    existingConfig.actions = existingConfig.actions || {};
-    existingConfig.actions["test.echo"] = {
-      entry: "actions/echo.ts",
-      description: "Echo input payload",
-    };
-    writeFileSync(configPath, JSON.stringify(existingConfig, null, 2), "utf-8");
+  before(() => {
+    ws = createCliWorkspace({
+      prefix: "ad-cli-input-json-",
+      withHome: true,
+      linkNodeModules: true,
+      init: { id: "test.input-pkg", name: "Input Pkg" },
+      actions: {
+        "test.echo": {
+          entry: "actions/echo.ts",
+          description: "Echo input payload",
+          source: ECHO_ACTION_SOURCE,
+        },
+      },
+    });
   });
 
   after(async () => {
-    if (tempHome && existsSync(tempHome)) {
-      try {
-        rmSync(tempHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-      } catch {}
-      tempHome = undefined;
-    }
-    if (tempDir && existsSync(tempDir)) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-      } catch {
-        await new Promise((r) => setTimeout(r, 200));
-        try {
-          rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-        } catch {}
-      }
-    }
+    await ws.cleanup();
   });
 
   // 1. --input 正常 JSON
   it("executes action with valid inline JSON via --input", async () => {
-    const proc = await runCli(["run", "test.echo", "--input", "{\"name\":\"Alice\",\"age\":30}", "--json"], tempDir);
+    const proc = await ws.runInproc(["run", "test.echo", "--input", '{"name":"Alice","age":30}', "--json"]);
     assert.strictEqual(proc.exitCode, 0);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, true);
@@ -95,10 +43,10 @@ export default defineAction(async (input: any) => {
 
   // 2. --input-file 正常文件
   it("executes action with valid file JSON via --input-file", async () => {
-    const filePath = join(tempDir, "valid-input.json");
+    const filePath = join(ws.dir, "valid-input.json");
     writeFileSync(filePath, JSON.stringify({ project: "ActionDock", stars: 100 }), "utf-8");
 
-    const proc = await runCli(["run", "test.echo", "--input-file", filePath, "--json"], tempDir);
+    const proc = await ws.runInproc(["run", "test.echo", "--input-file", filePath, "--json"]);
     assert.strictEqual(proc.exitCode, 0);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, true);
@@ -108,7 +56,7 @@ export default defineAction(async (input: any) => {
   // 3. --input-file - stdin
   it("executes action reading JSON from stdin via --input-file -", async () => {
     const stdinPayload = JSON.stringify({ mode: "streamed", count: 99 });
-    const proc = await runCli(["run", "test.echo", "--input-file", "-", "--json"], tempDir, stdinPayload);
+    const proc = await ws.runInproc(["run", "test.echo", "--input-file", "-", "--json"], { stdin: stdinPayload });
     assert.strictEqual(proc.exitCode, 0);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, true);
@@ -117,7 +65,7 @@ export default defineAction(async (input: any) => {
 
   // 4. 无输入默认 {}
   it("executes action with default empty object {} when no input is provided", async () => {
-    const proc = await runCli(["run", "test.echo", "--json"], tempDir);
+    const proc = await ws.runInproc(["run", "test.echo", "--json"]);
     assert.strictEqual(proc.exitCode, 0);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, true);
@@ -126,16 +74,16 @@ export default defineAction(async (input: any) => {
 
   // 5. --input 与 --input-file 冲突
   it("rejects when both --input and --input-file are provided with exit code 2", async () => {
-    const filePath = join(tempDir, "input.json");
+    const filePath = join(ws.dir, "input.json");
     writeFileSync(filePath, "{}", "utf-8");
 
     // Human mode
-    const proc = await runCli(["run", "test.echo", "--input", "{\"a\":1}", "--input-file", filePath], tempDir);
+    const proc = await ws.runInproc(["run", "test.echo", "--input", '{"a":1}', "--input-file", filePath]);
     assert.strictEqual(proc.exitCode, 2);
     assert.ok((proc.stderr.toString()).includes("mutually exclusive"));
 
     // Machine mode (--json)
-    const procJson = await runCli(["run", "test.echo", "--input", "{\"a\":1}", "--input-file", filePath, "--json"], tempDir);
+    const procJson = await ws.runInproc(["run", "test.echo", "--input", '{"a":1}', "--input-file", filePath, "--json"]);
     assert.strictEqual(procJson.exitCode, 2);
     const res = JSON.parse(procJson.stdout.toString());
     assert.strictEqual(res.ok, false);
@@ -145,7 +93,7 @@ export default defineAction(async (input: any) => {
 
   // 6. 非法 inline JSON
   it("rejects invalid inline JSON with exit code 2 and INVALID_JSON code", async () => {
-    const proc = await runCli(["run", "test.echo", "--input", "{\"invalid\":", "--json"], tempDir);
+    const proc = await ws.runInproc(["run", "test.echo", "--input", '{"invalid":', "--json"]);
     assert.strictEqual(proc.exitCode, 2);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, false);
@@ -155,10 +103,10 @@ export default defineAction(async (input: any) => {
 
   // 7. 非法文件 JSON
   it("rejects invalid JSON file with exit code 2 and INVALID_JSON code", async () => {
-    const filePath = join(tempDir, "bad.json");
+    const filePath = join(ws.dir, "bad.json");
     writeFileSync(filePath, "{\ninvalid json here\n", "utf-8");
 
-    const proc = await runCli(["run", "test.echo", "--input-file", filePath, "--json"], tempDir);
+    const proc = await ws.runInproc(["run", "test.echo", "--input-file", filePath, "--json"]);
     assert.strictEqual(proc.exitCode, 2);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, false);
@@ -168,7 +116,7 @@ export default defineAction(async (input: any) => {
 
   // 8. 非法 stdin JSON
   it("rejects invalid JSON from stdin with exit code 2 and INVALID_JSON code", async () => {
-    const proc = await runCli(["run", "test.echo", "--input-file", "-", "--json"], tempDir, "{not json}");
+    const proc = await ws.runInproc(["run", "test.echo", "--input-file", "-", "--json"], { stdin: "{not json}" });
     assert.strictEqual(proc.exitCode, 2);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, false);
@@ -178,8 +126,8 @@ export default defineAction(async (input: any) => {
 
   // 9. 文件不存在
   it("rejects nonexistent input file with exit code 2 and INPUT_FILE_NOT_FOUND code", async () => {
-    const missingPath = join(tempDir, "does-not-exist.json");
-    const proc = await runCli(["run", "test.echo", "--input-file", missingPath, "--json"], tempDir);
+    const missingPath = join(ws.dir, "does-not-exist.json");
+    const proc = await ws.runInproc(["run", "test.echo", "--input-file", missingPath, "--json"]);
     assert.strictEqual(proc.exitCode, 2);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, false);
@@ -190,17 +138,17 @@ export default defineAction(async (input: any) => {
   // 10. UTF-8 BOM
   it("strips UTF-8 BOM correctly from both file and stdin", async () => {
     // BOM in file
-    const bomFilePath = join(tempDir, "bom.json");
-    writeFileSync(bomFilePath, "\uFEFF{\"source\":\"bom-file\",\"active\":true}", "utf-8");
-    const fileProc = await runCli(["run", "test.echo", "--input-file", bomFilePath, "--json"], tempDir);
+    const bomFilePath = join(ws.dir, "bom.json");
+    writeFileSync(bomFilePath, '\uFEFF{"source":"bom-file","active":true}', "utf-8");
+    const fileProc = await ws.runInproc(["run", "test.echo", "--input-file", bomFilePath, "--json"]);
     assert.strictEqual(fileProc.exitCode, 0);
     const fileRes = JSON.parse(fileProc.stdout.toString());
     assert.strictEqual(fileRes.ok, true);
     assert.deepStrictEqual(fileRes.data.received, { source: "bom-file", active: true });
 
     // BOM in stdin
-    const bomStdin = "\uFEFF{\"source\":\"bom-stdin\",\"active\":false}";
-    const stdinProc = await runCli(["run", "test.echo", "--input-file", "-", "--json"], tempDir, bomStdin);
+    const bomStdin = '\uFEFF{"source":"bom-stdin","active":false}';
+    const stdinProc = await ws.runInproc(["run", "test.echo", "--input-file", "-", "--json"], { stdin: bomStdin });
     assert.strictEqual(stdinProc.exitCode, 0);
     const stdinRes = JSON.parse(stdinProc.stdout.toString());
     assert.strictEqual(stdinRes.ok, true);
@@ -210,16 +158,16 @@ export default defineAction(async (input: any) => {
   // 11. 多行 JSON
   it("correctly parses multi-line formatted JSON from file and stdin", async () => {
     const multilineJson = `{\n  "title": "multi-line",\n  "nested": {\n    "items": [\n      1,\n      2,\n      3\n    ]\n  }\n}`;
-    const filePath = join(tempDir, "multiline.json");
+    const filePath = join(ws.dir, "multiline.json");
     writeFileSync(filePath, multilineJson, "utf-8");
 
-    const fileProc = await runCli(["run", "test.echo", "--input-file", filePath, "--json"], tempDir);
+    const fileProc = await ws.runInproc(["run", "test.echo", "--input-file", filePath, "--json"]);
     assert.strictEqual(fileProc.exitCode, 0);
     const fileRes = JSON.parse(fileProc.stdout.toString());
     assert.strictEqual(fileRes.ok, true);
     assert.deepStrictEqual(fileRes.data.received.nested.items, [1, 2, 3]);
 
-    const stdinProc = await runCli(["run", "test.echo", "--input-file", "-", "--json"], tempDir, multilineJson);
+    const stdinProc = await ws.runInproc(["run", "test.echo", "--input-file", "-", "--json"], { stdin: multilineJson });
     assert.strictEqual(stdinProc.exitCode, 0);
     const stdinRes = JSON.parse(stdinProc.stdout.toString());
     assert.strictEqual(stdinRes.ok, true);
@@ -230,22 +178,22 @@ export default defineAction(async (input: any) => {
   it("correctly handles quotes, backslashes, and escaped newlines inside JSON values", async () => {
     const complexPayload = {
       escapedQuotes: 'He said, "ActionDock is great!"',
-      backslashes: 'C:\\Users\\admin\\Desktop\\project\\config.json',
-      newlines: 'Line 1\nLine 2\nLine 3\r\nLine 4',
-      regex: '^https?:\\/\\/[a-z0-9]+',
+      backslashes: "C:\\Users\\admin\\Desktop\\project\\config.json",
+      newlines: "Line 1\nLine 2\nLine 3\r\nLine 4",
+      regex: "^https?:\\/\\/[a-z0-9]+",
     };
     const jsonStr = JSON.stringify(complexPayload);
 
     // Test file input
-    const filePath = join(tempDir, "complex.json");
+    const filePath = join(ws.dir, "complex.json");
     writeFileSync(filePath, jsonStr, "utf-8");
-    const fileProc = await runCli(["run", "test.echo", "--input-file", filePath, "--json"], tempDir);
+    const fileProc = await ws.runInproc(["run", "test.echo", "--input-file", filePath, "--json"]);
     assert.strictEqual(fileProc.exitCode, 0);
     const fileRes = JSON.parse(fileProc.stdout.toString());
     assert.deepStrictEqual(fileRes.data.received, complexPayload);
 
     // Test stdin input
-    const stdinProc = await runCli(["run", "test.echo", "--input-file", "-", "--json"], tempDir, jsonStr);
+    const stdinProc = await ws.runInproc(["run", "test.echo", "--input-file", "-", "--json"], { stdin: jsonStr });
     assert.strictEqual(stdinProc.exitCode, 0);
     const stdinRes = JSON.parse(stdinProc.stdout.toString());
     assert.deepStrictEqual(stdinRes.data.received, complexPayload);
@@ -253,10 +201,10 @@ export default defineAction(async (input: any) => {
 
   // 13. 空文件
   it("rejects empty file with exit code 2 and INVALID_JSON error", async () => {
-    const emptyFile = join(tempDir, "empty.json");
+    const emptyFile = join(ws.dir, "empty.json");
     writeFileSync(emptyFile, "", "utf-8");
 
-    const proc = await runCli(["run", "test.echo", "--input-file", emptyFile, "--json"], tempDir);
+    const proc = await ws.runInproc(["run", "test.echo", "--input-file", emptyFile, "--json"]);
     assert.strictEqual(proc.exitCode, 2);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, false);
@@ -266,7 +214,7 @@ export default defineAction(async (input: any) => {
 
   // 14. 空 stdin
   it("rejects empty stdin with exit code 2 and INVALID_JSON error", async () => {
-    const proc = await runCli(["run", "test.echo", "--input-file", "-", "--json"], tempDir, "");
+    const proc = await ws.runInproc(["run", "test.echo", "--input-file", "-", "--json"], { stdin: "" });
     assert.strictEqual(proc.exitCode, 2);
     const res = JSON.parse(proc.stdout.toString());
     assert.strictEqual(res.ok, false);

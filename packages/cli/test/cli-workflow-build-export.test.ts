@@ -1,147 +1,98 @@
-import { runCommandSync, whichExecutable } from "../../../scripts/lib/spawn-helper.mjs";
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { initProject } from "@actiondock/core";
-import {
-  ACTION_ID_REGEX,
-  loadActions,
-} from "@actiondock/core/project";
-
-const cliPath = resolve(import.meta.dirname, "../bin/ad.js");
-
-let tempHome: string | undefined;
-
-function runCli(args: string[], cwd?: string, env?: Record<string, string>) {
-  return runCommandSync(["bun", cliPath, ...args], {
-    cwd,
-    env: {
-      ...process.env,
-      ...(tempHome ? { ACTIONDOCK_HOME: tempHome } : {}),
-      ...env,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-}
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ACTION_ID_REGEX, loadActions } from "@actiondock/core/project";
+import { addPackageActions, createCliWorkspace, type CliWorkspace } from "./helpers/temp-workspace";
 
 describe("CLI Workflow - Build, Export & Distribution", () => {
-  let tempDir: string;
+  let ws: CliWorkspace;
 
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "actiondock-cli-build-"));
-    tempHome = mkdtempSync(join(tmpdir(), "actiondock-cli-build-home-"));
-    const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-    if (existsSync(rootNodeModules)) {
-      symlinkSync(rootNodeModules, join(tempDir, "node_modules"), "junction");
-    }
-    initProject(tempDir, { id: "team.github-ops", name: "GitHub Ops" });
+    ws = createCliWorkspace({
+      prefix: "actiondock-cli-build-",
+      withHome: true,
+      linkNodeModules: true,
+      init: { id: "team.github-ops", name: "GitHub Ops" },
+    });
   });
 
   afterEach(async () => {
-    if (tempHome && existsSync(tempHome)) {
-      try {
-        rmSync(tempHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-      } catch {}
-      tempHome = undefined;
-    }
-    if (existsSync(tempDir)) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-      } catch {
-        await new Promise((r) => setTimeout(r, 200));
-        try {
-          rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-        } catch {}
-      }
-    }
+    await ws.cleanup();
   });
 
   it("scaffolds new actions and playbooks via action create and playbook create", () => {
-    const createAct = runCli(
-      ["action", "create", "calc", "--desc", "Calculator action", "--file", "calc.ts"],
-      tempDir
-    );
+    const createAct = ws.runSubprocess([
+      "action", "create", "calc", "--desc", "Calculator action", "--file", "calc.ts",
+    ]);
     assert.strictEqual(createAct.exitCode, 0);
-    assert.strictEqual(existsSync(join(tempDir, "actions", "calc.ts")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "actions", "calc.ts")), true);
 
-    const manifestAfterAct = JSON.parse(readFileSync(join(tempDir, "actiondock.json"), "utf-8"));
+    const manifestAfterAct = JSON.parse(readFileSync(join(ws.dir, "actiondock.json"), "utf-8"));
     assert.notStrictEqual(manifestAfterAct.actions.calc, undefined);
     assert.strictEqual(manifestAfterAct.actions.calc.entry, "actions/calc.ts");
 
-    const createPb = runCli(
-      ["playbook", "create", "calc-flow", "--desc", "Calculation SOP", "--actions", "calc"],
-      tempDir
-    );
+    const createPb = ws.runSubprocess([
+      "playbook", "create", "calc-flow", "--desc", "Calculation SOP", "--actions", "calc",
+    ]);
     assert.strictEqual(createPb.exitCode, 0);
-    assert.strictEqual(existsSync(join(tempDir, "playbooks", "calc-flow.md")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "playbooks", "calc-flow.md")), true);
 
-    const manifestAfterPb = JSON.parse(readFileSync(join(tempDir, "actiondock.json"), "utf-8"));
+    const manifestAfterPb = JSON.parse(readFileSync(join(ws.dir, "actiondock.json"), "utf-8"));
     assert.notStrictEqual(manifestAfterPb.playbooks["calc-flow"], undefined);
     assert.deepStrictEqual(manifestAfterPb.playbooks["calc-flow"].actions, ["calc"]);
 
-    const valPb = runCli(["playbook", "validate", "calc-flow", "--json"], tempDir);
+    const valPb = ws.runSubprocess(["playbook", "validate", "calc-flow", "--json"]);
     assert.strictEqual(valPb.exitCode, 0);
   });
 
   it("builds delivery bundle and packages distribution tarball", () => {
     // 9. build
-    const buildProc = runCli(["build"], tempDir);
+    const buildProc = ws.runSubprocess(["build"]);
     assert.strictEqual(buildProc.exitCode, 0);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-build", "entry.mjs")), true);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-build", "package.json")), true);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-build", "artifact.json")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-build", "entry.mjs")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-build", "package.json")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-build", "artifact.json")), true);
 
     // 9b. pack: tarball aligns with package ID team.github-ops
-    const packProc = runCli(["pack"], tempDir);
+    const packProc = ws.runSubprocess(["pack"]);
     assert.strictEqual(packProc.exitCode, 0);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "team.github-ops-0.1.0.tgz")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "team.github-ops-0.1.0.tgz")), true);
   });
 
   it("exports skills in source and node modes, composite bundles, and validates constraints", async () => {
     // 10. export skill (default: source skill)
-    const exportProc = runCli(["export", "skill"], tempDir);
+    const exportProc = ws.runSubprocess(["export", "skill"]);
     assert.strictEqual(exportProc.exitCode, 0);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-skill", "SKILL.md")), true);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-skill", "actiondock.json")), true);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-skill", "package.json")), true);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-skill", "actions", "greet.ts")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-skill", "SKILL.md")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-skill", "actiondock.json")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-skill", "package.json")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-skill", "actions", "greet.ts")), true);
 
     // 10b. export skill --mode node
-    const exportNodeProc = runCli(["export", "skill", "--mode", "node"], tempDir);
+    const exportNodeProc = ws.runSubprocess(["export", "skill", "--mode", "node"]);
     assert.strictEqual(exportNodeProc.exitCode, 0);
-    assert.strictEqual(existsSync(join(tempDir, "dist", "github-ops-skill", "entry.mjs")), true);
+    assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-skill", "entry.mjs")), true);
 
     // 10c. export skill --standalone (alias for --mode node)
-    const standaloneOut = join(tempDir, "dist", "github-ops-standalone");
-    const exportStandaloneProc = runCli(
-      ["export", "skill", "--standalone", "-o", standaloneOut],
-      tempDir
-    );
+    const standaloneOut = join(ws.dir, "dist", "github-ops-standalone");
+    const exportStandaloneProc = ws.runSubprocess(["export", "skill", "--standalone", "-o", standaloneOut]);
     assert.strictEqual(exportStandaloneProc.exitCode, 0);
     assert.strictEqual(existsSync(join(standaloneOut, "entry.mjs")), true);
     assert.strictEqual(existsSync(join(standaloneOut, "SKILL.md")), true);
 
     // 10d. export skill with --playbook selective flag
-    const selectiveOut = join(tempDir, "dist", "custom-skill");
-    const exportSelectiveProc = runCli(
-      ["export", "skill", "--playbook", "greet-user", "-o", selectiveOut],
-      tempDir
-    );
+    const selectiveOut = join(ws.dir, "dist", "custom-skill");
+    const exportSelectiveProc = ws.runSubprocess(["export", "skill", "--playbook", "greet-user", "-o", selectiveOut]);
     assert.strictEqual(exportSelectiveProc.exitCode, 0);
     assert.strictEqual(existsSync(join(selectiveOut, "SKILL.md")), true);
     assert.strictEqual(existsSync(join(selectiveOut, "playbooks", "greet-user.md")), true);
     assert.strictEqual(existsSync(join(selectiveOut, "actions", "greet.ts")), true);
 
     // 10d. export skill --bundle composite mode
-    const bundleOut = join(tempDir, "dist", "my-composite-suite");
-    const exportBundleProc = runCli(
-      ["export", "skill", "--bundle", "my-composite-suite", "-o", bundleOut],
-      tempDir
-    );
+    const bundleOut = join(ws.dir, "dist", "my-composite-suite");
+    const exportBundleProc = ws.runSubprocess(["export", "skill", "--bundle", "my-composite-suite", "-o", bundleOut]);
     assert.strictEqual(exportBundleProc.exitCode, 0);
     assert.strictEqual(existsSync(join(bundleOut, "SKILL.md")), true);
     assert.strictEqual(existsSync(join(bundleOut, "actiondock.skill.json")), false);
@@ -164,31 +115,30 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     }
 
     // 10e. export skill validation tests: conflict rejection
-    const conflictProc = runCli(["export", "skill", "--bundle", "suite", "--mode", "node"], tempDir);
+    const conflictProc = ws.runSubprocess(["export", "skill", "--bundle", "suite", "--mode", "node"]);
     assert.notStrictEqual(conflictProc.exitCode, 0);
     assert.ok((conflictProc.stderr.toString()).includes("Composite Skill export (--bundle) currently only supports source mode"));
 
-    const conflictStandaloneProc = runCli(["export", "skill", "--bundle", "suite", "--standalone"], tempDir);
+    const conflictStandaloneProc = ws.runSubprocess(["export", "skill", "--bundle", "suite", "--standalone"]);
     assert.notStrictEqual(conflictStandaloneProc.exitCode, 0);
     assert.ok((conflictStandaloneProc.stderr.toString()).includes("Composite Skill export (--bundle) currently only supports source mode"));
 
-    const conflictSourceProc = runCli(["export", "skill", "--all", "--workspace"], tempDir);
+    const conflictSourceProc = ws.runSubprocess(["export", "skill", "--all", "--workspace"]);
     assert.notStrictEqual(conflictSourceProc.exitCode, 0);
     assert.ok((conflictSourceProc.stderr.toString()).includes("mutually exclusive"));
 
-    const conflictSkillCustomProc = runCli(
-      ["export", "skill", "--skill-md", "some/path.md", "--custom-md", "some/custom.md"],
-      tempDir
-    );
+    const conflictSkillCustomProc = ws.runSubprocess([
+      "export", "skill", "--skill-md", "some/path.md", "--custom-md", "some/custom.md",
+    ]);
     assert.notStrictEqual(conflictSkillCustomProc.exitCode, 0);
     assert.ok((conflictSkillCustomProc.stderr.toString()).includes("cannot be used together"));
 
     // 10f. export skill with pre-existing SKILL.md reuse
-    const preExistingSkillPath = join(tempDir, "SKILL.md");
+    const preExistingSkillPath = join(ws.dir, "SKILL.md");
     writeFileSync(preExistingSkillPath, "# Custom Pre-existing CLI Skill\n", "utf-8");
     try {
-      const reuseOut = join(tempDir, "dist", "reuse-skill");
-      const reuseProc = runCli(["export", "skill", "-o", reuseOut], tempDir);
+      const reuseOut = join(ws.dir, "dist", "reuse-skill");
+      const reuseProc = ws.runSubprocess(["export", "skill", "-o", reuseOut]);
       assert.strictEqual(reuseProc.exitCode, 0);
       assert.ok((reuseProc.stdout.toString()).includes("Reused existing file from"));
       const content = readFileSync(join(reuseOut, "SKILL.md"), "utf-8");
@@ -198,15 +148,15 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     }
 
     // 10g. export skill with --custom-md on single package
-    const customDeclPath = join(tempDir, "my.custom.md");
+    const customDeclPath = join(ws.dir, "my.custom.md");
     writeFileSync(
       customDeclPath,
       "---\ndescription: CLI 自定义描述\n---\n\n<!-- actiondock:slot append -->\n## 自定义段落\n\n单包 CLI 测试追加。\n",
       "utf-8"
     );
     try {
-      const customOut = join(tempDir, "dist", "custom-cli-skill");
-      const customProc = runCli(["export", "skill", "--custom-md", customDeclPath, "-o", customOut], tempDir);
+      const customOut = join(ws.dir, "dist", "custom-cli-skill");
+      const customProc = ws.runSubprocess(["export", "skill", "--custom-md", customDeclPath, "-o", customOut]);
       assert.strictEqual(customProc.exitCode, 0);
       const customContent = readFileSync(join(customOut, "SKILL.md"), "utf-8");
       assert.ok(customContent.includes("description: CLI 自定义描述"));
@@ -218,35 +168,33 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
   });
 
   it("exports skill with default shallow behavior preserving uses vs --bundle-deps", async () => {
-    const extDir = mkdtempSync(join(tmpdir(), "actiondock-cli-ext-"));
+    const extWs = createCliWorkspace({
+      prefix: "actiondock-cli-ext-",
+      init: { id: "team.ext-dep", name: "Ext Dependency" },
+      fixture: {
+        id: "team.ext-dep",
+        name: "Ext Dependency",
+        actions: {
+          calc: {
+            entry: "actions/calc.ts",
+            description: "Calc action",
+            source: `export default { id: "calc", run: () => 42 };`,
+          },
+        },
+      },
+    });
     try {
-      initProject(extDir, { id: "team.ext-dep", name: "Ext Dependency" });
-      writeFileSync(
-        join(extDir, "actions", "calc.ts"),
-        `export default { id: "calc", run: () => 42 };`
-      );
-      const extCfgPath = join(extDir, "actiondock.json");
-      const extCfg = JSON.parse(readFileSync(extCfgPath, "utf-8"));
-      extCfg.actions = {
-        calc: { entry: "actions/calc.ts", description: "Calc action" },
-      };
-      writeFileSync(extCfgPath, JSON.stringify(extCfg, null, 2), "utf-8");
-
-      const linkProc = runCli(["link", extDir], tempDir);
+      const linkProc = ws.runSubprocess(["link", extWs.dir]);
       assert.strictEqual(linkProc.exitCode, 0);
 
       // Main package declares dependency on team.ext-dep/calc
-      const mainManifestPath = join(tempDir, "actiondock.json");
-      const mainManifest = JSON.parse(readFileSync(mainManifestPath, "utf-8"));
-      mainManifest.actions["calc-user"] = {
-        entry: "actions/greet.ts",
-        uses: ["team.ext-dep/calc"],
-      };
-      writeFileSync(mainManifestPath, JSON.stringify(mainManifest, null, 2), "utf-8");
+      addPackageActions(ws.dir, {
+        "calc-user": { entry: "actions/greet.ts", uses: ["team.ext-dep/calc"] },
+      });
 
       // 1. Default shallow export: preserves uses, no packages/ dir
-      const shallowOut = join(tempDir, "dist", "shallow-skill");
-      const shallowProc = runCli(["export", "skill", "-o", shallowOut], tempDir);
+      const shallowOut = join(ws.dir, "dist", "shallow-skill");
+      const shallowProc = ws.runSubprocess(["export", "skill", "-o", shallowOut]);
       assert.strictEqual(shallowProc.exitCode, 0);
       assert.strictEqual(existsSync(join(shallowOut, "packages")), false);
       assert.strictEqual(existsSync(join(shallowOut, "actiondock.json")), true);
@@ -255,38 +203,24 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
       assert.deepStrictEqual(exportedManifest.actions["calc-user"].uses, ["team.ext-dep/calc"]);
 
       // 2. Default shallow export supports filtering (--actions calc-user) without error
-      const shallowFilterOut = join(tempDir, "dist", "shallow-filter-skill");
-      const shallowFilterProc = runCli(
-        ["export", "skill", "--actions", "calc-user", "-o", shallowFilterOut],
-        tempDir
-      );
+      const shallowFilterOut = join(ws.dir, "dist", "shallow-filter-skill");
+      const shallowFilterProc = ws.runSubprocess(["export", "skill", "--actions", "calc-user", "-o", shallowFilterOut]);
       assert.strictEqual(shallowFilterProc.exitCode, 0);
       assert.strictEqual(existsSync(join(shallowFilterOut, "packages")), false);
 
       // 3. --bundle-deps: materializes into micro-workspace with packages/ directory
-      const bundleDepsOut = join(tempDir, "dist", "bundled-skill");
-      const bundleDepsProc = runCli(
-        ["export", "skill", "--bundle-deps", "-o", bundleDepsOut],
-        tempDir
-      );
+      const bundleDepsOut = join(ws.dir, "dist", "bundled-skill");
+      const bundleDepsProc = ws.runSubprocess(["export", "skill", "--bundle-deps", "-o", bundleDepsOut]);
       assert.strictEqual(bundleDepsProc.exitCode, 0);
       assert.strictEqual(existsSync(join(bundleDepsOut, "packages")), true);
       assert.strictEqual(existsSync(join(bundleDepsOut, "packages", "ext-dep")), true);
 
       // 4. --bundle-deps with filter (--actions) is rejected
-      const bundleFilterProc = runCli(
-        ["export", "skill", "--bundle-deps", "--actions", "calc-user"],
-        tempDir
-      );
+      const bundleFilterProc = ws.runSubprocess(["export", "skill", "--bundle-deps", "--actions", "calc-user"]);
       assert.notStrictEqual(bundleFilterProc.exitCode, 0);
     } finally {
-      if (existsSync(extDir)) {
-        try {
-          rmSync(extDir, { recursive: true, force: true });
-        } catch {}
-      }
+      await extWs.cleanup();
     }
   });
-
 });
 

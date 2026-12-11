@@ -1,32 +1,11 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { initProject } from "@actiondock/core";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseConfigOverrideAssignment, parseStandaloneArgs } from "../../../packages/core/src/runtime/standalone-help";
-import { runCliAsync } from "./helpers/run-cli";
+import { createCliWorkspace, type CliWorkspace } from "./helpers/temp-workspace";
 
-describe("CLI Temporary Config Overrides (-c / --config)", () => {
-  let tempDir: string;
-  let tempHome: string;
-
-  beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "ad-cli-ovr-"));
-    tempHome = mkdtempSync(join(tmpdir(), "ad-cli-ovr-home-"));
-    process.env.ACTIONDOCK_HOME = tempHome;
-
-    const rootNodeModules = resolve(import.meta.dirname, "../../../node_modules");
-    if (existsSync(rootNodeModules)) {
-      symlinkSync(rootNodeModules, join(tempDir, "node_modules"), "junction");
-    }
-
-    initProject(tempDir, { id: "test.overrides", name: "Overrides Test" });
-
-    // 重写 actions/greet.ts 用于反射读取任意配置项，同时满足清单默认 outputSchema
-    const actionPath = join(tempDir, "actions", "greet.ts");
-    const actionCode = `
-import { defineAction } from "@actiondock/sdk";
+const REFLECT_CONFIG_ACTION = `import { defineAction } from "@actiondock/sdk";
 
 export default defineAction(async (input: { name: string }, ctx) => {
   const val = ctx.config.get(input.name);
@@ -39,36 +18,29 @@ export default defineAction(async (input: { name: string }, ctx) => {
   };
 });
 `;
-    writeFileSync(actionPath, actionCode, "utf8");
+
+describe("CLI Temporary Config Overrides (-c / --config)", () => {
+  let ws: CliWorkspace;
+
+  beforeEach(() => {
+    ws = createCliWorkspace({
+      prefix: "ad-cli-ovr-",
+      withHome: true,
+      linkNodeModules: true,
+      init: { id: "test.overrides", name: "Overrides Test" },
+    });
+    // 重写 actions/greet.ts 用于反射读取任意配置项，同时满足清单默认 outputSchema
+    writeFileSync(join(ws.dir, "actions", "greet.ts"), REFLECT_CONFIG_ACTION, "utf8");
   });
 
   afterEach(async () => {
-    delete process.env.ACTIONDOCK_HOME;
-    if (existsSync(tempHome)) {
-      try {
-        rmSync(tempHome, { recursive: true, force: true, maxRetries: 5 });
-      } catch {}
-    }
-    if (existsSync(tempDir)) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 });
-      } catch {}
-    }
+    await ws.cleanup();
   });
 
   it("KEY=value 保持原始字符串类型", async () => {
-    const res = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"SAMPLE_STRING"}',
-        "-c",
-        "SAMPLE_STRING=12345",
-        "--json",
-      ],
-      tempDir
-    );
+    const res = await ws.runInproc([
+      "run", "sample.greet", "--input", '{"name":"SAMPLE_STRING"}', "-c", "SAMPLE_STRING=12345", "--json",
+    ]);
 
     assert.strictEqual(res.exitCode, 0, res.stderr.toString());
     const payload = JSON.parse(res.stdout.toString());
@@ -77,70 +49,26 @@ export default defineAction(async (input: { name: string }, ctx) => {
   });
 
   it("KEY:=json 严格解析 JSON 对象、数字、布尔值", async () => {
-    const resNum = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"SAMPLE_NUM"}',
-        "-c",
-        "SAMPLE_NUM:=12345",
-        "--json",
-      ],
-      tempDir
-    );
-    assert.strictEqual(resNum.exitCode, 0, resNum.stderr.toString());
-    const numPayload = JSON.parse(resNum.stdout.toString());
-    assert.strictEqual(numPayload.data.value, 12345);
-    assert.strictEqual(numPayload.data.type, "number");
-
-    const resBool = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"SAMPLE_BOOL"}',
-        "-c",
-        "SAMPLE_BOOL:=true",
-        "--json",
-      ],
-      tempDir
-    );
-    assert.strictEqual(resBool.exitCode, 0, resBool.stderr.toString());
-    const boolPayload = JSON.parse(resBool.stdout.toString());
-    assert.strictEqual(boolPayload.data.value, true);
-    assert.strictEqual(boolPayload.data.type, "boolean");
-
-    const resObj = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"DB_CONFIG"}',
-        "-c",
-        'DB_CONFIG:={"host":"127.0.0.1","port":5432}',
-        "--json",
-      ],
-      tempDir
-    );
-    assert.strictEqual(resObj.exitCode, 0, resObj.stderr.toString());
-    const objPayload = JSON.parse(resObj.stdout.toString());
-    assert.deepStrictEqual(objPayload.data.value, { host: "127.0.0.1", port: 5432 });
+    const cases: Array<[string, string, unknown, string?]> = [
+      ["SAMPLE_NUM", "SAMPLE_NUM:=12345", 12345, "number"],
+      ["SAMPLE_BOOL", "SAMPLE_BOOL:=true", true, "boolean"],
+      ["DB_CONFIG", 'DB_CONFIG:={"host":"127.0.0.1","port":5432}', { host: "127.0.0.1", port: 5432 }],
+    ];
+    for (const [key, assignment, expected, expectedType] of cases) {
+      const res = await ws.runInproc([
+        "run", "sample.greet", "--input", JSON.stringify({ name: key }), "-c", assignment, "--json",
+      ]);
+      assert.strictEqual(res.exitCode, 0, res.stderr.toString());
+      const payload = JSON.parse(res.stdout.toString());
+      assert.deepStrictEqual(payload.data.value, expected);
+      if (expectedType) assert.strictEqual(payload.data.type, expectedType);
+    }
   });
 
   it("配置名中包含点号时不转换为嵌套对象，保持字面键名", async () => {
-    const res = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"database.service.host"}',
-        "-c",
-        "database.service.host:=9999",
-        "--json",
-      ],
-      tempDir
-    );
+    const res = await ws.runInproc([
+      "run", "sample.greet", "--input", '{"name":"database.service.host"}', "-c", "database.service.host:=9999", "--json",
+    ]);
 
     assert.strictEqual(res.exitCode, 0, res.stderr.toString());
     const payload = JSON.parse(res.stdout.toString());
@@ -158,20 +86,9 @@ export default defineAction(async (input: { name: string }, ctx) => {
   });
 
   it("重复指定同一键名时遵循 last-wins 语义", async () => {
-    const res = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"MY_KEY"}',
-        "-c",
-        "MY_KEY=first_str",
-        "-c",
-        "MY_KEY:=888",
-        "--json",
-      ],
-      tempDir
-    );
+    const res = await ws.runInproc([
+      "run", "sample.greet", "--input", '{"name":"MY_KEY"}', "-c", "MY_KEY=first_str", "-c", "MY_KEY:=888", "--json",
+    ]);
 
     assert.strictEqual(res.exitCode, 0, res.stderr.toString());
     const payload = JSON.parse(res.stdout.toString());
@@ -180,17 +97,9 @@ export default defineAction(async (input: { name: string }, ctx) => {
 
   it("KEY:=json 语法非法或非有限数时以退出码 2 报错，且不泄露敏感文本与不执行 Action", async () => {
     const sensitiveSecret = "p@ssword_SECRET_TOKEN_999";
-    const resSyntax = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"INVALID_CFG"}',
-        "-c",
-        `SECRET_CFG:=${sensitiveSecret}`,
-      ],
-      tempDir
-    );
+    const resSyntax = await ws.runInproc([
+      "run", "sample.greet", "--input", '{"name":"INVALID_CFG"}', "-c", `SECRET_CFG:=${sensitiveSecret}`,
+    ]);
 
     assert.strictEqual(resSyntax.exitCode, 2);
     const stderrSyntax = resSyntax.stderr.toString();
@@ -198,47 +107,21 @@ export default defineAction(async (input: { name: string }, ctx) => {
     assert.strictEqual(stderrSyntax.includes(sensitiveSecret), false);
     assert.ok(stderrSyntax.includes("SECRET_CFG"));
 
-    // 非有限数 NaN 检测
-    const resNan = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"NAN_CFG"}',
-        "-c",
-        "NAN_CFG:=NaN",
-      ],
-      tempDir
-    );
-    assert.strictEqual(resNan.exitCode, 2);
-
-    // 非有限数 Infinity 检测
-    const resInf = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"INF_CFG"}',
-        "-c",
-        "INF_CFG:=Infinity",
-      ],
-      tempDir
-    );
-    assert.strictEqual(resInf.exitCode, 2);
+    for (const [key, assignment] of [
+      ["NAN_CFG", "NAN_CFG:=NaN"],
+      ["INF_CFG", "INF_CFG:=Infinity"],
+    ]) {
+      const res = await ws.runInproc([
+        "run", "sample.greet", "--input", JSON.stringify({ name: key }), "-c", assignment,
+      ]);
+      assert.strictEqual(res.exitCode, 2);
+    }
   });
 
   it("-c 指定模板通配键时被 assertConcreteConfigKey 拒绝，以参数错误 2 退出", async () => {
-    const res = await runCliAsync(
-      [
-        "run",
-        "sample.greet",
-        "--input",
-        '{"name":"tmpl"}',
-        "-c",
-        "provider.*.apiKey:=123",
-      ],
-      tempDir
-    );
+    const res = await ws.runInproc([
+      "run", "sample.greet", "--input", '{"name":"tmpl"}', "-c", "provider.*.apiKey:=123",
+    ]);
 
     assert.strictEqual(res.exitCode, 2);
     assert.ok(res.stderr.toString().includes("Concrete configuration key expected"));
