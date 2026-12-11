@@ -1,5 +1,4 @@
 import type { Logger } from "@actiondock/sdk";
-import type { Clock } from "../storage/clock";
 import type { RuntimeStorage } from "../storage/types";
 import type { ExecutionTicket, ExecutionHandle } from "./types";
 
@@ -68,11 +67,6 @@ export class ActiveRunRegistry {
   /** 全部在途登记项快照 */
   entries(): ActiveRun[] {
     return Array.from(this.runs.values());
-  }
-
-  /** 并发容量判定：当前总数是否已达上限 */
-  isAtCapacity(maxActiveRuns: number): boolean {
-    return this.size >= maxActiveRuns;
   }
 
   /** 获取一个并发预留票据（解析与校验阶段占用名额） */

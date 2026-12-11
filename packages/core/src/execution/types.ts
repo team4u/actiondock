@@ -82,7 +82,6 @@ export interface ExecutionServiceOptions {
   actionResolver?: LocalActionResolver;
   /** 工程磁盘兑底装载器（未注入时按自身工程上下文构造默认装载器） */
   localActionLoader?: LocalActionLoader;
-  customHome?: string;
   moduleLoader?: ModuleLoader;
   actionInvoker?: ActionInvoker;
 }
@@ -117,18 +116,8 @@ export interface ExecutionService {
   /** 包物理与快照身份标识值对象 */
   readonly identity: PackageIdentity;
 
-  /** 解析指定 Action 定义（支持本地注册、局部解析器及工程目录扫描） */
-  resolveAction?(ref: ActionRef | string): Promise<ActionDefinition | undefined>;
-
   /** 同步执行 Action 并等待终态结果 */
   execute(
-    ref: ActionRef | string,
-    input: JsonValue,
-    context: InvocationContext
-  ): Promise<ExecutionResult>;
-
-  /** 同步执行 Action 并等待终态结果（execute 统一别名） */
-  run(
     ref: ActionRef | string,
     input: JsonValue,
     context: InvocationContext

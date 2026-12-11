@@ -686,8 +686,8 @@ Execute build and then deploy artifact.
     await app.close();
   });
 
-  it("describeAction 仅只读查询静态快照与已注册实例，彻底剥离 resolveAction 动态解析与执行回退", async () => {
-    let resolveActionCalled = false;
+  it("describeAction 仅只读查询静态快照与已注册实例，彻底剥离动态解析与执行回退", async () => {
+    let resolverCalled = false;
     const app = await createPackageRuntime({
       projectConfig: {
         id: "test.static.describe",
@@ -700,30 +700,25 @@ Execute build and then deploy artifact.
           },
         },
       },
+      actionResolver: async () => {
+        resolverCalled = true;
+        return undefined;
+      },
       inMemory: true,
     });
 
-    const execService = (app as any).executionService;
-    if (execService) {
-      const origResolve = execService.resolveAction?.bind(execService);
-      execService.resolveAction = async (...args: any[]) => {
-        resolveActionCalled = true;
-        return origResolve ? origResolve(...args) : undefined;
-      };
-    }
-
-    // 查询已声明静态动作：成功返回元数据，且不触发 resolveAction
+    // 查询已声明静态动作：成功返回元数据，且不触发动态解析器
     const spec = await app.describeAction("static-act");
     assert.strictEqual(spec.id, "static-act");
     assert.strictEqual(spec.description, "Static action description");
-    assert.strictEqual(resolveActionCalled, false);
+    assert.strictEqual(resolverCalled, false);
 
-    // 查询未声明动作：直接抛出 ACTION_NOT_FOUND，不触发 resolveAction 动态回退
+    // 查询未声明动作：直接抛出 ACTION_NOT_FOUND，不触发动态回退
     await assert.rejects(
       app.describeAction("dynamic-or-unregistered"),
       /Action 'dynamic-or-unregistered' not found in package 'test\.static\.describe'/
     );
-    assert.strictEqual(resolveActionCalled, false);
+    assert.strictEqual(resolverCalled, false);
 
     await app.close();
   });

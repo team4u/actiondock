@@ -35,6 +35,7 @@ import {
   ACTION_NOT_FOUND,
   ActionDockError,
   CAPABILITY_UNAVAILABLE,
+  EXECUTION_FAILED,
   INVALID_ARGUMENT,
   INVOCATION_UNSUPPORTED,
   NOT_FOUND,
@@ -312,9 +313,10 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
    * 并在持有者模式下完成运行记录恢复（允许返回 Promise 的恢复接口必须被等待）。
    * 并发首次调用共享同一在途 Promise；失败时释放新建资源、清空失败 Promise、透传原始错误。
    */
-  private ensureStorage(): Promise<RuntimeStorage> {
+  private async prepareStorageAsync(): Promise<RuntimeStorage> {
+    this.assertOpen();
     if (this.storageSlot.instance) {
-      return Promise.resolve(this.storageSlot.instance);
+      return this.storageSlot.instance;
     }
     if (!this.storageSlot.initPromise) {
       const init = this.openStorageAsync();
@@ -401,49 +403,33 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
   }
 
   /**
-   * 准备全局存储：显式注入优先，其次 Host 共享提供函数，最后独立使用平台存储工厂。
-   * 同步契约：RuntimeConfig 与 ctx.config.get() 的读取是同步的，故全局库必须同步可得。
-   */
-  private ensureGlobalStorageSync(): RuntimeStorage {
-    if (this.globalStorageRes) {
-      return this.globalStorageRes.storage;
-    }
-    const provider = this.options.globalStorageProvider;
-    if (provider) {
-      // Host 提供函数复用 Host 级缓存，同一 Host 不为每个包重复打开全局库
-      // （优先级高于独立内存自建路径，保证 Host 与包共享同一全局库实例）
-      const storage = provider();
-      this.globalStorageRes = { kind: "external", storage };
-      return storage;
-    }
-    if (this.options.inMemory) {
-      // 独立内存包的全局库：包自建自关，交由平台存储工厂决定内存库具体实现，
-      // 核心域不直接耦合 SqliteRuntimeStorage（测试平台可注入 MemoryStorage）
-      const storage = this.platform.storage.createGlobalStorage({ inMemory: true });
-      this.globalStorageRes = { kind: "own", storage };
-      return storage;
-    }
-    const config = this.projectConfig?.config;
-    const globalOpts = {
-      customHome: this.options.customHome,
-      dataDir: this.options.dataDir,
-      inMemory: this.options.inMemory,
-      // 与主存储保持同侧收割语义（全局库 runs 表为空集，收割无实际副作用）
-      recoverOrphans: this.options.recoverOrphans !== false,
-      // 独立全局库迁移以当前包声明为并集口径；Host 共享路径由 Host 汇集全部已加载包声明
-      ...(config && Object.keys(config).length > 0 ? { configDeclarations: [config] } : {}),
-    };
-    const storage = this.platform.storage.createGlobalStorage(globalOpts);
-    this.globalStorageRes = { kind: "own", storage };
-    return storage;
-  }
-
-  /**
-   * 异步准备全局存储：供执行服务装配前调用，保证可选的异步初始化完成。
-   * 同步路径（RuntimeConfig 读取）仍走 ensureGlobalStorageSync 复用同一实例。
+   * 准备全局存储：显式注入优先，其次 Host 共享提供函数，最后独立使用平台存储工厂；
+   * 同步固定缓存槽位后等待可选的 ensureInitialized 完成，并发首次访问共享同一实例。
    */
   private async ensureGlobalStorage(): Promise<RuntimeStorage> {
-    const storage = this.ensureGlobalStorageSync();
+    this.assertOpen();
+    let storage: RuntimeStorage;
+    if (this.globalStorageRes) {
+      storage = this.globalStorageRes.storage;
+    } else if (this.options.globalStorageProvider) {
+      // Host 提供函数复用 Host 级缓存，同一 Host 不为每个包重复打开全局库
+      storage = this.options.globalStorageProvider();
+      this.globalStorageRes = { kind: "external", storage };
+    } else if (this.options.inMemory) {
+      // 独立内存包的全局库：包自建自关，交由平台存储工厂决定内存库具体实现
+      storage = this.platform.storage.createGlobalStorage({ inMemory: true });
+      this.globalStorageRes = { kind: "own", storage };
+    } else {
+      const config = this.projectConfig?.config;
+      storage = this.platform.storage.createGlobalStorage({
+        customHome: this.options.customHome,
+        dataDir: this.options.dataDir,
+        inMemory: this.options.inMemory,
+        recoverOrphans: this.options.recoverOrphans !== false,
+        ...(config && Object.keys(config).length > 0 ? { configDeclarations: [config] } : {}),
+      });
+      this.globalStorageRes = { kind: "own", storage };
+    }
     if (typeof storage.ensureInitialized === "function") {
       await storage.ensureInitialized();
     }
@@ -451,59 +437,34 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
   }
 
   /**
-   * 准备配置解析器：依赖包存储与全局存储（五层优先级链既有实现不变）。
-   * 同步契约：RuntimeConfig 与 ctx.config.get() 的读取是同步的，故同步打开包库；
-   * 若异步准备已在途，同步路径仅在实例已发布后复用，避免双打开竞态。
+   * 准备配置解析器：异步等待包存储与全局存储就绪（复用同一惰性初始化通道与加密迁移），
+   * 五层优先级链既有实现不变。
    */
-  private ensureRuntimeConfig(): RuntimeConfig {
+  private async ensureRuntimeConfig(): Promise<RuntimeConfig> {
     if (!this.runtimeConfig) {
-      this.runtimeConfig = new RuntimeConfig(
-        this.getStorageAlreadyPrepared(),
-        this.options.configOverrides,
-        this.projectConfig,
-        this.ensureGlobalStorageSync()
-      );
+      const storage = await this.prepareStorageAsync();
+      const globalStorage = await this.ensureGlobalStorage();
+      this.assertOpen();
+      if (!this.runtimeConfig) {
+        this.runtimeConfig = new RuntimeConfig(
+          storage,
+          this.options.configOverrides,
+          this.projectConfig,
+          globalStorage
+        );
+      }
     }
     return this.runtimeConfig;
   }
 
   /**
-   * 获取已就绪的包存储（同步契约专用）：
-   * - 已发布实例直接复用；
-   * - 异步准备在途时等待其结算后复用同一实例；
-   * - 未准备时同步打开并登记在途 Promise 已完成状态。
-   * 单一事实源：同步打开也走 buildStorageOptions，并补齐会话恢复等待语义的同步近似。
-   */
-  private getStorageAlreadyPrepared(): RuntimeStorage {
-    if (this.storageSlot.instance) {
-      return this.storageSlot.instance;
-    }
-    if (this.storageSlot.initPromise) {
-      // 异步准备在途：无法同步等待，抛出明确错误供调用方改用异步入口
-      throw new ActionDockError(
-        SERVICE_CLOSED,
-        `Package storage for '${this.packageId}' is still initializing; retry after initialization settles`
-      );
-    }
-    return this.openStorageSync();
-  }
-
-  /** 同步打开包存储（仅当异步准备从未发起时使用） */
-  private openStorageSync(): RuntimeStorage {
-    this.assertOpen();
-    const storage = this.platform.storage.createStorage(this.packageId, this.buildStorageOptions());
-    this.storageSlot.instance = storage;
-    this.storageSlot.initPromise = Promise.resolve(storage);
-    return storage;
-  }
-
-  /**
-   * 准备执行服务：等待存储与全局存储就绪后创建唯一 DefaultExecutionService。
+   * 准备执行服务：关闭检查后等待存储与全局存储就绪并创建唯一 DefaultExecutionService。
    * 失败时只回收执行初始化独自新建的资源，不关闭仍被状态查询使用的包存储。
    */
-  private ensureExecutionService(): Promise<DefaultExecutionService> {
+  private async prepareExecution(): Promise<DefaultExecutionService> {
+    this.assertOpen();
     if (this.executionSlot.instance) {
-      return Promise.resolve(this.executionSlot.instance);
+      return this.executionSlot.instance;
     }
     if (!this.executionSlot.initPromise) {
       const init = this.buildExecutionService();
@@ -519,65 +480,47 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
   }
 
   private async buildExecutionService(): Promise<DefaultExecutionService> {
-    try {
-      const storage = await this.prepareStorageAsync();
-      const globalStorage = await this.ensureGlobalStorage();
-      const service = new DefaultExecutionService({
-        identity: this.identity,
-        hostSessionId: this.options.hostSessionId,
-        storage,
-        globalStorage,
+    const storage = await this.prepareStorageAsync();
+    const globalStorage = await this.ensureGlobalStorage();
+    // 委托优先级：最后一次绑定的 pendingInvoker 优先，否则透传显式构造委托；
+    // 单包独立使用保留 INVOCATION_UNSUPPORTED 限制
+    const actionInvoker: ActionInvoker =
+      this.pendingInvoker ??
+      this.options.actionInvoker ??
+      (async () => {
+        throw new ActionDockError(
+          INVOCATION_UNSUPPORTED,
+          "Cascaded action invocation (ctx.actions.invoke) is not supported in standalone PackageRuntime. Actions must be executed within an ActionDock Host."
+        );
+      });
+    const service = new DefaultExecutionService({
+      identity: this.identity,
+      hostSessionId: this.options.hostSessionId,
+      storage,
+      globalStorage,
+      projectRoot: this.packageRoot,
+      projectConfig: this.projectConfig,
+      configOverrides: this.options.configOverrides,
+      actions: this.actionsMap,
+      process: this.options.process ?? this.platform.process,
+      clock: this.options.clock ?? this.platform.clock,
+      logger: this.options.logger,
+      eventSink: this.options.eventSink ?? this.platform.eventSink,
+      maxActiveRuns: this.options.maxActiveRuns,
+      ownerId: this.options.ownerId,
+      actionResolver: this.options.actionResolver,
+      // 工程磁盘兑底装载器由包运行时装配注入，执行引擎只消费装载器端口
+      localActionLoader: createLocalActionLoader({
         projectRoot: this.packageRoot,
         projectConfig: this.projectConfig,
-        configOverrides: this.options.configOverrides,
-        actions: this.actionsMap,
-        process: this.options.process ?? this.platform.process,
-        clock: this.options.clock ?? this.platform.clock,
-        logger: this.options.logger,
-        eventSink: this.options.eventSink ?? this.platform.eventSink,
-        maxActiveRuns: this.options.maxActiveRuns,
-        ownerId: this.options.ownerId,
-        actionResolver: this.options.actionResolver,
-        // 工程磁盘兑底装载器由包运行时装配注入，执行引擎只消费装载器端口
-        localActionLoader: createLocalActionLoader({
-          projectRoot: this.packageRoot,
-          projectConfig: this.projectConfig,
-          moduleLoader: this.platform.modules,
-          packageId: this.packageId,
-        }),
-        customHome: this.options.customHome,
         moduleLoader: this.platform.modules,
-        // 委托优先级：最后一次绑定的 pendingInvoker 优先，否则透传显式注入的构造选项委托
-        actionInvoker: this.pendingInvoker ?? this.options.actionInvoker,
-      });
-      // 服务创建后使用最后一次绑定的委托；单包独立使用保留 INVOCATION_UNSUPPORTED 限制
-      if (!this.pendingInvoker && !this.options.actionInvoker) {
-        const unsupportedInvoker: ActionInvoker = async () => {
-          throw new ActionDockError(
-            INVOCATION_UNSUPPORTED,
-            "Cascaded action invocation (ctx.actions.invoke) is not supported in standalone PackageRuntime. Actions must be executed within an ActionDock Host."
-          );
-        };
-        service.setActionInvoker?.(unsupportedInvoker);
-      } else {
-        service.setActionInvoker?.(this.pendingInvoker ?? this.options.actionInvoker);
-      }
-      this.executionSlot.instance = service;
-      return service;
-    } catch (err) {
-      // 执行准备失败：只回收执行初始化独自新建的资源，不关闭仍被状态查询使用的包存储；
-      // 在途 Promise 由 ensureExecutionService 的失败回调清空（不缓存永久失败，不后台轮询）
-      throw err;
-    }
-  }
-
-  /** 异步等待存储准备完成（供执行准备与异步入口复用；单一赋值入口） */
-  private async prepareStorageAsync(): Promise<RuntimeStorage> {
-    this.assertOpen();
-    if (this.storageSlot.instance) {
-      return this.storageSlot.instance;
-    }
-    return this.ensureStorage();
+        packageId: this.packageId,
+      }),
+      moduleLoader: this.platform.modules,
+      actionInvoker,
+    });
+    this.executionSlot.instance = service;
+    return service;
   }
 
   /** 获取已创建的执行服务（若存在），不触发创建 */
@@ -633,14 +576,6 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     let spec = map.get(id);
     if (!spec && id.startsWith(`${this.packageId}/`)) {
       spec = map.get(id.slice(this.packageId.length + 1));
-    }
-    if (!spec) {
-      for (const [key, value] of map) {
-        if (key === id || `${this.packageId}/${key}` === id) {
-          spec = value;
-          break;
-        }
-      }
     }
 
     // 仅读取内存注入动作与已存在（不触发创建）的执行服务缓存，不调用动态解析器
@@ -729,22 +664,14 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     input: JsonValue,
     options?: RunOptions
   ): Promise<ExecutionResult> {
-    const origin = snapshotRunOrigin(options?.origin);
-    const effectiveOptions = { ...options, origin };
-    const service = await this.prepareExecution();
-    let actionId = id;
-    if (actionId.includes("/")) {
-      if (actionId.startsWith(`${this.packageId}/`)) {
-        actionId = actionId.slice(this.packageId.length + 1);
-      } else {
-        throw new ActionDockError(
-          INVOCATION_UNSUPPORTED,
-          `PackageRuntime only accepts local action short ID '${id}'. Cross-package invocations must be dispatched via Host invoker.`
-        );
-      }
+    const ticket = await this.startAction(id, input, options);
+    if (!ticket.result) {
+      throw new ActionDockError(
+        EXECUTION_FAILED,
+        `Execution ticket for run '${ticket.runId}' has no result Promise`
+      );
     }
-    const context = this.buildRootInvocationContext(actionId, effectiveOptions);
-    return service.execute(actionId, input, context);
+    return ticket.result;
   }
 
   async startAction(
@@ -781,12 +708,6 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       targetId = targetId.slice(this.packageId.length + 1);
     }
     return service.start(targetId, input, context);
-  }
-
-  /** 执行前统一准备：关闭检查与执行服务就绪 */
-  private async prepareExecution(): Promise<DefaultExecutionService> {
-    this.assertOpen();
-    return this.ensureExecutionService();
   }
 
   async getRun(runId: string): Promise<RunRecord | undefined> {
@@ -852,36 +773,6 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     await this.recoverForHostSessionOnce(storage);
   }
 
-  /**
-   * 显式触发运行记录恢复（Host 持有者路径兼容入口）。
-   * 延迟装配下恢复已收敛到存储准备路径，本方法确保存储已就绪后按需补一次会话恢复。
-   */
-  public recoverDeadSessionRuns(sessionId?: string): void {
-    if (this.isClosed) {
-      throw new ActionDockError(
-        SERVICE_CLOSED,
-        `PackageRuntime for package '${this.packageId}' is closed`
-      );
-    }
-    const storage = this.storageSlot.instance ?? this.openStorageSync();
-    if (typeof storage.recoverDeadSessionRuns === "function") {
-      try {
-        const result = storage.recoverDeadSessionRuns(sessionId ?? this.options.hostSessionId);
-        if (result instanceof Promise) {
-          void result.catch((err) => {
-            console.warn(
-              `[actiondock] recoverDeadSessionRuns failed for package '${this.packageId}': ${err instanceof Error ? err.message : String(err)}`
-            );
-          });
-        }
-      } catch (err) {
-        console.warn(
-          `[actiondock] recoverDeadSessionRuns failed for package '${this.packageId}': ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-  }
-
   async listConfig(): Promise<ConfigValueView[]> {
     this.assertOpen();
     const packageStorage = await this.prepareStorageAsync();
@@ -919,7 +810,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
 
     const decl = resolveConfigDeclaration(this.projectConfig.config, key);
     // 委托 RuntimeConfig 五层优先级链单一事实源，取值与历史保护声明同链原子解析
-    const resolved = this.ensureRuntimeConfig().describeWithProtection(key);
+    const resolved = (await this.ensureRuntimeConfig()).describeWithProtection(key);
     // configured 显式判定：仅真实显式来源（override/package/global/env）为 true，
     // default 与整链未命中（source null）均为 false，不得依赖与 "default" 的不等比较
     const configured = resolved.source !== null && resolved.source !== "default";
@@ -964,14 +855,6 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     return await (await this.prepareStorageAsync()).deleteConfig(key);
   }
 
-  /**
-   * 将可能携带命名空间前缀的状态键解码为 (namespace, key)。
-   * 解码失败时按无命名空间处理。
-   */
-  private decodeStateKeyParts(key: string): { namespace: string; key: string } {
-    return decodeStateKeyLoose(key);
-  }
-
   private hasExplicitStateScope(options?: StateScopeOptions): boolean {
     return options?.actionId !== undefined || options?.namespace !== undefined;
   }
@@ -1014,7 +897,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       return;
     }
 
-    const target = this.decodeStateKeyParts(key);
+    const target = decodeStateKeyLoose(key);
     await storage.setState<T>(target.namespace, target.key, value, options?.ttl);
   }
 
@@ -1029,7 +912,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       return await storage.deleteState(ns, key);
     }
 
-    const target = this.decodeStateKeyParts(key);
+    const target = decodeStateKeyLoose(key);
     return await storage.deleteState(target.namespace, target.key);
   }
 
@@ -1340,6 +1223,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     const service = this.executionSlot.instance;
     this.executionSlot.instance = undefined;
     this.executionSlot.initPromise = undefined;
+    this.runtimeConfig = undefined;
 
     try {
       if (service) {

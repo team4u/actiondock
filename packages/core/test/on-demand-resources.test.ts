@@ -345,6 +345,7 @@ describe("按需装配生命周期边界", () => {
       runtime.setState("k1", 1),
       runtime.setState("k2", 2),
       runtime.setState("k3", 3),
+      runtime.getConfig("k1"),
       runtime.listRuns(),
     ]);
     assert.strictEqual(created, 1, "并发首次状态读取只允许创建一个包存储");
@@ -448,10 +449,10 @@ describe("按需装配生命周期边界", () => {
       runtime.cancelRun("r"),
       runtime.clearRuns(),
       runtime.listStateKeys(),
+      runtime.prepareResources(),
     ]) {
       await assert.rejects(p, (err: any) => err instanceof ActionDockError && err.code === SERVICE_CLOSED);
     }
     assert.throws(() => runtime.events("r"), /is closed/);
-    assert.throws(() => (runtime as any).recoverDeadSessionRuns(), /is closed/);
   });
 });
