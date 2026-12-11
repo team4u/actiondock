@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -94,8 +94,20 @@ describe("依赖准备边界与安全约束体系", () => {
     const resOther = resolveInstallRoot(otherAppDir);
     assert.strictEqual(resOther.isWorkspace, false);
     assert.strictEqual(resOther.installRoot, otherAppDir);
-    assert.deepStrictEqual(await resolveInstallRootAsync(toolAlphaDir), resAlpha);
-    assert.deepStrictEqual(await resolveInstallRootAsync(excludedDir), resExcluded);
+    // Windows 的临时目录可能是 8.3 短路径，同步与异步入口的真实路径解析对短文件名的展开结果不同；
+    // installRoot 按真实目录实体比较，其余判定字段仍严格全等。
+    const byRealDir = (res: { installRoot?: string }) =>
+      res.installRoot === undefined ? undefined : realpathSync.native(res.installRoot);
+    const resAlphaAsync = await resolveInstallRootAsync(toolAlphaDir);
+    assert.deepStrictEqual(
+      { ...resAlphaAsync, installRoot: byRealDir(resAlphaAsync) },
+      { ...resAlpha, installRoot: byRealDir(resAlpha) }
+    );
+    const resExcludedAsync = await resolveInstallRootAsync(excludedDir);
+    assert.deepStrictEqual(
+      { ...resExcludedAsync, installRoot: byRealDir(resExcludedAsync) },
+      { ...resExcluded, installRoot: byRealDir(resExcluded) }
+    );
   });
 
   it("目录符号链接与node_modules内部边界安全跳过", () => {
