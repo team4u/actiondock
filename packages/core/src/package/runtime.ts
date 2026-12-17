@@ -599,6 +599,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       outputSchema: spec.outputSchema,
       execution: spec.execution,
       executionSource: spec.executionSource,
+      session: spec.session,
     }));
     return applyActionSummaryFilters(summaries, options);
   }
@@ -639,6 +640,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         filePath: spec?.filePath,
         execution,
         executionSource: source,
+        session: spec?.session,
       };
     }
 

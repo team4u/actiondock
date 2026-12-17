@@ -13,6 +13,12 @@ import {
   resolveTarget,
   type ResolvedTarget,
 } from "@actiondock/core/profile";
+import type { ServerRegistryRecord } from "@actiondock/core/server";
+import {
+  resolveSharedRunTarget,
+  type SharedServerConnection,
+  type SharedServerMode,
+} from "../services/shared-run";
 import {
   getUpstreamEntry,
   isUpstreamPackageId,
@@ -23,6 +29,7 @@ import {
 import type { Command } from "commander";
 import { ArgumentError } from "../errors";
 import type { CliContext } from "../types";
+import { remoteTargetSuffix } from "./utils";
 
 /**
  * 统一为 Commander 命令节点挂载目标环境解析相关选项（单一事实源）。
@@ -61,6 +68,12 @@ export interface TargetResolutionOptions {
   allowInsecureHttp?: boolean;
   /** 是否允许自动安装依赖（对应 --no-install 反向开关） */
   install?: boolean;
+  /**
+   * 显式选择当前用户环境的本机共享实例 `local-shared`（对应 --shared）。
+   * 与 --profile、--server、远端凭据与传输选项、--data-dir 互斥，并优先于目标地址
+   * 环境变量与当前默认 Profile；发现实例后只使用其注册凭据。
+   */
+  shared?: boolean;
 }
 
 /**
@@ -87,6 +100,120 @@ export function resolveTargetFromOptions(
     },
     context?.customHome
   );
+}
+
+/**
+ * 显式共享目标：以远端拓扑连接本机共享实例 `local-shared`，附带非敏感的实例身份。
+ * 执行、渲染、错误引导与追踪示例都必须复用同一份已解析目标，不再二次读取默认 Profile。
+ */
+export interface ResolvedSharedTarget extends ResolvedTarget {
+  type: "remote";
+  serverUrl: string;
+  token: string;
+  shared: {
+    name: string;
+    instanceId: string;
+    version: string;
+    health: Record<string, unknown>;
+    record: ServerRegistryRecord;
+    /** 是否由本次命令冷启动（false 表示复用了已有实例） */
+    started: boolean;
+    /** 是否经本次命令完成版本对齐并切换到替换实例 */
+    aligned: boolean;
+  };
+}
+
+export function isSharedResolvedTarget(resolved: ResolvedTarget): resolved is ResolvedSharedTarget {
+  return resolved.type === "remote" && typeof (resolved as ResolvedSharedTarget).shared === "object" &&
+    (resolved as ResolvedSharedTarget).shared !== null;
+}
+
+/** 目标标题后缀的共享感知版本：共享实例不暴露动态地址与令牌。 */
+export function resolvedTargetSuffix(resolved: ResolvedTarget): string {
+  return isSharedResolvedTarget(resolved)
+    ? `on shared instance '${resolved.shared.name}'`
+    : remoteTargetSuffix(resolved);
+}
+
+/**
+ * 校验 `--shared` 与其他目标选项的互斥关系（只看显式选项，环境变量由 --shared 覆盖）。
+ * 任何冲突都在启动服务、安装依赖与发送业务请求之前拒绝。
+ */
+export function assertSharedTargetOptions(
+  options: TargetResolutionOptions,
+  context?: CliContext
+): void {
+  if (!options.shared) {
+    return;
+  }
+  const conflicts: string[] = [];
+  if (hasText(options.profile)) conflicts.push("--profile");
+  if (hasText(options.server)) conflicts.push("--server");
+  if (hasText(options.token)) conflicts.push("--token");
+  if (options.insecure === true) conflicts.push("--insecure");
+  if (options.allowInsecureHttp === true) conflicts.push("--allow-insecure-http");
+  if (conflicts.length > 0) {
+    throw new ArgumentError(
+      `Conflicting options: --shared cannot be combined with ${conflicts.join(", ")}. ` +
+        "Explicit --shared overrides target environment variables and the current default profile, and uses only the registered credentials of the shared instance.",
+      undefined,
+      "INVALID_ARGUMENT",
+      "Drop --shared to target the explicit profile or server, or drop the conflicting options to use the shared instance."
+    );
+  }
+  if (hasText(options.dataDir) || hasText(context?.dataDir)) {
+    throw new ArgumentError(
+      "Conflicting options: --shared cannot be combined with a custom --data-dir. " +
+        "Shared execution only reuses the default instance of the current user environment, and a custom data directory requires an independent service.",
+      undefined,
+      "INVALID_ARGUMENT",
+      "Start an independent server with 'ad serve --data-dir <path>' and select it with --profile <name> or --server <url>."
+    );
+  }
+}
+
+function hasText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function toResolvedSharedTarget(connection: SharedServerConnection): ResolvedSharedTarget {
+  const { record, health } = connection;
+  return {
+    type: "remote",
+    serverUrl: record.url,
+    token: record.token,
+    shared: {
+      name: record.name,
+      instanceId: record.instanceId,
+      version: typeof health.version === "string" ? health.version : "",
+      health,
+      record,
+      started: !connection.reused,
+      aligned: connection.aligned,
+    },
+  };
+}
+
+/**
+ * 解析显式共享目标：`ensure` 模式允许版本对齐与冷启动（仅 `ad run --shared`），
+ * `connect` 模式只连接已有实例（`ad runs * --shared`，不启动、不升级、不重发）。
+ * 解析失败一律是控制阶段诊断，业务请求尚未派发。
+ */
+export async function resolveSharedTargetFromOptions(
+  options: TargetResolutionOptions,
+  context: CliContext | undefined,
+  mode: Exclude<SharedServerMode, "probe">,
+  args: { signal?: AbortSignal; deadline?: number; onNotice?: (message: string) => void } = {}
+): Promise<ResolvedSharedTarget> {
+  assertSharedTargetOptions(options, context);
+  const connection = await resolveSharedRunTarget({
+    mode,
+    customHome: context?.customHome,
+    signal: args.signal,
+    deadline: args.deadline,
+    onNotice: args.onNotice,
+  });
+  return toResolvedSharedTarget(connection);
 }
 
 /**
@@ -136,9 +263,23 @@ export async function withService(
     upstreamConnector?: UpstreamMcpConnector;
     /** 是否从静态快照加载已启用的外部 MCP 上游虚拟包（本地分支默认 true，零网络零子进程） */
     loadUpstreams?: boolean;
+    /**
+     * 调用方在业务副作用之前已解析好的目标（显式 --shared 路径）。
+     * 传入后不再读取默认 Profile，保证执行位置与目标解析结果一致。
+     */
+    resolvedTarget?: ResolvedTarget;
+    /** 连接共享实例时附带的取消信号与截止时间（如命令总预算）；仅 --shared 且未传 resolvedTarget 时使用 */
+    sharedSignal?: AbortSignal;
+    sharedDeadline?: number;
   }
 ): Promise<void> {
-  const resolved = resolveTargetFromOptions(options, context);
+  const resolved = localOptions?.resolvedTarget
+    ?? (options.shared
+      ? await resolveSharedTargetFromOptions(options, context, "connect", {
+          signal: localOptions?.sharedSignal ?? context?.control?.signal,
+          deadline: localOptions?.sharedDeadline,
+        })
+      : resolveTargetFromOptions(options, context));
 
   if (localOptions?.requireRemote && resolved.type === "local") {
     throw new ArgumentError(

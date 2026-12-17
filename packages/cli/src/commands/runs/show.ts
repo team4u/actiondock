@@ -8,6 +8,7 @@ import type { CliContext } from "../../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
+  resolvedTargetSuffix,
   withService,
 } from "../../utils";
 import { resolveLocalRunScope } from "./shared";
@@ -26,6 +27,7 @@ export function registerRunsShowCommand(runsCmd: Command, context?: CliContext):
       .command("show <id>")
       .description("Show details of a specific execution run")
       .option("-P, --package <id>", "Target package ID or path")
+      .option("--shared", "Read the record on the existing local shared instance (never starts or upgrades it)")
   )
     .option("--data-dir <path>", "Custom database storage directory")
     .option("--json", "Output as JSON")
@@ -35,17 +37,16 @@ export function registerRunsShowCommand(runsCmd: Command, context?: CliContext):
         throw new ArgumentError("Run ID is required");
       }
 
-      const scope = resolveLocalRunScope(options.package);
-
-      // 通过 Service 门面统一查询
+      // 通过 Service 门面统一查询；远端与共享目标不查本机包
       await withService(
         options,
         context,
         async (service, resolved) => {
+          const scope = resolved.type === "local" ? resolveLocalRunScope(options.package) : { targetPackageRoot: undefined, projConfig: null };
           const run = await service.runs.get(id);
           if (!run) {
             if (resolved.type === "remote") {
-              throw new ExecutionError(`Run record '${id}' not found on remote server`);
+              throw new ExecutionError(`Run record '${id}' not found ${resolvedTargetSuffix(resolved)}`);
             } else if (options.package) {
               throw new ExecutionError(`Run record '${id}' not found in package '${scope.projConfig?.id || options.package}'`);
             } else {
@@ -59,7 +60,8 @@ export function registerRunsShowCommand(runsCmd: Command, context?: CliContext):
             context,
           });
         },
-        { localRoot: scope.targetPackageRoot, scanLinkedPackages: true }
+        // localRoot 仅在 local 分支求值，远端与共享目标不触发本机包寻址
+        { localRoot: () => resolveLocalRunScope(options.package).targetPackageRoot, scanLinkedPackages: true }
       );
     });
 }

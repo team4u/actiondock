@@ -27,6 +27,7 @@ import {
   REQUEST_TOO_LARGE,
   SERVICE_CLOSED,
 } from "../../errors";
+import { parseSessionId } from "../../service/session-lease";
 import { parseSharedExecutionTarget } from "../../service/shared-target";
 import type { SharedExecutionAcceptance, SharedExecutionRequest } from "../types";
 import { readOptionalJsonBody } from "../body";
@@ -351,6 +352,10 @@ async function handleActionExecution(
   if (body.execution !== undefined && !isObject(body.execution)) return invalid("execution must be an object");
   if (body.config !== undefined && !isObject(body.config)) return invalid("config must be an object");
   if (body.async !== undefined && typeof body.async !== "boolean") return invalid("async must be a boolean");
+  // 会话引用只接受顶层 sessionId；嵌套形态会被静默忽略，显式拒绝以免会话动作在无会话语义下执行
+  if (body.execution && typeof body.execution === "object" && "sessionId" in body.execution) {
+    return invalid("sessionId must be a top-level field, not inside execution");
+  }
 
   const execution = body.execution as Record<string, unknown> | undefined;
   const mode = execution?.mode;
@@ -361,8 +366,26 @@ async function handleActionExecution(
     return invalid("execution.timeoutMs must be a positive safe integer");
   }
 
+  // 会话引用：服务端只在宿主明确接线租约能力时受理，否则按协议不支持拒绝；
+  // 校验失败只回字段与原因，不回显会话标识；宿主自行按已保存的租约与代次校验，不信任客户端声称的代次
+  let sessionId: string | undefined;
+  if (body.sessionId !== undefined) {
+    try {
+      sessionId = parseSessionId(body.sessionId);
+    } catch (err) {
+      return executionErrorResponse(ctx, err, ACTION_START_FAILED);
+    }
+    if (!options.sessionLeases) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        PROTOCOL_UNSUPPORTED,
+        "This service does not support session leases; upgrade the service or run the action without a session reference",
+        { phase: "control", ...(pkgId ? { packageId: pkgId } : {}) }
+      ), ACTION_START_FAILED);
+    }
+  }
+
   // 共享执行目标：仅在服务装配了完整校验入口、请求来自回环连接且包标识与动作引用一致时受理；
-  // 请求对象不能改变包来源、执行策略或授权。
+  // 请求对象不能改变包来源、执行策略或授权。会话引用只随请求附带，入口仍照常核对实例与来源。
   let sharedRequest: SharedExecutionRequest | undefined;
   if (body.sharedTarget !== undefined) {
     let target;
@@ -389,7 +412,13 @@ async function handleActionExecution(
     if (target.packageId !== pkgId) {
       return invalid(`sharedTarget.packageId '${target.packageId}' does not match the requested action '${actionRef}'`);
     }
-    sharedRequest = { target, packageId: pkgId!, actionId: actId!, signal: req.signal };
+    sharedRequest = {
+      target,
+      packageId: pkgId!,
+      actionId: actId!,
+      signal: req.signal,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    };
   }
 
   const input = "input" in body ? body.input : {};
@@ -411,9 +440,9 @@ async function handleActionExecution(
     return executionErrorResponse(ctx, new ActionDockError(SERVICE_CLOSED, "Server is draining"), ACTION_START_FAILED);
   }
   if (isAsync) {
-    return executeAsyncStart(ctx, actionRefObj, { input, timeoutMs, configOverrides, requestId, sharedRequest });
+    return executeAsyncStart(ctx, actionRefObj, { input, timeoutMs, configOverrides, requestId, sessionId, sharedRequest });
   }
-  return executeSyncRun(ctx, actionRefObj, { input, configOverrides, timeoutMs, requestId, sharedRequest });
+  return executeSyncRun(ctx, actionRefObj, { input, configOverrides, timeoutMs, requestId, sessionId, sharedRequest });
 }
 
 /**
@@ -439,6 +468,7 @@ async function executeAsyncStart(
     timeoutMs: number | undefined;
     configOverrides: Record<string, any> | undefined;
     requestId: string | undefined;
+    sessionId: string | undefined;
     sharedRequest?: SharedExecutionRequest;
   }
 ): Promise<Response> {
@@ -450,6 +480,7 @@ async function executeAsyncStart(
         timeoutMs: args.timeoutMs,
         config: args.configOverrides,
         requestId: args.requestId,
+        sessionId: args.sessionId,
         origin,
       }));
 
@@ -482,6 +513,7 @@ async function executeSyncRun(
     configOverrides: Record<string, any> | undefined;
     timeoutMs: number | undefined;
     requestId: string | undefined;
+    sessionId: string | undefined;
     sharedRequest?: SharedExecutionRequest;
   }
 ): Promise<Response> {
@@ -493,6 +525,7 @@ async function executeSyncRun(
       timeoutMs: args.timeoutMs,
       config: args.configOverrides,
       requestId: args.requestId,
+      sessionId: args.sessionId,
       origin,
     };
     // 共享路径先经校验入口取得票据（固定代次），再在调度之外等待终态；普通路径保持原同步调用

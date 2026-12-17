@@ -260,8 +260,10 @@ export function createRemoteExecution(self: RemoteServiceCore): ExecutionPort {
         signal: opts?.signal,
         requestId: opts?.requestId,
         async: asyncMode,
-        // 共享执行目标原样随请求发送，普通调用不带该字段
+        // 共享执行目标与会话引用原样随请求发送，普通调用不带这些字段；
+        // 会话引用的能力前置校验由 executeRemoteAction 在派发前完成
         sharedTarget: opts?.sharedTarget,
+        sessionId: opts?.sessionId,
         ...self.transportOptions(),
       }
     );
