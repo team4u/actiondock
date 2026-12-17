@@ -1142,7 +1142,13 @@ export class DefaultActionDockHost implements ActionDockHost {
     input: JsonValue,
     options: RunOptions = {}
   ): Promise<ExecutionResult> {
-    const ticket = await this.startAction(ref, input, options);
+    const origin = snapshotRunOrigin(options.origin);
+    const effectiveOptions = { ...options, origin };
+    // A subclass may override startAction without going through the host's readiness gate.
+    this.assertAcceptingRootRuns();
+    await this.ensureInitialized();
+    this.assertAcceptingRootRuns();
+    const ticket = await this.startAction(ref, input, effectiveOptions);
     if (!ticket.result) {
       throw new ActionDockError(EXECUTION_FAILED, `Execution ticket for run '${ticket.runId}' has no result Promise`);
     }
