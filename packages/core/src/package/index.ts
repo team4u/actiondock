@@ -45,7 +45,33 @@ export {
 export {
   ProcessManager,
   type ProcessOwner,
+  type ProcessEndedEvent,
+  type ProcessManagerListeners,
+  type ProcessStopOptions,
+  type ProcessTerminationReason,
+  type RunDisposeOutcome,
 } from "../process/process-manager";
+export {
+  SessionLeaseRegistry,
+  createSystemLeaseScheduler,
+  type LeaseCallIdentity,
+  type LeaseCallOptions,
+  type LeaseCaller,
+  type LeaseCleanupFailure,
+  type LeaseFilter,
+  type LeaseGenerationKey,
+  type LeaseOperation,
+  type LeasePackageSummary,
+  type LeaseRevocationReason,
+  type LeaseRunSettlement,
+  type LeaseScheduler,
+  type LeaseSnapshot,
+  type LeaseState,
+  type LeaseSummary,
+  type LeaseSuspension,
+  type LeaseUseHandle,
+  type SessionLeaseRegistryOptions,
+} from "../process/session-leases";
 export type { ProcessAPI as ProcessExecutor } from "@actiondock/sdk";
 export type {
   ProcessDriver,

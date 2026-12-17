@@ -1,12 +1,16 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { Logger, ProcessAPI } from "@actiondock/sdk";
+import type { Limits, Logger, ProcessAPI } from "@actiondock/sdk";
 import { ActionDockError, STORAGE_INIT_FAILED } from "../errors";
 import { SystemClock, type Clock } from "../storage/clock";
 import { NodeModuleLoader, type ModuleLoader } from "./module-loader";
 import { NodeProcessDriver } from "../process/process-driver";
-import { ProcessManager } from "../process/process-manager";
+import {
+  ProcessManager,
+  type ProcessManagerQuotas,
+} from "../process/process-manager";
 import type { ProcessDriver } from "../process/driver";
+import type { ProcessMetadataStore } from "../process/metadata-store";
 import { NodeSqliteDriver } from "../storage/sqlite-driver";
 import {
   resolveDatabasePath,
@@ -88,6 +92,41 @@ function ensureDirectoryForDb(dbPath: string): void {
 }
 
 /**
+ * Node 受管进程管理器构造选项。
+ */
+export interface NodeProcessManagerOptions {
+  /** 底层进程驱动，缺省为 Node 原生驱动 */
+  driver?: ProcessDriver;
+  /** 元数据存储后端，缺省由管理器决定 */
+  metadataStore?: ProcessMetadataStore;
+  /** 宿主纪元标识，缺省自动生成 */
+  hostEpoch?: string;
+  /** 资源限额与配额覆盖 */
+  quotas?: Partial<ProcessManagerQuotas>;
+  /** 默认单进程硬性资源限额 */
+  defaultLimits?: Partial<Limits>;
+  /** 可选日志记录器 */
+  logger?: Logger;
+}
+
+/**
+ * 创建平台默认的受管进程管理器。
+ * 宿主需要共享同一进程管理器（平台、租约表与停机链）时经此构造，不直接依赖底层驱动类型。
+ *
+ * @param options 构造选项
+ */
+export function createNodeProcessManager(options: NodeProcessManagerOptions = {}): ProcessManager {
+  return new ProcessManager({
+    hostEpoch: options.hostEpoch,
+    driver: options.driver ?? new NodeProcessDriver(),
+    metadataStore: options.metadataStore,
+    quotas: options.quotas,
+    defaultLimits: options.defaultLimits,
+    logger: options.logger,
+  });
+}
+
+/**
  * 创建 Node 运行时平台实例。
  * 组装 Node 原生核心组件：
  * - NodeSqliteDriver 同步持久化存储驱动
@@ -114,8 +153,9 @@ export function createNodePlatform(options: NodePlatformOptions = {}): RuntimePl
       return options.process;
     }
     if (!cachedProcess) {
-      const processDriver = options.processDriver ?? new NodeProcessDriver();
-      const processManager = options.processManager ?? new ProcessManager({ driver: processDriver });
+      // 默认管理器与宿主共享工厂同源，保证驱动与配额默认值唯一
+      const processManager =
+        options.processManager ?? createNodeProcessManager({ driver: options.processDriver });
       cachedProcess = processManager.forOwner({
         tenantId: "default",
         principalId: "default",
