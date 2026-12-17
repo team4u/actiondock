@@ -289,11 +289,8 @@ describe("SessionLeaseRegistry 身份验明与操作收口", () => {
         NOT_FOUND,
         "session-not-found"
       );
-      assert.equal(
-        notFound.message.replace(lease.leaseId, "<id>"),
-        unknown.message.replace("lease-unknown", "<id>"),
-        "归属不符与不存在返回同一形态错误"
-      );
+      assert.equal(notFound.message, unknown.message, "归属不符与不存在返回同一错误");
+      assert.deepEqual(notFound.details, unknown.details);
       await expectError(
         () =>
           h.registry.beginUse(lease.leaseId, { owner: alice, viewName: "other", runId: "run-v" }),
@@ -717,6 +714,69 @@ describe("SessionLeaseRegistry 挂起、撤销与关闭", () => {
       assert.equal(snapshot.revocationCause, "worker-crashed");
       assert.equal((await h.processManager.inspect(alice, browser.started.process.id)).endReason, "revoked");
       assert.equal(h.registry.summary().lastCleanupFailure, undefined);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("错误消息与详情不回显会话标识原值", async () => {
+    const h = createLeaseTestHarness();
+    try {
+      const { started, lease, runtime } = await openSession(h, alice, { ttl: "1m" });
+      const errors: ActionDockError[] = [];
+      const collect = async (fn: () => unknown) => {
+        try {
+          await fn();
+        } catch (err) {
+          errors.push(err as ActionDockError);
+        }
+      };
+      await collect(() =>
+        h.registry.beginUse(lease.leaseId, { owner: bob, viewName: "default", runId: "run-bob" })
+      );
+      await collect(() =>
+        h.registry.beginUse(lease.leaseId, { owner: retiredGeneration, viewName: "default", runId: "run-g" })
+      );
+      await collect(() =>
+        h.registry
+          .forCall(h.identity(bob, "run-bob-open", "open"))
+          .acquireLease({ processId: started.process.id, ttl: "1m" })
+      );
+      await collect(() =>
+        h.registry
+          .forCall(h.identity(alice, "run-other", "open"))
+          .acquireLease({ processId: started.process.id, ttl: "1m" })
+      );
+      await collect(() =>
+        h.registry.forCall(h.identity(alice, "run-other", "open")).releaseLease({ leaseId: lease.leaseId })
+      );
+      const use = h.registry.beginUse(lease.leaseId, { owner: alice, viewName: "default", runId: "run-use" });
+      await collect(() =>
+        h.registry.forCall(h.identity(alice, "run-use", "use", use)).renewLease({ leaseId: "lease-other", ttl: "1m" })
+      );
+      await collect(() =>
+        h.registry.forCall(h.identity(alice, "run-use", "use", use)).renewLease({ ttl: "0" })
+      );
+      use.end();
+      await h.clock.advance(60_000);
+      await eventually(() => h.registry.get(lease.leaseId)?.state === "closed", "lease expired");
+      await collect(() => runtime.renewLease({ leaseId: lease.leaseId, ttl: "1m" }));
+      await collect(() =>
+        Promise.resolve().then(() =>
+          h.registry.beginUse(lease.leaseId, { owner: alice, viewName: "default", runId: "run-late" })
+        )
+      );
+      await collect(() =>
+        h.registry.validateUse(lease.leaseId, { owner: alice, viewName: "default" })
+      );
+      assert.ok(errors.length >= 8);
+      for (const error of errors) {
+        assert.ok(!error.message.includes(lease.leaseId), `消息不得回显会话标识: ${error.message}`);
+        assert.ok(
+          !JSON.stringify(error.details ?? {}).includes(lease.leaseId),
+          `详情不得回显会话标识: ${JSON.stringify(error.details)}`
+        );
+      }
     } finally {
       await h.close();
     }
