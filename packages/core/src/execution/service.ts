@@ -1,5 +1,6 @@
 import { createActionCallKey } from "../invocation/policy";
 import type {
+  ActionContext,
   ActionDefinition,
   ActionInvokeOptions,
   ActionRef,
@@ -44,6 +45,8 @@ import type {
   ExecutionServiceOptions,
   ExecutionTicket,
   LocalActionResolver,
+  SessionCallBinding,
+  SessionRunOutcome,
 } from "./types";
 import {
   type InvocationContext,
@@ -156,6 +159,28 @@ function createExecutionEventBridge(deps: {
   };
 
   return { emitEvent, progressReporter, executionLogger };
+}
+
+/**
+ * 按执行结果判定会话收尾结果：业务成功为 succeeded，取消为 cancelled，
+ * 承载 Worker 崩溃为 crashed，其余（含超时与业务失败）为 failed。
+ */
+/** 会话幂等指纹合法性：非空字符串即可，内容为宿主摘要，不回显 */
+function isValidSessionFingerprint(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function sessionOutcomeOf(result: ExecutionResult): SessionRunOutcome {
+  if (result.ok) {
+    return "succeeded";
+  }
+  if ((result.error?.details as any)?.workerCrash === true) {
+    return "crashed";
+  }
+  if (result.error?.code === ACTION_CANCELLED) {
+    return "cancelled";
+  }
+  return "failed";
 }
 
 /**
@@ -327,6 +352,14 @@ export class DefaultExecutionService implements ExecutionService {
 
       const context = this.normalizeContext(contextOrOptions);
 
+      // 会话调用的幂等指纹必须就位：缺失会让同一 requestId 换会话时误复用原运行
+      if (context.session && !isValidSessionFingerprint(context.session.fingerprint)) {
+        throw new ActionDockError(
+          INVALID_ARGUMENT,
+          "Session call authorizer requires a non-empty 'fingerprint' digest for idempotency"
+        );
+      }
+
       const target = targetActionDef
         ? { action: targetActionDef }
         : await this.resolveExecutionTarget(targetPackageId, targetActionId);
@@ -423,37 +456,78 @@ export class DefaultExecutionService implements ExecutionService {
 
       const effectiveProcess = context.process || this.process;
 
-      const actionCtx = createActionContext({
-        actionId: targetActionId,
-        storage: this.storage,
-        globalStorage: this.globalStorage,
-        overrides: { ...this.configOverrides, ...(context.config || {}) },
-        projectConfig: this.projectConfig,
-        runId,
-        rootRunId,
-        parentRunId: context.parentRunId,
-        signal: controller.signal,
-        process: effectiveProcess,
-        owner: effectiveOwner,
-        progress: bridge.progressReporter,
-        logger: bridge.executionLogger,
-        onActionInvoke: (childAction, childInput, parentRunId, options) =>
-          this.invokeChildAction({
-            controller,
+      // 宿主已验明的会话调用：实际 owner、runId 与单一 signal 确定后装配恰好一次；
+      // 此前的快速失败与幂等回放不会登记任何在用标记。工厂拒绝时尚未派发业务，直接结算为失败
+      let sessionBinding: SessionCallBinding | undefined;
+      if (context.session) {
+        try {
+          sessionBinding = context.session({
+            identity: this.identity,
+            owner: effectiveOwner,
+            runId,
             rootRunId,
-            childAction,
-            childInput,
-            parentRunId: parentRunId || runId,
-            currentActionId: targetActionId,
-            currentAction,
-            callStack,
-            context,
-            effectiveProcess,
-            effectiveOwner,
-            logger: bridge.executionLogger,
-            options,
-          }),
-      });
+            signal: controller.signal,
+          });
+        } catch (err: any) {
+          const error: RuntimeError = {
+            code: err?.code || ACTION_FAILED,
+            message: err?.message || String(err),
+            details: err?.details,
+          };
+          finalizer.finalize("failed", undefined, error);
+          bridge.emitEvent({ type: "status", status: "failed" });
+          bridge.emitEvent({ type: "finish", result: { ok: false, runId, error: finalizer.persistError || error } });
+          return this.#createFailedTicket(runId, error);
+        }
+      }
+
+      let actionCtx: ActionContext;
+      try {
+        actionCtx = createActionContext({
+          actionId: targetActionId,
+          storage: this.storage,
+          globalStorage: this.globalStorage,
+          overrides: { ...this.configOverrides, ...(context.config || {}) },
+          projectConfig: this.projectConfig,
+          runId,
+          rootRunId,
+          parentRunId: context.parentRunId,
+          signal: controller.signal,
+          process: effectiveProcess,
+          owner: effectiveOwner,
+          progress: bridge.progressReporter,
+          logger: bridge.executionLogger,
+          ...(sessionBinding ? { runtime: sessionBinding.runtime } : {}),
+          onActionInvoke: (childAction, childInput, parentRunId, options) =>
+            this.invokeChildAction({
+              controller,
+              rootRunId,
+              childAction,
+              childInput,
+              parentRunId: parentRunId || runId,
+              currentActionId: targetActionId,
+              currentAction,
+              callStack,
+              context,
+              effectiveProcess,
+              effectiveOwner,
+              logger: bridge.executionLogger,
+              options,
+            }),
+        });
+      } catch (err) {
+        // 上下文装配失败时尚未派发业务：先结算会话再抛出，在用标记不泄漏
+        try {
+          await sessionBinding?.settle("failed");
+        } catch (settleErr: any) {
+          bridge.emitEvent({
+            type: "log",
+            level: "error",
+            message: `Session settlement failed for run '${runId}': ${settleErr?.message || String(settleErr)}`,
+          });
+        }
+        throw err;
+      }
 
       const executionPromise = this.raceExecution({
         currentAction,
@@ -499,8 +573,12 @@ export class DefaultExecutionService implements ExecutionService {
       releaseSlot();
       bridge.emitEvent({ type: "status", status: "running" });
 
+      // 会话收尾结果：在 then 与 catch 中先于 finally 确定，finally 按顺序结算会话再释放进程归属
+      let sessionOutcome: SessionRunOutcome | undefined;
+
       executionPromise
         .then((result) => {
+          sessionOutcome = sessionOutcomeOf(result);
           const finalStatus = resultStatusToRunStatus(
             result.ok,
             result.ok ? undefined : result.error?.code
@@ -510,6 +588,7 @@ export class DefaultExecutionService implements ExecutionService {
           bridge.emitEvent({ type: "finish", result });
         })
         .catch((err: any) => {
+          sessionOutcome = "failed";
           activeItem.status = "failed";
           bridge.emitEvent({ type: "status", status: "failed" });
           bridge.emitEvent({
@@ -530,14 +609,33 @@ export class DefaultExecutionService implements ExecutionService {
             activeItem.onAbort = undefined;
           }
           this.activeRunRegistry.remove(runId);
+          // 收尾失败只记录诊断，不改写已返回的业务结果
+          if (sessionBinding) {
+            try {
+              await sessionBinding.settle(sessionOutcome ?? "failed");
+            } catch (err: any) {
+              bridge.emitEvent({
+                type: "log",
+                level: "error",
+                message: `Session settlement failed for run '${runId}': ${err?.message || String(err)}`,
+              });
+            }
+          }
           if (
             actionCtx &&
             (actionCtx as any).process?.runScoped === true &&
             typeof (actionCtx as any).process.dispose === "function"
           ) {
             try {
-              await (actionCtx as any).process.dispose();
-            } catch {}
+              // 真实交付结果传给进程归属释放：成功的运行保留已交付租约，其余按失败收尾
+              await (actionCtx as any).process.dispose(sessionOutcome === "succeeded" ? "succeeded" : "failed");
+            } catch (err: any) {
+              bridge.emitEvent({
+                type: "log",
+                level: "error",
+                message: `Process ownership release failed for run '${runId}': ${err?.message || String(err)}`,
+              });
+            }
           }
         });
 
@@ -844,6 +942,7 @@ export class DefaultExecutionService implements ExecutionService {
       process: effectiveProcess,
       owner: effectiveOwner,
       origin: context.origin,
+      // 会话授权工厂不继承：子调用不凭隐式回退获得操作当前会话的能力
     };
     return await invoker(childAction, childInput, invocationContext, options);
   }
@@ -864,6 +963,8 @@ export class DefaultExecutionService implements ExecutionService {
       input,
       config: context.config,
       timeoutMs: context.initialTimeoutMs ?? context.timeoutMs,
+      // 会话调用把已授权会话的摘要指纹纳入幂等身份：同一 requestId 换会话不得复用原运行
+      ...(context.session ? { session: context.session.fingerprint } : {}),
     };
     const inputDigest = computeDigest(digestPayload);
     const provisionalRunId = context.runId || crypto.randomUUID();

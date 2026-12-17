@@ -9,8 +9,10 @@ import type {
   ProcessAPI,
   RunRecord,
   RunStatus,
+  RuntimeAPI,
 } from "@actiondock/sdk";
 import type { ProjectConfig } from "../project/types";
+import type { ProcessOwner } from "../process";
 import type { Clock } from "../storage/clock";
 import type { EventSink } from "../runtime/events";
 import type { RuntimeStorage } from "../storage/types";
@@ -26,6 +28,55 @@ import {
 
 export { createInvocationContext, createRootInvocationContext };
 export type { PackageIdentity, RunOptions, InvocationContext, ActionInvokeOptions };
+
+/**
+ * 会话调用的收尾结果，供宿主结算租约、释放在用标记并补偿未交付资源。
+ * succeeded 表示业务成功返回；cancelled 表示调用被取消；crashed 表示承载线程崩溃。
+ */
+export type SessionRunOutcome = "succeeded" | "failed" | "cancelled" | "crashed";
+
+/**
+ * 宿主已验明的会话调用绑定。
+ * 由宿主的授权工厂在 ExecutionService 确定实际 owner、runId 与 signal 后构造。
+ */
+export interface SessionCallBinding {
+  /** 本次调用的会话操作：open 创建会话，use 续用，close 关闭 */
+  readonly operation: "open" | "use" | "close";
+  /** 本次调用的运行时能力（宿主经租约表按已验明身份装配，含只读 session） */
+  readonly runtime: RuntimeAPI;
+  /** 运行收尾：释放在用标记并按 operation 与 outcome 结算；重复调用无副作用 */
+  settle(outcome: SessionRunOutcome): Promise<void> | void;
+}
+
+/**
+ * 授权工厂的作用域：ExecutionService 已确定的实际调用身份，不含任何客户端自报字段。
+ */
+export interface SessionCallScope {
+  /** 目标包物理与快照身份 */
+  readonly identity: PackageIdentity;
+  /** 实际进程归属所有者 */
+  readonly owner: ProcessOwner;
+  /** 本次运行标识 */
+  readonly runId: string;
+  /** 根运行标识 */
+  readonly rootRunId: string;
+  /** 本次运行的单一切换信号 */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * 宿主会话授权工厂：输入校验通过且幂等回放未命中后恰好调用一次。
+ * 工厂内部完成 use 与 close 的 beginUse 验明并经租约表装配 ctx.runtime；
+ * 普通调用与子调用不携带该工厂。
+ */
+export interface SessionCallAuthorizer {
+  /**
+   * 已授权会话的幂等指纹：宿主对 operation 与 sessionId 计算的摘要，不含明文。
+   * 参与执行幂等身份，使同一 requestId 换用不同会话时不得复用原运行。
+   */
+  readonly fingerprint: string;
+  (scope: SessionCallScope): SessionCallBinding;
+}
 
 /**
  * 局部动作解析器委托函数契约（仅限当前包内部动作）。

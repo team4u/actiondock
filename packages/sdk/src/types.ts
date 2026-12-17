@@ -577,6 +577,119 @@ export interface ProcessAPI {
 
 
 /**
+ * 跨调用资源租约视图。
+ */
+export interface LeaseView {
+  /** 不可预测的租约标识，由动作作为业务会话标识返回给调用方 */
+  leaseId: string;
+  /** 租约绑定的受管进程标识 */
+  processId: string;
+  /** 租约创建时间（UTC ISO 8601 格式） */
+  createdAt: string;
+  /** 租约到期时间（UTC ISO 8601 格式），不会晚于资源寿命硬上限 */
+  expiresAt: string;
+  /** 资源自身寿命硬上限到期时间（UTC ISO 8601 格式），资源无寿命上限时缺省 */
+  lifetimeDeadline?: string;
+}
+
+/**
+ * 获取租约输入参数。
+ */
+export interface LeaseAcquireInput {
+  /** 已由当前调用经 ctx.process.start 创建并处于运行态的受管进程标识 */
+  processId: string;
+  /** 租约时长（如 "15m"、"30s"、"500ms" 或纯数字毫秒），必须为正的有限时长 */
+  ttl: string;
+}
+
+/**
+ * 续期租约输入参数。
+ */
+export interface LeaseRenewInput {
+  /** 目标租约标识，缺省时取当前调用续用的会话 */
+  leaseId?: string;
+  /** 续期时长，格式与获取租约一致 */
+  ttl: string;
+}
+
+/**
+ * 续期租约返回结果。
+ */
+export interface LeaseRenewResult extends LeaseView {
+  /** 本次续期是否被资源寿命硬上限截断 */
+  cappedByLifetime: boolean;
+}
+
+/**
+ * 租约终止原因。
+ */
+export type LeaseEndReason =
+  | "released"
+  | "expired"
+  | "process-exited"
+  | "process-failed"
+  | "revoked"
+  | "host-shutdown";
+
+/**
+ * 释放租约输入参数。
+ */
+export interface LeaseReleaseInput {
+  /** 目标租约标识 */
+  leaseId: string;
+  /** 等待在用操作结束的最长时限（毫秒），缺省由宿主决定 */
+  graceMs?: number;
+}
+
+/**
+ * 释放租约返回结果。
+ */
+export interface LeaseReleaseResult {
+  /** 目标租约标识 */
+  leaseId: string;
+  /** 租约终止原因 */
+  reason: LeaseEndReason;
+  /** 资源是否已真实到达终态；停止失败时为 false，诊断由宿主保留 */
+  released: boolean;
+}
+
+/**
+ * 宿主验明续用请求后注入当前调用的只读会话引用。
+ */
+export interface LeaseSession {
+  /** 当前会话的租约标识 */
+  readonly leaseId: string;
+  /** 当前会话绑定的受管进程标识 */
+  readonly processId: string;
+  /** 当前会话到期时间（UTC ISO 8601 格式） */
+  readonly expiresAt: string;
+}
+
+/**
+ * 跨调用资源运行时能力接口。
+ * 由宿主实现并按已验明的调用身份装配，动作只能经此取得、续期与释放租约。
+ */
+export interface RuntimeAPI {
+  /** 当前调用续用的会话；创建会话的调用没有该引用 */
+  readonly session?: Readonly<LeaseSession>;
+  /**
+   * 为当前调用创建的运行态受管进程取得租约
+   * @param input 进程标识与租约时长
+   */
+  acquireLease(input: LeaseAcquireInput): Promise<LeaseView>;
+  /**
+   * 续期有效租约，不突破资源寿命硬上限
+   * @param input 租约标识与续期时长
+   */
+  renewLease(input: LeaseRenewInput): Promise<LeaseRenewResult>;
+  /**
+   * 释放租约并清理资源，重复释放只清理一次
+   * @param input 租约标识与可选等待时限
+   */
+  releaseLease(input: LeaseReleaseInput): Promise<LeaseReleaseResult>;
+}
+
+/**
  * Action 调用选项配置。
  */
 export interface ActionInvokeOptions {
@@ -637,6 +750,8 @@ export interface ActionContext {
     rootId: string;
     parentId?: string;
   };
+  /** 跨调用资源运行时能力；宿主未提供或一次性执行环境缺省 */
+  runtime?: RuntimeAPI;
 }
 
 /**
