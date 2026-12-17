@@ -452,6 +452,16 @@ describe("PackagesReloader 共享执行校验入口", () => {
       assert.equal(existsSync(pkg.marker), false, "校验失败不得加载或执行");
       assert.equal(dispatched, 0);
 
+      // 不存在的动作：拒绝且不触发按包加载
+      const missingAction = await expectRejection(
+        acceptThrough(reloader, instanceId, { target: valid, packageId: "pkg.gate", actionId: "missing" }, runInDispatch)
+      );
+      assert.equal(missingAction.code, "ACTION_NOT_FOUND");
+      assert.equal(missingAction.details.phase, "control");
+      assert.deepEqual(workerExecutor.listActivePackageIds(), []);
+      assert.equal(existsSync(pkg.marker), false);
+      assert.equal(dispatched, 0);
+
       // 版本巡检落后：磁盘已是新版本，入口在受理前定向刷新并按新版本执行
       bumpVersion(pkg.dir, "1.2.0");
       writeFileSync(

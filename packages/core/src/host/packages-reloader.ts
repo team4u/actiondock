@@ -28,6 +28,7 @@ import { type Clock, SystemClock } from "../storage/clock";
 import {
   ActionDockError,
   ACTION_CANCELLED,
+  ACTION_NOT_FOUND,
   ACTION_PACKAGE_VERSION_CONFLICT,
   INVALID_ARGUMENT,
   MANIFEST_NOT_FOUND,
@@ -1624,6 +1625,17 @@ export class PackagesReloader {
         },
         undefined,
         hint
+      );
+    }
+
+    // 动作必须在登记清单中存在：不存在的动作不得触发按包加载
+    if (!state.projectConfig.actions?.[actionId]) {
+      throw new ActionDockError(
+        ACTION_NOT_FOUND,
+        `Action '${actionId}' not found in package '${packageId}'`,
+        { phase: "control", packageId, actionId },
+        undefined,
+        `Run 'ad describe ${packageId}' to inspect the actions declared by the registered package.`
       );
     }
 
