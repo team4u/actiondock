@@ -158,6 +158,7 @@ export interface SharedExecutionRequest {
  * 共享执行受理结果：本次执行固定使用的包代次与校验通过的版本、摘要。
  */
 export interface SharedExecutionAcceptance {
+  /** 本次执行固定使用的运行时登记身份代次（与运行记录的 generationId 一致） */
   generationId: string;
   version: string;
   manifestDigest: string;

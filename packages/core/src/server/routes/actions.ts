@@ -6,6 +6,7 @@ import { isLoopbackHost } from "../../utils";
 import {
   ACTION_PACKAGE_VERSION_CONFLICT,
   ActionDockError,
+  ACTION_CANCELLED,
   ACTION_EXECUTION_ERROR,
   ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
@@ -233,6 +234,8 @@ const EXECUTION_ERROR_HTTP_STATUS: Record<string, number> = {
   [EXECUTION_CONCURRENCY_LIMIT]: 429,
   [SERVICE_CLOSED]: 503,
   [ACTION_TIMEOUT]: 504,
+  // 客户端在派发前取消：沿用“客户端已关闭请求”的非标准状态码，便于日志与代理识别
+  [ACTION_CANCELLED]: 499,
   [PACKAGE_FORBIDDEN]: 403,
   [PROTOCOL_UNSUPPORTED]: 501,
   [PACKAGE_ID_CONFLICT]: 409,
