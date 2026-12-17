@@ -228,6 +228,24 @@ describe("resolveSharedServer against a loopback shared instance", () => {
     await manual.stop();
   });
 
+  it("points at a custom data directory instead of an upgrade when the installed version itself lacks the capability", async () => {
+    const { home } = makeHome();
+    const current = await startMockShared({ home, capabilities: {} });
+    await assert.rejects(
+      resolveSharedServer({ mode: "ensure", customHome: home, requireSharedExecution: true }),
+      (err: any) =>
+        err?.code === "PROTOCOL_UNSUPPORTED" &&
+        err?.details?.version === CLI_VERSION &&
+        /custom data directory/.test(err?.hint ?? "") &&
+        !/Upgrade/.test(err?.hint ?? "")
+    );
+    await assert.rejects(
+      resolveSharedServer({ mode: "connect", customHome: home, requireSharedExecution: true }),
+      (err: any) => err?.code === "PROTOCOL_UNSUPPORTED"
+    );
+    await current.stop();
+  });
+
   it("ensure requests alignment for an auto-started older stable version and switches to the ready replacement", async () => {
     const { home } = makeHome();
     const old = await startMockShared({
