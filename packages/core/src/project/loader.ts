@@ -15,7 +15,13 @@ import {
   PLAYBOOK_NOT_FOUND,
   PROJECT_CONFIG_NOT_FOUND,
 } from "../errors";
-import { loadManifest, loadManifestAsync, ACTION_ID_REGEX, PLAYBOOK_ID_REGEX } from "./manifest";
+import {
+  assertManifestDeclarations,
+  loadManifest,
+  loadManifestAsync,
+  ACTION_ID_REGEX,
+  PLAYBOOK_ID_REGEX,
+} from "./manifest";
 import { assertValidConfigDeclarations } from "./config-declarations";
 import { ALLOWED_INSTALLERS, detectLockfileInstaller } from "./installer-detection";
 import { runPackageManager } from "./package-manager";
@@ -112,6 +118,8 @@ export async function loadProjectConfigAsync(projectRoot: string): Promise<Proje
 function parseProjectConfigContent(content: string, projectRoot: string): ProjectConfig {
   try {
     const parsed = JSON.parse(content);
+    // 与 loadManifest 共用同一版本与策略声明校验：目录查找、前台与 Worker 装载不得出现不同校验路径
+    assertManifestDeclarations(parsed, `actiondock.json at ${projectRoot}`);
     const isScoped = /^@[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(parsed.id);
     if (!parsed.id || typeof parsed.id !== "string" || (!PACKAGE_ID_REGEX.test(parsed.id) && !isScoped)) {
       throw new ActionDockError(

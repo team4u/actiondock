@@ -53,6 +53,7 @@ import {
 } from "../client";
 import { isRemoteStateKeyNotFound, wrapRemoteError } from "./remote-errors";
 import { streamRemoteEvents } from "./sse-stream";
+import { readRemoteExecutionPolicy } from "../package/static-index";
 import { isTerminalRunStatus, type RunsRetentionPolicy, type StateEntry, type TerminalRunStatus } from "../storage/types";
 import {
   ACTIONDOCK_PROTOCOL_VERSION,
@@ -124,6 +125,11 @@ function isRemoteRunNotFound(err: any): boolean {
   return code === "RUN_NOT_FOUND" || code === "NOT_FOUND" || err?.status === 404;
 }
 
+/** 远端列表条目的动作引用：短名配合所属包拼成完全限定名，供远端投影错误定位。 */
+function remoteSummaryRef(item: { id: string; packageId?: string }): string {
+  return item.packageId && !item.id.includes("/") ? `${item.packageId}/${item.id}` : item.id;
+}
+
 /** 构造远端发现端口（协议版本校验、列表拉取与过滤）。 */
 export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
   return {
@@ -168,6 +174,8 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
         inputSchema: item.inputSchema,
         outputSchema: item.outputSchema,
         packageId: item.packageId,
+        // 远端执行策略经边界校验入口转发：旧服务缺字段为 undefined，残缺或非法值抛 PROTOCOL_UNSUPPORTED
+        ...readRemoteExecutionPolicy(item, remoteSummaryRef(item)),
       }));
 
       if (opts?.prefix) {
@@ -182,7 +190,8 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
     async describeAction(ref: ActionRef | string): Promise<ActionSpec> {
       self.assertNotClosed();
       const parsed = parseActionRefLoose(ref);
-      const raw = await fetchRemoteActionShow(self.serverUrl, formatActionRef(parsed), self.token, self.transportOptions());
+      const actionRef = formatActionRef(parsed);
+      const raw = await fetchRemoteActionShow(self.serverUrl, actionRef, self.token, self.transportOptions());
 
       return {
         id: raw.id,
@@ -195,6 +204,8 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
         entry: raw.entry,
         filePath: raw.filePath,
         packageId: raw.packageId ?? parsed.packageId,
+        // 远端执行策略经边界校验入口转发：旧服务缺字段为 undefined，残缺或非法值抛 PROTOCOL_UNSUPPORTED
+        ...readRemoteExecutionPolicy(raw, actionRef),
       };
     },
 
