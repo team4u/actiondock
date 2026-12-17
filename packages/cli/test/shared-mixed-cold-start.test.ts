@@ -205,6 +205,21 @@ async function until<T>(read: () => Promise<T | undefined> | T | undefined, time
   throw new Error("Timed out waiting for condition");
 }
 
+/** 有界等待：超时即失败，不用长时间休眠替代事件等待。 */
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fixture(t: TestContext, prefix: string): Promise<Fixture> {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const home = join(dir, "home");
@@ -371,9 +386,10 @@ test("冷启动持锁的等待者被 Ctrl-C 取消后不提交业务请求，实
   await stopShared(home);
 });
 
-test("等待启动锁的调用者被 Ctrl-C 取消不伤锁与其他等待者", { timeout: 120_000 }, async (t) => {
+test("等待启动锁的调用者被 Ctrl-C 取消后及时退出，不伤锁与其他等待者", { timeout: 120_000 }, async (t) => {
   const fx = await fixture(t, "ad-mixed-cancel-waiter-");
   const { dir, home, pkg } = fx;
+  const lockPath = resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home);
 
   // 测试进程持有启动锁，模拟另一进程正在拉起实例：持锁期间不可能有就绪实例
   const lock = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home });
@@ -394,23 +410,24 @@ test("等待启动锁的调用者被 Ctrl-C 取消不伤锁与其他等待者", 
   await delay(1_200);
   assert.equal(cancelledProc.child.exitCode, null, cancelledProc.stderr());
   assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
-  assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), true);
+  assert.equal(existsSync(lockPath), true);
 
+  // 持锁期间被取消的等待者必须已经退出：等锁退避可取消，不残留计时器，也不等待获取超时
   cancelledProc.child.kill("SIGINT");
-  assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "取消的等待者没有拉起实例");
-  assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), true, "取消没有破坏其他进程持有的锁");
-
-  // 不等待被取消进程退出就释放锁：被放弃的锁获取若稍后成功必须立即释放，不得阻塞其他等待者或留下残锁
-  await release();
-  const [cancelled, keeperResult, init] = await Promise.all([cancelledProc.exited, keeper.exited, bridge.initialize(1)]);
+  const cancelled = await withTimeout(cancelledProc.exited, 8_000, "cancelled lock waiter did not exit while the startup lock was still held");
   assert.equal(cancelled.code, SIGINT_EXIT_CODE, cancelled.stderr);
   assert.ok(!cancelled.stdout.includes("runId"), cancelled.stdout);
+  assert.equal(existsSync(lockPath), true, "取消没有破坏其他进程持有的锁");
+  assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "取消的等待者没有拉起实例");
+
+  await release();
+  const [keeperResult, init] = await Promise.all([keeper.exited, bridge.initialize(1)]);
   assert.equal(init.error, undefined, init.error?.message);
   const record = await assertSingleReadyInstance(home);
   const payload = json<any>(keeperResult);
   assert.equal(payload.data.pid, record.pid);
   assert.deepEqual(executionMarks(pkg).map((mark) => mark.tag), ["keeper"]);
-  assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false, "启动结束后锁已释放");
+  assert.equal(existsSync(lockPath), false, "启动结束后锁已释放");
   await bridge.close();
   await stopShared(home);
 });
@@ -441,6 +458,9 @@ test("自定义数据目录的实例不发布共享执行能力：ad run --share
   assert.equal(error.code, "PROTOCOL_UNSUPPORTED");
   assert.equal(error.details.phase, "control");
   assert.match(error.message, /not sent|No action was submitted/);
+  // 同安装版本缺能力的指引指向自定义数据目录与停机重启，而不是误导性的升级提示
+  assert.match(error.hint ?? "", /custom data directory.*ad serve stop/s);
+  assert.doesNotMatch(error.hint ?? "", /Upgrade ActionDock/);
   assert.deepEqual(executionMarks(pkg), []);
   const probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
   assert.equal(probe.state, "ready");
