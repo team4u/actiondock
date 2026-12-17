@@ -20,17 +20,14 @@ import {
 } from "@actiondock/core/server";
 
 /**
- * 第三阶段验收：真实共享实例上的 MCP 会话。
- *
- * 待激活说明：本文件依赖 @shared-host 的宿主租约接线（serve 发布 sessionLeases、open 取得租约、
- * use 与 close 验明主体与代次）与 @run-routing 的 `ad run --session`。两处最终锚点合入前，
- * 文件名不带 .test.ts 后缀，不进入测试集；合入后改名为 mcp-session-acceptance.test.ts 实跑。
+ * 第三阶段验收：真实共享实例上的 MCP 会话（宿主锚点 1cd0a0b8、CLI 锚点 9af28e03）。
  *
  * 场景：
  * - 默认视图的 MCP 客户端经 flat 工具 open 创建会话（真实受管 Node 进程，不访问网络，可安全回收）；
  * - 同一服务上 REST 与 CLI `--session` 续用同一会话，计数递增且 pid 不变；
  * - 包有新版本时租约阻止换代，续用仍落在原代次；
- * - 另一命名视图与匿名调用被拒绝且无副作用，错误可定位且不回显会话标识；
+ * - 另一命名视图与匿名调用被拒绝且无副作用：跨主体按不存在同报 NOT_FOUND 防枚举，匿名由鉴权先拒绝，
+ *   错误可定位且不回显会话标识；
  * - 关闭后会话不能续用，进程真实退出。
  */
 
@@ -266,7 +263,7 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
   });
 
-  it("默认视图的 MCP 会话可经 REST 与 CLI 续用，其他视图与匿名被拒绝且无副作用，关闭后不能续用", async () => {
+  it("默认视图的 MCP 会话可经 REST 与 CLI 续用，其他视图与匿名被拒绝且无副作用，关闭后不能续用", { timeout: 90_000 }, async () => {
     const health = (await (await fetch(`${baseUrl}/health`, { headers: { Authorization: `Bearer ${defaultToken}` } })).json()) as {
       capabilities?: Record<string, unknown>;
     };
@@ -325,13 +322,31 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     const reload = await runCli(["serve", "reload", LOCAL_SHARED_SERVER_NAME, "--json"], { cwd: tempDir, customHome: fakeHome });
     assert.strictEqual(reload.exitCode, 0, reload.stderr);
     assert.strictEqual((JSON.parse(reload.stdout) as { ok: boolean }).ok, true, reload.stdout);
+    const status = JSON.parse((await runCli(["serve", "status", "--json"], { cwd: tempDir, customHome: fakeHome })).stdout) as {
+      leases: { active: number };
+      pendingUpdates: Array<{ packageId: string }>;
+    };
+    assert.strictEqual(status.leases.active, 1);
+    assert.deepStrictEqual(status.pendingUpdates.map((item) => item.packageId), [PACKAGE_ID], "有效租约把换代记为待更新");
+
+    // 待换代期间：REST 续用与本地已是新版本的 CLI --session 续用都经宿主校验落在原代次与原进程
     const afterReload = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "after-reload", cursor }, sessionId });
     assert.strictEqual(afterReload.json.ok, true, JSON.stringify(afterReload.json));
     assert.strictEqual(afterReload.json.data!.count, 3);
     assert.strictEqual(afterReload.json.data!.pid, sessionPid);
     cursor = afterReload.json.data!.cursor as string;
+    const cliAfterReload = await runCli(
+      ["run", `${PACKAGE_ID}/use`, "--session", sessionId, "--shared", "--json", "--input", JSON.stringify({ line: "cli-after-reload", cursor })],
+      { cwd: tempDir, customHome: fakeHome }
+    );
+    assert.strictEqual(cliAfterReload.exitCode, 0, cliAfterReload.stderr);
+    const cliAfterReloadJson = JSON.parse(cliAfterReload.stdout) as ExecutionEnvelope;
+    assert.strictEqual(cliAfterReloadJson.ok, true, cliAfterReload.stdout);
+    assert.strictEqual(cliAfterReloadJson.data!.count, 4);
+    assert.strictEqual(cliAfterReloadJson.data!.pid, sessionPid);
+    cursor = cliAfterReloadJson.data!.cursor as string;
 
-    // 另一命名视图持有不同主体：续用被拒且不回显会话标识
+    // 另一命名视图持有不同主体：按不存在同报 NOT_FOUND 防枚举，不回显会话标识
     const otherView = new McpHttpClient(`${baseUrl}/views/${OTHER_VIEW.name}/mcp`, OTHER_VIEW.token);
     await otherView.initialize();
     const otherTools = (await otherView.request("tools/list")).tools as Array<{ name: string }>;
@@ -339,8 +354,9 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     const otherUse = parseToolResult(await otherView.request("tools/call", { name: "use", arguments: { line: "ops", cursor, sessionId } }));
     errorTexts.push(JSON.stringify(otherUse));
     assert.strictEqual(otherUse.ok, false);
-    assert.strictEqual(otherUse.error!.code, "ACCESS_DENIED");
-    assert.strictEqual(typeof otherUse.error!.details?.reason, "string");
+    assert.strictEqual(otherUse.error!.code, "NOT_FOUND");
+    assert.strictEqual(otherUse.error!.details?.reason, "session-not-found");
+    assert.strictEqual(otherUse.error!.details?.sessionRole, "use");
 
     // 匿名调用在鉴权层被拒，到不了会话逻辑
     const anonymous = await restRun(baseUrl, undefined, `${PACKAGE_ID}/use`, { input: { line: "anon", cursor }, sessionId });
@@ -350,7 +366,7 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     // 被拒的两次续用没有副作用：计数只前进一次
     const nextUse = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "legit", cursor }, sessionId });
     assert.strictEqual(nextUse.json.ok, true, JSON.stringify(nextUse.json));
-    assert.strictEqual(nextUse.json.data!.count, 4);
+    assert.strictEqual(nextUse.json.data!.count, 5);
     cursor = nextUse.json.data!.cursor as string;
 
     // 关闭会话：进程真实停止，之后不能续用
@@ -363,13 +379,21 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     const useAfterClose = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "late", cursor }, sessionId });
     errorTexts.push(JSON.stringify(useAfterClose.json));
     assert.strictEqual(useAfterClose.json.ok, false);
-    assert.strictEqual(useAfterClose.json.error!.code, "NOT_FOUND");
-    assert.strictEqual(useAfterClose.json.error!.details?.reason, "session-closed");
+    assert.strictEqual(useAfterClose.json.error!.code, "INVALID_STATE");
+    assert.strictEqual(useAfterClose.json.error!.details?.reason, "released");
 
     const mcpUseAfterClose = parseToolResult(await mcp.request("tools/call", { name: "use", arguments: { line: "late", cursor, sessionId } }));
     errorTexts.push(JSON.stringify(mcpUseAfterClose));
     assert.strictEqual(mcpUseAfterClose.ok, false);
-    assert.strictEqual(mcpUseAfterClose.error!.code, "NOT_FOUND");
+    assert.strictEqual(mcpUseAfterClose.error!.code, "INVALID_STATE");
+    assert.strictEqual(mcpUseAfterClose.error!.details?.reason, "released");
+
+    // 对当前主体不存在的会话：按不存在拒绝且不回显
+    const bogus = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "late", cursor }, sessionId: "lease-bogus-xyz" });
+    errorTexts.push(JSON.stringify(bogus.json));
+    assert.strictEqual(bogus.json.ok, false);
+    assert.strictEqual(bogus.json.error!.code, "NOT_FOUND");
+    assert.ok(!JSON.stringify(bogus.json).includes("lease-bogus-xyz"));
     spawnedSessionPid = undefined;
 
     for (const text of errorTexts) {
