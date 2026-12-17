@@ -221,6 +221,7 @@ export async function resolveLocalExecutionDecision(
         signal: args.signal,
         deadline: args.deadline,
         onNotice: args.onNotice,
+        sessionId: args.sessionId,
       });
       return { kind: "shared", policy, connection, identity };
     }
@@ -246,6 +247,7 @@ export async function resolveLocalExecutionDecision(
         customHome: args.customHome,
         signal: args.signal,
         deadline: args.deadline,
+        sessionId: args.sessionId,
       });
       return { kind: "shared", policy, connection, identity };
     } catch (err) {

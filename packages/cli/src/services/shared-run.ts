@@ -96,6 +96,11 @@ const OFFLINE_INSTANCE_HINT =
   "Persisted run records of a registered package on the default data directory can still be read with " +
   "'ad runs show <runId> --profile local -P <package-id>'; cancellation must be sent to the online instance holding the run.";
 
+/** 会话续用的缺实例提示：会话不跨实例重启或替换存活，只能重新打开，没有可反查的持久化记录。 */
+const OFFLINE_SESSION_HINT =
+  "Session continuation requires the online instance that holds the session; sessions do not survive an instance restart or replacement. " +
+  "Start the instance (for example 'ad serve --shared') and open a new session before continuing.";
+
 /**
  * 解析显式共享目标：`ensure` 允许版本对齐与冷启动（仅 `ad run --shared`），
  * `connect` 只连接已有实例（`ad runs * --shared`，不启动、不升级、不重发）。
@@ -110,6 +115,8 @@ export async function resolveSharedRunTarget(args: {
   /** 所有等待共用的截止时间（epoch 毫秒） */
   deadline?: number;
   onNotice?: (message: string) => void;
+  /** 续用会话时缺席提示改为重新打开会话，不引导反查持久化运行记录 */
+  sessionId?: string;
 }): Promise<SharedServerConnection> {
   try {
     return await resolveSharedServer({
@@ -131,7 +138,7 @@ export async function resolveSharedRunTarget(args: {
         original.message,
         original.details,
         undefined,
-        `${original.hint || "This command only connects to an existing instance."} ${OFFLINE_INSTANCE_HINT}`
+        `${original.hint || "This command only connects to an existing instance."} ${args.sessionId ? OFFLINE_SESSION_HINT : OFFLINE_INSTANCE_HINT}`
       );
     }
     throw err;

@@ -148,6 +148,10 @@ it("--session 在实例缺席时报告不可用，不冷启动也不改投前台
   assert.equal(explicit.exitCode, 1);
   assert.equal(errorOf(explicit).code, "UPSTREAM_UNAVAILABLE");
   assert.equal(errorOf(explicit).details.reason, "absent");
+  // 会话续用的缺席指引是重新打开会话，不引导反查持久化运行记录
+  const hint = JSON.parse(explicit.stdout.toString("utf8")).hint;
+  assert.match(hint, /sessions do not survive an instance restart/);
+  assert.doesNotMatch(hint, /ad runs show <runId> --profile local/);
   // required 动作隐式路由同样只连接，不因会话请求冷启动
   const implicit = await workspace.runInproc(["run", "demo.session/click", "--session", SESSION, "--json"]);
   assert.equal(implicit.exitCode, 1);

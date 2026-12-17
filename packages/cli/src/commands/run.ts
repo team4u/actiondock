@@ -972,6 +972,7 @@ async function executeSharedAction(args: {
       : await resolveSharedTargetFromOptions(options, context, sessionId ? "connect" : "ensure", {
           signal: deadline.signal,
           deadline: deadline.deadline,
+          sessionId,
           onNotice: (message) => {
             if (!options.json) {
               writeStderr(message, context);
