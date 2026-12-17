@@ -65,6 +65,7 @@ import {
 import type { CliContext } from "../types";
 import {
   applyTargetOptions,
+  assertSharedCredentialOptions,
   assertSharedTargetOptions,
   getEffectiveOptions,
   resolveInput,
@@ -735,6 +736,8 @@ export async function executeAction(
           signal: deadline.signal,
           deadline: deadline.deadline,
           sessionId: options.session,
+          asyncSubmission: Boolean(options.async),
+          assertImplicitSharedSelection: () => assertSharedCredentialOptions(options, "implicit"),
           onRoutingContext: (routingContext) => {
             Object.assign(routingDetails, routingContext);
           },

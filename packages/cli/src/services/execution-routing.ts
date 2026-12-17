@@ -51,6 +51,10 @@ export interface LocalExecutionDecisionArgs {
   onRoutingContext?: (context: Record<string, unknown>) => void;
   /** 续用已有会话：只连接已有实例，不触发冷启动或版本对齐 */
   sessionId?: string;
+  /** 显式 --async：direct 与 prefer 的异步提交必须显式 --shared，不因实例在线状态改变受理 */
+  asyncSubmission?: boolean;
+  /** 隐式选中共享实例前的凭据互斥校验（required 在 ensure 之前，prefer 在 connect 之前） */
+  assertImplicitSharedSelection?: () => void;
 }
 
 const DIRECT: EffectiveExecutionPolicy = { execution: "direct", source: "default" };
@@ -152,6 +156,17 @@ export async function resolveLocalExecutionDecision(
     return { kind: "local", policy };
   }
 
+  // 异步提交保持确定性：prefer 不因实例在线而隐式进入共享实例，必须显式 --shared
+  if (policy.execution === "prefer" && args.asyncSubmission) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Action '${args.targetRef}' runs in the foreground by default (execution: prefer${policy.source === "package" ? ", declared on the package" : ""}). Asynchronous submission requires an explicit persistent host.`,
+      { phase: "control", packageId, actionId, execution: policy.execution, executionSource: policy.source },
+      undefined,
+      "Add --shared to submit on the shared instance, or select a server with --profile <name> or --server <url>."
+    );
+  }
+
   if (args.hasCustomDataDir) {
     if (policy.execution === "prefer") {
       return { kind: "local", policy };
@@ -189,8 +204,9 @@ export async function resolveLocalExecutionDecision(
     }
     routingContext.packageId = identity.packageId;
     args.onRoutingContext?.({ ...routingContext });
-
     if (policy.execution === "required") {
+      // 隐式选中共享实例：显式远端凭据在 ensure/启动之前按显式 --shared 同口径拒绝
+      args.assertImplicitSharedSelection?.();
       // 会话续用只连接已有实例：缺席由 connect 报告，不冷启动也不对齐
       const connection = await resolveSharedRunTarget({
         mode: args.sessionId ? "connect" : "ensure",
@@ -215,6 +231,8 @@ export async function resolveLocalExecutionDecision(
       throw sharedServerBlockedError(LOCAL_SHARED_SERVER_NAME, probe);
     }
     try {
+      // 隐式选中共享实例：显式远端凭据在 connect 之前按显式 --shared 同口径拒绝
+      args.assertImplicitSharedSelection?.();
       // connect 不对齐：就绪实例直接复用，排空时在剩余预算内等待替换实例，能力缺失在发送前拒绝
       const connection = await resolveSharedRunTarget({
         mode: "connect",

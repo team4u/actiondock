@@ -73,6 +73,7 @@ interface PolicyFixture {
 async function fixture(
   t: TestContext,
   options: {
+    prefix?: string;
     link?: boolean;
     schemaVersion?: number;
     execution?: Policy;
@@ -82,7 +83,7 @@ async function fixture(
   } = {}
 ): Promise<PolicyFixture> {
   const workspace = createCliWorkspace({
-    prefix: "ad-run-policy-",
+    prefix: options.prefix ?? "ad-run-policy-",
     withHome: true,
     linkNodeModules: true,
   });
@@ -270,15 +271,60 @@ it("required 配自定义数据目录时在启动前拒绝并提示独立服务"
   assert.ok(!existsSync(join(serversDir(workspace), "local-shared.lock")));
 });
 
+it("prefer 的异步提交保持确定性：不因实例在线而隐式进入共享实例", async (t) => {
+  const { workspace, instance, dir } = await fixture(t);
+  instance.reply = (_req, res) => {
+    res.writeHead(202, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, runId: "run-prefer-async", status: "running" }));
+  };
+  const implicit = await workspace.runInproc(["run", "demo.policy/ping", "--async", "--json"], { cwd: workspace.home });
+  assert.equal(implicit.exitCode, 2);
+  const error = errorOf(implicit);
+  assert.equal(error.code, "INVALID_ARGUMENT");
+  assert.equal(error.details.execution, "prefer");
+  assert.equal(error.details.executionSource, "package");
+  assert.match(JSON.parse(implicit.stdout.toString("utf8")).hint, /Add --shared/);
+  assert.deepEqual(instance.requests, [], "拒绝发生在探测之前");
+  assert.equal(executions(dir), 0);
+  // 显式 --shared 才受理
+  const explicit = await workspace.runInproc(["run", "demo.policy/ping", "--shared", "--async", "--json"], { cwd: workspace.home });
+  assert.equal(explicit.exitCode, 0, explicit.stderr.toString());
+  assert.equal(JSON.parse(explicit.stdout.toString("utf8")).status, "running");
+});
+
+it("隐式选中共享实例时显式远端凭据按显式 --shared 同口径拒绝，required 在启动前拒绝", async (t) => {
+  const absent = await fixture(t, { record: "absent", prefix: "ad-run-policy-cred-" });
+  const required = await absent.workspace.runInproc(["run", "demo.policy/must", "--token", "secret-token", "--json"]);
+  assert.equal(required.exitCode, 2);
+  const error = errorOf(required);
+  assert.equal(error.code, "INVALID_ARGUMENT");
+  assert.match(error.message, /--token cannot be combined with the shared instance selected by the action's execution policy/);
+  assert.ok(!required.stdout.toString().includes("secret-token"));
+  assert.ok(!existsSync(join(serversDir(absent.workspace), "local-shared.lock")), "required 在 ensure 之前拒绝");
+  assert.ok(!existsSync(resolveServerRecordPath("local-shared", absent.workspace.home!)));
+
+  const online = await fixture(t, { prefix: "ad-run-policy-cred-" });
+  const prefer = await online.workspace.runInproc(["run", "demo.policy/ping", "--insecure", "--json"], { cwd: online.workspace.home });
+  assert.equal(prefer.exitCode, 2);
+  assert.match(errorOf(prefer).message, /--insecure cannot be combined/);
+  assert.equal(sharedPosts(online.instance).length, 0);
+  // 前台路径不选中共享实例：凭据仍按原行为忽略，不改投也不报错
+  const foreground = await online.workspace.runInproc(["run", "demo.policy/isolated", "--token", "ignored", "--json"]);
+  assert.equal(foreground.exitCode, 0, foreground.stderr.toString());
+});
+
 it("前台目标的 --async 仍被拒绝并提示可用的常驻目标选项", async (t) => {
   const { workspace, instance } = await fixture(t, { record: "absent" });
-  for (const ref of ["demo.policy/isolated", "demo.policy/ping"]) {
-    const proc = await workspace.runInproc(["run", ref, "--async", "--json"]);
-    assert.equal(proc.exitCode, 1, ref);
-    assert.equal(errorOf(proc).code, "EXECUTION_FAILURE");
-    assert.match(errorOf(proc).message, /Async execution requires a long-running ActionDock server/);
-    assert.match(errorOf(proc).message, /--shared/);
-  }
+  const direct = await workspace.runInproc(["run", "demo.policy/isolated", "--async", "--json"]);
+  assert.equal(direct.exitCode, 1);
+  assert.equal(errorOf(direct).code, "EXECUTION_FAILURE");
+  assert.match(errorOf(direct).message, /Async execution requires a long-running ActionDock server/);
+  assert.match(errorOf(direct).message, /--shared/);
+  // prefer 缺席时同样不隐式进入前台异步，确定性拒绝口径与在线时一致
+  const prefer = await workspace.runInproc(["run", "demo.policy/ping", "--async", "--json"]);
+  assert.equal(prefer.exitCode, 2);
+  assert.equal(errorOf(prefer).code, "INVALID_ARGUMENT");
+  assert.match(JSON.parse(prefer.stdout.toString("utf8")).hint, /Add --shared/);
   assert.deepEqual(instance.requests, []);
 });
 
