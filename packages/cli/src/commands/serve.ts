@@ -41,6 +41,9 @@ import {
   type EffectiveServerPolicy,
   type McpDelegateContext,
   type ReloadMode,
+  type SharedExecutionAcceptance,
+  type SharedExecutionGate,
+  type SharedExecutionRequest,
   type ServerOptions,
   type ServerTlsOptions,
   type ServerViewOptions,
@@ -1112,29 +1115,25 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         // 共享执行校验入口：仅回环本机共享服务、默认数据目录且具备换代器时装配；
         // 自定义数据目录无法证明与调用方同源，不发布 sharedExecution 能力。
         const sharedExecutionEnabled = Boolean(isShared && reloader && !effectiveDataDir);
-        const sharedExecution = sharedExecutionEnabled && reloader
-          ? (() => {
-              const gate = reloader.createSharedExecutionGate(instanceId);
-              return {
-                async accept<T>(
-                  request: Parameters<typeof gate.accept<T>>[0],
-                  dispatch: (acceptance: { generationId: string; version: string; manifestDigest: string }) => Promise<T>
-                ): Promise<T> {
-                  sharedPreparations += 1;
-                  idleTracker.setActiveRuns((hostInstance?.activeRunsCount ?? 0) + sharedPreparations);
-                  try {
-                    return await gate.accept(request, dispatch);
-                  } finally {
-                    sharedPreparations -= 1;
-                    idleTracker.setActiveRuns((hostInstance?.activeRunsCount ?? 0) + sharedPreparations);
-                    if (sharedPreparations === 0 && (hostInstance?.activeRunsCount ?? 0) === 0) {
-                      restarter?.onRunsSettled();
-                    }
-                  }
-                },
-              };
-            })()
-          : undefined;
+        let sharedExecution: SharedExecutionGate | undefined;
+        if (sharedExecutionEnabled && reloader) {
+          const gate = reloader.createSharedExecutionGate(instanceId);
+          sharedExecution = {
+            async accept<T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>): Promise<T> {
+              sharedPreparations += 1;
+              idleTracker.setActiveRuns((hostInstance?.activeRunsCount ?? 0) + sharedPreparations);
+              try {
+                return await gate.accept(request, dispatch);
+              } finally {
+                sharedPreparations -= 1;
+                idleTracker.setActiveRuns((hostInstance?.activeRunsCount ?? 0) + sharedPreparations);
+                if (sharedPreparations === 0 && (hostInstance?.activeRunsCount ?? 0) === 0) {
+                  restarter?.onRunsSettled();
+                }
+              }
+            },
+          };
+        }
 
         const policyOptions = {
           token, enableManagement, enableMcp, views: viewsConfig,

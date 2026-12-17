@@ -493,12 +493,20 @@ async function executeSyncRun(
       origin,
     };
     // 共享路径先经校验入口取得票据（固定代次），再在调度之外等待终态；普通路径保持原同步调用
-    const result = args.sharedRequest
-      ? await (await acceptThroughSharedGate(ctx, args.sharedRequest, () =>
-          service.execution.start(actionRefObj, args.input, options))).result!
-      : await service.execution.run(actionRefObj, args.input, options);
-
-    return jsonResponse(result, result.ok ? 200 : executionHttpStatus(result.error?.code), corsHeaders);
+    if (!args.sharedRequest) {
+      const result = await service.execution.run(actionRefObj, args.input, options);
+      return jsonResponse(result, result.ok ? 200 : executionHttpStatus(result.error?.code), corsHeaders);
+    }
+    const ticket = await acceptThroughSharedGate(ctx, args.sharedRequest, () =>
+      service.execution.start(actionRefObj, args.input, options));
+    if (!ticket.result) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        ACTION_EXECUTION_ERROR,
+        `Execution ticket for run '${ticket.runId}' has no result Promise`
+      ), ACTION_EXECUTION_ERROR);
+    }
+    const sharedResult = await ticket.result;
+    return jsonResponse(sharedResult, sharedResult.ok ? 200 : executionHttpStatus(sharedResult.error?.code), corsHeaders);
   } catch (err) {
     return executionErrorResponse(ctx, err, ACTION_EXECUTION_ERROR);
   }

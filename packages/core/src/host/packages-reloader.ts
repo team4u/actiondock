@@ -1308,60 +1308,7 @@ export class PackagesReloader {
     this.diagnostics.delete(pkg.packageId);
     this.diagnostics.delete(pkg.packageRoot);
 
-    const actionsDir = pkg.projectConfig.actionsDir || "actions";
-    const playbooksDir = pkg.projectConfig.playbooksDir || "playbooks";
-    const watchersReused =
-      prev &&
-      prev.packageRoot === pkg.packageRoot &&
-      prev.actionsDir === actionsDir &&
-      prev.playbooksDir === playbooksDir;
-
-    if (prev && !watchersReused) {
-      this.closePackageWatchers(prev);
-    }
-
-    const nextState: ManagedPackageState = {
-      packageId: pkg.packageId,
-      packageRoot: pkg.packageRoot,
-      realPath: pkg.realPath,
-      generationId,
-      pendingLoad: false,
-      projectConfig: pkg.projectConfig,
-      version: pkg.version,
-      manifestDigest: pkg.manifestDigest,
-      actionsDigest: pkg.actionsDigest,
-      playbooksDigest: pkg.playbooksDigest,
-      hasActions: pkg.hasActions,
-      hasPlaybooks: pkg.hasPlaybooks,
-      actionsDir,
-      playbooksDir,
-      watchers: watchersReused ? prev.watchers : [],
-    };
-    this.managed.set(pkg.packageId, nextState);
-
-    if (this.reloadMode === "dev" && !watchersReused && !this.closed) {
-      this.setupPackageWatchers(nextState);
-    }
-
-    const toolsChanged = prev
-      ? prev.actionsDigest !== pkg.actionsDigest
-      : pkg.hasActions;
-    const playbooksChanged = prev
-      ? prev.playbooksDigest !== pkg.playbooksDigest
-      : pkg.hasPlaybooks;
-
-    if (toolsChanged || playbooksChanged) {
-      this.emitCatalogChange({
-        tools: toolsChanged,
-        resources: playbooksChanged,
-        prompts: playbooksChanged,
-        reason: prev ? "package-reloaded" : "package-added",
-        packageIds: [pkg.packageId],
-        timestamp: this.clock.now().toISOString(),
-      });
-    }
-
-    return { ok: true };
+    return this.publishManagedPackage(pkg, prev, { generationId, pendingLoad: false });
   }
 
   /**
@@ -1440,6 +1387,17 @@ export class PackagesReloader {
     this.diagnostics.delete(pkg.packageId);
     this.diagnostics.delete(pkg.packageRoot);
 
+    return this.publishManagedPackage(pkg, prev, { generationId, pendingLoad: true });
+  }
+
+  /**
+   * 登记受管状态、维护文件监听并按目录变化发出事件（预检换代与懒登记共用的发布尾段）。
+   */
+  private publishManagedPackage(
+    pkg: DiscoveredPackageDir,
+    prev: ManagedPackageState | undefined,
+    identity: { generationId: string; pendingLoad: boolean }
+  ): { ok: true } {
     const actionsDir = pkg.projectConfig.actionsDir || "actions";
     const playbooksDir = pkg.projectConfig.playbooksDir || "playbooks";
     const watchersReused =
@@ -1447,15 +1405,17 @@ export class PackagesReloader {
       prev.packageRoot === pkg.packageRoot &&
       prev.actionsDir === actionsDir &&
       prev.playbooksDir === playbooksDir;
+
     if (prev && !watchersReused) {
       this.closePackageWatchers(prev);
     }
-    this.managed.set(pkg.packageId, {
+
+    const nextState: ManagedPackageState = {
       packageId: pkg.packageId,
       packageRoot: pkg.packageRoot,
       realPath: pkg.realPath,
-      generationId,
-      pendingLoad: true,
+      generationId: identity.generationId,
+      pendingLoad: identity.pendingLoad,
       projectConfig: pkg.projectConfig,
       version: pkg.version,
       manifestDigest: pkg.manifestDigest,
@@ -1466,15 +1426,20 @@ export class PackagesReloader {
       actionsDir,
       playbooksDir,
       watchers: watchersReused ? prev.watchers : [],
-    });
+    };
+    this.managed.set(pkg.packageId, nextState);
+
     if (this.reloadMode === "dev" && !watchersReused && !this.closed) {
-      this.setupPackageWatchers(this.managed.get(pkg.packageId)!);
+      this.setupPackageWatchers(nextState);
     }
 
-    const toolsChanged = prev ? prev.actionsDigest !== pkg.actionsDigest : pkg.hasActions;
+    const toolsChanged = prev
+      ? prev.actionsDigest !== pkg.actionsDigest
+      : pkg.hasActions;
     const playbooksChanged = prev
       ? prev.playbooksDigest !== pkg.playbooksDigest
       : pkg.hasPlaybooks;
+
     if (toolsChanged || playbooksChanged) {
       this.emitCatalogChange({
         tools: toolsChanged,
@@ -1485,6 +1450,7 @@ export class PackagesReloader {
         timestamp: this.clock.now().toISOString(),
       });
     }
+
     return { ok: true };
   }
 
