@@ -987,7 +987,7 @@ async function assembleServerInstance(deps: {
         for (const close of [
           () => server.stop(true, remaining),
           () => options.onClose?.(),
-          () => serviceInstance.close(stopOptions),
+          () => serviceInstance.close?.(stopOptions),
         ]) {
           try {
             await close();

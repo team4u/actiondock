@@ -1142,16 +1142,18 @@ export class DefaultActionDockHost implements ActionDockHost {
     input: JsonValue,
     options: RunOptions = {}
   ): Promise<ExecutionResult> {
-    const origin = snapshotRunOrigin(options.origin);
-    const effectiveOptions = { ...options, origin };
-    this.rootRuns.assertAccepting();
-    await this.ensureInitialized();
-    this.rootRuns.assertAccepting();
-    const ticket = await this.startAction(ref, input, effectiveOptions);
+    const ticket = await this.startAction(ref, input, options);
     if (!ticket.result) {
       throw new ActionDockError(EXECUTION_FAILED, `Execution ticket for run '${ticket.runId}' has no result Promise`);
     }
     return ticket.result;
+  }
+
+  private assertAcceptingRootRuns(): void {
+    if (this.isClosed) {
+      throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed: new tasks rejected");
+    }
+    this.rootRuns.assertAccepting();
   }
 
   async startAction(
@@ -1161,12 +1163,9 @@ export class DefaultActionDockHost implements ActionDockHost {
   ): Promise<ExecutionTicket> {
     const origin = snapshotRunOrigin(options.origin);
     const effectiveOptions = { ...options, origin };
-    this.rootRuns.assertAccepting();
+    this.assertAcceptingRootRuns();
     await this.ensureInitialized();
-    this.rootRuns.assertAccepting();
-    if (this.isClosed) {
-      throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed: new tasks rejected");
-    }
+    this.assertAcceptingRootRuns();
 
     const timeoutMs = effectiveOptions.timeoutMs;
     const maxTimeoutMs = this.maxExecutionTimeMs;
