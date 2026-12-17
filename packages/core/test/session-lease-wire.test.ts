@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { after, describe, it } from "node:test";
-import { defineAction } from "@actiondock/sdk";
+import { defineAction, type RunOrigin } from "@actiondock/sdk";
 import { createMemoryHost, startTestHttpServer } from "./helpers/runtime-fixtures";
 import { createExecutionPort } from "../src/host/ports";
-import type { ActionDockHost } from "../src/host/types";
+import type { ActionDockHost, HostSessionLeaseView } from "../src/host/types";
 import { executeRemoteAction } from "../src/client/actions";
 import { createRemoteExecution, type RemoteServiceCore } from "../src/service/remote-ports";
 import type { ActionDockService } from "../src/service/types";
@@ -279,17 +279,41 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
   let sessionIds: Array<string | undefined>;
   let server: ActionDockServerInstance | undefined;
 
+  /** 宿主在业务前按真实角色与归属早拒绝：为 use 角色动作登记一份与当前运行时身份一致的租约。 */
+  function sessionLeaseFor(target: ActionDockHost): { get(leaseId: string): HostSessionLeaseView | undefined } {
+    return {
+      get(leaseId) {
+        if (leaseId !== "lease-abc123") return undefined;
+        const identity = target.getRuntime("pkg.browser")!.identity;
+        return {
+          leaseId,
+          state: "active",
+          viewName: "default",
+          processId: "proc-1",
+          owner: { tenantId: "default", principalId: "principal-a", packageInstanceId: identity.instanceId, generationId: identity.generation },
+        };
+      },
+    };
+  }
+
   async function boot(options: { sessionLeases?: boolean; sharedExecution?: SharedExecutionGate } = {}) {
     executions = 0;
     sessionIds = [];
-    host = await createMemoryHost([
-      {
-        id: "pkg.browser",
-        actions: {
-          click: defineAction({ run: () => { executions += 1; return { ok: true }; } }),
+    const leasePort = { get: (_leaseId: string): HostSessionLeaseView | undefined => undefined };
+    host = await createMemoryHost(
+      [
+        {
+          id: "pkg.browser",
+          manifestActions: { click: { entry: "", session: "use" }, ping: { entry: "" } },
+          actions: {
+            click: defineAction({ run: () => { executions += 1; return { ok: true }; } }),
+            ping: defineAction({ run: () => { executions += 1; return { ok: true }; } }),
+          },
         },
-      },
-    ]);
+      ],
+      { persistentHost: true, sessionLeases: leasePort, resolvePrincipal: () => "principal-a" }
+    );
+    Object.assign(leasePort, sessionLeaseFor(host));
     // 在宿主入口记录执行选项中的会话引用，验证端口层的校验与快照
     const originalStart = host.startAction.bind(host);
     (host as any).startAction = async (ref: any, input: any, opts: any) => {
@@ -355,7 +379,8 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
     try {
       const withSession = await post(sharedUrl, "/api/v2/actions/pkg.browser/click/run", { input: {}, sharedTarget: target, sessionId: "lease-abc123" });
       assert.equal(withSession.status, 200);
-      const plain = await post(sharedUrl, "/api/v2/actions/pkg.browser/click/run", { input: {}, sharedTarget: target });
+      // 不携带会话引用的普通动作经同一 gate 受理，请求对象上没有 sessionId 键
+      const plain = await post(sharedUrl, "/api/v2/actions/pkg.browser/ping/run", { input: {}, sharedTarget: target });
       assert.equal(plain.status, 200);
       assert.equal(gateCalls.length, 2);
       assert.equal(gateCalls[0].sessionId, "lease-abc123");
@@ -410,9 +435,33 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
 describe("宿主执行入口：会话引用校验与快照", () => {
   it("在首个 await 前快照 sessionId，非法即拒且不回显原值", async () => {
     const seen: Array<string | undefined> = [];
-    const host = await createMemoryHost([
-      { id: "pkg.snapshot", actions: { ping: defineAction({ run: () => "ok" }) } },
-    ]);
+    const host = await createMemoryHost(
+      [
+        {
+          id: "pkg.snapshot",
+          manifestActions: { ping: { entry: "", session: "use" }, plain: { entry: "" } },
+          actions: { ping: defineAction({ run: () => "ok" }), plain: defineAction({ run: () => "ok" }) },
+        },
+      ],
+      {
+        persistentHost: true,
+        sessionLeases: {
+          get: (leaseId) => ({
+            leaseId,
+            state: "active",
+            viewName: "default",
+            processId: "proc-1",
+            owner: {
+              tenantId: "default",
+              principalId: "principal-a",
+              packageInstanceId: host.getRuntime("pkg.snapshot")!.identity.instanceId,
+              generationId: host.getRuntime("pkg.snapshot")!.identity.generation,
+            },
+          }),
+        },
+        resolvePrincipal: () => "principal-a",
+      }
+    );
     const originalStart = host.startAction.bind(host);
     (host as any).startAction = async (ref: any, input: any, opts: any) => {
       seen.push(opts?.sessionId);
@@ -420,14 +469,18 @@ describe("宿主执行入口：会话引用校验与快照", () => {
     };
     const port = createExecutionPort(host, async () => {});
 
-    const opts: { sessionId?: string } = { sessionId: "lease-original" };
+    // 会话主体来自已验证的运行来源（无来源的匿名调用不能续用）
+    const opts: { sessionId?: string; origin?: RunOrigin } = {
+      sessionId: "lease-original",
+      origin: { channel: "http", viewName: "default", authenticated: true },
+    };
     const pending = port.run("pkg.snapshot/ping", {}, opts);
     opts.sessionId = "lease-mutated";
     const result = await pending;
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, true, JSON.stringify(result));
     assert.deepEqual(seen, ["lease-original"]);
 
-    const clean = await port.run("pkg.snapshot/ping", {}, { requestId: "req-1" });
+    const clean = await port.run("pkg.snapshot/plain", {}, { requestId: "req-1" });
     assert.equal(clean.ok, true);
     assert.equal(seen[1], undefined);
 

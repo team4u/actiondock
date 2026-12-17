@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
   loadProjectConfig,
   parseDuration,
   startActionDockServer,
+  type RunOrigin,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
 import { DefaultPackageRuntime, InMemoryEventSink } from "@actiondock/core/package";
@@ -966,6 +967,20 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         graceMs: autoIdle.graceMs,
         onIdleTimeout: async () => { await shutdown("idle", true); },
       });
+      // 视图策略在宿主装配前归一化：会话主体按已验证视图与真实令牌派生，
+      // 只产生稳定的不透明标识，不记录凭据，也不进入运行记录；匿名视图没有可区分身份
+      const policyOptions = {
+        token, enableManagement, enableMcp, views: viewsConfig,
+        packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
+      };
+      const effectiveViews = normalizeServerViews(policyOptions);
+      const resolvePrincipal = (origin: RunOrigin): string | undefined => {
+        if (!origin.authenticated) return undefined;
+        const viewToken = effectiveViews.views.get(origin.viewName)?.policy.token;
+        if (!viewToken) return undefined;
+        return createHash("sha256").update(`${origin.viewName}\n${viewToken}`).digest("hex");
+      };
+
       const executionLimits = {
         maxExecutionTimeMs,
         maxConcurrentRuns,
@@ -995,6 +1010,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             ...executionLimits,
             // 常驻服务在当前调用结束后继续承载后续请求，按真实生命周期声明持久宿主能力
             persistentHost: true,
+            resolvePrincipal,
             autoLoadCurrentProject: false,
             scanLinkedPackages: false,
             packages: extraExplicitPackages.length > 0 ? extraExplicitPackages : undefined,
@@ -1010,6 +1026,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           hostInstance = await createActionDockHost({
             ...executionLimits,
             persistentHost: true,
+            resolvePrincipal,
             projectRoot: hasExplicitDirs ? undefined : projectRoot || undefined,
             projectDirs: hasExplicitDirs ? explicitDirs : undefined,
             autoLoadCurrentProject: !isShared && !hasExplicitDirs,
@@ -1148,11 +1165,6 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           };
         }
 
-        const policyOptions = {
-          token, enableManagement, enableMcp, views: viewsConfig,
-          packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
-        };
-        const effectiveViews = normalizeServerViews(policyOptions);
         const defaultPolicy = effectiveViews.defaultView.policy;
         const countCatalog = async () => {
           const [packages, actions] = await Promise.all([

@@ -5,6 +5,7 @@ import type {
   JsonValue,
   Logger,
   ProcessAPI,
+  RunOrigin,
   RunRecord,
 } from "@actiondock/sdk";
 import type {
@@ -133,6 +134,42 @@ export interface ActionDockHostOptions {
    * 以 CAPABILITY_UNAVAILABLE 拒绝；direct 与 prefer 不受影响。
    */
   persistentHost?: boolean;
+  /**
+   * 会话租约表的宿主侧能力（由装配代码注入真实租约表的结构子集）。
+   * 缺省不承载会话：带会话角色或会话引用的调用在依赖准备与业务代码之前以 CAPABILITY_UNAVAILABLE 拒绝。
+   */
+  sessionLeases?: HostSessionLeasePort;
+  /**
+   * 从已验证的运行来源解析租约主体标识：服务在鉴权边界按视图与真实凭据派生，
+   * 不记录凭据、不进入运行记录，也不接受请求方自报；无法区分身份时返回 undefined。
+   */
+  resolvePrincipal?: (origin: RunOrigin) => string | undefined;
+}
+
+/** 租约归属四字段（与受管进程所有者同构）。 */
+export interface HostSessionLeaseOwner {
+  tenantId: string;
+  principalId: string;
+  packageInstanceId: string;
+  generationId: string;
+}
+
+/** 租约只读视图（续用早拒绝用，不含进程句柄与凭据）。 */
+export interface HostSessionLeaseView {
+  leaseId: string;
+  state: "active" | "closing" | "closed";
+  owner: HostSessionLeaseOwner;
+  viewName: string;
+  processId: string;
+}
+
+/**
+ * 宿主依赖的会话租约能力。
+ * 当前只暴露无副作用读取：续用在任何延迟包初始化之前按真实归属、视图与代次早拒绝，
+ * 执行阶段的原子 beginUse 与运行时装配随租约表锚点接入时再扩展。
+ */
+export interface HostSessionLeasePort {
+  get(leaseId: string): HostSessionLeaseView | undefined;
 }
 
 /**
