@@ -224,7 +224,7 @@ export async function buildProjectWithPlan(
   }
 
   // 单次执行交付无法承载 required 动作：在创建任何产物前拒绝，不静默降级为本地执行
-  assertSingleExecutionDeliverable(plan);
+  assertSingleExecutionDeliverable(plan, { delivery: "node-directory" });
 
   // 检查依赖中的生命周期安装脚本
   const lifecycleScripts = detectLifecycleScripts(root, plan.dependencies.external);
@@ -392,6 +392,8 @@ export async function exportNodeSkill(
   options: SkillExporterOptions,
   pkgSlug: string
 ): Promise<SkillExportResult> {
+  // 先于构建管线按技能导出形态判定，details 标明交付形式
+  assertSingleExecutionDeliverable(plan, { delivery: "node-skill" });
   await buildProjectWithPlan(plan, {
     projectRoot: root,
     outDir: targetSkillDir,

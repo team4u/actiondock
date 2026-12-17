@@ -63,6 +63,8 @@ export interface FixturePackageSpec {
       source?: string;
       /** 动作级执行策略声明（需配合 schemaVersion 3） */
       execution?: string;
+      /** 会话入口角色声明（有效 execution 需为 required） */
+      session?: string;
     }
   >;
   playbooks?: Record<string, { entry?: string; description?: string; actions?: string[]; content?: string }>;
@@ -90,6 +92,7 @@ export function writeFixturePackage(pkgDir: string, spec: FixturePackageSpec): s
       uses: action.uses,
       inputSchema: action.inputSchema,
       ...(action.execution !== undefined ? { execution: action.execution } : {}),
+      ...(action.session !== undefined ? { session: action.session } : {}),
     };
     const actionPath = join(pkgDir, entry);
     mkdirSync(dirname(actionPath), { recursive: true });

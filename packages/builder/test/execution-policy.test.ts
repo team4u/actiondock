@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, it } from "node:test";
 import { runCommandSync } from "../../../scripts/lib/spawn-helper.mjs";
+import { ActionDockError, CAPABILITY_UNAVAILABLE } from "@actiondock/core";
 import {
   loadManifest,
   resolveExecutionPolicy,
@@ -11,7 +12,7 @@ import {
   type EffectiveExecutionPolicy,
 } from "@actiondock/core/project";
 import { buildProject } from "../src/build";
-import { BuilderError, PlannerError } from "../src/errors";
+import { PlannerError } from "../src/errors";
 import { exportCompositeSkill, exportSkill } from "../src/exporter";
 import { collectPersistentHostRequirements } from "../src/execution-policy";
 import { serializePlanManifest } from "../src/manifest";
@@ -285,10 +286,27 @@ describe("清单执行策略规划与导出契约", () => {
 
   it("单次执行交付拒绝 required 动作且不创建任何产物", async () => {
     writeBrowserPackage(projectRoot);
-    const expectRejection = (err: unknown) => {
-      assert.ok(err instanceof BuilderError, "expected BuilderError");
-      assert.strictEqual(err.code, "EXECUTION_REQUIREMENT_UNSUPPORTED");
-      assert.match(err.message, /Single-execution Node deliverables cannot host actions/);
+    const expectRejection = (err: unknown, delivery: string) => {
+      assert.ok(err instanceof ActionDockError, "expected ActionDockError");
+      assert.strictEqual(err.code, CAPABILITY_UNAVAILABLE);
+      assert.match(err.message, /Single-execution host cannot host actions that require a persistent shared host/);
+      assert.deepStrictEqual(
+        (err as ActionDockError<any>).details,
+        {
+          phase: "build",
+          packageId: "pkg.browser",
+          delivery,
+          actions: [
+            {
+              actionId: "open",
+              executionSource: "package",
+              chains: ["click -> open", "report -> open"],
+            },
+            { actionId: "click", executionSource: "action", chains: ["click"] },
+          ],
+        }
+      );
+      assert.match(err.hint ?? "", /ad run <action> --shared/);
       assert.match(
         err.message,
         /- 'open' \(execution 'required', declared on the package\); call chains: 'click -> open', 'report -> open'/
@@ -297,20 +315,22 @@ describe("清单执行策略规划与导出契约", () => {
         err.message,
         /- 'click' \(execution 'required', declared on the action\); call chains: 'click'/
       );
-      assert.match(err.message, /ad run <action> --shared/);
       return true;
     };
 
-    await assert.rejects(() => buildProject({ projectRoot, outDir }), expectRejection);
+    await assert.rejects(
+      () => buildProject({ projectRoot, outDir }),
+      (err) => expectRejection(err, "node-directory")
+    );
     assert.strictEqual(existsSync(outDir), false);
     await assert.rejects(
       () => exportSkill({ projectRoot, mode: "node", outDir }),
-      expectRejection
+      (err) => expectRejection(err, "node-skill")
     );
     assert.strictEqual(existsSync(outDir), false);
     await assert.rejects(
       () => exportSkill({ projectRoot, standalone: true, outDir }),
-      expectRejection
+      (err) => expectRejection(err, "node-skill")
     );
     assert.strictEqual(existsSync(outDir), false);
   });
@@ -339,13 +359,17 @@ describe("清单执行策略规划与导出契约", () => {
     );
 
     await assert.rejects(() => buildProject({ projectRoot, outDir }), (err: any) => {
-      assert.ok(err instanceof BuilderError);
-      assert.strictEqual(err.code, "EXECUTION_REQUIREMENT_UNSUPPORTED");
+      assert.ok(err instanceof ActionDockError);
+      assert.strictEqual(err.code, CAPABILITY_UNAVAILABLE);
       assert.match(
         err.message,
         /- 'open' \(execution 'required', declared on the action\); call chains: 'export -> open'/
       );
       assert.strictEqual(err.message.includes("invoke"), false);
+      assert.deepStrictEqual(err.details.actions, [
+        { actionId: "open", executionSource: "action", chains: ["export -> open"] },
+      ]);
+      assert.strictEqual(err.details.delivery, "node-directory");
       return true;
     });
     assert.strictEqual(existsSync(outDir), false);
@@ -387,13 +411,16 @@ describe("清单执行策略规划与导出契约", () => {
     ]);
     assert.strictEqual(plan.actions.find((a) => a.id === "linked-pkg/helper")!.isExternal, true);
 
-    await assert.rejects(() => buildProject({ projectRoot, outDir }), (err: unknown) => {
-      assert.ok(err instanceof BuilderError);
-      assert.strictEqual(err.code, "EXECUTION_REQUIREMENT_UNSUPPORTED");
+    await assert.rejects(() => buildProject({ projectRoot, outDir }), (err: any) => {
+      assert.ok(err instanceof ActionDockError);
+      assert.strictEqual(err.code, CAPABILITY_UNAVAILABLE);
       assert.match(
         err.message,
         /- 'linked-pkg\/helper' \(execution 'required', declared on the package\); call chains: 'caller -> linked-pkg\/helper'/
       );
+      assert.deepStrictEqual(err.details.actions, [
+        { actionId: "linked-pkg/helper", executionSource: "package", chains: ["caller -> linked-pkg/helper"] },
+      ]);
       return true;
     });
 
@@ -508,6 +535,149 @@ describe("清单执行策略规划与导出契约", () => {
     const reference = readFileSync(join(res.skillDir, RUNTIME_REFERENCE_REL_PATH), "utf-8");
     assert.ok(reference.includes("`required` 动作首次启动失败"));
     assert.strictEqual(reference.includes("`prefer` 动作经"), false);
+  });
+});
+
+describe("会话声明随第三版清单在构建链路保留", () => {
+  let tempDir: string;
+  let projectRoot: string;
+  let outDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "actiondock-session-contract-"));
+    projectRoot = join(tempDir, "project");
+    outDir = join(tempDir, "out");
+    linkRootNodeModules(tempDir, { ignoreErrors: true });
+  });
+
+  afterEach(() => {
+    safeCleanDir(tempDir);
+  });
+
+  after(() => {
+    flushDeferredCleanup();
+  });
+
+  function writeSessionPackage(): void {
+    writeFixturePackage(projectRoot, {
+      id: "pkg.session-browser",
+      name: "Session Browser",
+      schemaVersion: 3,
+      execution: "required",
+      actions: {
+        open: { description: "打开浏览器", session: "open" },
+        click: { description: "操作指定页面", uses: ["open"], session: "use" },
+        close: { description: "关闭浏览器", session: "close" },
+        "parse-html": { description: "解析已有 HTML", execution: "direct" },
+      },
+    });
+  }
+
+  it("规划携带会话角色，源码导出与 npm 打包形态原样保留且裁剪不吞掉", async () => {
+    writeSessionPackage();
+    const plan = SelectionPlanner.plan({ projectRoot });
+    assert.deepStrictEqual(
+      plan.actions.map((a) => [a.id, a.execution, a.declaredSession]),
+      [
+        ["open", "required", "open"],
+        ["click", "required", "use"],
+        ["close", "required", "close"],
+        ["parse-html", "direct", undefined],
+      ]
+    );
+
+    // npm pack 形态的动作声明保留 session
+    const packed = serializePlanManifest(plan, { includeSchema: true });
+    const packedActions = packed.actions as Record<string, Record<string, unknown>>;
+    assert.strictEqual(packedActions.open.session, "open");
+    assert.strictEqual(packedActions.click.session, "use");
+    assert.strictEqual("session" in packedActions["parse-html"], false);
+
+    // 源码导出：全部动作保留会话角色，重新读取通过会话声明校验
+    const full = await exportSkill({ projectRoot, mode: "source", outDir });
+    const fullManifest = loadManifest(full.skillDir)!;
+    assert.strictEqual(fullManifest.schemaVersion, 3);
+    assert.strictEqual(fullManifest.execution, "required");
+    assert.strictEqual(fullManifest.actions!.open.session, "open");
+    assert.strictEqual(fullManifest.actions!.click.session, "use");
+    assert.strictEqual(fullManifest.actions!.close.session, "close");
+    assert.strictEqual("session" in fullManifest.actions!["parse-html"], false);
+
+    // 裁剪到 click：闭包带入 open，两者的会话角色与 required 策略均保留
+    const pruned = await exportSkill({ projectRoot, mode: "source", outDir: join(tempDir, "pruned"), actions: ["click"] });
+    const prunedManifest = loadManifest(pruned.skillDir)!;
+    assert.deepStrictEqual(Object.keys(prunedManifest.actions!).sort(), ["click", "open"]);
+    assert.strictEqual(prunedManifest.actions!.click.session, "use");
+    assert.strictEqual(prunedManifest.actions!.open.session, "open");
+    assert.deepStrictEqual(resolveExecutionPolicy(prunedManifest, "click"), {
+      execution: "required",
+      source: "package",
+    });
+
+    // 模板暂不暴露尚未接通的会话用法，只保留 required 指引
+    const skillMd = readFileSync(join(pruned.skillDir, "SKILL.md"), "utf-8");
+    assert.ok(skillMd.includes("`required` 动作必须由具备共享执行能力的宿主执行"));
+    assert.strictEqual(skillMd.includes("--session"), false);
+    assert.strictEqual(skillMd.includes("sessionId"), false);
+    assert.strictEqual(skillMd.includes("会话"), false);
+  });
+
+  it("单次执行交付拒绝会话动作（有效策略 required）", async () => {
+    writeSessionPackage();
+    await assert.rejects(() => buildProject({ projectRoot, outDir }), (err: any) => {
+      assert.ok(err instanceof ActionDockError);
+      assert.strictEqual(err.code, CAPABILITY_UNAVAILABLE);
+      assert.deepStrictEqual(
+        err.details.actions.map((a: any) => a.actionId).sort(),
+        ["click", "close", "open"]
+      );
+      return true;
+    });
+    assert.strictEqual(existsSync(outDir), false);
+  });
+
+  it("会话角色但有效策略不是 required、或 use 占用根 sessionId 时在规划阶段被拒绝", () => {
+    writeFixturePackage(projectRoot, {
+      id: "pkg.session-invalid",
+      schemaVersion: 3,
+      execution: "prefer",
+      actions: { click: { description: "续用会话", session: "use" } },
+    });
+    assert.throws(
+      () => SelectionPlanner.plan({ projectRoot }),
+      (err: any) => {
+        assert.strictEqual(err.code, "MANIFEST_INVALID");
+        assert.match(
+          err.message,
+          /'actions\.click\.session' requires execution 'required' but the effective execution is 'prefer' \(declared on the package\)/
+        );
+        return true;
+      }
+    );
+
+    writeFixturePackage(projectRoot, {
+      id: "pkg.session-reserved",
+      schemaVersion: 3,
+      execution: "required",
+      actions: {
+        click: {
+          description: "续用会话",
+          session: "use",
+          inputSchema: { type: "object", properties: { sessionId: { type: "string" } } },
+        },
+      },
+    });
+    assert.throws(
+      () => SelectionPlanner.plan({ projectRoot }),
+      (err: any) => {
+        assert.strictEqual(err.code, "MANIFEST_INVALID");
+        assert.match(
+          err.message,
+          /'actions\.click\.inputSchema' must not declare root property 'sessionId'/
+        );
+        return true;
+      }
+    );
   });
 });
 

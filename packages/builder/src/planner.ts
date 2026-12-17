@@ -257,6 +257,10 @@ export class SelectionPlanner {
     try {
       return loadProjectConfig(root) as ProjectConfigWithDeclarations;
     } catch (err: any) {
+      // 核心错误模型原样透出（如 MANIFEST_INVALID、UNSUPPORTED_MANIFEST_SCHEMA），保留错误码与字段路径诊断
+      if (err instanceof ActionDockError) {
+        throw err;
+      }
       throw new PlannerError(
         `Failed to load project config: ${err.message}`,
         "CONFIG_LOAD_ERROR"
@@ -671,6 +675,7 @@ export class SelectionPlanner {
         execution: policy.execution,
         executionSource: policy.source,
         ...(entry.execution !== undefined ? { declaredExecution: entry.execution } : {}),
+        ...(entry.session !== undefined ? { declaredSession: entry.session } : {}),
       });
     }
     return actionDependencies;
