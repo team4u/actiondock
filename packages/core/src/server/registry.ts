@@ -32,6 +32,10 @@ export const DEFAULT_SERVER_LOCK_TIMEOUT_MS = 60_000;
 /** `/health` 短超时验活默认时限（毫秒）。 */
 export const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 1_500;
 
+// 共享执行能力键名与读取函数由 service/shared-target 统一定义，health 路由按同一常量发布；
+// 此处只转导出，探测、连接与服务端共用同一事实源。
+export { SHARED_EXECUTION_CAPABILITY_KEY, readSharedExecutionCapability } from "../service/shared-target";
+
 /** 有界双文件轮转日志单文件体积上限（5 MiB）。 */
 export const DEFAULT_ROTATING_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -109,6 +113,11 @@ export interface ServerStartupLockOptions {
   staleMs?: number;
   retryDelayMs?: number;
   clock?: Clock;
+  /**
+   * 取消信号：只结束本次对启动锁的等待并停止重试，不影响持有者与其他等待者；
+   * 中止恰逢获取成功时立即释放。
+   */
+  signal?: AbortSignal;
 }
 
 /** 并发防重拉启动编排结果：`health` 为最近一次验活或 `/ready` 核对通过的 `/health` 响应体，未核对时缺省。 */
@@ -137,7 +146,7 @@ export interface EnsureServerStartedOptions extends ServerStartupLockOptions {
    */
   verifyAfterStart?: boolean;
   /**
-   * 取消信号：只结束本次对启动锁或启动结果的等待，不影响其他等待者；
+   * 取消信号：结束本次对启动锁（停止重试）或启动结果的等待，不影响其他等待者；
    * 持锁期间取消时，锁保留至启动任务自行结束。
    */
   signal?: AbortSignal;
@@ -836,6 +845,7 @@ export async function acquireServerStartupLock(
     // 优先依据 mtime 判定陈旧性，避免同进程多并发争用释放间隙误判为同 PID 残留锁并触发 STORAGE_BUSY
     mtimeFirst: true,
     clock: options.clock,
+    signal: options.signal,
     metadata: {
       serverName: name,
     },
@@ -907,7 +917,7 @@ async function confirmStartedRecord(
 /**
  * 原子并发防重拉启动序列：
  * - 无锁快路径探测，已就绪直接复用；
- * - 未就绪时获取带心跳续期的 `<name>.lock`（等待上限默认 60 秒，可被取消）；
+ * - 未就绪时获取带心跳续期的 `<name>.lock`（等待上限默认 60 秒，取消即停止重试；中止恰逢获取成功时立即释放）；
  * - 持锁后二次探测：`shared` 模式使用与无锁路径相同的严格判断（坏记录/无法确认/禁止复用/排空中拒绝，
  *   死记录只按原 `instanceId` 清理）；历史模式把不可复用、损坏或无法验活的记录视为未命中；
  * - 执行 `startServer()`：`shared` 模式由真实子进程登记，本函数只在磁盘无记录时写入并确认启动身份；
