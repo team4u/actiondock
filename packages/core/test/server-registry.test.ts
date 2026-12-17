@@ -1,10 +1,17 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { INVALID_ARGUMENT } from "../src/errors";
+import { dirname, join } from "node:path";
+import {
+  ActionDockError,
+  INVALID_ARGUMENT,
+  SERVER_ERROR,
+  SERVICE_CLOSED,
+  STORAGE_BUSY,
+  UNAUTHORIZED,
+} from "../src/errors";
 import {
   acquireServerStartupLock,
   checkServerLiveness,
@@ -12,17 +19,23 @@ import {
   createServerRegistryRecord,
   discoverReusableServer,
   ensureServerStartedWithLock,
+  inspectServerRecord,
   listServerRecords,
   LOCAL_SHARED_SERVER_NAME,
+  probeSharedServer,
   readRotatingServerLogs,
   readServerRecord,
+  readSharedExecutionCapability,
   removeServerRecord,
   resolveServerLockPath,
   resolveServerLogPath,
   resolveServerRecordPath,
   RotatingFileLogWriter,
+  buildSharedServerLaunchEnv,
   ServerIdleTracker,
+  sharedServerBlockedError,
   writeServerRecord,
+  type SharedServerProbe,
 } from "../src/server/registry";
 
 const tempDirs: string[] = [];
@@ -34,15 +47,36 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-async function startHealthHttpServer(opts: {
+interface MockServerOptions {
   instanceId: string;
   token: string;
-}): Promise<{ server: Server; url: string }> {
+  /** `/ready` 行为：默认 200；`draining` 返回 503 SERVICE_CLOSED；`unavailable` 返回 503 SERVICE_ERROR；`missing` 返回 404（旧服务） */
+  ready?: "ok" | "draining" | "unavailable" | "missing";
+  /** `/health` 返回指定状态码（如 302 模拟重定向） */
+  healthStatus?: number;
+  health?: Record<string, unknown>;
+}
+
+/** 直接写入任意原始内容到注册记录文件（模拟损坏或被第三方改写的记录）。 */
+function writeRawRecord(home: string, content: string): string {
+  const filePath = resolveServerRecordPath(LOCAL_SHARED_SERVER_NAME, home);
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, content);
+  return filePath;
+}
+
+async function startHealthHttpServer(opts: MockServerOptions): Promise<{ server: Server; url: string }> {
   const server = createServer((req, res) => {
+    const authorized = !opts.token || req.headers.authorization === `Bearer ${opts.token}`;
     if (req.url === "/health") {
-      if (opts.token && req.headers.authorization !== `Bearer ${opts.token}`) {
+      if (!authorized) {
         res.writeHead(401, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: { code: "UNAUTHORIZED" } }));
+        return;
+      }
+      if (opts.healthStatus !== undefined) {
+        res.writeHead(opts.healthStatus, { location: "http://192.0.2.1:9/health" });
+        res.end();
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
@@ -51,8 +85,28 @@ async function startHealthHttpServer(opts: {
           ok: true,
           status: "healthy",
           instanceId: opts.instanceId,
+          version: "2.22.0",
+          ...opts.health,
         })
       );
+      return;
+    }
+    if (req.url === "/ready" && opts.ready) {
+      if (!authorized) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (opts.ready === "ok") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, status: "ready" }));
+      } else if (opts.ready === "missing") {
+        res.writeHead(404);
+        res.end();
+      } else {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: { code: opts.ready === "draining" ? "SERVICE_CLOSED" : "SERVICE_ERROR" } }));
+      }
       return;
     }
     res.writeHead(404);
@@ -209,7 +263,6 @@ describe("Async heartbeat startup lock (local-shared.lock)", () => {
         heartbeatMs: 100,
         acquireTimeoutMs: 10_000,
         retryDelayMs: 15,
-        verifyAfterStart: true,
         startServer: async () => {
           startCount += 1;
           // Simulate startup latency while other contenders wait on local-shared.lock
@@ -273,6 +326,403 @@ describe("Async heartbeat startup lock (local-shared.lock)", () => {
     assert.equal(maxConcurrentHolders, 1);
     assert.equal(completed, 24);
     assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+  });
+});
+
+describe("Shared server discovery (inspectServerRecord / probeSharedServer)", () => {
+  function deadRecord(home: string, overrides: Partial<ReturnType<typeof createServerRegistryRecord>> = {}) {
+    return {
+      ...createServerRegistryRecord({
+        name: LOCAL_SHARED_SERVER_NAME,
+        url: "http://127.0.0.1:1",
+        reusable: true,
+      }),
+      // 以本测试进程不可能存活的 PID 作为「确认已死」的记录（PID 1 之外的极大值在 CI 容器内通常空闲）
+      pid: 0x7ffffff0,
+      ...overrides,
+    };
+  }
+
+  it("distinguishes missing from corrupt records while readServerRecord keeps returning undefined for both", async () => {
+    const home = makeTempDir("ad-srv-inspect-");
+    assert.deepEqual(await inspectServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), { status: "missing" });
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
+
+    const filePath = writeRawRecord(home, "{ not json");
+    const corrupt = await inspectServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal(corrupt.status, "corrupt");
+    assert.match((corrupt as Extract<typeof corrupt, { status: "corrupt" }>).detail, /invalid JSON/);
+    writeRawRecord(home, JSON.stringify({ version: "1", name: LOCAL_SHARED_SERVER_NAME }));
+    const malformed = await inspectServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal(malformed.status, "corrupt");
+
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
+    assert.deepEqual(await listServerRecords({ customHome: home }), []);
+  });
+
+  it("reports absent, dead and corrupt states without touching the network", async () => {
+    const home = makeTempDir("ad-srv-probe-basic-");
+    let fetchCalls = 0;
+    const liveness = { fetchImpl: (async () => { fetchCalls += 1; throw new Error("must not fetch"); }) as typeof fetch };
+
+    assert.deepEqual(await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness }), { state: "absent" });
+
+    const dead = deadRecord(home);
+    await writeServerRecord(dead, { customHome: home });
+    const deadProbe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness });
+    assert.equal(deadProbe.state, "dead");
+    assert.equal((deadProbe as Extract<SharedServerProbe, { state: "dead" }>).record.instanceId, dead.instanceId);
+
+    writeRawRecord(home, "[]");
+    const corrupt = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness });
+    assert.deepEqual(corrupt, { state: "blocked", reason: "record_corrupt", detail: "missing or malformed required fields" });
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("blocks non-reusable, non-loopback and unverifiable live records instead of treating them as absent", async () => {
+    const home = makeTempDir("ad-srv-probe-block-");
+    const token = "{{SECRET_k9d2q7vx}}";
+    const { url } = await startHealthHttpServer({ instanceId: "inst-block", token, ready: "ok" });
+    let fetchCalls = 0;
+    const countingFetch: typeof fetch = (input, init) => {
+      fetchCalls += 1;
+      return fetch(input, init);
+    };
+    const base = createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url, token, reusable: true, instanceId: "inst-block" });
+
+    // 同名实例禁止复用：存活也不发请求
+    await writeServerRecord({ ...base, reusable: false }, { customHome: home });
+    let probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness: { fetchImpl: countingFetch } });
+    assert.equal(probe.state, "blocked");
+    assert.equal((probe as any).reason, "not_reusable");
+    assert.equal(fetchCalls, 0);
+
+    // 非回环地址：不得发送令牌
+    await writeServerRecord({ ...base, url: "http://192.0.2.10:5177" }, { customHome: home });
+    probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness: { fetchImpl: countingFetch } });
+    assert.equal((probe as any).reason, "not_loopback");
+    assert.match((probe as any).detail, /non-loopback host/);
+    assert.equal(fetchCalls, 0);
+
+    // 进程存活但端口不可达 → 不可确认
+    await writeServerRecord({ ...base, url: "http://127.0.0.1:1" }, { customHome: home });
+    probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness: { fetchImpl: countingFetch, timeoutMs: 300 } });
+    assert.equal((probe as any).reason, "pid_alive_unverified");
+
+    // 令牌不符 → 401
+    await writeServerRecord({ ...base, token: "wrong-token" }, { customHome: home });
+    probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness: { fetchImpl: countingFetch } });
+    assert.equal((probe as any).reason, "health_status");
+    assert.equal((probe as any).statusCode, 401);
+
+    // 实例不符
+    await writeServerRecord({ ...base, instanceId: "stale-instance" }, { customHome: home });
+    probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness: { fetchImpl: countingFetch } });
+    assert.equal((probe as any).reason, "instance_mismatch");
+    assert.equal((probe as any).observedInstanceId, "inst-block");
+
+    // 就绪且能力齐全
+    await writeServerRecord(base, { customHome: home });
+    probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home, liveness: { fetchImpl: countingFetch } });
+    assert.equal(probe.state, "ready");
+    const ready = probe as Extract<SharedServerProbe, { state: "ready" }>;
+    assert.equal(ready.record.instanceId, "inst-block");
+    assert.equal(ready.health.instanceId, "inst-block");
+    assert.equal(readSharedExecutionCapability(ready.health), undefined);
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: 1 } }), 1);
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: 0 } }), undefined);
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: "1" } }), undefined);
+  });
+
+  it("detects draining and unready instances via /ready while treating a missing /ready endpoint as ready", async () => {
+    const home = makeTempDir("ad-srv-probe-ready-");
+    const token = "{{SECRET_m4z8c1tq}}";
+    const draining = await startHealthHttpServer({ instanceId: "inst-drain", token, ready: "draining" });
+    await writeServerRecord(createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: draining.url, token, reusable: true, instanceId: "inst-drain" }), { customHome: home });
+    let probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal(probe.state, "blocked");
+    assert.equal((probe as any).reason, "draining");
+    assert.equal((probe as any).health.instanceId, "inst-drain");
+    assert.equal(sharedServerBlockedError(LOCAL_SHARED_SERVER_NAME, probe as Extract<SharedServerProbe, { state: "blocked" }>).code, SERVICE_CLOSED);
+
+    const unavailable = await startHealthHttpServer({ instanceId: "inst-unready", token, ready: "unavailable" });
+    await writeServerRecord(createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: unavailable.url, token, reusable: true, instanceId: "inst-unready" }), { customHome: home });
+    probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal((probe as any).reason, "not_ready");
+    assert.equal(sharedServerBlockedError(LOCAL_SHARED_SERVER_NAME, probe as Extract<SharedServerProbe, { state: "blocked" }>).code, STORAGE_BUSY);
+
+    const legacy = await startHealthHttpServer({ instanceId: "inst-legacy", token, ready: "missing" });
+    await writeServerRecord(createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: legacy.url, token, reusable: true, instanceId: "inst-legacy" }), { customHome: home });
+    probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal(probe.state, "ready");
+
+    const codes = [
+      ["record_corrupt", SERVER_ERROR], ["not_reusable", STORAGE_BUSY], ["not_loopback", SERVER_ERROR],
+      ["pid_alive_unverified", STORAGE_BUSY], ["health_status", UNAUTHORIZED], ["instance_mismatch", STORAGE_BUSY],
+      ["not_ready", STORAGE_BUSY], ["draining", SERVICE_CLOSED],
+    ] as const;
+    for (const [reason, code] of codes) {
+      const err = sharedServerBlockedError("local-shared", { state: "blocked", reason, detail: "x", statusCode: reason === "health_status" ? 401 : undefined });
+      assert.equal(err.code, code, reason);
+      assert.equal((err.details as any).reason, reason);
+    }
+    assert.equal(sharedServerBlockedError("local-shared", { state: "blocked", reason: "health_status", detail: "x", statusCode: 302 }).code, STORAGE_BUSY);
+  });
+
+  it("never follows health redirects with the registered token", async () => {
+    const home = makeTempDir("ad-srv-redirect-");
+    const token = "{{SECRET_p6r3w8ln}}";
+    const redirecting = await startHealthHttpServer({ instanceId: "inst-redirect", token, healthStatus: 302 });
+    const record = createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: redirecting.url, token, reusable: true, instanceId: "inst-redirect" });
+    await writeServerRecord(record, { customHome: home });
+    const live = await checkServerLiveness(record);
+    assert.equal(live.alive, false);
+    assert.equal(live.reason, "health_status");
+    assert.equal(live.statusCode, 302);
+    const probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal((probe as any).reason, "health_status");
+    assert.equal((probe as any).statusCode, 302);
+  });
+});
+
+describe("ensureServerStartedWithLock startup decisions", () => {
+  function deadRecord(home: string) {
+    return {
+      ...createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: "http://127.0.0.1:1", reusable: true }),
+      pid: 0x7ffffff0,
+    };
+  }
+
+  const fast = { heartbeatMs: 100, acquireTimeoutMs: 5_000, retryDelayMs: 10 };
+
+  it("refuses to start when the record is corrupt, non-reusable, unverifiable or mismatched and keeps the record untouched", async () => {
+    const home = makeTempDir("ad-srv-refuse-");
+    const token = "{{SECRET_h2v7n4ds}}";
+    const { url } = await startHealthHttpServer({ instanceId: "inst-refuse", token, ready: "ok" });
+    let startCount = 0;
+    const ensure = () =>
+      ensureServerStartedWithLock({
+        name: LOCAL_SHARED_SERVER_NAME,
+        customHome: home,
+        ...fast,
+        liveness: { timeoutMs: 300 },
+        startServer: async () => {
+          startCount += 1;
+          return createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url, token, reusable: true });
+        },
+      });
+
+    const filePath = writeRawRecord(home, "{broken");
+    await assert.rejects(ensure(), (err: ActionDockError) => err.code === SERVER_ERROR && err.details.reason === "record_corrupt");
+    assert.equal(readFileSync(filePath, "utf-8"), "{broken");
+
+    const live = createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url, token, reusable: true, instanceId: "inst-refuse" });
+    await writeServerRecord({ ...live, reusable: false }, { customHome: home });
+    await assert.rejects(ensure(), (err: ActionDockError) => err.code === STORAGE_BUSY && err.details.reason === "not_reusable");
+    assert.equal((await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }))?.reusable, false);
+
+    await writeServerRecord({ ...live, url: "http://127.0.0.1:1" }, { customHome: home });
+    await assert.rejects(ensure(), (err: ActionDockError) => err.code === STORAGE_BUSY && err.details.reason === "pid_alive_unverified");
+
+    await writeServerRecord({ ...live, instanceId: "other-instance" }, { customHome: home });
+    await assert.rejects(ensure(), (err: ActionDockError) => err.code === STORAGE_BUSY && err.details.reason === "instance_mismatch");
+    assert.equal((await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }))?.instanceId, "other-instance");
+
+    assert.equal(startCount, 0);
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+  });
+
+  it("cleans a confirmed dead record by its instanceId, never overwrites a child-registered record and reuses a concurrently replaced live instance", async () => {
+    const home = makeTempDir("ad-srv-start-");
+    const token = "{{SECRET_c8y1k5fe}}";
+
+    // 1. 死记录：只按原 instanceId 清理后启动；子进程登记的记录不被父进程返回值覆盖
+    const dead = deadRecord(home);
+    await writeServerRecord(dead, { customHome: home });
+    const child = await startHealthHttpServer({ instanceId: "inst-child", token, ready: "ok" });
+    const childRecord = createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: child.url, token, reusable: true, instanceId: "inst-child", startedAt: "2026-01-01T00:00:00.000Z" });
+    let staleSnapshot: ReturnType<typeof createServerRegistryRecord> | undefined;
+    const result = await ensureServerStartedWithLock({
+      name: LOCAL_SHARED_SERVER_NAME,
+      customHome: home,
+      ...fast,
+      startServer: async () => {
+        assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "dead record must be cleaned before startServer");
+        await writeServerRecord(childRecord, { customHome: home });
+        // 模拟父进程持有的过时快照（startedAt 不同），不得覆盖子进程登记的记录
+        staleSnapshot = { ...childRecord, startedAt: "2020-01-01T00:00:00.000Z" };
+        return staleSnapshot;
+      },
+    });
+    assert.equal(result.reused, false);
+    assert.equal(result.record.instanceId, "inst-child");
+    assert.deepEqual(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), childRecord);
+
+    // 2. 启动期间记录被其他进程变更：不覆盖；若其存活可复用则直接复用
+    const replaced = await startHealthHttpServer({ instanceId: "inst-replaced", token, ready: "ok" });
+    const replacedRecord = createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: replaced.url, token, reusable: true, instanceId: "inst-replaced" });
+    await removeServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    const concurrent = await ensureServerStartedWithLock({
+      name: LOCAL_SHARED_SERVER_NAME,
+      customHome: home,
+      ...fast,
+      startServer: async () => {
+        await writeServerRecord(replacedRecord, { customHome: home });
+        return childRecord;
+      },
+    });
+    assert.equal(concurrent.reused, true);
+    assert.equal(concurrent.record.instanceId, "inst-replaced");
+    assert.deepEqual(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), replacedRecord);
+
+    // 3. 变更后的记录不存活：报错且不覆盖
+    await removeServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    await assert.rejects(
+      ensureServerStartedWithLock({
+        name: LOCAL_SHARED_SERVER_NAME,
+        customHome: home,
+        ...fast,
+        startServer: async () => {
+          await writeServerRecord(deadRecord(home), { customHome: home });
+          return childRecord;
+        },
+      }),
+      (err: ActionDockError) => err.code === STORAGE_BUSY && err.details.reason === "instance_mismatch"
+    );
+    const survivor = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.notEqual(survivor?.instanceId, "inst-child");
+    assert.notEqual(survivor?.instanceId, undefined);
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+  });
+
+  it("removes its own record when the started instance fails verification", async () => {
+    const home = makeTempDir("ad-srv-verify-");
+    await assert.rejects(
+      ensureServerStartedWithLock({
+        name: LOCAL_SHARED_SERVER_NAME,
+        customHome: home,
+        ...fast,
+        liveness: { timeoutMs: 200 },
+        startServer: async () => createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: "http://127.0.0.1:1", reusable: true }),
+      }),
+      (err: ActionDockError) => err.code === SERVER_ERROR && /post-start health verification/.test(err.message)
+    );
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
+  });
+
+  it("lets a cancelled lock holder exit immediately while keeping the lock until the startup task settles, so other waiters reuse the single instance", async () => {
+    const home = makeTempDir("ad-srv-cancel-");
+    const token = "{{SECRET_x3b9w6rg}}";
+    let startCount = 0;
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolveGate) => { releaseGate = resolveGate; });
+
+    const startServer = async () => {
+      startCount += 1;
+      await gate;
+      const server = await startHealthHttpServer({ instanceId: "inst-gated", token, ready: "ok" });
+      const record = createServerRegistryRecord({ name: LOCAL_SHARED_SERVER_NAME, url: server.url, token, reusable: true, instanceId: "inst-gated" });
+      await writeServerRecord(record, { customHome: home });
+      return record;
+    };
+
+    const controller = new AbortController();
+    const holder = ensureServerStartedWithLock({ name: LOCAL_SHARED_SERVER_NAME, customHome: home, ...fast, startServer, signal: controller.signal });
+    // 等待持锁者进入启动任务后再取消
+    while (startCount === 0) await new Promise((r) => setTimeout(r, 5));
+    const waiter = ensureServerStartedWithLock({ name: LOCAL_SHARED_SERVER_NAME, customHome: home, ...fast, startServer });
+
+    const cancelStart = Date.now();
+    controller.abort();
+    await assert.rejects(holder, (err: Error) => err.name === "AbortError");
+    assert.ok(Date.now() - cancelStart < 400, "cancelled holder must not wait for the startup task");
+
+    // 等待者此时仍被启动锁阻塞，不得拉起第二个实例
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(startCount, 1);
+
+    releaseGate();
+    const waiterResult = await waiter;
+    assert.equal(waiterResult.reused, true);
+    assert.equal(waiterResult.record.instanceId, "inst-gated");
+    assert.equal(startCount, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+  });
+
+  it("releases a lock acquisition that completes after its waiter gave up", async () => {
+    const home = makeTempDir("ad-srv-cancel-lock-");
+    const holder = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home, retryDelayMs: 10 });
+    try {
+      const controller = new AbortController();
+      const pending = ensureServerStartedWithLock({
+        name: LOCAL_SHARED_SERVER_NAME,
+        customHome: home,
+        ...fast,
+        signal: controller.signal,
+        startServer: async () => { throw new Error("must not start"); },
+      });
+      setTimeout(() => controller.abort(), 60);
+      await assert.rejects(pending, (err: Error) => err.name === "AbortError");
+      assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), true, "holder lock must survive waiter cancellation");
+    } finally {
+      await holder.release();
+    }
+    // 被放弃的获取请求随后拿到锁时必须立即释放，不留残锁
+    const deadline = Date.now() + 3_000;
+    while (existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+    const again = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home, acquireTimeoutMs: 1_000 });
+    await again.release();
+  });
+
+  it("rejects a startServer result for a different instance name", async () => {
+    const home = makeTempDir("ad-srv-name-");
+    await assert.rejects(
+      ensureServerStartedWithLock({
+        name: LOCAL_SHARED_SERVER_NAME,
+        customHome: home,
+        ...fast,
+        startServer: async () => createServerRegistryRecord({ name: "other-name", url: "http://127.0.0.1:1", reusable: true }),
+      }),
+      (err: ActionDockError) => err.code === INVALID_ARGUMENT
+    );
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+  });
+});
+
+describe("buildSharedServerLaunchEnv", () => {
+  it("keeps host runtime configuration but drops the caller's remote targets, credentials and handoff data", () => {
+    const env = buildSharedServerLaunchEnv({
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      HTTPS_PROXY: "http://proxy:3128",
+      NODE_OPTIONS: "--max-old-space-size=512",
+      ACTIONDOCK_HOME: "/home/tester",
+      ACTIONDOCK_AUTO_INSTALL: "false",
+      ACTIONDOCK_PROFILE: "team",
+      ACTIONDOCK_SERVER_URL: "https://remote.example",
+      ACTIONDOCK_TOKEN: "{{SECRET_q7tn2xvb}}",
+      ACTIONDOCK_TEAM_TOKEN: "{{SECRET_j5wc8hdp}}",
+      ACTIONDOCK_RESTART_HANDOFF: "{\"instanceId\":\"x\"}",
+      ACTIONDOCK_ALLOW_INSECURE_HTTP: "1",
+      ACTIONDOCK_INSECURE: "true",
+      ACTIONDOCK_MCP_OPTIONS: "{}",
+      ACTIONDOCK_SHARED_AUTO_STARTED: "0",
+      UNDEFINED_VALUE: undefined,
+    });
+    assert.deepEqual(env, {
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      HTTPS_PROXY: "http://proxy:3128",
+      NODE_OPTIONS: "--max-old-space-size=512",
+      ACTIONDOCK_HOME: "/home/tester",
+      ACTIONDOCK_AUTO_INSTALL: "false",
+      ACTIONDOCK_SHARED_AUTO_STARTED: "1",
+    });
+    assert.equal(buildSharedServerLaunchEnv({ ACTIONDOCK_HOME: "/a" }, { customHome: "/b" }).ACTIONDOCK_HOME, "/b");
   });
 });
 

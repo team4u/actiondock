@@ -71,3 +71,71 @@ export function normalizeRequestIds(raw: unknown): string[] {
   }
   return result;
 }
+
+/**
+ * 命令级时间预算：从建立截止时间起，等待启动、确认版本、请求发送与同步等待共用剩余时间。
+ */
+export interface CommandDeadline {
+  /** 绝对截止时间戳（毫秒）；未设置超时时为 undefined */
+  readonly deadline: number | undefined;
+  /** 截止到达时触发的取消控制器；未设置超时时为 undefined */
+  readonly timeoutController: AbortController | undefined;
+  /** 合并外部取消与超时取消后的信号 */
+  readonly signal: AbortSignal | undefined;
+  /** 截止时间剩余毫秒（已钳位到 0）；未设置超时时为 undefined */
+  remainingMs(): number | undefined;
+  /** 释放内部计时器（幂等） */
+  dispose(): void;
+}
+
+/**
+ * 创建命令总时间预算：在 timeoutMs 到期时触发超时取消信号，
+ * 并与外部取消信号合并。
+ *
+ * - 外部信号与超时信号同时存在时合并为 AbortSignal.any；
+ * - 仅存在其一时直接透传该信号；
+ * - 均不存在时为 undefined。
+ *
+ * @param timeoutMs 总超时预算（毫秒）；undefined 表示不设总超时
+ * @param externalSignal 外部取消信号（如交互控制器的取消信号）
+ */
+export function createDeadline(
+  timeoutMs: number | undefined,
+  externalSignal: AbortSignal | undefined
+): CommandDeadline {
+  if (timeoutMs === undefined) {
+    return {
+      deadline: undefined,
+      timeoutController: undefined,
+      signal: externalSignal,
+      remainingMs: () => undefined,
+      dispose: () => {},
+    };
+  }
+
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => {
+    timeoutController.abort();
+  }, Math.max(0, deadline - startedAt));
+  if (timer.unref) timer.unref();
+
+  const signal =
+    externalSignal && timeoutController
+      ? AbortSignal.any([externalSignal, timeoutController.signal])
+      : externalSignal ?? timeoutController.signal;
+
+  let disposed = false;
+  return {
+    deadline,
+    timeoutController,
+    signal,
+    remainingMs: () => Math.max(0, deadline - Date.now()),
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      clearTimeout(timer);
+    },
+  };
+}
