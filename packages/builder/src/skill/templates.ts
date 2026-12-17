@@ -1,14 +1,15 @@
 import { basename } from "node:path";
 import type { ActionSpec, ProjectConfig } from "@actiondock/core";
-import type { PlaybookDefinition } from "@actiondock/core/project";
+import type { ActionExecutionPolicy, PlaybookDefinition } from "@actiondock/core/project";
 import type {
   CompositeCustomSlot,
   CompositeCustomSection,
 } from "./custom-parser";
 
-export type SkillActionItem =
+export type SkillActionItem = (
   | ActionSpec
-  | { id: string; description?: string; inputSchema?: any; outputSchema?: any; annotations?: any };
+  | { id: string; description?: string; inputSchema?: any; outputSchema?: any; annotations?: any }
+) & { execution?: ActionExecutionPolicy };
 
 export type SkillPlaybookItem =
   | PlaybookDefinition
@@ -18,6 +19,76 @@ function getCleanSkillMetadata(config: ProjectConfig, descriptionOverride?: stri
   const cleanName = config.id.replace(/[^a-zA-Z0-9-_]/g, "-").toLowerCase();
   const desc = descriptionOverride || config.description || `AI Agent skill for ${config.name} (${config.id})`;
   return { cleanName, desc };
+}
+
+/**
+ * 选中动作的执行策略汇总：只有出现 prefer 或 required 时才生成执行指引。
+ */
+export interface ExecutionPolicySummary {
+  /** 是否包含有效策略为 prefer 的动作 */
+  prefer: boolean;
+  /** 是否包含有效策略为 required 的动作 */
+  required: boolean;
+}
+
+/**
+ * 汇总一组动作的执行策略（按最终选中的动作计算，裁剪后不保留被裁掉动作的指引）。
+ */
+export function summarizeExecutionPolicies(
+  actions: ReadonlyArray<{ execution?: ActionExecutionPolicy }>
+): ExecutionPolicySummary {
+  return {
+    prefer: actions.some((a) => a.execution === "prefer"),
+    required: actions.some((a) => a.execution === "required"),
+  };
+}
+
+function hasExecutionGuidance(summary: ExecutionPolicySummary): boolean {
+  return summary.prefer || summary.required;
+}
+
+/**
+ * 渲染主说明中的「执行要求」：按最终选中动作出现的策略生成，仅描述当前已交付的共享执行能力。
+ * singleExecution 为单次执行交付（Node 目录型），其闭包不会包含 required 动作。
+ */
+function renderExecutionRequirementSection(
+  summary: ExecutionPolicySummary,
+  options: { packageId: string; singleExecution: boolean }
+): string {
+  if (!hasExecutionGuidance(summary)) {
+    return "";
+  }
+  if (options.singleExecution) {
+    return `## 执行要求
+
+本目录为单次执行入口：\`prefer\` 动作在当前进程内直接执行，不复用共享服务，业务结果一致。需要复用共享服务或异步提交时，先按运行参考链接本目录，再通过 \`ad run <action-id>\` 调用。`;
+  }
+  const lines: string[] = [];
+  if (summary.required) {
+    lines.push(
+      `- \`required\` 动作必须由具备共享执行能力的宿主执行：先完成上述注册链接与依赖准备，并确认运行环境的 \`ad\` 支持第三版清单与共享执行。\`ad run\` 调用时自动复用或启动本机共享服务，未注册时按提示执行 \`ad link\`，不要把当前目录自动登记。可直接追加 \`--async --request-id <id>\` 异步提交，再用 \`ad runs watch --shared --request-id <id>\` 跟踪，\`ad runs cancel <runId> --shared\` 取消。`
+    );
+  }
+  if (summary.prefer) {
+    lines.push(
+      "- \`prefer\` 动作正常调用即可：存在兼容的共享实例时复用，确认没有实例时在前台执行，业务结果一致；需要异步提交时显式追加 \`--shared\`。"
+    );
+  }
+  lines.push(
+    "- 上述动作不要求在每次调用前运行 \`ps\`、\`doctor\` 或 \`restart\`；禁止为清理本次任务而停止共享实例。"
+  );
+  return `## 执行要求\n\n本技能包含声明了执行策略的动作，\`ad describe ${options.packageId}/<action-id> --json\` 的 \`execution\` 与 \`executionSource\` 给出有效策略与来源：\n\n${lines.join("\n")}`;
+}
+
+/** 执行策略标注行：仅非缺省策略需要提示，direct 不额外标注 */
+function renderExecutionAnnotation(execution: ActionExecutionPolicy | undefined): string | undefined {
+  if (execution === "required") {
+    return "执行要求: 必须由具备共享执行能力的宿主执行（required）";
+  }
+  if (execution === "prefer") {
+    return "执行策略: 优先复用兼容的共享实例，确认缺席才前台执行（prefer）";
+  }
+  return undefined;
 }
 
 /**
@@ -49,6 +120,12 @@ function renderActionListMarkdown(
         if (annoList.length > 0) {
           lines.push(`  - 属性标注: ${annoList.join(", ")}`);
         }
+      }
+
+      // 执行策略标注
+      const executionNote = renderExecutionAnnotation(a.execution);
+      if (executionNote) {
+        lines.push(`  - ${executionNote}`);
       }
 
       return lines.join("\n");
@@ -169,6 +246,8 @@ export function renderRuntimeReferenceContent(options: {
   invocationStyle: "global-ad" | "node-entry";
   /** Node 目录型的入口相对路径（invocationStyle 为 node-entry 时使用） */
   entryRelPath?: string;
+  /** 选中动作的执行策略汇总；出现 prefer 或 required 时追加共享执行排查段落 */
+  executionPolicies?: ExecutionPolicySummary;
 }): string {
   const relinkNote = options.compositeLinkNote
     ? `\`ad link\` 会自动识别并注册工作区下的所有子包，使其中的 Action 随时可以通过完全限定标识调用。`
@@ -232,7 +311,35 @@ ${cliInstallSection}
   \`\`\`bash
   ad link "<skill_root>"
   \`\`\`
-${relinkNote ? `  ${relinkNote}\n` : ""}`;
+${relinkNote ? `  ${relinkNote}\n` : ""}${renderSharedExecutionTroubleshooting(options.executionPolicies)}`;
+}
+
+/**
+ * 渲染运行参考中的「共享执行排查」：仅在选中动作声明了执行策略时出现，
+ * 说明服务状态不明、权限或环境不一致、首次启动失败、旧版不支持与包冲突的处理方式。
+ */
+function renderSharedExecutionTroubleshooting(summary?: ExecutionPolicySummary): string {
+  if (!summary || !hasExecutionGuidance(summary)) {
+    return "";
+  }
+  const lines: string[] = [];
+  if (summary.prefer) {
+    lines.push(
+      "- \`prefer\` 动作经 \`ad run\` 调用时，服务状态不明或拒绝访问会明确报错而不改投本地：先执行 \`ad serve ps\` 与 \`ad serve status\` 核对实例来源、版本与数据目录；权限或环境不一致时用 \`ad doctor\` 核对注册来源与当前用户环境。"
+    );
+  }
+  if (summary.required) {
+    lines.push(
+      "- \`required\` 动作首次启动失败时用 \`ad serve logs\` 查看原因；报 \`UNSUPPORTED_MANIFEST_SCHEMA\` 或 \`PROTOCOL_UNSUPPORTED\` 表示当前 \`ad\` 或共享服务版本过旧，升级后重试；报 \`CAPABILITY_UNAVAILABLE\` 表示目标宿主不具备共享执行能力，改用支持的宿主；报 \`PACKAGE_ID_CONFLICT\` 表示当前工程与已登记包同 ID 不同源，用 \`ad doctor\` 核对后解除多余登记。"
+    );
+  }
+  lines.push(
+    "- 服务升级与换代由宿主管理，禁止为清理本次任务而停止共享实例；结果未知（\`SERVICE_RESULT_UNKNOWN\`）时先用原请求标识查询，禁止重复提交。"
+  );
+  return `
+## 共享执行排查（仅适用于声明了执行策略的动作）
+
+${lines.join("\n")}`;
 }
 
 /**
@@ -338,6 +445,12 @@ ${renderInvocationGuidance(`ad describe ${pkgId}/${firstAction}`, `ad run ${pkgI
 
 ${renderJsonEnvelopeSection("envelope")}`;
 
+  // 执行要求按最终选中的动作生成：仅一次性动作时不输出本段
+  const sExecution = renderExecutionRequirementSection(summarizeExecutionPolicies(actions), {
+    packageId: pkgId,
+    singleExecution: false,
+  });
+
   const sPlaybooks = playbookSection.trim();
 
   const sActions = `---
@@ -369,6 +482,7 @@ ad state get KEY --package ${pkgId}
     { slot: "after-init", text: sInit },
     { slot: "after-describe", text: sDescribe },
     { slot: "after-invoke", text: sInvoke },
+    { slot: "after-invoke", text: sExecution },
     { slot: "after-playbooks", text: sPlaybooks },
     { slot: "after-actions", text: sActions },
     { slot: "append", text: sTroubleshooting },
@@ -416,6 +530,12 @@ ${renderInvocationGuidance(`${binaryRelPath} describe ${firstAction}`, `${binary
 
 ${renderJsonEnvelopeSection("result")}`;
 
+  // 单次执行交付：构建阶段已拒绝 required 动作，此处仅可能对 prefer 动作给出说明
+  const sExecution = renderExecutionRequirementSection(summarizeExecutionPolicies(actions), {
+    packageId: config.id,
+    singleExecution: true,
+  });
+
   const sPlaybooks = playbookSection.trim();
 
   const sActions = `---
@@ -458,6 +578,7 @@ npm install --omit=dev
     { slot: "after-init", text: "" },
     { slot: "after-describe", text: sDescribe },
     { slot: "after-invoke", text: sInvoke },
+    { slot: "after-invoke", text: sExecution },
     { slot: "after-playbooks", text: sPlaybooks },
     { slot: "after-actions", text: sActions },
     { slot: "append", text: sTroubleshooting },
@@ -468,7 +589,8 @@ npm install --omit=dev
 
 export interface CompositeSkillPackageInfo {
   config: ProjectConfig;
-  actions: Array<{ id: string; description?: string }>;
+  /** 选中动作及其有效执行策略（按各子包自身清单逐包求值） */
+  actions: Array<{ id: string; description?: string; execution?: ActionExecutionPolicy }>;
   playbooks: Array<{ id: string; name?: string; description?: string; filePath: string }>;
   packageDir: string;
 }
@@ -497,12 +619,17 @@ export function generateCompositeSkillMd(
       const actList = pkg.actions
         .map((a) => {
           const desc = a.description ? `: ${a.description}` : "";
-          return `- \`${pkg.config.id}/${a.id}\`${desc}`;
+          const executionNote = renderExecutionAnnotation(a.execution);
+          return `- \`${pkg.config.id}/${a.id}\`${desc}${executionNote ? `\n  - ${executionNote}` : ""}`;
         })
         .join("\n");
       return `### ${pkg.config.name} (${pkg.config.id})\n${actList || "- 无可用 Action"}`;
     })
     .join("\n\n");
+
+  // 各子包按自身清单逐包求值后的汇总；仅一次性动作时不输出执行要求
+  const allActions = packages.flatMap((pkg) => pkg.actions);
+  const executionSummary = summarizeExecutionPolicies(allActions);
 
   const playbookEntries: string[] = [];
   const packagesBaseDir = options?.packagesBaseDir ?? "packages";
@@ -576,6 +703,11 @@ ${renderJsonEnvelopeSection("envelope", { withDescriptions: false })}`;
 
   const sTroubleshooting = renderTroubleshootingSection(RUNTIME_REFERENCE_REL_PATH);
 
+  const sExecution = renderExecutionRequirementSection(executionSummary, {
+    packageId: samplePkg ? samplePkg.config.id : "sample",
+    singleExecution: false,
+  });
+
   const parts: Array<{ slot: CompositeCustomSlot; text: string }> = [
     { slot: "intro", text: sIntro },
     { slot: "after-init", text: sInit },
@@ -583,6 +715,7 @@ ${renderJsonEnvelopeSection("envelope", { withDescriptions: false })}`;
     { slot: "after-actions", text: sActions },
     { slot: "after-playbooks", text: sPlaybooks },
     { slot: "after-invoke", text: sInvoke },
+    { slot: "after-invoke", text: sExecution },
     { slot: "append", text: sTroubleshooting },
   ];
 

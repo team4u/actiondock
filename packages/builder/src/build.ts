@@ -11,7 +11,7 @@ import { SelectionPlanner } from "./planner";
 import { copyPlanEntriesAsync } from "./stage-sources";
 import { generateNodeHostEntrySource, generateNodeSupervisorEntrySource } from "./entry-generators";
 import { vendorDependencies } from "./vendor";
-import { generateStandaloneSkillMd } from "./skill/templates";
+import { generateStandaloneSkillMd, summarizeExecutionPolicies } from "./skill/templates";
 import { writeRuntimeReferenceFile } from "./export-source";
 import {
   buildConfigForTemplates,
@@ -19,6 +19,7 @@ import {
   writeSkillMd,
 } from "./skill-md";
 import { createArchive, resolveArchiveFormat } from "./export-archive";
+import { assertSingleExecutionDeliverable } from "./execution-policy";
 export { copyPlanEntries } from "./stage-sources";
 import type {
   BuildOptions,
@@ -221,6 +222,9 @@ export async function buildProjectWithPlan(
   if (plan.actions.length === 0) {
     throw new BuilderError("No actions resolved for build");
   }
+
+  // 单次执行交付无法承载 required 动作：在创建任何产物前拒绝，不静默降级为本地执行
+  assertSingleExecutionDeliverable(plan);
 
   // 检查依赖中的生命周期安装脚本
   const lifecycleScripts = detectLifecycleScripts(root, plan.dependencies.external);
@@ -437,6 +441,7 @@ export async function exportNodeSkill(
       relinkStepLabel: "完成安装后重新链接本技能",
       invocationStyle: "node-entry",
       entryRelPath: "node ./entry.mjs",
+      executionPolicies: summarizeExecutionPolicies(plan.actions),
     });
   }
 
