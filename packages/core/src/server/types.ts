@@ -1,6 +1,44 @@
-import type { ActionDockService } from "../service/types";
+import type { ActionDockService, SharedExecutionTarget } from "../service/types";
 import type { McpDelegateContext } from "./mcp-endpoint";
 import type { ServerIdleTracker } from "./registry";
+
+/**
+ * 共享执行受理请求：已通过令牌、视图与动作白名单鉴权后的目标校验入参。
+ */
+export interface SharedExecutionRequest {
+  /** 请求携带的共享目标 */
+  target: SharedExecutionTarget;
+  /** 按动作引用解析出的实际包标识 */
+  packageId: string;
+  /** 按动作引用解析出的实际动作标识 */
+  actionId: string;
+  /** 请求取消信号 */
+  signal?: AbortSignal;
+}
+
+/**
+ * 共享执行受理结果：本次执行固定使用的包代次与校验通过的版本、摘要。
+ */
+export interface SharedExecutionAcceptance {
+  generationId: string;
+  version: string;
+  manifestDigest: string;
+}
+
+/**
+ * 共享执行校验入口。
+ *
+ * 仅在回环本机共享服务、默认数据目录且能完成完整校验时装配；装配后
+ * `/health` 报告 `capabilities.sharedExecution`，REST `run` / `start` 受理 `sharedTarget`。
+ * 校验、必要时定向刷新、固定代次与受理执行必须在同一宿主调度中完成，
+ * `dispatch` 返回后旧代次按既有排水规则退役。
+ */
+export interface SharedExecutionGate {
+  accept<T>(
+    request: SharedExecutionRequest,
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+  ): Promise<T>;
+}
 
 export interface CoreHttpServerInstance {
   port: number;
@@ -158,6 +196,8 @@ export interface ServerOptions {
   idleTracker?: ServerIdleTracker;
   /** 在已鉴权的业务请求进入 REST 或 MCP 前执行，例如检查包版本。 */
   beforeDispatch?: () => Promise<void>;
+  /** 共享执行目标校验入口；缺省不发布共享执行能力，携带 sharedTarget 的请求按协议不支持拒绝。 */
+  sharedExecution?: SharedExecutionGate;
   /** HTTP 处理结果元数据，不包含 URL、请求头或请求体。 */
   onRequestComplete?: (entry: { method: string; status: number; durationMs: number }) => void;
   /** 额外的本机服务状态，经 GET /_control/status 返回。 */
@@ -200,6 +240,8 @@ export interface RouteContext {
   viewPrefix?: string;
   draining?: () => boolean;
   mcpAvailable?: boolean;
+  /** 实际到达本请求的对端地址（仅真实连接可得；视图命名空间请求沿用原始连接对端） */
+  peerAddress?: string;
 }
 
 /**

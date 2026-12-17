@@ -1,5 +1,6 @@
 import { ACTIONDOCK_VERSION } from "../../version";
 import { SERVICE_CLOSED, SERVICE_ERROR, UNAUTHORIZED } from "../../errors";
+import { SHARED_EXECUTION_CAPABILITY } from "../../service/shared-target";
 import { verifyBearerToken } from "../security";
 import { type RouteContext, jsonResponse } from "./common";
 
@@ -50,7 +51,12 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
     ...(options.onRestart && { restart: { automatic: options.autoRestart === true } }),
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
-    capabilities: { rest: !options.mcpOnly, mcp: ctx.mcpAvailable === true },
+    // 共享执行能力标记仅在装配了完整目标校验入口时发布，供 CLI 在发送业务请求前判定
+    capabilities: {
+      rest: !options.mcpOnly,
+      mcp: ctx.mcpAvailable === true,
+      ...(options.sharedExecution ? { sharedExecution: SHARED_EXECUTION_CAPABILITY } : {}),
+    },
   };
 
   if (options.instanceId) {

@@ -827,6 +827,7 @@ function createServerFetchHandler(deps: {
       viewPrefix: viewMatch ? `/views/${encodeURIComponent(activeView.name)}` : undefined,
       draining: () => lifecycle.draining,
       mcpAvailable: Boolean(activeView.mcpEndpointHandler),
+      peerAddress: getRequestPeerAddress(req),
     };
 
     // 2. 健康检查路由（内部处理独立鉴权逻辑，使用 activePolicy.token）

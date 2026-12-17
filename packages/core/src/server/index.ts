@@ -7,6 +7,14 @@ export * from "./server";
 export * from "./mcp-endpoint";
 export * from "./http-server";
 export * from "./registry";
+export {
+  SHARED_EXECUTION_CAPABILITY,
+  buildSharedExecutionTarget,
+  computeSourceDigest,
+  parseSharedExecutionTarget,
+  resolveManifestVersion,
+} from "../service/shared-target";
+export type { SharedExecutionTarget } from "../service/types";
 export * from "../host/packages-reloader";
 export * from "../execution/worker-executor";
 export { serveParentIpc } from "../ipc/host";

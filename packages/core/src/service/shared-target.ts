@@ -1,0 +1,127 @@
+/**
+ * 共享执行目标的单一事实源。
+ *
+ * 职责：
+ * - 定义共享执行能力标记（`/health` 的 `capabilities.sharedExecution`）；
+ * - 提供注册来源摘要与共享目标的唯一计算实现，CLI 与回环共享服务共用同一函数，
+ *   禁止任何一侧自行拼装摘要；
+ * - 严格解析请求中的 `sharedTarget` 对象：字段齐全、类型合法、拒绝附加字段。
+ */
+import { ActionDockError, INVALID_ARGUMENT } from "../errors";
+import { computeDigest, computeManifestDigest } from "../project/digest";
+import type { ProjectConfig } from "../project/types";
+import { assertValidPackageId } from "../utils";
+import type { SharedExecutionTarget } from "./types";
+
+/**
+ * 共享执行能力标记首版值。
+ * 仅在支持完整目标校验、使用默认数据目录的回环本机共享服务上发布。
+ */
+export const SHARED_EXECUTION_CAPABILITY = 1;
+
+const DIGEST_PATTERN = /^sha256-[0-9a-f]{64}$/;
+
+const SHARED_TARGET_FIELDS = [
+  "instanceId",
+  "packageId",
+  "version",
+  "manifestDigest",
+  "sourceDigest",
+] as const;
+
+/**
+ * 解析清单版本：缺省按包加载规则采用 0.1.0。
+ * CLI 与服务端共用同一规则，保证双方摘要与版本可比。
+ */
+export function resolveManifestVersion(manifest: { version?: string }): string {
+  return manifest.version || "0.1.0";
+}
+
+/**
+ * 对规范化真实包根路径计算来源摘要。
+ * 仅用于同机来源比对，不是授权凭据，也不替代注册表校验。
+ */
+export function computeSourceDigest(realPath: string): string {
+  return computeDigest({ realPath });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * 依据已加载的清单对象与已登记包真实根路径构造共享执行目标。
+ *
+ * 清单必须经 `loadProjectConfig` 读取（与服务端同一加载规则），否则摘要不可比。
+ */
+export function buildSharedExecutionTarget(args: {
+  instanceId: string;
+  manifest: Pick<ProjectConfig, "id" | "version">;
+  realPath: string;
+}): SharedExecutionTarget {
+  if (!isNonEmptyString(args.instanceId)) {
+    throw new ActionDockError(INVALID_ARGUMENT, "instanceId is required to build a shared execution target", {
+      field: "instanceId",
+    });
+  }
+  assertValidPackageId(args.manifest.id);
+  if (!isNonEmptyString(args.realPath)) {
+    throw new ActionDockError(INVALID_ARGUMENT, "realPath is required to build a shared execution target", {
+      field: "realPath",
+    });
+  }
+  return {
+    instanceId: args.instanceId,
+    packageId: args.manifest.id,
+    version: resolveManifestVersion(args.manifest),
+    manifestDigest: computeManifestDigest(args.manifest),
+    sourceDigest: computeSourceDigest(args.realPath),
+  };
+}
+
+/**
+ * 严格校验请求体中的 `sharedTarget` 对象并返回规范结构。
+ *
+ * 任一字段缺失、类型错误、摘要格式非法或出现未声明字段一律拒绝，
+ * 防止请求对象借附加字段改变包来源、执行策略或授权。
+ */
+export function parseSharedExecutionTarget(value: unknown): SharedExecutionTarget {
+  const invalid = (message: string, field?: string): never => {
+    throw new ActionDockError(INVALID_ARGUMENT, message, field ? { field } : undefined);
+  };
+  if (!isPlainObject(value)) {
+    return invalid("sharedTarget must be a JSON object with instanceId, packageId, version, manifestDigest and sourceDigest");
+  }
+  const unknownKeys = Object.keys(value).filter((key) => !(SHARED_TARGET_FIELDS as readonly string[]).includes(key));
+  if (unknownKeys.length > 0) {
+    return invalid(`sharedTarget rejects unsupported field(s): ${unknownKeys.join(", ")}`, `sharedTarget.${unknownKeys[0]}`);
+  }
+  for (const field of SHARED_TARGET_FIELDS) {
+    if (!isNonEmptyString(value[field])) {
+      return invalid(`sharedTarget.${field} must be a non-empty string`, `sharedTarget.${field}`);
+    }
+  }
+  try {
+    assertValidPackageId(value.packageId as string);
+  } catch (err: any) {
+    throw new ActionDockError(INVALID_ARGUMENT, `sharedTarget.packageId is invalid: ${err?.message ?? String(err)}`, {
+      field: "sharedTarget.packageId",
+    });
+  }
+  for (const field of ["manifestDigest", "sourceDigest"] as const) {
+    if (!DIGEST_PATTERN.test(value[field] as string)) {
+      return invalid(`sharedTarget.${field} must be a sha256 digest`, `sharedTarget.${field}`);
+    }
+  }
+  return {
+    instanceId: value.instanceId as string,
+    packageId: value.packageId as string,
+    version: value.version as string,
+    manifestDigest: value.manifestDigest as string,
+    sourceDigest: value.sourceDigest as string,
+  };
+}

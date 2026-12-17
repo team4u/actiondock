@@ -249,6 +249,8 @@ export function createRemoteExecution(self: RemoteServiceCore): ExecutionPort {
         signal: opts?.signal,
         requestId: opts?.requestId,
         async: asyncMode,
+        // 共享执行目标原样随请求发送，普通调用不带该字段
+        sharedTarget: opts?.sharedTarget,
         ...self.transportOptions(),
       }
     );
