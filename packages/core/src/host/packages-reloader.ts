@@ -27,6 +27,8 @@ import type {
 import { type Clock, SystemClock } from "../storage/clock";
 import {
   ActionDockError,
+  ACTION_CANCELLED,
+  ACTION_NOT_FOUND,
   ACTION_PACKAGE_VERSION_CONFLICT,
   INVALID_ARGUMENT,
   MANIFEST_NOT_FOUND,
@@ -1044,7 +1046,7 @@ export class PackagesReloader {
       const removedRuntime = await this.registry.unregisterRuntimeAsync(pkgId);
       await this.workerExecutor.removePackage(pkgId, { graceMs: this.drainGraceMs });
       if (removedRuntime) {
-        void removedRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+        void removedRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
       }
       this.diagnostics.delete(pkgId);
       this.diagnostics.delete(prev.packageRoot);
@@ -1135,7 +1137,7 @@ export class PackagesReloader {
       const removedRuntime = await this.registry.unregisterRuntimeAsync(packageId);
       await this.workerExecutor.removePackage(packageId, { graceMs: this.drainGraceMs });
       if (removedRuntime) {
-        void removedRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+        void removedRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
       }
       summary.removed.push(packageId);
       if (prev.hasActions || prev.hasPlaybooks) {
@@ -1297,12 +1299,13 @@ export class PackagesReloader {
       return { ok: false, diagnostic: diag };
     }
 
-    // 注册表原子切换成功后才提交新代次并后台排水退役旧代次 Worker 与旧运行时
+    // 注册表原子切换成功后才提交新代次并后台排水退役旧代次 Worker 与旧运行时：
+    // 旧运行时按排水语义关闭（在途调用在宽限内结算），与旧代次 Worker 的排水保持一致，保留活跃旧代次
     this.workerExecutor.commitGeneration(nextGeneration, {
       drainGraceMs: this.drainGraceMs,
     });
     if (previousRuntime && previousRuntime !== nextRuntime) {
-      void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+      void previousRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
     }
 
     this.diagnostics.delete(pkg.packageId);
@@ -1381,7 +1384,7 @@ export class PackagesReloader {
       return { ok: false, diagnostic: diag };
     }
     if (previousRuntime && previousRuntime !== nextRuntime) {
-      void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+      void previousRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
     }
 
     this.diagnostics.delete(pkg.packageId);
@@ -1477,7 +1480,9 @@ export class PackagesReloader {
     if (this.closed) {
       throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed", { packageId, phase: "load" });
     }
-    signal?.throwIfAborted();
+    if (signal?.aborted) {
+      throw new ActionDockError(ACTION_CANCELLED, "Package load was cancelled before execution", { packageId, phase: "load" });
+    }
 
     try {
       await this.checkPackageReadiness(state.packageRoot, { signal });
@@ -1585,6 +1590,7 @@ export class PackagesReloader {
     // 注册来源：只接受本机注册表已登记的唯一来源，摘要不同即拒绝，不改投其他目录
     const registeredDigest = computeSourceDigest(state.realPath);
     if (registeredDigest !== target.sourceDigest) {
+      // 不回传服务端登记路径（与 /api/v2/info 默认隐藏 packageRoot 的口径一致），只给摘要比对与排查指引
       throw new ActionDockError(
         PACKAGE_ID_CONFLICT,
         `Package '${packageId}' is registered from a different source on this shared service; refusing to execute the requested implementation`,
@@ -1592,7 +1598,6 @@ export class PackagesReloader {
           phase: "control",
           packageId,
           actionId,
-          registeredPath: state.realPath,
           registeredSourceDigest: registeredDigest,
           requestedSourceDigest: target.sourceDigest,
         },
@@ -1620,6 +1625,17 @@ export class PackagesReloader {
         },
         undefined,
         hint
+      );
+    }
+
+    // 动作必须在登记清单中存在：不存在的动作不得触发按包加载
+    if (!state.projectConfig.actions?.[actionId]) {
+      throw new ActionDockError(
+        ACTION_NOT_FOUND,
+        `Action '${actionId}' not found in package '${packageId}'`,
+        { phase: "control", packageId, actionId },
+        undefined,
+        `Run 'ad describe ${packageId}' to inspect the actions declared by the registered package.`
       );
     }
 
@@ -1658,7 +1674,7 @@ export class PackagesReloader {
       throw new ActionDockError(
         err?.code || "MANIFEST_LOAD_FAILED",
         `Manifest for package '${packageId}' can no longer be read: ${err?.message || String(err)}`,
-        { phase: "control", packageId, path: state.packageRoot },
+        { phase: "control", packageId },
         undefined,
         "Restore a valid actiondock.json or run 'ad serve reload --package <package-id>' after fixing the package."
       );

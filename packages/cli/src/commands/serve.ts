@@ -526,6 +526,7 @@ function printServeReadyBanner(args: {
   projectName: string;
   resolvedPackageIds: string[];
   actionAllowlist?: string[];
+  pendingPackageCount?: number;
   viewsConfig?: Record<string, ServerViewOptions> | ServerViewOptions[];
   defaultMcpEnabled: boolean;
   catalog: { packages: number; actions: number; allowed: [name: string, count: number][] };
@@ -551,6 +552,7 @@ function printServeReadyBanner(args: {
     projectName,
     resolvedPackageIds,
     actionAllowlist,
+    pendingPackageCount,
     viewsConfig,
     catalog,
     defaultMcpEnabled,
@@ -594,7 +596,15 @@ function printServeReadyBanner(args: {
   if (projectRoot && exposeDebugInfo) {
     writeStdout(`  * Root Path:       ${projectRoot}`, context);
   }
-  writeStdout(`  * Loaded:          ${catalog.packages} package(s), ${catalog.actions} action(s)`, context);
+  // 按需加载的共享服务只登记目录，未用包在首次授权执行前不装载
+  if (pendingPackageCount) {
+    writeStdout(
+      `  * Registered:      ${catalog.packages} package(s), ${catalog.actions} action(s) (${pendingPackageCount} pending first execution)`,
+      context
+    );
+  } else {
+    writeStdout(`  * Loaded:          ${catalog.packages} package(s), ${catalog.actions} action(s)`, context);
+  }
   for (const [name, count] of catalog.allowed) {
     writeStdout(`  * Allowed Actions: ${name} (${count})`, context);
   }
@@ -1267,6 +1277,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             projectName,
             resolvedPackageIds: allowlists.resolvedPackageIds,
             actionAllowlist: allowlists.actionAllowlist,
+            pendingPackageCount: reloader?.listPendingPackageIds().length ?? 0,
             viewsConfig,
             catalog,
             defaultMcpEnabled: enableMcp && effectiveViews.defaultView.enableMcp,
