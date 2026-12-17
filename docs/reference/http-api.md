@@ -95,7 +95,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 本机控制面供 `ad serve status`、`ad serve reload`、`ad serve restart`、`ad serve stop` 与 `ad upstream sync` 使用。
 
-- 状态查询使用 `GET /_control/status`，返回实例、服务版本、运行状态、任务与连接数及重载诊断。`pendingUpdates` 列出待生效包及版本，`leases` 返回 `active`、`closing`、按包和代次统计的 `packages` 与可用的 `lastCleanupFailure`。共享服务另含 `pendingPackages`（已登记但尚未首次加载的按需加载包）、`sharedExecution`（发布时的共享执行能力等级）与 `reloadFailures`（按包的换代诊断）。
+- 状态查询使用 `GET /_control/status`，返回实例、服务版本、运行状态、任务与连接数及重载诊断。`pendingUpdates` 列出待生效包及版本，`leases` 返回 `active`、`closing`、按包和代次统计的 `packages` 与可用的 `lastCleanupFailure`。共享服务另含 `pendingPackages`（尚待装载的包 ID）与 `idleReleasedPackages`（启用闲置回收时列出线程已释放但目录仍可查询的包 ID）、`sharedExecution`（发布时的共享执行能力等级）与 `reloadFailures`（按包的换代诊断）。
 - 支持重启的服务在健康响应中提供 `restart.automatic`。该值为 `true` 时允许新版共享桥接申请自动切换。
 - 重启使用 `POST /_control/restart`。请求体包含当前 `instanceId`、目标 `expectedVersion` 和可选的 `automatic`。返回 202、替换实例的 `instanceId` 和 `deferred`，表示重启已受理。控制客户端通过注册表及新版实例的 `/health` 和 `/ready` 确认重启完成。有有效或清理中租约时，手动重启以 `STORAGE_BUSY` 拒绝并附 `affectedPackages`，自动升级延期。
 - 请求方式：`POST /_control/reload`（触发热换代与外部上游刷新）与 `POST /_control/stop`（触发优雅排空停机）。

@@ -234,6 +234,12 @@ ad run browser/close --session "$SESSION_ID"
 - 显式 `ad serve stop` 进入排空状态，拒绝新根调用并等待已有任务在 `--shutdown-grace` 宽限内完成。明确停止允许终止在途工作，不保证跨重启恢复。
 - 单个技能只释放自己创建的资源。`SKILL.md` 不要求每次调用前运行 `ad serve ps`、`ad doctor` 或 `ad serve restart`，禁止为清理本次任务而停止共享实例。多技能环境的统一运维说明以本手册与 [troubleshooting.md](troubleshooting.md) 为准。
 
+### 闲置包的 Worker 释放
+
+共享实例同时启用空闲退出和包换代时，会沿用现有空闲宽限释放符合条件的闲置包 Worker。自动按需启动的共享实例默认启用，手动部署可用 `ad serve --shared --auto-idle` 启用。即使 MCP 通知长流仍保持服务在线，闲置包也可以释放线程。宿主有已受理或准备中的调用时暂缓回收。仍有有效或清理中租约、租约获取被封禁、等待换代的包保留原代次。
+
+`ad serve status --json` 的 `idleReleasedPackages` 列出线程已释放、目录仍可查询的包 ID。`pendingPackages` 列出尚待装载的包。查询目录无需重新启动 Worker。下次获准执行时，服务核对真实登记来源和磁盘清单。匹配时重新激活 Worker。清单变更时，服务先更新静态目录，再校验本次请求是否可以执行。只改实现文件时，重新激活会像重启一样加载磁盘上的当前实现。发布新版源码仍应提升清单版本。
+
 ---
 
 ## 智能体行动红线
