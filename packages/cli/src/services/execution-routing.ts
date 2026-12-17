@@ -10,6 +10,7 @@ import {
 import { isUpstreamPackageId } from "@actiondock/core/upstream";
 import { resolveLocalPackageRoot } from "../utils/target";
 import {
+  assertSessionRoleCompatible,
   resolveSharedPackageIdentity,
   resolveSharedRunTarget,
   type SharedPackageIdentity,
@@ -53,6 +54,8 @@ export interface LocalExecutionDecisionArgs {
   sessionId?: string;
   /** 显式 --async：direct 与 prefer 的异步提交必须显式 --shared，不因实例在线状态改变受理 */
   asyncSubmission?: boolean;
+  /** 引用解析出的动作 ID，供会话角色前置校验 */
+  actionId?: string;
   /** 隐式选中共享实例前的凭据互斥校验（required 在 ensure 之前，prefer 在 connect 之前） */
   assertImplicitSharedSelection?: () => void;
 }
@@ -204,6 +207,10 @@ export async function resolveLocalExecutionDecision(
     }
     routingContext.packageId = identity.packageId;
     args.onRoutingContext?.({ ...routingContext });
+    if (args.actionId) {
+      assertSessionRoleCompatible({ manifest: identity.manifest, actionId: args.actionId, sessionId: args.sessionId });
+    }
+
     if (policy.execution === "required") {
       // 隐式选中共享实例：显式远端凭据在 ensure/启动之前按显式 --shared 同口径拒绝
       args.assertImplicitSharedSelection?.();

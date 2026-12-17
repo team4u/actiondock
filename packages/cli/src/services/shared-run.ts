@@ -56,6 +56,41 @@ function controlDetails(extra: Record<string, unknown>): Record<string, unknown>
   return { phase: "control", ...extra };
 }
 
+/**
+ * 按已解析清单中的会话角色核对 `--session`：use/close 必须带会话引用，open 与未声明角色的动作
+ * 不得携带。只在本地清单可读时提前报告，避免先启动实例再失败；动态解析的未声明动作交由宿主最终校验。
+ */
+export function assertSessionRoleCompatible(args: {
+  manifest: ProjectConfig;
+  actionId: string;
+  sessionId: string | undefined;
+}): void {
+  const entry = args.manifest.actions?.[args.actionId];
+  const role = entry && typeof entry === "object" ? entry.session : undefined;
+  if (role === undefined) {
+    return;
+  }
+  const ref = `${args.manifest.id}/${args.actionId}`;
+  if ((role === "use" || role === "close") && !args.sessionId) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Action '${ref}' continues an existing session (session: ${role}) and requires --session <id>. Pass the session ID returned by the package's open action.`,
+      controlDetails({ packageId: args.manifest.id, actionId: args.actionId, sessionRole: role }),
+      undefined,
+      "Run the open action first and pass its sessionId with --session; sessions are never resumed implicitly."
+    );
+  }
+  if (role === "open" && args.sessionId) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Action '${ref}' creates a session (session: open) and cannot be called with --session.`,
+      controlDetails({ packageId: args.manifest.id, actionId: args.actionId, sessionRole: role }),
+      undefined,
+      "Run the open action without --session and keep the sessionId it returns for later use and close calls."
+    );
+  }
+}
+
 /** 仅连接模式的缺实例提示：持久化历史仍可按本地 Profile 读取，取消只能发给在线实例。 */
 const OFFLINE_INSTANCE_HINT =
   "Persisted run records of a registered package on the default data directory can still be read with " +
