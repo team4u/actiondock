@@ -4,14 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { defineAction, type ProcessAPI } from "@actiondock/sdk";
-import { ActionDockError, MANIFEST_INVALID } from "../src/errors";
+import { ActionDockError, MANIFEST_INVALID, PROTOCOL_UNSUPPORTED } from "../src/errors";
 import { createActionDockHost } from "../src/host/host";
 import { buildActionDescribePayload, formatActionDetail } from "../src/input/describe";
 import type { ModuleLoader } from "../src/platform/module-loader";
 import { createNodePlatform } from "../src/platform/node";
 import type { RuntimePlatform } from "../src/platform/types";
 import { DefaultPackageRuntime } from "../src/package/runtime";
-import { buildStaticActionMap } from "../src/package/static-index";
+import { buildStaticActionMap, readRemoteExecutionPolicy } from "../src/package/static-index";
 import type { ActionSpec } from "../src/package/types";
 import type { ProjectConfig } from "../src/project/types";
 import {
@@ -222,6 +222,31 @@ describe("执行策略元数据的静态发现", () => {
         return true;
       }
     );
+  });
+
+  it("远端投影的策略字段：缺省放行、成对合法放行、残缺或非法拒绝", () => {
+    assert.deepStrictEqual(readRemoteExecutionPolicy({}, "tool/write"), {});
+    assert.deepStrictEqual(readRemoteExecutionPolicy({ id: "write" } as { execution?: unknown }, "tool/write"), {});
+    assert.deepStrictEqual(
+      readRemoteExecutionPolicy({ execution: "prefer", executionSource: "action" }, "tool/write"),
+      { execution: "prefer", executionSource: "action" }
+    );
+
+    const reject = (raw: unknown, field: string) =>
+      assert.throws(
+        () => readRemoteExecutionPolicy(raw as { execution?: unknown }, "tool/write"),
+        (err: unknown) => {
+          assert.ok(err instanceof ActionDockError);
+          assert.strictEqual(err.code, PROTOCOL_UNSUPPORTED);
+          assert.match(err.message, new RegExp(field));
+          return true;
+        }
+      );
+    reject({ execution: "required" }, "executionSource");
+    reject({ executionSource: "package" }, "execution");
+    reject({ execution: "sometimes", executionSource: "package" }, "execution");
+    reject({ execution: "required", executionSource: "manifest" }, "executionSource");
+    reject({ execution: null, executionSource: null }, "execution");
   });
 
   it("外部 MCP 虚拟包的静态发现固定为 direct / default", async () => {

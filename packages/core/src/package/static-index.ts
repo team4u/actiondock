@@ -1,8 +1,9 @@
 import type { ActionDefinition } from "@actiondock/sdk";
 import { resolve } from "node:path";
-import { resolveExecutionPolicy } from "../project/manifest";
+import { ActionDockError, PROTOCOL_UNSUPPORTED } from "../errors";
+import { ACTION_EXECUTION_POLICIES, resolveExecutionPolicy } from "../project/manifest";
 import { aggregatePackagePlaybooks } from "../project/playbook-aggregate";
-import type { ProjectConfig } from "../project/types";
+import type { ActionExecutionPolicySource, ProjectConfig } from "../project/types";
 import type { ActionSpec, PlaybookSpec } from "./types";
 
 /**
@@ -35,6 +36,45 @@ function projectExecutionPolicy(
 ): Pick<ActionSpec, "execution" | "executionSource"> {
   const { execution, source } = resolveExecutionPolicy(projectConfig, actionId);
   return { execution, executionSource: source };
+}
+
+/** 有效执行策略来源的合法取值（与 project/types 的 ActionExecutionPolicySource 对齐） */
+const EXECUTION_POLICY_SOURCES: readonly ActionExecutionPolicySource[] = ["action", "package", "default"];
+
+/**
+ * 读取远端 Action 投影携带的执行策略字段（远端端口的边界校验入口）。
+ *
+ * 旧服务未携带两个字段时返回空投影，消费方按 direct 处理；
+ * 新服务总是成对携带，只携带其一或取值非法时抛 PROTOCOL_UNSUPPORTED，
+ * 不把未校验的值当作有效策略向宿主能力检查传播。
+ */
+export function readRemoteExecutionPolicy(
+  raw: { execution?: unknown; executionSource?: unknown },
+  actionRef: string
+): Pick<ActionSpec, "execution" | "executionSource"> {
+  const { execution, executionSource } = raw;
+  if (execution === undefined && executionSource === undefined) {
+    return {};
+  }
+  const expected = ACTION_EXECUTION_POLICIES.map((p) => `'${p}'`).join(", ");
+  if (!(ACTION_EXECUTION_POLICIES as readonly unknown[]).includes(execution)) {
+    throw new ActionDockError(
+      PROTOCOL_UNSUPPORTED,
+      `Remote action '${actionRef}' declares an invalid 'execution' policy: received '${String(execution)}', expected ${expected}`,
+      { field: "execution", actionRef }
+    );
+  }
+  if (!EXECUTION_POLICY_SOURCES.includes(executionSource as ActionExecutionPolicySource)) {
+    throw new ActionDockError(
+      PROTOCOL_UNSUPPORTED,
+      `Remote action '${actionRef}' declares an invalid 'executionSource': received '${String(executionSource)}', expected ${EXECUTION_POLICY_SOURCES.map((s) => `'${s}'`).join(", ")}`,
+      { field: "executionSource", actionRef }
+    );
+  }
+  return {
+    execution: execution as ActionSpec["execution"],
+    executionSource: executionSource as ActionExecutionPolicySource,
+  };
 }
 
 /**
