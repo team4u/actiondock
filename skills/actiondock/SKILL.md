@@ -115,7 +115,7 @@ Action 业务继续使用 `ctx.process`。
   - 先用 `ad describe <pkg>/<action>` 查看 `Execution` 行。`direct` 前台执行；`prefer` 正常调用即可，已登记且存在合格共享实例时复用，确认缺席才前台，需要异步提交时显式追加 `--shared`；`required` 正常调用即按策略复用或按需启动共享服务，可直接追加 `--async --request-id <id>`，显式 `--shared` 同样可用。
   - 本地调用按策略进入共享服务时只接受当前用户环境已登记的唯一包来源。未登记时按提示执行 `ad link "<skill_root>"`，不要把当前目录自动登记，也不要在工作区并不可信时登记整个工作区。实例状态不明或拒绝访问时按诊断报错，不改投本地，也不要自行改用其他目标重试。
   - 异步提交携带 `--request-id`，用 `ad runs watch --shared --request-id <id>` 跟踪，`ad runs cancel <runId> --shared` 取消。查询与取消只连接已有实例，不启动、不升级、不重发。
-  - 技能声明了会话角色（`describe` 出现 `Session` 行）时，只把它当作清单元数据。租约运行时仍在接线，不要凭上一次调用留下的内存状态续用资源，也不要自行拼造会话引用。
+  - 技能声明会话角色时，用 `ad describe` 查明 `Session` 与参数契约。调用创建动作时加 `--json`，从成功结果中保存 `data.sessionId`。在原宿主用 `--session` 调用续用或关闭动作。会话失效后先核实上次操作结果，再创建会话。详见 [会话操作](references/shared-execution.md#会话操作与资源租约)。
   - 返回 `SERVICE_RESULT_UNKNOWN` 时先用原请求标识查询并核实业务状态，禁止重发或本地补跑。共享路径缺依赖时在技能目录内手动修复后重试，不做全局 npm 安装。
   - 不为单个技能启停共享实例。实例的启动、对齐、空闲退出与升级由 CLI 与宿主管理。
   - 完整契约与按包升级说明见 [shared-execution.md](references/shared-execution.md)。
@@ -137,7 +137,7 @@ Action 业务继续使用 `ctx.process`。
   - 通过 `ad upstream add`、`import [--dry-run]`、`sync [name]`、`list [name]`、`remove <name>` 维护外部 HTTP 与 STDIO MCP 服务。
   - 敏感请求头与环境变量不落明文至 `upstreams.json`，统一通过 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 加密落盘；修改凭据后连接池按摘要自动退役旧连接并重连。
   - `ad list`、`ad describe mcp.<name>/<tool>`、`ad info` 与 `ad config -P mcp.<name>` 均基于静态快照离线运行，不触发网络握手或子进程拉起。
-  - `ad run` 严守前台零后台残留承诺：本地源码包始终原地直跑；目标或 `ctx.actions.invoke` 指向 `mcp.*` 时，仅在本机 `local-shared` 已在线时顺路复用其热连接池，未在线则原地直连并在命令退出时关闭，绝不隐式拉起后台守护进程。
+  - 本地 `direct` 与旧清单动作默认在前台执行。`prefer` 可以复用合格的在线实例，已登记的 `required` 或显式 `--shared` 调用可以按需启动实例。调用 `mcp.*` 时沿用上游连接器，复用现有共享连接或在前台直连并在退出时关闭。
 - 集成工具 MCP 服务挂载：
   - 本机多 IDE 与多客户端统一默认配置 `"command": "ad"`，参数为 `["mcp"]`（或 `["mcp", "--exposure", "gateway"]`）。无论当前工作目录为何，未传入 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone` 时均作为瘦 STDIO 桥接自动发现或按需拉起本机共享聚合服务 `local-shared`，维持持久通知长流（按需拉起时在全部连接与任务归零后经默认 60 秒宽限期优雅退出；需调整宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例）。
   - 接管大量 Skill 与外部 MCP 时，可附加 `["--exposure", "gateway"]` 启用四元工具检索网关（`search_actions`、`describe_action`、`run_action`、`read_playbook`）替代默认 `flat` 平铺模式，防止上下文膨胀；多个 IDE 可通过 `/mcp/flat` 与 `/mcp/gateway` 同时复用同一 `local-shared` 实例而互不冲突。
@@ -388,7 +388,7 @@ Action 业务继续使用 `ctx.process`。
 - 诊断与授权安全边界：`ad doctor` 授权范围仅控制报告对象，默认不扩大授权。已链接依赖在白名单外不等于缺失。依赖按完整引用定向确认，无关包冲突不干扰。失效来源保留清理诊断。损坏清单通过宿主告警与 `registry.global` 报告。受限诊断不能确认归属时不暴露未授权物理路径。
 - 目标选择边界：CLI 的 `--profile` 选择整条命令的宿主。内部依赖由宿主的命名绑定选择。CLI 未提供 `--binding` 参数。未指定绑定时仅查询 `default`，未配置则保持本地。显式绑定不存在时直接报告错误，禁止猜测目标。
 - 降级安全边界：框架不自动重试或回退。父任务取消后停止调用。网络断链、外部 MCP 调用超时或 `local-shared` 在途断链产生的 `SERVICE_RESULT_UNKNOWN` 不代表远端未执行。严禁自动重试或盲目重跑有副作用的 Action。
-- 共享执行红线：不为单个技能启停共享实例，禁止为清理本次任务而停止 `local-shared`。`required` 动作按策略进入共享服务，一次性宿主在业务代码前拒绝；`prefer` 不启动服务。不做全局 npm 安装，共享路径缺依赖时在技能目录内修复。登记范围最小化，只在工作区全部可信时登记整个工作区。租约运行时接线完成前不使用会话续用。详见 [shared-execution.md](references/shared-execution.md)。
+- 共享执行红线：不为单个技能启停共享实例，禁止为清理本次任务而停止 `local-shared`。`required` 动作按策略进入共享服务，一次性宿主在业务代码前拒绝；`prefer` 不启动服务。不做全局 npm 安装，共享路径缺依赖时在技能目录内修复。登记范围最小化，只在工作区全部可信时登记整个工作区。会话失效后先核实上次操作结果，再创建会话。详见 [shared-execution.md](references/shared-execution.md)。
 - 外部 MCP 与热换代边界：严禁向 `upstreams.json` 写入明文密钥或默认放行高危 `allowBridge` 能力。遇到 `UPSTREAM_SNAPSHOT_MISSING` 执行 `ad upstream sync`，遇到 `UPSTREAM_NOT_FOUND` 执行 `ad upstream add`。`ad serve -d <dir>` 与 `ad mcp -d <dir>` 指向不存在或无任何包的目录时立即报错，不向上回退。
 - 交付隔离边界：`.actiondock/bindings.json`、Profile 凭据、`upstreams.json`、工具快照与运行态文件均不进入交付产物。目标宿主需独立配置。远端执行记录必须在对应 Profile 中查询。
 - 响应式取消原则：对于网络通信与耗时循环，始终绑定并检测 `ctx.signal`。

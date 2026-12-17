@@ -155,8 +155,18 @@ ActionDock 采用确定性的结构化错误体系。HTTP 接口与 CLI 的 `--j
 | `TIMEOUT` | 504 | 远程网络调用等待服务端响应超时。 | 校验网络连通性或调大远程客户端超时。 |
 | `NETWORK_ERROR` | 502 | 无法连接远程服务。 | 校验服务端监听地址、端口与网络连通性。 |
 | `INSECURE_TRANSPORT` | 400 | 携带凭据请求非回环明文 HTTP 服务，或配置了非回环明文外部 HTTP MCP 上游且未显式豁免。 | 优先改用 HTTPS；仅在内网受控环境通过 `--allow-insecure-http` 或 `allowInsecureHttp: true` 显式豁免。 |
-| `CAPABILITY_UNAVAILABLE` | 409 | 请求了目标服务未启用或不支持的能力；一次性宿主在业务代码执行前拒绝 `required` 动作（`details.phase` 为 `control`，`reason` 为 `persistent-host-required`，`capability` 为 `sharedExecution`，附 `callChain`、`execution`、`executionSource` 与 `persistentHost: false`）；`ad build`、`ad pack` 与 `ad export skill --mode node`、`--standalone` 在创建产物前拒绝承载 `required` 动作（`details.phase` 为 `build`，列出动作、声明位置与调用链）。 | 校验服务端能力声明与调用模式。`required` 动作改用 `ad run <action>` 经共享服务执行或源码型技能交付；父动作一并声明 `required` 或为依赖配置远端绑定。错误引导优先采用抛出方提示，父任务可能已有副作用，不盲目重跑。禁止只删除 `required` 字段或把清单版本改回 2 来绕过。 |
+| `CAPABILITY_UNAVAILABLE` | 424 | 请求了目标服务未启用或不支持的能力；一次性宿主在业务代码执行前拒绝 `required` 动作（`details.phase` 为 `control`，`reason` 为 `persistent-host-required`，`capability` 为 `sharedExecution`，附 `callChain`、`execution`、`executionSource` 与 `persistentHost: false`）；`ad build` 与 `ad export skill --mode node`、`--standalone` 在创建产物前拒绝承载 `required` 动作（`details.phase` 为 `build`，列出动作、声明位置与调用链）。 | 校验服务端能力声明与调用模式。`required` 动作改用 `ad run <action>` 经共享服务执行或源码型技能交付；父动作一并声明 `required` 或为依赖配置远端绑定。错误引导优先采用抛出方提示，父任务可能已有副作用，不盲目重跑。禁止只删除 `required` 字段或把清单版本改回 2 来绕过。 |
 | `PROTOCOL_UNSUPPORTED` | 501 | 共享实例未发布 `capabilities.sharedExecution` 的精确等级 `1`（旧版本、自定义数据目录或未知未来等级），CLI 在发送业务请求前拒绝；服务端未装配共享校验入口或请求来自非回环连接也返回该码；带 `sessionId` 的请求在目标未发布 `capabilities.sessionLeases` 精确等级 `1` 时同样在发送前拒绝（`details.reason` 为 `session_leases_unsupported`），未接线租约的服务对会话请求返回 501；旧服务端响应缺少必需协议字段同样拒绝。 | 业务请求未提交。实例版本低于当前 CLI 时执行 `ad serve restart local-shared` 或停启一次；实例已是当前安装版本却缺能力时只能升级 ActionDock。不按版本大小推断协议支持，不改投本地。 |
+
+### 会话租约
+
+| 错误代码 | HTTP 状态码 | 原因与处理 |
+| :--- | :---: | :--- |
+| `NOT_FOUND` | 404 | `session-not-found`。会话不存在或归属不匹配，核对原宿主、视图和凭据。 |
+| `INVALID_STATE` | 409 | `released`、`expired`、`closing` 或资源终止等原因。若遇 `generation-retired`，配套关闭动作仍可尝试释放原资源。 |
+| `ACCESS_DENIED` | 403 | `principal-unavailable`。运行入口需要可识别的已认证主体，匿名请求也可能在鉴权阶段先被拒绝。 |
+| `CAPABILITY_UNAVAILABLE` | 424 | `session-leases-unavailable`。选定宿主无法承载会话，使用持有租约能力的常驻宿主。 |
+| `STORAGE_BUSY` | 409 | 显式重启受有效或清理中租约阻塞。按 `affectedPackages` 核对包计数，等待会话关闭或到期。 |
 
 ### MCP 适配层拒绝
 

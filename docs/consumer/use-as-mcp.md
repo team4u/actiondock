@@ -167,14 +167,15 @@ ad upstream import ./mcp.json
 
 ### 会话动作的 `sessionId` 参数
 
-第三版清单动作项声明 `session` 角色（`open`、`use`、`close`）的动作经 MCP 暴露时，适配器把会话引用作为独立工具参数处理，不混入业务输入。租约运行时仍在接线，以下为已交付的参数层契约；接线完成前不要依赖上一次调用留下的内存状态。
+第三版清单动作项声明 `session` 角色（`open`、`use`、`close`）的动作经 MCP 暴露时，适配器把会话引用作为独立工具参数处理，不混入业务输入。先调用 `open`，再从成功结果保存 `sessionId`。在同一宿主、同一授权视图与凭据下，将该引用传给 `use` 或 `close`。
 
 - flat 模式：仅 `use` 与 `close` 工具在对外 Schema 合并一个必填字符串参数 `sessionId`，业务根关键字与 `additionalProperties` 约束原样保留。回调在业务输入校验前拆出 `sessionId` 交给执行选项，动作收到的业务输入不含该属性。`open` 与普通动作保持业务 Schema 原样，传入的 `sessionId` 属于业务输入原样透传，不作为会话引用。
 - gateway 模式：`run_action` 新增独立 `sessionId` 参数，`use` 与 `close` 必填，`open` 与普通动作携带即拒绝，业务 `input` 原样透传。`describe_action` 对会话动作给出 `sessionId` 用法提示，`search_actions` 对有效角色标注 `session`。
+- 例如浏览器动作的平铺工具参数为 `{"selector":"#details","sessionId":"lease-abc123"}`，网关 `run_action` 的参数为 `{"action":"browser/click","input":{"selector":"#details"},"sessionId":"lease-abc123"}`。实际调用使用创建动作的返回值。业务会话引用独立于 MCP 传输的 `Mcp-Session-Id` 请求头。
 - 格式：`sessionId` 为 1 到 128 个字符，以字母或数字开头，允许 `.`、`_`、`:` 与 `-`。缺失以 `INVALID_ARGUMENT` 拒绝；非法值在派发前以 `INVALID_ARGUMENT` 拒绝，消息与细节都不回显原值。
-- 能力协商：发送带 `sessionId` 的请求前先核对目标 `/health` 的 `capabilities.sessionLeases`，必须精确为 `1`。缺失或未知等级以 `PROTOCOL_UNSUPPORTED` 在控制阶段拒绝（`details.reason` 为 `session_leases_unsupported`），健康检查失败为 `NETWORK_ERROR`，两种情况都不发送业务请求，旧服务不会收到有副作用的会话动作。
+- 能力协商：MCP 适配器经远端执行端口转发带 `sessionId` 的请求时，端口先核对目标 `/health` 的 `capabilities.sessionLeases`，必须精确为 `1`。缺失或未知等级以 `PROTOCOL_UNSUPPORTED` 在控制阶段拒绝（`details.reason` 为 `session_leases_unsupported`），健康检查失败为 `NETWORK_ERROR`，两种情况都不发送业务请求，旧服务不会收到有副作用的会话动作。
 - 声明与暴露冲突：业务 Schema 已在根层级占用 `sessionId`、Schema 为 `false` 或非对象形态、根层级使用 `$ref` 与组合关键字而无法在 flat 表达时，工具仍按业务 Schema 注册但调用即明确拒绝，错误 `details.phase` 为 `mcp-adapter`，`reason` 细分 `schema-conflict`、`schema-unexpressible`、`role-invalid` 等。MCP SDK 仍先按对外 Schema 校验，宿主继续做业务 Schema 校验。
-- 边界：会话引用只负责定位，不构成授权，归属、代次与租约由宿主校验；宿主返回的会话错误原样透传，不自动重发。身份、视图、鉴权、进度与错误信封沿用原契约。完整说明见 [共享执行与任务追踪](shared-execution.md#会话引用的传输契约)。
+- 边界：会话引用只负责定位，不构成授权，归属、代次与租约由宿主校验；宿主返回的会话错误原样透传，不自动重发。身份、视图、鉴权、进度与错误信封沿用原契约。完整说明见 [共享执行与任务追踪](shared-execution.md#会话操作与资源租约)。
 
 ### 聚合多个目录与持久化工作区
 

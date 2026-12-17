@@ -124,22 +124,67 @@ ad runs cancel "$RUN_ID" --shared
 - `required` 在一次性宿主中于业务代码执行前以 `CAPABILITY_UNAVAILABLE` 拒绝，`details.reason` 为 `persistent-host-required`，`capability` 为 `sharedExecution`，并附 `callChain` 与修复指引。一次性宿主包括本地最终为前台的调用、独立 STDIO、Node 目录型入口与测试宿主。
 - 宿主内子调用遵循同一规则：一次性父动作调用 `required` 子动作时在派发前拒绝，父动作已产生的副作用不回滚也不重跑。作者应把父动作一并声明为 `required`，或为该依赖配置明确的远端绑定。
 - `ad validate` 对可静态确定的本地依赖给出 warning：有效策略为 `direct` 或 `prefer` 的本包动作经 `uses` 到达 `required` 子动作时，在既有 `results[].warnings` 中输出最短调用链、声明位置与三种修复（父动作声明 `required`、绑定远端 Profile、以 `ad run <id> --shared` 运行）。warning 不改变退出码，校验不导入动作、不安装依赖、不启动服务，旧版清单与无 `required` 的项目零变化。
-- 构建器在单次执行交付中拒绝承载 `required` 动作：`ad build`、`ad export skill --mode node` 与 `--standalone` 在创建任何产物前报 `CAPABILITY_UNAVAILABLE`，`details.phase` 为 `build`，并列出动作、声明位置与调用链（每个动作最多 10 条）。`ad build` 与 `ad pack` 原样透出该结构化错误信封。源码型导出与 `ad pack` 保留原声明，详见 [构建打包与 Skill 导出规范](../developer/build-and-export.md#执行策略在导出链路的保留与拒绝)。
+- 构建器在单次执行交付中拒绝承载 `required` 动作：`ad build`、`ad export skill --mode node` 与 `--standalone` 在创建任何产物前报 `CAPABILITY_UNAVAILABLE`，`details.phase` 为 `build`，并列出动作、声明位置与调用链（每个动作最多 10 条）。`ad build` 与 `ad export skill` 原样透出该结构化错误信封。源码型导出与 `ad pack` 保留原声明，详见 [构建打包与 Skill 导出规范](../developer/build-and-export.md#执行策略在导出链路的保留与拒绝)。
 
 ---
 
-## 会话引用的传输契约
+## 会话操作与资源租约
 
-跨调用保持的资源租约仍在接线。以下只描述已交付的清单声明与传输层契约，`open` 创建、`use` 与 `close` 续用关闭、CLI `--session` 与 SDK `ctx.runtime` 的完整用法待租约运行时就绪后补充。接线完成前不要依赖上一次调用留下的内存状态。
+跨调用保持的资源（浏览器、交互式进程）通过租约固定在共享服务的当前包代次上。动作在第三版清单中声明会话角色，宿主在业务代码执行前校验角色、身份与租约，CLI 与 MCP 只负责传入会话引用。
 
-- 清单声明：仅 `schemaVersion: 3` 的动作项可声明 `session: "open" | "use" | "close"`，声明时有效 `execution` 必须为 `required`，否则报 `MANIFEST_INVALID`。`use` 与 `close` 的业务 `inputSchema` 不得在根 `properties` 或 `required` 中占用 `sessionId`，该名称保留给 MCP 对外参数。包级不声明 `session`，导出、裁剪与 `ad pack` 原样保留该字段。字段规范见 [actiondock.json 清单规范](../reference/schema.md#会话角色声明-session)。
-- 元数据：`ad describe` 对已声明动作展示 `Session` 行（`open (creates a session)`、`use (continues an existing session)`、`close (releases an existing session)`），`--json` 载荷携带 `session`。旧清单、内存注入动作与外部 `mcp.*` 虚拟包不带该字段。字段只描述清单角色，不承诺当前宿主具备会话能力。
-- 能力协商：`/health` 的 `capabilities.sessionLeases` 必须精确为 `1`，仅在宿主明确接线租约表后发布，不能由 `sharedExecution` 推断。客户端在发送带会话引用的请求前先核对 `/health`（不跟随重定向），缺失或未知等级以 `PROTOCOL_UNSUPPORTED` 在控制阶段拒绝（`details.reason` 为 `session_leases_unsupported`），健康检查失败为 `NETWORK_ERROR`，不发送业务请求。
-- REST：同步 `run` 与异步 `start` 的请求体顶层可带 `sessionId`，格式为 1 到 128 个字符、以字母或数字开头，允许 `.`、`_`、`:` 与 `-`。非法形态返回 400 且不回显原值；嵌套在 `execution` 内返回 400，避免静默忽略；未接线租约的服务返回 501。显式远端与共享 `sharedTarget` 路径同样透传。会话引用只负责定位，不构成授权，实例、来源、归属与代次仍由宿主校验。接口细节见 [HTTP API 接口契约](../reference/http-api.md)。
-- MCP：flat 模式仅为 `use` 与 `close` 工具在对外 Schema 合并必填字符串参数 `sessionId`，回调在业务输入校验前拆出该参数交给执行选项，动作收到的业务输入不含会话引用；`open` 与普通动作保持业务 Schema 原样。gateway 的 `run_action` 提供独立 `sessionId` 参数，`use` 与 `close` 必填，`open` 与普通动作携带即拒绝，`describe_action` 给出用法提示。详见 [开发工具 MCP 接入](use-as-mcp.md)。
-- 边界：会话引用不进入错误消息、日志或可复制命令。宿主返回的会话错误原样透传，不自动重发。旧服务缺少租约能力时在派发前拒绝，不会收到有副作用的会话动作。
+### 清单声明与元数据
 
----
+- 清单声明：仅 `schemaVersion: 3` 的动作项可声明 `session: "open" | "use" | "close"`，声明时有效 `execution` 必须为 `required`，否则报 `MANIFEST_INVALID`。`use` 与 `close` 的业务 `inputSchema` 不得在根 `properties` 或 `required` 中占用 `sessionId`，该名称保留给 MCP 对外参数。包级不声明 `session`。源码导出、复合导出、裁剪与 `ad pack` 原样保留该字段。
+- 元数据：`ad describe` 对已声明动作展示 `Session` 行（`open (creates a session)`、`use (continues an existing session)`、`close (releases an existing session)`），`--json` 载荷携带 `session`。旧清单、内存注入动作与外部 `mcp.*` 虚拟包不带该字段。字段只描述清单角色，宿主是否具备会话能力以 `capabilities.sessionLeases` 为准。
+- 能力协商：`/health` 的 `capabilities.sessionLeases` 必须精确为 `1`，仅在宿主持有会话租约表时发布，不能由 `sharedExecution` 推断。客户端在发送带会话引用的请求前先核对 `/health`（不跟随重定向），缺失或未知等级以 `PROTOCOL_UNSUPPORTED` 在控制阶段拒绝（`details.reason` 为 `session_leases_unsupported`），不发送业务请求。
+
+### 创建、续用与关闭
+
+```bash
+# 创建会话：从成功结果保存 data.sessionId
+ad run browser/open --json
+
+# 续用同一会话
+ad run browser/click --session "$SESSION_ID" -- selector='#details'
+
+# 任务结束后关闭
+ad run browser/close --session "$SESSION_ID"
+```
+
+- `open` 不接收会话引用。动作经 `ctx.process.start` 创建受管进程后调用 `ctx.runtime.acquireLease` 取得租约，把 `leaseId` 作为业务会话标识（通常为 `sessionId`）返回；宿主在运行收尾时清理本次运行创建且未交付的进程，失败交付同时释放未交付的租约，交付结果未知由期限兜底。
+- `use` 与 `close` 必须以 `--session <id>` 传入 `open` 返回的会话引用。CLI 在解析目标与冷启动之前校验引用格式（1 到 128 个字符，以字母或数字开头，允许 `.`、`_`、`:` 与 `-`），并按本地清单角色前置校验：`use`、`close` 缺少 `--session`，或 `open` 携带 `--session`，在连接或启动之前以 `INVALID_ARGUMENT`（`details.sessionRole`）拒绝。显式 `--shared` 与按策略进入共享实例的调用共用同一校验。
+- 续用只连接已有实例：带 `--session` 的调用不冷启动、不对齐。实例缺席时返回 `UPSTREAM_UNAVAILABLE`，需要重新创建会话，会话不跨实例重启或替换存活。最终为前台一次性进程的目标在执行前以 `INVALID_ARGUMENT` 拒绝，提示 `--shared`、`--profile` 或 `--server`；显式远端目标由传输层核对能力并把引用随请求顶层传输。`--async` 可与 `--session` 组合。框架的诊断与错误详情不会回显会话引用。
+- 续用时宿主校验：角色来自已校验清单；主体由服务按已鉴权视图与真实凭据派生，同视图的 HTTP 与 MCP 同值、不同视图隔离、匿名拒绝；`use` 必须命中当前活动代次，`close` 可以关闭已退役代次上的会话。校验通过后在同一固定代次内原子登记在用并注入只读 `ctx.runtime.session`，执行工厂再次核验归属。续用命中尚未首次加载的包时按 `NOT_FOUND`（`generation-not-active`）拒绝且不触发按包加载。
+
+### 会话失效与恢复边界
+
+| 情况 | 错误 | 处理 |
+| :--- | :--- | :--- |
+| 持有会话的实例不在 | `UPSTREAM_UNAVAILABLE` | 核实上次操作后，重新执行 `open` |
+| 会话不存在，或归属、视图不符 | `NOT_FOUND`（`session-not-found`） | 核对是否使用原视图与凭据。原会话已丢失时创建新会话 |
+| 已关闭、过期、进程退出或失败、正在关闭 | `INVALID_STATE`（如 `released`、`expired`、`process-exited`、`process-failed`、`closing`） | 正在关闭时等待结算。会话已失效时先核实上次操作结果，再创建 |
+| 原代次已退役 | `INVALID_STATE`（`generation-retired`） | 同一主体仍可用配套 `close` 动作尝试释放资源 |
+| 匿名或身份不可区分 | `ACCESS_DENIED`（`principal-unavailable`） | 用创建会话时的同一视图与凭据续用 |
+| 宿主非持久或未持有租约 | `CAPABILITY_UNAVAILABLE`（`session-leases-unavailable`，HTTP 424） | 改用 `ad run <action> --shared` 或部署常驻服务 |
+| 实例版本过旧 | `PROTOCOL_UNSUPPORTED`（`session_leases_unsupported`，HTTP 501） | 升级后切换实例 |
+
+- 同一 `requestId` 更换会话引用返回 `IDEMPOTENCY_CONFLICT`；命中回放返回原票据，不会第二次拉起资源。进程或宿主崩溃后不能凭持久化标识复原句柄，持久化运行记录不能重建会话。显式停止允许终止会话，不保证跨重启恢复。禁止把后续点击、提交等动作自动转发到新会话。
+
+### 换代、升级与运维
+
+- 有效或清理中的租约计入空闲统计，归零后才重新计时。同包发布新版时保留当前代次并记录待更新版本（`ad serve status --json` 的 `pendingUpdates`），允许原会话续用与关闭，拒绝创建新租约。带新摘要的普通调用返回 `ACTION_PACKAGE_VERSION_CONFLICT` 并附待更新信息；续用请求只有在请求版本与摘要恰等于已记录的待更新版、来源一致且宿主验明会话后，才按原代次受理。最后一份租约释放后再预检和切换，其他包照常更新。
+- `ad serve restart` 在有租约时以 `STORAGE_BUSY` 拒绝并列出受影响包的活跃与清理中计数，提示先关闭会话；自动升级在运行、准备中任务或租约任一未结算时延期，归零后复核切换。停机先封闸排空、清理租约与受管进程再退出；Worker 崩溃按包的实际运行代次撤销租约。
+- `ad serve status --json` 的 `leases` 给出按包实例与代次聚合的 `active`、`closing`、`suspension` 与 `lastCleanupFailure`，不含会话标识与凭据。释放结果 `released` 为 `false` 表示停止失败，诊断由宿主保留，不虚报已释放。
+
+### REST 与 MCP 传输入口
+
+- REST：同步 `run` 与异步 `start` 的请求体顶层 `sessionId` 在令牌、视图与白名单鉴权之后受理。非法形态返回 400 且不回显原值；嵌套在 `execution` 内返回 400 以免静默忽略；无角色动作携带引用返回 400 `INVALID_ARGUMENT`（`session-not-declared`）；未接线租约的服务返回 501。共享 `sharedTarget` 路径同样透传。
+- MCP：flat 模式仅为 `use` 与 `close` 工具在对外 Schema 合并必填字符串参数 `sessionId`，回调在业务输入校验前拆出该参数交给执行选项，动作收到的业务输入不含会话引用；`open` 与普通动作保持业务 Schema 原样。gateway 的 `run_action` 提供独立 `sessionId` 参数，`use` 与 `close` 必填，`open` 与普通动作携带该控制参数时会被拒绝。`describe_action` 给出用法提示，`search_actions` 对有效角色标注 `session`。声明与暴露方式冲突或不可表达时，工具仍按业务 Schema 注册但调用即明确拒绝，错误 `details.phase` 为 `mcp-adapter`。
+- 宿主返回的会话错误原样透传，不自动重发；接口细节见 [HTTP API 接口契约](../reference/http-api.md) 与 [开发工具 MCP 接入](use-as-mcp.md)。
+
+### SDK
+
+`ctx.runtime` 由宿主在已验明身份后装配，一次性宿主与未注入能力时该属性不存在。动作只用它取得、续期与释放租约，签名与示例见 [Action SDK API 参考](../reference/action-api.md#跨调用资源租约接口-runtimeapi)。
 
 ---
 
@@ -186,7 +231,7 @@ ad runs cancel "$RUN_ID" --shared
 - 登记范围最小化。优先登记单个技能目录，只在工作区全部可信时登记整个工作区。
 - 不把令牌、动态地址或整份终端环境写进命令、日志或请求。
 - 调用前用 `ad describe` 确认执行策略。`required` 动作按策略自动复用或按需启动共享服务，显式 `--shared` 同样可用；`prefer` 动作正常调用即可，确认缺席才前台执行，实例状态不明时按诊断排查而不改投本地。一次性交付形态不承载 `required` 动作，改用源码型技能或共享服务。
-- 会话类资源（两次调用之间必须保持的进程或对象）在当前版本只交付了清单声明与传输层契约，租约运行时仍在接线。交付前不要依赖上一次调用留下的内存状态，也不要在生成的操作指引里写入 `--session` 或会话续用步骤。
+- 持久化运行记录可以查明上次执行结果。会话资源由原实例持有，实例替换后需要重新创建会话。
 
 ---
 

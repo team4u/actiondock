@@ -193,7 +193,7 @@ Node 目录型 Skill 将启动胶水层 `entry.mjs` 与裁剪后的源码输出�
 
 - 源码型导出、复合套件导出与 `ad pack` 保留原声明：第三版清单与包级、动作级 `execution` 原样写入产物，重新读取产物后逐动作求值与源一致。裁剪只保留最终选中动作的声明；旧版清单维持原版本，不升级到第三版，第三版也不降级。npm 打包产物不为第三版清单写 `$schema` 地址，第二版保持原地址。
 - 复合套件逐包核对：各子包按自身清单求值，外部链接包的动作按其所属包的清单版本与包级声明求值，不继承主包默认值。闭包内引用归一到规范标识：本包动作以完全限定引用出现在 `uses` 时按同包目标解析，外部包的短引用按调用方所属包解析，同名动作互不覆盖。
-- 单次执行交付拒绝承载 `required` 动作：`ad build`、`ad pack` 与 `ad export skill --mode node`、`--standalone` 在创建任何产物前抛出 `CAPABILITY_UNAVAILABLE`，`details.phase` 为 `build`，`delivery` 标明交付形态，`actions` 列出动作、声明位置与调用链（如 `click -> open`，每个动作最多 10 条，超出标记 `chainsTruncated`），`hint` 指引改用源码型技能或经共享服务执行。CLI 原样透出该结构化信封与提示，`--json` 可直接判定。显式绑定到远端的 `required` 依赖不在本地闭包内，不受影响。`prefer` 动作允许单次交付，产物清单与宿主入口原样携带第三版声明，在该入口进程内直接执行，业务结果一致。
+- 单次执行交付拒绝承载 `required` 动作：`ad build` 与 `ad export skill --mode node`、`--standalone` 在创建任何产物前抛出 `CAPABILITY_UNAVAILABLE`，`details.phase` 为 `build`，`delivery` 标明交付形态，`actions` 列出动作、声明位置与调用链（如 `click -> open`，每个动作最多 10 条，超出标记 `chainsTruncated`），`hint` 指引改用源码型技能或经共享服务执行。CLI 原样透出该结构化信封与提示，`--json` 可直接判定。显式绑定到远端的 `required` 依赖不在本地闭包内，不受影响。`prefer` 动作允许单次交付，产物清单与宿主入口原样携带第三版声明，在该入口进程内直接执行，业务结果一致。
 - 说明书按最终选中动作生成：仅当选中动作包含 `prefer` 或 `required` 时，主说明输出「执行要求」，动作目录逐项标注非缺省策略，运行参考追加「共享执行排查」（`ad serve ps`、`ad serve status`、`ad serve logs`、`ad doctor` 与旧版不支持、能力缺失、包冲突的处理）。被裁掉的动作不保留指引，单次执行模板只说明 `prefer` 在进程内执行。说明书不要求每次调用前运行 `ps`、`doctor` 或 `restart`，也不引导停止共享实例或自动重放。
 - 错误信封：清单声明非法时，规划器原样透出 `MANIFEST_INVALID` 或 `UNSUPPORTED_MANIFEST_SCHEMA`，不包装成其他错误码。`ad build`、`ad pack` 与 `ad export skill` 对规划期抛出的 `ActionDockError` 原样透出并按既有映射选择退出码（如 `ACTION_NOT_FOUND` 为 2），`BuilderError` 保留原错误码并加 `Build failed:` 或 `Pack failed:` 前缀。
 

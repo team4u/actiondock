@@ -146,6 +146,21 @@ export default defineAction(async (input: { command: string }, ctx) => {
 
 ---
 
+## 跨调用会话与资源租约
+
+需要跨调用保持的长期进程（浏览器、交互式解释器）用租约固定在共享服务的当前包代次上，普通缓存和可重建连接池不申请租约。动作在第三版清单中声明会话角色，有效 `execution` 必须为 `required`；`ctx.runtime` 由持久宿主在验明身份后装配，缺省时属性不存在。
+
+- `open` 创建会话：经 `ctx.process.start` 启动受管进程后调用 `ctx.runtime.acquireLease({ processId, ttl })`，把返回的 `leaseId` 作为业务会话标识（通常为 `sessionId`）返回。宿主在运行收尾时清理本次运行创建且未交付的进程，失败交付同时释放未交付的租约。
+- `use` 续用会话：必须由调用方以 `--session <id>` 传入 `open` 返回的引用，宿主校验角色、主体、代次与租约后注入只读 `ctx.runtime.session`，动作按 `session.processId` 继续操作原进程，可用 `renewLease({ ttl })` 续期。`close` 释放会话：调用 `releaseLease({ leaseId: ctx.runtime.session.leaseId })`，`released` 为 `true` 表示资源已真实终止。
+- 期限：`ttl` 使用时长字符串（`15m`、`30s`、`500ms` 或纯数字毫秒），必须为正的有限时长，超过宿主上限（默认 24 小时）直接拒绝而不截断；续期不能突破进程自身的 `lifetimeMs`，过期后不能复活。持有租约的进程不参与空闲回收。
+- 归属：主体由宿主按已鉴权视图与真实凭据派生，同视图 HTTP 与 MCP 同值、不同视图隔离、匿名拒绝；`use` 必须命中当前活动代次，`close` 可以关闭已退役代次上的会话。会话不存在或归属不符返回 `NOT_FOUND`，过期或已关闭返回 `INVALID_STATE`，宿主无法验证主体时返回 `ACCESS_DENIED`，错误不回显会话或租约标识。
+- 失效：进程或宿主崩溃后不能凭持久化标识复原句柄，会话查找失败即表示资源已不可用，要求重新创建。禁止把后续操作自动转发到新会话，先核实上次操作结果再决定是否重放提交类操作。
+- 换代与升级：有租约时同包换代与实例升级延期，`ad serve restart` 以 `STORAGE_BUSY` 拒绝并列出受影响包；最后一份租约释放后再切换。单个技能只关闭自己创建的会话，不停止共享实例。
+
+调用契约、恢复边界与运维说明见 [shared-execution.md](shared-execution.md#会话操作与资源租约)，接口签名见 [developer.md](developer.md#运行时上下文-api-速查)。
+
+---
+
 ## 编写确定性受管进程单元测试
 
 在编写 Action 单元测试时，严禁唤起操作系统真实子进程。借助 `@actiondock/testing` 提供的 `FakeProcessDriver` 与 `createTestRuntime`，可实现确定性事件模拟与断言验证：

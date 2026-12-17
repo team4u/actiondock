@@ -87,7 +87,7 @@ export default defineAction(async (input: BatchProcessInput, ctx): Promise<Batch
   # 复杂或批量数据可通过文件传递（与扁平参数互斥）：
   # ad run data.batch-process --profile prod --async --input-file ./batch.json
   ```
-  命令立即返回执行标识（`runId`），而不会长时间阻塞。`--async` 专用于远程服务或环境配置模式，独立本地命令不支持该选项。
+  命令立即返回执行标识（`runId`），而不会长时间阻塞。`--async` 要求最终目标为服务。
   - 本机源码包进入共享实例后即可异步提交：声明 `execution: "required"` 的动作直接 `ad run data.batch-process --async --request-id batch-42 --input-file ./batch.json`，`direct` 与 `prefer` 动作显式追加 `--shared`。共享实例缺席时由命令按需拉起 `local-shared`，`--json` 票据附带非敏感的 `target`（`name`、`instanceId`、`packageId`）。终端退出不取消任务，受理不等于业务成功。
   - 追踪共享实例上的任务时为 `ad runs show`、`watch`、`cancel` 追加 `--shared`：只连接已有实例，不启动、不升级、不重发。返回 `SERVICE_RESULT_UNKNOWN` 时执行 `ad runs watch --shared --request-id <id>` 查询原目标并核实业务状态，禁止重发或本地补跑。
 

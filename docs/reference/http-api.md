@@ -95,9 +95,9 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 本机控制面供 `ad serve status`、`ad serve reload`、`ad serve restart`、`ad serve stop` 与 `ad upstream sync` 使用。
 
-- 状态查询使用 `GET /_control/status`，返回实例、服务版本、运行状态、任务与连接数及重载诊断。共享服务另含 `pendingPackages`（已登记但尚未首次加载的按需加载包）、`sharedExecution`（发布时的共享执行能力等级）与 `reloadFailures`（按包的换代诊断）。
+- 状态查询使用 `GET /_control/status`，返回实例、服务版本、运行状态、任务与连接数及重载诊断。`pendingUpdates` 列出待生效包及版本，`leases` 返回 `active`、`closing`、按包和代次统计的 `packages` 与可用的 `lastCleanupFailure`。共享服务另含 `pendingPackages`（已登记但尚未首次加载的按需加载包）、`sharedExecution`（发布时的共享执行能力等级）与 `reloadFailures`（按包的换代诊断）。
 - 支持重启的服务在健康响应中提供 `restart.automatic`。该值为 `true` 时允许新版共享桥接申请自动切换。
-- 重启使用 `POST /_control/restart`。请求体包含当前 `instanceId`、目标 `expectedVersion` 和可选的 `automatic`。返回 202、替换实例的 `instanceId` 和 `deferred`，表示重启已受理。控制客户端通过注册表及新版实例的 `/health` 和 `/ready` 确认重启完成。
+- 重启使用 `POST /_control/restart`。请求体包含当前 `instanceId`、目标 `expectedVersion` 和可选的 `automatic`。返回 202、替换实例的 `instanceId` 和 `deferred`，表示重启已受理。控制客户端通过注册表及新版实例的 `/health` 和 `/ready` 确认重启完成。有有效或清理中租约时，手动重启以 `STORAGE_BUSY` 拒绝并附 `affectedPackages`，自动升级延期。
 - 请求方式：`POST /_control/reload`（触发热换代与外部上游刷新）与 `POST /_control/stop`（触发优雅排空停机）。
 - 安全边界：仅允许回环来源访问，强制校验管理级 Bearer 令牌，拒绝查询参数令牌、受限视图令牌以及 `/views/:viewName/_control/*` 路径。
 
@@ -282,7 +282,6 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     "execution": {
       "timeoutMs": 10000
     },
-    "sessionId": "lease-abc123",
     "sharedTarget": {
       "instanceId": "8f2a9c10-...",
       "packageId": "sample",
@@ -293,6 +292,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
   }
   ```
 - 会话引用（`sessionId`，可选）：请求体顶层的字符串，格式为 1 到 128 个字符、以字母或数字开头，允许 `.`、`_`、`:` 与 `-`。服务端在令牌、视图与白名单鉴权之后受理：未接线租约能力的服务返回 501 `PROTOCOL_UNSUPPORTED`（`details.phase` 为 `control`），非法形态返回 400 且响应不回显原值，嵌套在 `execution` 内显式返回 400 以免静默忽略。同步 `run`、异步 `start` 与共享 `sharedTarget` 路径都原样透传到宿主执行入口，宿主在首个 `await` 前校验并快照。会话引用只负责定位，不构成授权，归属、角色与代次由宿主校验。
+  例如续用 `POST /api/v2/packages/browser/actions/click/run` 时，请求体为 `{"input":{"selector":"#details"},"sessionId":"lease-abc123"}`。示例值应替换为同一实例上创建动作返回的会话引用，并沿用原视图与凭据。创建动作和普通动作的请求体省略该字段。`connectActionDock` 的 `execution.run` 与 `execution.start` 通过第三个参数 `RunOptions.sessionId` 传入。
 - 共享执行目标（`sharedTarget`，可选）：由 `ad run --shared` 经 `connectActionDock().execution.run` 原样放入请求体顶层，字段由核心包统一定义。`instanceId` 为目标实例，`packageId` 必须与请求的包标识一致，`version` 为清单版本（缺省按 `0.1.0`），`manifestDigest` 为清单摘要，`sourceDigest` 对规范化真实包根路径计算，仅用于同机来源比对。请求不传明文路径，不把摘要当作授权凭据。服务端先按令牌、视图及动作白名单鉴权，再校验目标与字段，并在同一次宿主调度中完成定向刷新、代次固定与受理。请求对象不能改变包来源、执行策略或授权。普通调用不附带该字段。
 - 共享路径拒绝（均在业务执行前，`details.phase` 为 `control` 或 `load`，含 `packageId` 与 `hint`）：
   - `501 PROTOCOL_UNSUPPORTED`：服务未装配共享校验入口、请求来自非回环连接。

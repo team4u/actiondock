@@ -64,6 +64,8 @@ ActionDock 支持两种交付形态的 Skill：
 - Node 目录型 Skill 不承载 `required` 动作：`ad build` 与 `ad export skill --mode node` 在创建产物前拒绝并指引改用源码型 Skill 或共享服务。`prefer` 动作在该交付内直接于进程内执行。
 - 实例由宿主管理。`SKILL.md` 不要求每次调用前运行 `ad serve ps`、`ad doctor` 或 `ad serve restart`，单个技能只释放自己创建的资源，禁止为清理本次任务而停止共享实例。
 
+技能的清单声明会话角色时，导出的说明书为选中动作提供创建、续用和关闭命令。执行创建动作并从 `--json` 成功结果保存 `data.sessionId`。续用与关闭用 `--session` 传回该值，并沿用原宿主及鉴权视图。实例替换后先核实已发出的请求，再创建会话。
+
 完整契约、登记范围与视图权限、按包升级说明见 [共享执行与任务追踪](shared-execution.md)。
 
 ---

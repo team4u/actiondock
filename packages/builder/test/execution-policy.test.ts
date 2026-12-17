@@ -737,12 +737,36 @@ describe("会话声明随第三版清单在构建链路保留", () => {
       source: "package",
     });
 
-    // 模板暂不暴露尚未接通的会话用法，只保留 required 指引
+    // 说明书按最终选中动作的清单角色生成会话步骤：裁剪到 click 只带入 open，不出现关闭命令
     const skillMd = readFileSync(join(pruned.skillDir, "SKILL.md"), "utf-8");
     assert.ok(skillMd.includes("`required` 动作必须由具备共享执行能力的宿主执行"));
-    assert.strictEqual(skillMd.includes("--session"), false);
-    assert.strictEqual(skillMd.includes("sessionId"), false);
-    assert.strictEqual(skillMd.includes("会话"), false);
+    assert.ok(skillMd.includes("## 会话操作"));
+    assert.ok(skillMd.includes("ad run pkg.session-browser/open --json"));
+    assert.ok(skillMd.includes('ad run pkg.session-browser/click --session "$SESSION_ID"'));
+    assert.ok(skillMd.includes("从成功结果中保存 `data.sessionId`"));
+    assert.ok(skillMd.includes("实例重启、会话到期或资源故障后"));
+    assert.ok(skillMd.includes("禁止自动重放提交类操作"));
+    assert.ok(skillMd.includes("会话角色: 创建会话（open）"));
+    assert.ok(skillMd.includes("会话角色: 续用已有会话（use）"));
+    assert.strictEqual(skillMd.includes("pkg.session-browser/close"), false);
+
+    // 全量导出包含关闭命令；运行参考追加会话失效与重启排队的恢复边界
+    const fullSkillMd = readFileSync(join(full.skillDir, "SKILL.md"), "utf-8");
+    assert.ok(fullSkillMd.includes('ad run pkg.session-browser/close --session "$SESSION_ID"'));
+    const reference = readFileSync(join(full.skillDir, RUNTIME_REFERENCE_REL_PATH), "utf-8");
+    assert.ok(reference.includes("会话续用返回 `UPSTREAM_UNAVAILABLE`"));
+    assert.ok(reference.includes("`STORAGE_BUSY`"));
+  });
+
+  it("复合源码导出从子包清单生成会话命令", async () => {
+    writeSessionPackage();
+    const plainRoot = join(tempDir, "plain");
+    writeFixturePackage(plainRoot, { id: "pkg.plain", actions: { open: {} } });
+    const bundle = await exportCompositeSkill({ bundleName: "会话技能", projectRoots: [projectRoot, plainRoot], outDir });
+    const md = readFileSync(join(bundle.skillDir, "SKILL.md"), "utf-8");
+    assert.ok(md.includes("ad run pkg.session-browser/open --json"));
+    assert.ok(md.includes('ad run pkg.session-browser/close --session "$SESSION_ID"'));
+    assert.ok(!md.includes("ad run pkg.plain/open --json"));
   });
 
   it("单次执行交付拒绝会话动作（有效策略 required）", async () => {

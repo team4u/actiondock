@@ -177,8 +177,43 @@ const clock = new FakeClock({
   手动向前推进指定毫秒数，按时间戳递增顺序触发所有休眠等待。推进负数将抛出错误。
 - 等待中的计时器数量：`clock.pendingCount: number`
   当前处于挂起等待状态的休眠项数量。
+- 注册可取消定时器：`clock.schedule(ms, callback): () => void`
+  实现 `LeaseScheduler` 契约，随 `advance` 推进到目标时刻时按序触发回调；返回的取消函数立即移出队列，不再触发也不计入 `pendingCount`。租约表用它扫描到期与等待上限。
 - 清理所有计时器：`clock.clear(): void`
   取消所有尚未完成的休眠等待项。
+
+---
+
+## 租约测试台：createLeaseTestHarness
+
+`createLeaseTestHarness` 把可控时钟、模拟进程驱动、进程管理器与租约表装配为最小宿主，供核心与各包测试以确定性方式验证期限、持有、清理与撤销行为：
+
+```ts
+import assert from "node:assert/strict";
+import { createLeaseTestHarness } from "@actiondock/testing";
+
+const owner = {
+  tenantId: "default",
+  principalId: "test-user",
+  packageInstanceId: "demo",
+  generationId: "gen-1",
+};
+const harness = createLeaseTestHarness();
+try {
+  const started = await harness.startProcess(owner, "run-open");
+  const runtime = harness.registry.forCall(harness.identity(owner, "run-open", "open"));
+  const lease = await runtime.acquireLease({ processId: started.process.id, ttl: "2m" });
+  await harness.clock.advance(2 * 60_000);
+  assert.equal(harness.registry.get(lease.leaseId)?.endReason, "expired");
+  assert.equal(harness.driver.terminateCalls.length, 1);
+} finally {
+  await harness.close();
+}
+```
+
+- 选项：`clock`（缺省新建 `FakeClock`，同时作为时间源与可取消调度器注入租约表）、`driver`（缺省新建 `FakeProcessDriver`）、`defaultLimits`（进程管理器默认限额覆盖）、`registry`（租约表选项覆盖，如等待上限、配额、变更回调）。
+- 成员：`clock`、`driver`、`processManager`、`registry`；`startProcess(owner, runId, spec?, limits?)` 以指定所有者派生进程；`identity(owner, runId, operation, use?)` 构造宿主验明的调用身份；`close()` 关闭租约表并停止全部受管进程。
+- 推进时钟即可确定性地触发到期清理与等待上限；断言计数、状态与清理次数，不断言真实空闲退出。
 
 ---
 
