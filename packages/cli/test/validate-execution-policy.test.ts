@@ -233,6 +233,66 @@ describe("CLI ad validate 单次执行宿主可达的 required 子动作诊断",
     }
   });
 
+  it("本包动作以完全限定引用出现在 uses 时按同包目标解析并提示，环路调用链不重复", async () => {
+    writeProject(ws.dir, {
+      id: "pkg.report",
+      actions: {
+        // 完全限定引用指向本包动作，与短引用解析到同一目标
+        export: { uses: ["pkg.report/open"] },
+        open: { execution: "required", uses: ["export"] },
+        // 环路：a 经 b 到达 required 的 r，r 又回到 a
+        a: { uses: ["b"] },
+        b: { uses: ["r"] },
+        r: { execution: "required", uses: ["a"] },
+      },
+    });
+
+    const { proc, payload } = await validateJson(ws);
+    assert.strictEqual(proc.exitCode, 0);
+    const warningsOf = (id: string) => payload.results.find((r) => r.id === id)!.warnings;
+    assert.ok(warningsOf("export")![0].includes("call chain: 'export' -> 'open'"));
+    assert.deepStrictEqual(warningsOf("a"), [
+      "Static uses reachability: 'a' may call actions that require a persistent shared host when run on a single-execution host: 'r' (execution 'required', declared on the action); call chain: 'a' -> 'b' -> 'r'. Declare 'a' as 'required', bind the dependency to an explicit remote profile, or run it with 'ad run a --shared'; otherwise the sub-call is rejected with CAPABILITY_UNAVAILABLE.",
+    ]);
+    assert.strictEqual(warningsOf("b")![0].includes("call chain: 'b' -> 'r'"), true);
+    assert.strictEqual(warningsOf("open"), undefined);
+    assert.strictEqual(warningsOf("r"), undefined);
+  });
+
+  it("外部包的短引用按调用方所属包解析：本包同名 required 动作不被误配", async () => {
+    const extWs = createCliWorkspace({ prefix: "actiondock-validate-policy-ext-" });
+    try {
+      writeProject(extWs.dir, {
+        id: "ext.browser",
+        actions: {
+          helper: { uses: ["open"] },
+          open: { execution: "required" },
+        },
+      });
+      const link = await ws.runInproc(["link", extWs.dir], { cwd: ws.home! });
+      assert.strictEqual(link.exitCode, 0, link.stderr.toString());
+
+      writeProject(ws.dir, {
+        id: "pkg.report",
+        actions: {
+          export: { uses: ["ext.browser/helper"] },
+          open: { execution: "required" },
+        },
+      });
+
+      const { proc, payload } = await validateJson(ws);
+      assert.strictEqual(proc.exitCode, 0);
+      const warnings = payload.results.find((r) => r.id === "export")!.warnings!;
+      assert.strictEqual(warnings.length, 1);
+      assert.ok(warnings[0].includes("'ext.browser/open' (execution 'required', declared on the action)"));
+      assert.ok(warnings[0].includes("call chain: 'export' -> 'ext.browser/helper' -> 'ext.browser/open'"));
+      // 本包 open 是顶层动作，外部 helper 的短引用不指向它
+      assert.strictEqual(payload.results.find((r) => r.id === "open")!.warnings, undefined);
+    } finally {
+      await extWs.cleanup();
+    }
+  });
+
   it("旧版清单与没有 required 动作的项目保持原输出契约且不产生 warning", async () => {
     writeProject(ws.dir, {
       id: "pkg.legacy",
