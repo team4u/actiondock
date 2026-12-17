@@ -32,22 +32,6 @@ export const DEFAULT_SERVER_LOCK_TIMEOUT_MS = 60_000;
 /** `/health` 短超时验活默认时限（毫秒）。 */
 export const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 1_500;
 
-/** `/health` 响应 `capabilities` 中标记本机共享执行能力的键名；能力等级值由服务端 shared-target 契约定义（首版 1）。 */
-export const SHARED_EXECUTION_CAPABILITY_KEY = "sharedExecution" as const;
-
-/**
- * 读取 `/health` 响应中的共享执行能力等级；缺失或低于首版返回 undefined。
- * 能力标记是 CLI 放行共享业务请求的唯一依据，不得以版本大小推断协议支持。
- */
-export function readSharedExecutionCapability(health: unknown): number | undefined {
-  const capabilities = (health as { capabilities?: unknown } | null | undefined)?.capabilities;
-  if (!capabilities || typeof capabilities !== "object") {
-    return undefined;
-  }
-  const level = (capabilities as Record<string, unknown>)[SHARED_EXECUTION_CAPABILITY_KEY];
-  return typeof level === "number" && Number.isInteger(level) && level >= 1 ? level : undefined;
-}
-
 /** 有界双文件轮转日志单文件体积上限（5 MiB）。 */
 export const DEFAULT_ROTATING_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -127,29 +111,42 @@ export interface ServerStartupLockOptions {
   clock?: Clock;
 }
 
-/** 并发防重拉启动编排结果：`health` 为就绪时最后一次 `/health` 响应体。 */
+/** 并发防重拉启动编排结果：`health` 为最近一次验活或 `/ready` 核对通过的 `/health` 响应体，未核对时缺省。 */
 export interface EnsureServerStartedResult {
   record: ServerRegistryRecord;
   /** true 表示复用了已就绪实例（含启动期间被并发替换的实例），false 表示本次拉起 */
   reused: boolean;
-  health: Record<string, unknown>;
+  health?: Record<string, unknown>;
 }
 
 /** 并发防重拉启动编排选项。 */
 export interface EnsureServerStartedOptions extends ServerStartupLockOptions {
   name?: string;
+  /** 是否仅复用标记 `reusable: true` 的实例（默认 true）；false 时允许复用非共享实例。 */
+  requireReusable?: boolean;
   liveness?: CheckServerLivenessOptions;
   /**
    * 仅在持锁且二次探测仍未就绪时调用，用于实际拉起服务并返回运行态记录。
    * 回调必须在有限时间内自行结束（含内部超时），不得依赖调用方的取消信号；
-   * 返回的记录若尚未登记则由编排写入，磁盘已有记录时绝不覆盖。
+   * `shared` 模式下返回的记录若尚未登记则由编排写入，磁盘已有记录时绝不覆盖。
    */
   startServer: () => Promise<ServerRegistryRecord>;
+  /**
+   * 写入运行态记录后是否做一次验活核对，失败时移除本次写入的记录并报错（默认 false）。
+   * 仅历史模式生效；`shared` 模式始终确认启动身份与存活。
+   */
+  verifyAfterStart?: boolean;
   /**
    * 取消信号：只结束本次对启动锁或启动结果的等待，不影响其他等待者；
    * 持锁期间取消时，锁保留至启动任务自行结束。
    */
   signal?: AbortSignal;
+  /**
+   * 共享启动严格模式（本机 `local-shared` 按需拉起）：记录损坏、进程存活但无法确认、实例不符、
+   * 禁止复用或排空中一律拒绝，死记录只按原 `instanceId` 清理，由真实子进程登记，父进程不覆盖记录。
+   * 缺省沿用历史行为（非共享外部调用）：损坏、不可复用或无法验活的记录视为未命中，按 `startServer` 返回值覆盖写入。
+   */
+  shared?: boolean;
 }
 
 /** 校验并规范化服务实例名，防止路径穿越。 */
@@ -660,6 +657,31 @@ export async function probeSharedServer(
   return { state: "ready", record: live.record, health: live.health };
 }
 
+/**
+ * 历史兼容判定（非共享外部调用）：损坏、不可复用或无法验活的记录一律视为未命中，
+ * 仅确认原进程已死时返回 `dead` 以便按原 `instanceId` 清理，随后允许覆盖写入。
+ */
+async function probeLegacyServer(
+  name: string,
+  options: { customHome?: string; liveness?: CheckServerLivenessOptions; requireReusable: boolean }
+): Promise<SharedServerProbe> {
+  const record = await readServerRecord(name, { customHome: options.customHome });
+  if (!record) {
+    return { state: "absent" };
+  }
+  if (options.requireReusable && !record.reusable) {
+    return { state: "absent" };
+  }
+  const live = await checkServerLiveness(record, options.liveness);
+  if (live.alive) {
+    return { state: "ready", record: live.record, health: live.health };
+  }
+  if (live.reason === "pid_dead") {
+    return { state: "dead", record, detail: live.detail ?? live.reason };
+  }
+  return { state: "absent" };
+}
+
 /** 探测结果中的阻塞原因转换为结构化诊断错误；调用方不得据此覆盖记录或启动第二个实例。 */
 export function sharedServerBlockedError(
   name: string,
@@ -878,8 +900,10 @@ async function confirmStartedRecord(
  * 原子并发防重拉启动序列：
  * - 无锁快路径探测，已就绪直接复用；
  * - 未就绪时获取带心跳续期的 `<name>.lock`（等待上限默认 60 秒，可被取消）；
- * - 持锁后二次探测，使用与无锁路径相同的判断：已死旧记录只按原 `instanceId` 清理，损坏/无法确认/禁止复用/排空中直接拒绝；
- * - 执行 `startServer()`，由真实子进程登记记录，本函数只在磁盘无记录时写入，确认启动身份后返回；
+ * - 持锁后二次探测：`shared` 模式使用与无锁路径相同的严格判断（坏记录/无法确认/禁止复用/排空中拒绝，
+ *   死记录只按原 `instanceId` 清理）；历史模式把不可复用、损坏或无法验活的记录视为未命中；
+ * - 执行 `startServer()`：`shared` 模式由真实子进程登记，本函数只在磁盘无记录时写入并确认启动身份；
+ *   历史模式按返回值覆盖写入，`verifyAfterStart` 时验活并在失败时移除本次写入的记录；
  * - 调用方取消只结束自身等待：启动锁保留至启动任务自行结束，避免其他等待者在实例登记前拉起第二个实例。
  */
 export async function ensureServerStartedWithLock(
@@ -888,9 +912,14 @@ export async function ensureServerStartedWithLock(
   const name = assertValidServerName(options.name ?? LOCAL_SHARED_SERVER_NAME);
   const signal = options.signal;
   signal?.throwIfAborted();
+  const requireReusable = options.requireReusable !== false;
+  const probe = (): Promise<SharedServerProbe> =>
+    options.shared
+      ? probeSharedServer(name, { customHome: options.customHome, liveness: options.liveness })
+      : probeLegacyServer(name, { customHome: options.customHome, liveness: options.liveness, requireReusable });
 
   // 1. 无锁快路径
-  const fast = await probeSharedServer(name, { customHome: options.customHome, liveness: options.liveness });
+  const fast = await probe();
   if (fast.state === "ready") {
     return { record: fast.record, reused: true, health: fast.health };
   }
@@ -910,7 +939,7 @@ export async function ensureServerStartedWithLock(
   let startSettled = false;
   try {
     // 3. 持锁后二次探测
-    const second = await probeSharedServer(name, { customHome: options.customHome, liveness: options.liveness });
+    const second = await probe();
     if (second.state === "ready") {
       return { record: second.record, reused: true, health: second.health };
     }
@@ -943,7 +972,27 @@ export async function ensureServerStartedWithLock(
         `Started server record name '${startedRecord.name}' does not match lock target '${name}'`
       );
     }
-    return await confirmStartedRecord(name, startedRecord, options);
+    if (options.shared) {
+      return await confirmStartedRecord(name, startedRecord, options);
+    }
+
+    // 历史模式：按返回值覆盖写入；verifyAfterStart 时验活，失败移除本次写入的记录
+    await writeServerRecord(startedRecord, { customHome: options.customHome });
+    if (!options.verifyAfterStart) {
+      return { record: startedRecord, reused: false };
+    }
+    const check = await checkServerLiveness(startedRecord, options.liveness);
+    if (!check.alive) {
+      await removeServerRecord(name, {
+        customHome: options.customHome,
+        expectedInstanceId: startedRecord.instanceId,
+      }).catch(() => {});
+      throw new ActionDockError(
+        SERVER_ERROR,
+        `Newly started server '${name}' failed post-start health verification (${check.reason}): ${check.detail || ""}`
+      );
+    }
+    return { record: check.record, reused: false, health: check.health };
   } finally {
     if (startTask && !startSettled) {
       void startTask

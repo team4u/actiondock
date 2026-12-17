@@ -287,8 +287,10 @@ async function connectReadyInstance(
 }
 
 function toConnection(result: EnsureServerStartedResult, name: string, request: SharedServerRequest): SharedServerConnection {
-  assertSharedExecutionCapability(name, result.health, request);
-  return { record: result.record, health: result.health, reused: result.reused, aligned: false };
+  // 共享模式始终确认启动身份与存活，health 缺失只可能来自未经核对的旧式回调：按能力缺失处理
+  const health = result.health ?? {};
+  assertSharedExecutionCapability(name, health, request);
+  return { record: result.record, health, reused: result.reused, aligned: false };
 }
 
 /**
@@ -341,6 +343,7 @@ export async function resolveSharedServer(request: SharedServerRequest): Promise
     const started = await ensureServerStartedWithLock({
       name,
       customHome: request.customHome,
+      shared: true,
       liveness: request.liveness,
       ...request.lockOptions,
       ...(request.deadline !== undefined ? { acquireTimeoutMs: lockTimeout } : {}),
