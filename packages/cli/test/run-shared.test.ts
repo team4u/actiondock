@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
@@ -18,90 +16,13 @@ import {
   toSharedExecutionTarget,
 } from "../src/services/shared-run";
 import { CLI_VERSION } from "../src/commands/index";
+import {
+  FAKE_SHARED_INSTANCE_ID as INSTANCE_ID,
+  FAKE_SHARED_TOKEN as SHARED_TOKEN,
+  startFakeSharedInstance,
+  type FakeSharedInstance,
+} from "./helpers/fake-shared-instance";
 import { createCliWorkspace, writePackageFixture, type CliWorkspace } from "./helpers/temp-workspace";
-
-const SHARED_TOKEN = "shared-secret-token";
-const INSTANCE_ID = "11111111-2222-4333-8444-555555555555";
-
-interface RecordedRequest {
-  method: string;
-  path: string;
-  headers: Record<string, string | string[] | undefined>;
-  body: any;
-}
-
-interface FakeSharedInstance {
-  url: string;
-  requests: RecordedRequest[];
-  /** 当前 /health 响应体；测试可随时改写以模拟能力缺失或实例替换 */
-  health: Record<string, unknown>;
-  /** 业务与查询请求的应答函数；默认返回成功结果 */
-  reply: (req: RecordedRequest, res: ServerResponse, raw: IncomingMessage) => void;
-}
-
-async function readBody(req: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
-  const raw = Buffer.concat(chunks).toString("utf8");
-  return raw ? JSON.parse(raw) : undefined;
-}
-
-/**
- * 以假共享实例替代真实 `ad serve --shared`：按注册记录的地址与令牌响应 `/health`、
- * 执行与运行记录端点，记录每个到达的请求供断言「业务请求至多提交一次」。
- */
-async function startFakeSharedInstance(
-  t: TestContext,
-  options: { health?: Record<string, unknown> } = {}
-): Promise<FakeSharedInstance> {
-  const instance: FakeSharedInstance = {
-    url: "",
-    requests: [],
-    health: options.health ?? {
-      ok: true,
-      status: "healthy",
-      version: "2.22.0",
-      instanceId: INSTANCE_ID,
-      capabilities: { rest: true, mcp: true, sharedExecution: 1 },
-    },
-    reply: (_req, res) => {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, runId: "run-fake-1", data: { converted: true } }));
-    },
-  };
-  const server: Server = createServer(async (req, res) => {
-    const body = req.method === "POST" ? await readBody(req) : undefined;
-    const record: RecordedRequest = {
-      method: req.method ?? "",
-      path: req.url ?? "",
-      headers: req.headers,
-      body,
-    };
-    instance.requests.push(record);
-    if (record.path === "/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(instance.health));
-      return;
-    }
-    if (record.path === "/ready") {
-      res.writeHead(200).end(JSON.stringify({ ok: true, status: "ready" }));
-      return;
-    }
-    instance.reply(record, res, req);
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  instance.url = `http://127.0.0.1:${address.port}`;
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
-  });
-  return instance;
-}
 
 /** 在独立用户环境下登记源码包并写入指向假实例的 `local-shared` 注册记录。 */
 async function fixture(t: TestContext, options: { health?: Record<string, unknown>; link?: boolean } = {}) {

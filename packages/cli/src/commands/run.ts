@@ -44,12 +44,15 @@ import {
 import type { ExecutionResult, JsonValue } from "@actiondock/sdk";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, SigintError, packageNotFoundError } from "../errors";
-import { createDeadline } from "./runs/shared";
+import { createDeadline, toControlPhaseTimeout, type CommandDeadline } from "./runs/shared";
+import { resolveLocalExecutionDecision } from "../services/execution-routing";
 import {
   assertSharedExecutionCapability,
   resolveSharedPackageIdentity,
   toSharedExecutionTarget,
+  type SharedPackageIdentity,
 } from "../services/shared-run";
+import type { SharedServerConnection } from "../services/shared-server";
 import {
   extractTextFieldPayload,
   resolveActionDefaultTextField,
@@ -68,6 +71,7 @@ import {
   resolveTimeoutMs,
   resolveUpstreamPackageEntry,
   parseConfigOverrideAssignment,
+  toResolvedSharedTarget,
   withService,
   type ResolvedSharedTarget,
 } from "../utils";
@@ -85,6 +89,34 @@ type RunTracking =
 
 function quoteShellArgument(value: string): string {
   return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+/** 以中止错误包装取消原因，不改动共享的 reason 实例（宿主仍按原 reason 结算）。 */
+function toAbortError(reason: unknown): Error {
+  const error = new Error(reason instanceof Error ? reason.message : "Aborted");
+  error.name = "AbortError";
+  (error as Error & { cause?: unknown }).cause = reason;
+  return error;
+}
+
+/** 让不接收取消信号的查询受命令截止时间约束：到期前未完成即按中止拒绝。 */
+async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) {
+    return await promise;
+  }
+  if (signal.aborted) {
+    throw toAbortError(signal.reason);
+  }
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(toAbortError(signal.reason));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 function withRunTracking(
@@ -476,24 +508,19 @@ function validateRunOptions(id: string, options: any, context?: CliContext): voi
 /**
  * 阶段函数：目标拓扑解析与目标引用拼装。
  *
- * 单一职责：解析目标拓扑（本地模式拒绝 --async）并按 --package
- * 拼装目标引用，不涉及输入与环境准备。显式 --shared 不读取默认 Profile
- * 与目标地址环境变量，共享实例的解析在业务副作用之前单独完成。
+ * 单一职责：解析目标拓扑并按 --package 拼装目标引用，不涉及输入与环境准备。
+ * 显式 --shared 不读取默认 Profile 与目标地址环境变量；本地 --async 的拒绝
+ * 延后到清单策略路由之后（required 动作可隐式进入共享实例）。
  */
 function resolveExecutionTargetRef(
   id: string,
   options: any,
   context?: CliContext
 ): { resolvedTopologyType: "local" | "remote" | "shared"; targetRef: string } {
-  // 异步执行仅支持远端目标或显式共享实例，本地模式直接拒绝
+  // 显式 --shared 不读取默认 Profile 与目标地址环境变量；--async 的本地拒绝延后到策略路由之后
   const resolvedTopology = options.shared
     ? ({ type: "local" } as ResolvedTarget)
     : resolveTargetFromOptions(options, context);
-  if (resolvedTopology.type === "local" && options.async && !options.shared) {
-    throw new ExecutionError(
-      "Async execution requires a long-running ActionDock server.\nUse --profile, --server, or start 'ad serve'."
-    );
-  }
 
   let targetRef = id;
   if (options.package && !id.includes("/")) {
@@ -583,10 +610,17 @@ async function renderExecutionOutcome(args: {
   } else {
     if (!isMachine && effectiveTextField === undefined) {
       try {
-        const spec = await service.discovery.describeAction(targetRef);
+        // 探测默认文本字段也受执行信号约束，挂起的服务不能让 --timeout 失效
+        const spec = await raceAbort(service.discovery.describeAction(targetRef), executionSignal);
         effectiveTextField = resolveActionDefaultTextField(spec.annotations);
       } catch (err: any) {
-        if (err?.code !== ACTION_NOT_FOUND && err?.code !== NOT_FOUND) {
+        if (executionSignal?.aborted && tracking?.kind === "shared") {
+          // 共享路径的截止时间在探测期间到期：业务请求尚未派发，按控制阶段超时报告
+          throw executionSignal.reason;
+        }
+        if (executionSignal?.aborted) {
+          // 本地与远端路径沿用原语义：交由执行入口按已中止的信号返回超时或取消结果
+        } else if (err?.code !== ACTION_NOT_FOUND && err?.code !== NOT_FOUND) {
           throw err;
         }
       }
@@ -654,17 +688,82 @@ export async function executeAction(
 
     // 显式共享：目标解析、健康检查与来源核对全部先于业务副作用，且只提交一次业务请求
     if (resolvedTopologyType === "shared") {
-      await executeSharedAction({
-        options,
-        context,
-        targetRef,
-        input: input as JsonValue,
-        timeoutMs,
-        configOverrides,
-        effectiveSignal,
-        isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
-      });
+      const deadline = createDeadline(timeoutMs, effectiveSignal);
+      try {
+        await executeSharedAction({
+          options,
+          context,
+          targetRef,
+          input: input as JsonValue,
+          timeoutMs,
+          configOverrides,
+          effectiveSignal,
+          deadline,
+          isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+        });
+      } finally {
+        deadline.dispose();
+      }
       return;
+    }
+
+    // 清单策略路由：按有效 execution 决定本地根调用的宿主，决策先于依赖安装、数据库写入与业务请求
+    if (resolvedTopologyType === "local") {
+      const deadline = createDeadline(timeoutMs, effectiveSignal);
+      let decision: Awaited<ReturnType<typeof resolveLocalExecutionDecision>>;
+      let routedToShared = false;
+      const routingDetails: Record<string, unknown> = { targetRef };
+      try {
+        decision = await resolveLocalExecutionDecision({
+          targetRef,
+          packageOption: options.package,
+          customHome: context?.customHome,
+          hasCustomDataDir: Boolean(options.dataDir || context?.dataDir),
+          signal: deadline.signal,
+          deadline: deadline.deadline,
+          onRoutingContext: (routingContext) => {
+            Object.assign(routingDetails, routingContext);
+          },
+          onNotice: (message) => {
+            if (!options.json) {
+              writeStderr(message, context);
+            }
+          },
+        });
+        routedToShared = decision.kind === "shared";
+      } catch (err) {
+        throw toControlPhaseTimeout(err, deadline, effectiveSignal, timeoutMs, routingDetails);
+      } finally {
+        if (!routedToShared) {
+          deadline.dispose();
+        }
+      }
+      if (decision.kind === "shared") {
+        try {
+          await executeSharedAction({
+            options,
+            context,
+            targetRef,
+            input: input as JsonValue,
+            timeoutMs,
+            configOverrides,
+            effectiveSignal,
+            deadline,
+            connection: decision.connection,
+            identity: decision.identity,
+            isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+          });
+        } finally {
+          deadline.dispose();
+        }
+        return;
+      }
+      // 最终目标为前台一次性进程：异步提交需要显式选择常驻目标
+      if (options.async) {
+        throw new ExecutionError(
+          "Async execution requires a long-running ActionDock server.\nUse --shared, --profile, --server, or start 'ad serve'."
+        );
+      }
     }
 
     const allowInstall = isAutoInstallAllowed(options);
@@ -787,9 +886,10 @@ export async function executeAction(
 }
 
 /**
- * 显式共享执行：复用或冷启动当前用户环境的 `local-shared`，核对来源身份后提交一次业务请求。
+ * 共享执行：复用或冷启动当前用户环境的 `local-shared`，核对来源身份后提交一次业务请求。
  *
- * - 从进入本函数起建立截止时间，等待启动、确认版本、来源核对、请求发送与同步等待共用剩余预算；
+ * - 显式 `--shared` 在此解析实例（ensure），清单策略路由则传入已解析的连接；
+ * - 从进入本函数起共用调用方的截止时间，等待启动、确认版本、来源核对、请求发送与同步等待共用剩余预算；
  * - 包身份只读取注册表与清单元数据，不执行当前工程的依赖恢复与安装；
  * - 执行、提示与追踪示例共用同一份已解析目标；鉴权失败、版本不符、断链均不改投本地或重发。
  */
@@ -801,25 +901,33 @@ async function executeSharedAction(args: {
   timeoutMs: number | undefined;
   configOverrides: Record<string, JsonValue>;
   effectiveSignal: AbortSignal | undefined;
+  deadline: CommandDeadline;
+  /** 清单策略路由已解析的连接；缺省按显式 --shared 解析实例 */
+  connection?: SharedServerConnection;
+  /** 清单策略路由已解析的包身份；缺省按引用在注册表中解析 */
+  identity?: SharedPackageIdentity;
   isSigintCancellation: boolean;
 }): Promise<void> {
-  const { options, context, targetRef } = args;
-  const deadline = createDeadline(args.timeoutMs, args.effectiveSignal);
+  const { options, context, targetRef, deadline } = args;
+  let identity = args.identity;
+  let shared: ResolvedSharedTarget | undefined;
   try {
     // 已登记来源先于实例解析：未注册或同 ID 异源时不冷启动服务
-    const identity = await resolveSharedPackageIdentity({
+    identity ??= await resolveSharedPackageIdentity({
       ref: targetRef,
       customHome: context?.customHome,
     });
-    const shared: ResolvedSharedTarget = await resolveSharedTargetFromOptions(options, context, "ensure", {
-      signal: deadline.signal,
-      deadline: deadline.deadline,
-      onNotice: (message) => {
-        if (!options.json) {
-          writeStderr(message, context);
-        }
-      },
-    });
+    shared = args.connection
+      ? toResolvedSharedTarget(args.connection)
+      : await resolveSharedTargetFromOptions(options, context, "ensure", {
+          signal: deadline.signal,
+          deadline: deadline.deadline,
+          onNotice: (message) => {
+            if (!options.json) {
+              writeStderr(message, context);
+            }
+          },
+        });
     assertSharedExecutionCapability({
       record: shared.shared.record,
       health: shared.shared.health,
@@ -856,9 +964,9 @@ async function executeSharedAction(args: {
           configOverrides: args.configOverrides,
           tracking: {
             kind: "shared",
-            name: shared.shared.name,
-            instanceId: shared.shared.instanceId,
-            packageId: identity.packageId,
+            name: shared!.shared.name,
+            instanceId: shared!.shared.instanceId,
+            packageId: identity!.packageId,
           },
           sharedTarget,
           isSigintCancellation: args.isSigintCancellation,
@@ -866,8 +974,12 @@ async function executeSharedAction(args: {
       },
       { resolvedTarget: shared }
     );
-  } finally {
-    deadline.dispose();
+  } catch (err) {
+    throw toControlPhaseTimeout(err, deadline, args.effectiveSignal, args.timeoutMs, {
+      targetRef,
+      packageId: identity?.packageId,
+      instanceId: shared?.shared.instanceId,
+    });
   }
 }
 
@@ -945,8 +1057,8 @@ export function registerRunCommand(program: Command, context?: CliContext): void
 
   applyTargetOptions(cmd)
     .option("--timeout <duration>", "Execution timeout (e.g. 30s, 5m, 500ms)")
-    .option("--request-id <id>", "Idempotency request ID for deduplication (generated by default for remote runs)")
-    .option("--async", "Execute asynchronously in background (requires remote server, profile, or --shared)")
+    .option("--request-id <id>", "Idempotency request ID for deduplication (generated by default for remote or shared runs)")
+    .option("--async", "Execute asynchronously in background (requires remote server, profile, --shared, or an action that requires a persistent host)")
     .option("--shared", "Execute on the local shared instance 'local-shared' of the current user environment (starts it when absent)")
     .option("--data-dir <path>", "Custom database directory")
     .option("--json", "Output as JSON")

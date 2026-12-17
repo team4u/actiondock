@@ -47,10 +47,16 @@ function lineCount(path: string): number {
   return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).length : 0;
 }
 
-/** 写入已登记源码包：echo 追加执行标记并返回宿主进程身份；可附加其它动作源码。 */
+/** 写入已登记源码包：echo 追加执行标记并返回宿主进程身份；可声明包级执行策略并附加其它动作源码。 */
 function writeSharedPackage(
   dir: string,
-  spec: { id: string; version?: string; extraActions?: Record<string, string> }
+  spec: {
+    id: string;
+    version?: string;
+    extraActions?: Record<string, string>;
+    /** 第三版清单的包级 execution 声明；缺省写第二版清单 */
+    execution?: "direct" | "prefer" | "required";
+  }
 ): void {
   mkdirSync(join(dir, "actions"), { recursive: true });
   if (existsSync(ROOT_NODE_MODULES) && !existsSync(join(dir, "node_modules"))) {
@@ -81,7 +87,14 @@ export default {
   );
   writeFileSync(
     join(dir, "actiondock.json"),
-    JSON.stringify({ schemaVersion: 2, id: spec.id, name: spec.id, version: spec.version ?? "1.0.0", actions }, null, 2),
+    JSON.stringify({
+      schemaVersion: spec.execution ? 3 : 2,
+      id: spec.id,
+      name: spec.id,
+      version: spec.version ?? "1.0.0",
+      ...(spec.execution ? { execution: spec.execution } : {}),
+      actions,
+    }, null, 2),
     "utf8"
   );
 }
@@ -121,12 +134,16 @@ async function stopShared(home: string): Promise<void> {
   }
 }
 
-async function fixture(t: TestContext, prefix: string, extraActions?: Record<string, string>) {
+async function fixture(
+  t: TestContext,
+  prefix: string,
+  options: { extraActions?: Record<string, string>; execution?: "direct" | "prefer" | "required" } = {}
+) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const home = join(dir, "home");
   const pkg = join(dir, "pkg");
   mkdirSync(home, { recursive: true });
-  writeSharedPackage(pkg, { id: "demo.shared", extraActions });
+  writeSharedPackage(pkg, { id: "demo.shared", extraActions: options.extraActions, execution: options.execution });
   await linkPackage(pkg, home);
   t.after(async () => {
     await stopShared(home);
@@ -205,7 +222,7 @@ export default {
   },
 };
 `;
-  const { dir, home, pkg } = await fixture(t, "ad-run-shared-async-", { slow: slowSource });
+  const { dir, home, pkg } = await fixture(t, "ad-run-shared-async-", { extraActions: { slow: slowSource } });
 
   const ticket = json<any>(await runCli(["run", "demo.shared/slow", "--shared", "--async", "--request-id", "job-1", "--json"], { cwd: dir, home }));
   assert.equal(ticket.ok, true);
@@ -249,4 +266,92 @@ test("并发 ad run --shared 只产生一个实例且每个请求各执行一次
   const record = await readServerRecord("local-shared", { customHome: home });
   assert.ok(record);
   assert.equal(record.pid, [...pids][0]);
+});
+
+test("清单声明 required 的动作无需 --shared 即冷启动共享实例并可在同一目标追踪", { timeout: 90_000 }, async (t) => {
+  const { dir, home, pkg } = await fixture(t, "ad-run-policy-required-", { execution: "required" });
+  assert.equal(await readServerRecord("local-shared", { customHome: home }), undefined);
+
+  const first = json<any>(await runCli(["run", "demo.shared/echo", "--json", "--request-id", "req-r1", "--", "tag=implicit"], { cwd: dir, home }));
+  assert.equal(first.ok, true);
+  assert.equal(first.data.tag, "implicit");
+  const record = await until(() => readServerRecord("local-shared", { customHome: home }));
+  assert.equal(record.pid, first.data.pid, "动作在共享实例进程内执行，而非一次性前台进程");
+  assert.equal(lineCount(join(pkg, "executions.log")), 1);
+
+  // 再次隐式调用复用同一实例
+  const second = json<any>(await runCli(["run", "demo.shared/echo", "--json"], { cwd: dir, home }));
+  assert.equal(second.data.pid, record.pid);
+  assert.equal((await readServerRecord("local-shared", { customHome: home }))?.instanceId, record.instanceId);
+
+  const shown = json<any>(await runCli(["runs", "show", first.runId, "--shared", "--json"], { cwd: dir, home }));
+  assert.equal(shown.status, "success");
+  assert.equal(shown.requestId, "req-r1");
+
+  // required 不允许自定义数据目录：启动前拒绝，不触碰已在线实例之外的环境
+  const custom = await runCli(["run", "demo.shared/echo", "--json", "--data-dir", join(dir, "data")], { cwd: dir, home });
+  assert.equal(custom.code, 2);
+  assert.equal(JSON.parse(custom.stdout).error.code, "INVALID_ARGUMENT");
+});
+
+test("清单声明 prefer 的动作在实例缺席时前台执行且不启动，实例在线后隐式复用", { timeout: 90_000 }, async (t) => {
+  const { dir, home, pkg } = await fixture(t, "ad-run-policy-prefer-", { execution: "prefer" });
+  const foreground = json<any>(await runCli(["run", "demo.shared/echo", "--json"], { cwd: dir, home }));
+  assert.equal(foreground.ok, true);
+  assert.notEqual(foreground.data.pid, undefined);
+  assert.equal(await readServerRecord("local-shared", { customHome: home }), undefined, "缺席时前台执行不启动实例");
+  assert.ok(!existsSync(join(home, ".actiondock", "servers", "local-shared.lock")));
+  assert.equal(lineCount(join(pkg, "executions.log")), 1);
+
+  // 显式 --shared 拉起实例后，同一 prefer 动作隐式复用
+  const explicit = json<any>(await runCli(["run", "demo.shared/echo", "--shared", "--json"], { cwd: dir, home }));
+  const record = await until(() => readServerRecord("local-shared", { customHome: home }));
+  assert.equal(record.pid, explicit.data.pid);
+  const reused = json<any>(await runCli(["run", "demo.shared/echo", "--json"], { cwd: dir, home }));
+  assert.equal(reused.data.pid, record.pid);
+  assert.equal((await readServerRecord("local-shared", { customHome: home }))?.instanceId, record.instanceId);
+  // 一次前台加两次共享执行各写一次标记：隐式复用确实在实例进程内执行，而非前台补跑
+  assert.equal(lineCount(join(pkg, "executions.log")), 3);
+});
+
+test("ad mcp 与 ad run --shared 混合冷启动只产生一个实例", { timeout: 90_000 }, async (t) => {
+  const { dir, home } = await fixture(t, "ad-run-shared-mixed-");
+  const mcp = spawn(process.execPath, [CLI_PATH, "mcp"], {
+    cwd: dir,
+    env: { ...process.env, ACTIONDOCK_HOME: home },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let mcpOut = "";
+  let mcpErr = "";
+  mcp.stdout.setEncoding("utf8").on("data", (chunk: string) => { mcpOut += chunk; });
+  mcp.stderr.setEncoding("utf8").on("data", (chunk: string) => { mcpErr += chunk; });
+  t.after(async () => {
+    mcp.stdin?.end();
+    await new Promise<void>((resolveExit) => {
+      if (mcp.exitCode !== null || mcp.signalCode !== null) return resolveExit();
+      const timer = setTimeout(resolveExit, 3000);
+      mcp.once("exit", () => { clearTimeout(timer); resolveExit(); });
+    });
+  });
+  mcp.stdin.write(JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "mixed-test", version: "1.0.0" } },
+  }) + "\n");
+
+  const run = json<any>(await runCli(["run", "demo.shared/echo", "--shared", "--json"], { cwd: dir, home }));
+  assert.equal(run.ok, true);
+  const record = await until(() => readServerRecord("local-shared", { customHome: home }));
+  assert.equal(record.pid, run.data.pid);
+
+  const deadline = Date.now() + 20_000;
+  while (!mcpOut.includes('"id":1') && Date.now() < deadline) {
+    await delay(50);
+  }
+  assert.match(mcpOut, /"result"/, `桥接器应完成握手；stderr=${mcpErr}`);
+  const records = existsSync(join(home, ".actiondock", "servers"))
+    ? (await import("node:fs")).readdirSync(join(home, ".actiondock", "servers")).filter((name) => name.endsWith(".json"))
+    : [];
+  assert.deepEqual(records, ["local-shared.json"]);
+  const log = readFileSync(join(home, ".actiondock", "servers", "local-shared.log"), "utf8");
+  assert.equal(log.split("\n").filter((line) => line.includes("Started ActionDock server")).length, 1);
 });

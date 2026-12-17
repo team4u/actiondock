@@ -1,4 +1,4 @@
-import { loadProjectConfig, parseDuration } from "@actiondock/core";
+import { ActionDockError, ACTION_TIMEOUT, loadProjectConfig, parseDuration } from "@actiondock/core";
 import { ArgumentError } from "../../errors";
 import { requirePackageRoot, resolveLocalPackageRoot } from "../../utils";
 
@@ -138,4 +138,35 @@ export function createDeadline(
       clearTimeout(timer);
     },
   };
+}
+
+/**
+ * 控制阶段预算到期诊断：仅当命令自身的截止时间触发（外部 SIGINT 保持原路径）且错误是
+ * 等待被中止时，转为带 `phase: "control"` 的 ACTION_TIMEOUT，明确动作尚未提交。
+ * 业务请求已发出后的超时由客户端以 SERVICE_RESULT_UNKNOWN 结果返回，不会进入这里。
+ *
+ * @param err 捕获的原始错误
+ * @param deadline 命令时间预算
+ * @param externalSignal 外部取消信号（如交互控制器的取消信号）
+ * @param timeoutMs 命令声明的总超时预算（毫秒）
+ * @param details 附带的控制阶段诊断字段（包、实例、引用）
+ */
+export function toControlPhaseTimeout(
+  err: unknown,
+  deadline: CommandDeadline,
+  externalSignal: AbortSignal | undefined,
+  timeoutMs: number | undefined,
+  details: Record<string, unknown>
+): unknown {
+  if (!deadline.timeoutController?.signal.aborted || externalSignal?.aborted) {
+    return err;
+  }
+  if ((err as { name?: string } | null)?.name !== "AbortError") {
+    return err;
+  }
+  return new ActionDockError(
+    ACTION_TIMEOUT,
+    `Command timed out after ${timeoutMs}ms before the action was submitted.`,
+    { phase: "control", ...details }
+  );
 }

@@ -176,7 +176,8 @@ function hasText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function toResolvedSharedTarget(connection: SharedServerConnection): ResolvedSharedTarget {
+/** 由统一入口的连接结果构造共享目标（远端拓扑，附带非敏感实例身份）。 */
+export function toResolvedSharedTarget(connection: SharedServerConnection): ResolvedSharedTarget {
   const { record, health } = connection;
   return {
     type: "remote",
