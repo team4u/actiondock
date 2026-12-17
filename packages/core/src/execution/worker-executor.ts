@@ -72,6 +72,8 @@ export interface WorkerGenerationOptions {
    * 保证未发布的清单变更绝不落在旧登记身份下。未提供守卫的代次不允许闲置回收。
    */
   beforeReactivate?: () => Promise<void>;
+  /** 闲置起点使用的时钟（毫秒，缺省 Date.now）；宿主注入自身时钟以便与巡检宽限同一时间源 */
+  now?: () => number;
 }
 
 /** Worker 异常崩溃诊断信息。 */
@@ -391,6 +393,7 @@ export class WorkerGenerationRunner {
   private readonly snapshotConfig?: (ctx: ActionContext) => WorkerConfigSnapshot;
   private readonly onWorkerCrash?: (info: WorkerCrashInfo) => void;
   private readonly beforeReactivate?: () => Promise<void>;
+  private readonly now: () => number;
 
   private worker?: Worker;
   private port?: MessagePort;
@@ -399,12 +402,9 @@ export class WorkerGenerationRunner {
 
   private draining = false;
   private terminated = false;
-  private intentionalTerminate = false;
   private consecutiveCrashes = 0;
   private circuitBroken = false;
   private lastCrashReason?: string;
-  /** 最近一次有意释放的线程：其 exit 事件不按崩溃处理 */
-  private lastReleasedWorker?: Worker;
 
   /** 自上次在途调用与预检归零起的闲置起点；有线程且无在途工作时才有值 */
   private idleSinceMs?: number;
@@ -432,6 +432,7 @@ export class WorkerGenerationRunner {
     this.snapshotConfig = options.snapshotConfig;
     this.onWorkerCrash = options.onWorkerCrash;
     this.beforeReactivate = options.beforeReactivate;
+    this.now = options.now ?? Date.now;
   }
 
   get activeCallsCount(): number {
@@ -474,7 +475,7 @@ export class WorkerGenerationRunner {
 
   /** 是否已被闲置回收（线程已释放，代次对象与登记身份保留） */
   get isHibernated(): boolean {
-    return this.hibernated;
+    return this.hibernated || this.hibernating;
   }
 
   /**
@@ -491,6 +492,7 @@ export class WorkerGenerationRunner {
       this.terminated ||
       this.draining ||
       this.hibernating ||
+      this.wakePromise ||
       this.worker === undefined ||
       this.activeCalls.size > 0 ||
       this.pendingPreflights.size > 0 ||
@@ -502,7 +504,6 @@ export class WorkerGenerationRunner {
     this.idleSinceMs = undefined;
     this.consecutiveCrashes = 0;
     this.hibernatePromise = this.releaseWorkerThread()
-      .catch(() => {})
       .finally(() => {
         this.hibernating = false;
         this.hibernated = !this.terminated;
@@ -526,7 +527,7 @@ export class WorkerGenerationRunner {
    * 已回收的代次必须先经重新加载链显式重新激活，不允许绕过守卫直接拉起线程。
    */
   async preflight(): Promise<WorkerPreflightResult> {
-    if (this.hibernated || this.hibernating) {
+    if (this.isHibernated || this.wakePromise) {
       return {
         ok: false,
         error: {
@@ -774,6 +775,7 @@ export class WorkerGenerationRunner {
       return Promise.resolve();
     }
     this.draining = true;
+    this.idleSinceMs = undefined;
 
     if (this.drainPromise) {
       return this.drainPromise;
@@ -869,7 +871,7 @@ export class WorkerGenerationRunner {
     let crashHandled = false;
 
     port1.on("message", (msg: WorkerToMainMessage) => {
-      this.handleWorkerMessage(msg);
+      if (this.port === port1) this.handleWorkerMessage(msg);
     });
 
     worker.on("error", (err: Error) => {
@@ -877,20 +879,13 @@ export class WorkerGenerationRunner {
     });
 
     worker.on("exit", (code: number) => {
-      if (this.worker === worker) {
-        this.worker = undefined;
-      }
-      if (this.port === port1) {
-        try {
-          port1.close();
-        } catch {}
-        this.port = undefined;
-      }
+      // 有意释放先解除线程绑定，旧线程的退出不影响当前代次。
+      if (this.worker !== worker) return;
+      this.worker = undefined;
+      this.idleSinceMs = undefined;
+      this.port = undefined;
+      port1.close();
 
-      // 有意释放（退役或闲置回收）的线程退出不按崩溃处理，即使释放标记已复位
-      if (this.intentionalTerminate || this.terminated || this.lastReleasedWorker === worker) {
-        return;
-      }
       if (crashHandled) {
         return;
       }
@@ -1168,11 +1163,11 @@ export class WorkerGenerationRunner {
 
   private async terminateWorkerNow(): Promise<void> {
     this.terminated = true;
-    this.intentionalTerminate = true;
     this.idleSinceMs = undefined;
     // 已终止的代次不再保留可唤醒状态，即使此前处于闲置回收
     this.hibernated = false;
     await this.releaseWorkerThread();
+    await this.hibernatePromise;
   }
 
   /** 有意释放当前线程（退役或闲置回收共用）：关闭端口、终止线程，退出不按崩溃处理。 */
@@ -1181,10 +1176,6 @@ export class WorkerGenerationRunner {
     const port = this.port;
     this.worker = undefined;
     this.port = undefined;
-    this.intentionalTerminate = true;
-    if (worker) {
-      this.lastReleasedWorker = worker;
-    }
     if (port) {
       try {
         port.close();
@@ -1195,7 +1186,6 @@ export class WorkerGenerationRunner {
         await worker.terminate();
       } catch {}
     }
-    this.intentionalTerminate = false;
   }
 
   /** 登记新调用或预检时清除闲置起点。 */
@@ -1208,7 +1198,7 @@ export class WorkerGenerationRunner {
     if (this.idleSinceMs !== undefined) return;
     if (this.terminated || this.draining || this.hibernating || this.hibernated) return;
     if (!this.worker || this.activeCalls.size > 0 || this.pendingPreflights.size > 0) return;
-    this.idleSinceMs = Date.now();
+    this.idleSinceMs = this.now();
   }
 
   /**
@@ -1235,11 +1225,11 @@ export class WorkerGenerationRunner {
         )
       );
     }
-    if (!this.hibernating && !this.hibernated) {
-      return Promise.resolve();
-    }
     if (this.wakePromise) {
       return this.wakePromise;
+    }
+    if (!this.isHibernated) {
+      return Promise.resolve();
     }
     this.wakePromise = (async () => {
       if (this.hibernatePromise) {
@@ -1253,21 +1243,19 @@ export class WorkerGenerationRunner {
       }
       // 拉起失败时保持已回收状态，下次调用可重试
       this.ensureWorker();
+      if (options?.preflight !== false) {
+        const check = await this.runPreflight();
+        if (!check.ok) {
+          await this.releaseWorkerThread();
+          throw new ActionDockError(
+            check.error.code as ErrorCode,
+            check.error.message,
+            check.error.details
+          );
+        }
+      }
       this.hibernated = false;
-      if (options?.preflight === false) {
-        this.maybeMarkIdle();
-        return;
-      }
-      const check = await this.runPreflight();
-      if (!check.ok) {
-        await this.releaseWorkerThread();
-        this.hibernated = true;
-        throw new ActionDockError(
-          check.error.code as ErrorCode,
-          check.error.message,
-          check.error.details
-        );
-      }
+      this.maybeMarkIdle();
     })().finally(() => {
       this.wakePromise = undefined;
     });
