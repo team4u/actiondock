@@ -28,6 +28,7 @@ import { type Clock, SystemClock } from "../storage/clock";
 import {
   ActionDockError,
   ACTION_CANCELLED,
+  ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
   ACTION_PACKAGE_VERSION_CONFLICT,
   INVALID_ARGUMENT,
@@ -200,7 +201,7 @@ interface ManagedPackageState {
   packageId: string;
   packageRoot: string;
   realPath: string;
-  /** 当前登记身份的代次标识；按需加载包在首次加载前尚无 Worker 代次 */
+  /** 运行时登记身份的代次标识（与运行记录 generationId、受管进程归属一致）；Worker 代次以 workerExecutor 为准 */
   generationId: string;
   /** 按需加载包尚未完成首次加载（无 Worker 代次） */
   pendingLoad: boolean;
@@ -590,7 +591,7 @@ export class PackagesReloader {
     return Array.from(this.managed.keys());
   }
 
-  /** 获取指定受管包的当前代次标识（按需加载包在首次加载前返回登记身份，不代表已有 Worker 代次）。 */
+  /** 获取指定受管包的运行时登记身份代次（按需加载包在首次加载前不代表已有 Worker 代次）。 */
   getGenerationId(packageId: string): string | undefined {
     return this.managed.get(packageId)?.generationId;
   }
@@ -605,11 +606,19 @@ export class PackagesReloader {
   /**
    * 确保按需加载包已完成首次加载并返回其活跃代次。
    * 首次调用在换代串行队列中执行依赖就绪检查、Worker 预检与代次发布；并发调用合并到同一在途任务。
+   * 合并的加载任务不绑定任何调用方的取消信号：首个调用方取消只结束自身等待，不中断其他仍有效的调用；
+   * 调用方自身的取消由后续执行链路按其信号处理。
    * 加载失败只影响该包：保留诊断、保持待加载状态并透传结构化错误，下次调用可重试。
    */
   ensurePackageLoaded(packageId: string, signal?: AbortSignal): Promise<WorkerGenerationRunner> {
     if (this.closed) {
       return Promise.reject(new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed"));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new ActionDockError(ACTION_CANCELLED, "Package load was cancelled before execution", {
+        packageId,
+        phase: "load",
+      }));
     }
     const state = this.managed.get(packageId);
     if (!state) {
@@ -621,7 +630,7 @@ export class PackagesReloader {
     }
     let inFlight = this.pendingLoads.get(packageId);
     if (!inFlight) {
-      inFlight = this.enqueueOp(() => this.loadPendingPackage(packageId, signal))
+      inFlight = this.enqueueOp(() => this.loadPendingPackage(packageId))
         .finally(() => this.pendingLoads.delete(packageId));
       this.pendingLoads.set(packageId, inFlight);
     }
@@ -1491,7 +1500,7 @@ export class PackagesReloader {
         packageId,
         path: state.packageRoot,
         stage: "load",
-        code: (err as any)?.code || "PACKAGE_LOAD_FAILED",
+        code: (err as any)?.code || ACTION_LOAD_FAILED,
         message: (err as any)?.message || String(err),
         timestamp: this.clock.now().toISOString(),
       };
@@ -1532,7 +1541,7 @@ export class PackagesReloader {
     }
 
     this.workerExecutor.commitGeneration(nextGeneration, { drainGraceMs: this.drainGraceMs });
-    state.generationId = generationId;
+    // 登记身份代次保持不变：运行记录与受管进程归属沿用运行时身份，Worker 代次以 workerExecutor 为准
     state.pendingLoad = false;
     this.diagnostics.delete(packageId);
     this.diagnostics.delete(state.packageRoot);
@@ -1639,10 +1648,19 @@ export class PackagesReloader {
       );
     }
 
-    // 首次执行触发按包加载（依赖就绪检查 + 预检 + 发布代次），与受理在同一调度内完成
-    const generation = await this.loadPendingPackage(packageId, signal);
+    // 首次执行触发按包加载（依赖就绪检查 + 预检 + 发布代次），与受理在同一调度内完成；
+    // 受理后 dispatch 内解析到的运行时即当前登记运行时，其动作解析器绑定到刚发布的 Worker 代次
+    await this.loadPendingPackage(packageId, signal);
+    // 预检不可取消：准备期间客户端断开时在派发前拒绝，保证业务请求尚未提交
+    if (signal?.aborted) {
+      throw new ActionDockError(ACTION_CANCELLED, "Shared execution was cancelled before dispatch", {
+        phase: "control",
+        packageId,
+        actionId,
+      });
+    }
     return dispatch({
-      generationId: generation.generationId,
+      generationId: state.generationId,
       version: state.version,
       manifestDigest: state.manifestDigest,
     });
@@ -1703,11 +1721,8 @@ export class PackagesReloader {
         "Check 'ad doctor' for conflicting sources of this package ID."
       );
     }
-    const result = await this.activateAndSwapPackage(pkg, state);
-    if (!result.ok) {
-      // 刷新失败：已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝
-      return this.managed.get(packageId) ?? state;
-    }
+    // 刷新失败时已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝本次执行
+    await this.activateAndSwapPackage(pkg, state);
     return this.managed.get(packageId) ?? state;
   }
 

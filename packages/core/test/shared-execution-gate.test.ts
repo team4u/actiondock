@@ -17,8 +17,10 @@ import { computeDigest } from "../src/project/digest";
 import { loadProjectConfig } from "../src/project/loader";
 import { createMemoryHost, startTestHttpServer } from "./helpers/runtime-fixtures";
 import { createFixturePackage, createTempDir, removeDir } from "./helpers/temp-package";
+import { handleActionsRoutes } from "../src/server/routes";
 import type {
   ActionDockServerInstance,
+  RouteContext,
   SharedExecutionAcceptance,
   SharedExecutionGate,
   SharedExecutionRequest,
@@ -244,6 +246,43 @@ describe("REST 共享执行目标受理", () => {
     assert.equal(calls[0].request.actionId, "ping");
     assert.equal(calls[0].acceptance?.generationId, "gen-fixed");
     assert.equal(executions, 2);
+  });
+
+  it("共享目标只接受回环对端：非回环连接在解析入口前按协议不支持拒绝，IPv4 映射 IPv6 回环放行", async () => {
+    const { gate, calls } = createRecordingGate();
+    await boot(gate);
+    const target = targetFor("pkg.shared");
+    const invoke = async (peerAddress: string | undefined) => {
+      const req = new Request("http://127.0.0.1/api/v2/actions/pkg.shared/ping/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: {}, sharedTarget: target }),
+      });
+      const ctx: RouteContext = {
+        req,
+        url: new URL(req.url),
+        pathname: new URL(req.url).pathname,
+        corsHeaders: {},
+        projectRoot: null,
+        service: host,
+        options: { sharedExecution: gate },
+        activePolicy: { packageAllowlist: ["*"] },
+        peerAddress,
+      };
+      const res = (await handleActionsRoutes(ctx))!;
+      return { status: res.status, body: await res.json() };
+    };
+
+    const remote = await invoke("10.1.2.3");
+    assert.equal(remote.status, 501);
+    assert.equal(remote.body.error.code, "PROTOCOL_UNSUPPORTED");
+    assert.match(remote.body.error.message, /loopback/);
+    assert.equal(calls.length, 0);
+
+    const mapped = await invoke("::ffff:127.0.0.1");
+    assert.equal(mapped.status, 200);
+    assert.equal(mapped.body.ok, true);
+    assert.equal(calls.length, 1);
   });
 
   it("非法字段、包标识不符与入口拒绝都在业务执行前返回结构化错误", async () => {
