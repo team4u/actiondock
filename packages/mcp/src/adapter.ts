@@ -96,12 +96,6 @@ interface ToolCallbackContext {
   timeoutMs?: number;
 }
 
-/**
- * MCP 派发执行选项：在公开 RunOptions 之上携带会话引用。
- * 核心 RunOptions 落地 sessionId 后与之同构；此处以结构子类型扩展，不绕过公共类型。
- */
-type McpExecutionOptions = RunOptions & { sessionId?: string };
-
 /** 形状缺失告警是否已输出过（每个进程仅告警一次，避免逐请求噪声） */
 let cancelSignalDegradationWarned = false;
 
@@ -513,7 +507,7 @@ export async function createActionDockMcpServer(
         : resolveExecutionTimeout(options, ctx);
     const requestId = randomUUID();
     // 会话引用只随执行选项交给宿主定位原代次，不进入业务 input；普通动作不携带该字段
-    const executionOptions: McpExecutionOptions = {
+    const executionOptions: RunOptions = {
       signal,
       timeoutMs: effectiveTimeoutMs,
       origin: options.origin,

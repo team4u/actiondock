@@ -1,9 +1,10 @@
-import { CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT } from "@actiondock/core";
+import { ActionDockError, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT } from "@actiondock/core";
 import {
   isActionSessionRole,
   RESERVED_SESSION_INPUT_FIELD,
   type ActionSessionRole,
 } from "@actiondock/core/project";
+import { parseSessionId } from "@actiondock/core/server";
 import type { JsonSchema } from "@actiondock/sdk";
 
 /**
@@ -152,31 +153,43 @@ function schemaUnexpressibleRejection(
   };
 }
 
-function argumentMissingRejection(
-  action: string,
-  role: ActionSessionRole,
-  raw: unknown
-): AdapterRejection {
-  const received =
-    raw === undefined
-      ? undefined
-      : typeof raw === "string"
-        ? "an empty string"
-        : `a value of type ${typeof raw}`;
+const SESSION_ARGUMENT_HINT = `Pass the session reference returned as data.sessionId by the open action as '${SESSION_ID_ARGUMENT}'; it is forwarded to the host separately and is not part of the action input.`;
+
+function argumentMissingRejection(action: string, role: ActionSessionRole): AdapterRejection {
   return {
     code: INVALID_ARGUMENT,
-    message:
-      received === undefined
-        ? `Action '${action}' requires an independent '${SESSION_ID_ARGUMENT}' argument (session role: ${role})`
-        : `Action '${action}' requires a non-empty string '${SESSION_ID_ARGUMENT}' argument (session role: ${role}); received ${received}`,
+    message: `Action '${action}' requires an independent '${SESSION_ID_ARGUMENT}' argument (session role: ${role})`,
     details: {
       phase: "mcp-adapter",
-      reason: received === undefined ? "session-argument-missing" : "session-argument-invalid",
+      reason: "session-argument-missing",
       action,
       sessionRole: role,
       argument: SESSION_ID_ARGUMENT,
     },
-    hint: `Pass the session reference returned as data.sessionId by the open action as '${SESSION_ID_ARGUMENT}'; it is forwarded to the host separately and is not part of the action input.`,
+    hint: SESSION_ARGUMENT_HINT,
+  };
+}
+
+/** 非法会话引用：规则文案与原因取自核心校验的单一事实源，不回显原值 */
+function argumentInvalidRejection(
+  action: string,
+  role: ActionSessionRole,
+  rule: string,
+  cause: "format" | "type"
+): AdapterRejection {
+  return {
+    code: INVALID_ARGUMENT,
+    message: `Action '${action}' received an invalid '${SESSION_ID_ARGUMENT}' argument (session role: ${role}): ${rule}`,
+    details: {
+      phase: "mcp-adapter",
+      reason: "session-argument-invalid",
+      action,
+      sessionRole: role,
+      argument: SESSION_ID_ARGUMENT,
+      field: "sessionId",
+      cause,
+    },
+    hint: SESSION_ARGUMENT_HINT,
   };
 }
 
@@ -356,13 +369,42 @@ export function flatToolInputSchema(
   return binding.kind === "session" ? binding.inputSchema : action.inputSchema;
 }
 
-function readSessionIdValue(raw: unknown): string | undefined {
-  return typeof raw === "string" && raw.trim() !== "" ? raw : undefined;
+/**
+ * 按核心规则校验会话引用：缺省报缺失，其余交给 parseSessionId（有界、无空白与控制字符），
+ * 非法值在派发前以结构化拒绝返回，细节只含字段与原因，不回显会话标识。
+ */
+function readSessionArgument(
+  action: string,
+  role: ActionSessionRole,
+  raw: unknown
+):
+  | { ok: true; sessionId: string }
+  | { ok: false; rejection: AdapterRejection } {
+  if (raw === undefined) {
+    return { ok: false, rejection: argumentMissingRejection(action, role) };
+  }
+  try {
+    return { ok: true, sessionId: parseSessionId(raw) };
+  } catch (err: unknown) {
+    if (err instanceof ActionDockError && err.code === INVALID_ARGUMENT) {
+      const cause = (err.details as { reason?: unknown } | undefined)?.reason;
+      return {
+        ok: false,
+        rejection: argumentInvalidRejection(
+          action,
+          role,
+          err.message,
+          cause === "type" ? "type" : "format"
+        ),
+      };
+    }
+    throw err;
+  }
 }
 
 /**
  * 回调入口拆出保留的 sessionId：业务 input 为移除该属性后的浅拷贝，原参数对象不被修改。
- * MCP SDK 已按对外 Schema 校验必填字符串，此处对缺省与空值兜底拒绝。
+ * MCP SDK 已按对外 Schema 校验必填字符串，此处再按核心规则拒绝缺省与非法值。
  */
 export function splitSessionArgument(
   input: unknown,
@@ -372,16 +414,15 @@ export function splitSessionArgument(
   | { ok: true; sessionId: string; input: unknown }
   | { ok: false; rejection: AdapterRejection } {
   if (!isRecord(input)) {
-    return { ok: false, rejection: argumentMissingRejection(action, role, undefined) };
+    return { ok: false, rejection: argumentMissingRejection(action, role) };
   }
-  const raw = input[SESSION_ID_ARGUMENT];
-  const sessionId = readSessionIdValue(raw);
-  if (sessionId === undefined) {
-    return { ok: false, rejection: argumentMissingRejection(action, role, raw) };
+  const read = readSessionArgument(action, role, input[SESSION_ID_ARGUMENT]);
+  if (!read.ok) {
+    return read;
   }
   const business: Record<string, unknown> = { ...input };
   delete business[SESSION_ID_ARGUMENT];
-  return { ok: true, sessionId, input: business };
+  return { ok: true, sessionId: read.sessionId, input: business };
 }
 
 /**
@@ -403,12 +444,8 @@ export function resolveGatewaySessionArgument(
       ? { ok: false, rejection: argumentNotAcceptedRejection(action, read.kind === "none" ? undefined : "open") }
       : { ok: true };
   }
-  const raw = args[SESSION_ID_ARGUMENT];
-  const sessionId = readSessionIdValue(raw);
-  if (sessionId === undefined) {
-    return { ok: false, rejection: argumentMissingRejection(action, read.role, raw) };
-  }
-  return { ok: true, sessionId };
+  const session = readSessionArgument(action, read.role, args[SESSION_ID_ARGUMENT]);
+  return session.ok ? { ok: true, sessionId: session.sessionId } : session;
 }
 
 /** describe_action 对外提示的会话参数用法 */

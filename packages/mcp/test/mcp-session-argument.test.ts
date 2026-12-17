@@ -261,17 +261,54 @@ describe("会话参数纯函数", () => {
     assert.deepStrictEqual(original, { selector: "#details", sessionId: "lease-1" });
     assert.notStrictEqual(split.input, original);
 
-    for (const raw of [undefined, "", "   ", 1, null]) {
+    // 合法形态沿用核心规则：字母或数字开头，长度不超过 128，允许点、下划线、冒号与短横线
+    for (const valid of ["lease-1", "a".repeat(128), "9f8c:gen-7_x.y"]) {
+      const accepted = splitSessionArgument({ sessionId: valid }, "browser/click", "use");
+      assert.deepStrictEqual(accepted, { ok: true, sessionId: valid, input: {} });
+    }
+
+    const missing = splitSessionArgument({ selector: "#details" }, "browser/click", "use");
+    assert.strictEqual(missing.ok, false);
+    if (!missing.ok) {
+      assert.strictEqual(missing.rejection.code, "INVALID_ARGUMENT");
+      assert.strictEqual(missing.rejection.details.reason, "session-argument-missing");
+    }
+
+    // 非法值按核心规则拒绝：细节只含字段与原因，消息与细节都不回显原值
+    const invalid: Array<[unknown, "format" | "type"]> = [
+      ["", "format"],
+      ["   ", "format"],
+      ["-leading", "format"],
+      ["lease 1", "format"],
+      ["bad\u0000id", "format"],
+      ["a".repeat(129), "format"],
+      [1, "type"],
+      [null, "type"],
+      [true, "type"],
+    ];
+    for (const [raw, cause] of invalid) {
       const rejected = splitSessionArgument({ selector: "#details", sessionId: raw }, "browser/click", "use");
       assert.strictEqual(rejected.ok, false);
       if (rejected.ok) continue;
       assert.strictEqual(rejected.rejection.code, "INVALID_ARGUMENT");
-      assert.strictEqual(rejected.rejection.details.reason, raw === undefined ? "session-argument-missing" : "session-argument-invalid");
       assert.strictEqual(rejected.rejection.details.phase, "mcp-adapter");
+      assert.strictEqual(rejected.rejection.details.reason, "session-argument-invalid");
       assert.strictEqual(rejected.rejection.details.action, "browser/click");
       assert.strictEqual(rejected.rejection.details.sessionRole, "use");
+      assert.strictEqual(rejected.rejection.details.field, "sessionId");
+      assert.strictEqual(rejected.rejection.details.cause, cause);
+      // 原值以 JSON 转义形态出现在任何位置都算回显；过短的值（空串、单字符）无法可靠判定，跳过
+      if (typeof raw === "string" && raw.trim().length >= 3) {
+        const needle = JSON.stringify(raw).slice(1, -1);
+        assert.ok(!JSON.stringify(rejected.rejection).includes(needle), `must not echo ${needle}`);
+      }
+      assert.ok(rejected.rejection.message.includes(SESSION_ID_ARGUMENT));
     }
-    assert.strictEqual(splitSessionArgument("not-an-object", "browser/click", "use").ok, false);
+    const nonObject = splitSessionArgument("not-an-object", "browser/click", "use");
+    assert.strictEqual(nonObject.ok, false);
+    if (!nonObject.ok) {
+      assert.strictEqual(nonObject.rejection.details.reason, "session-argument-missing");
+    }
   });
 
   it("resolveGatewaySessionArgument 按目标角色要求或拒绝独立 sessionId", () => {
@@ -352,8 +389,18 @@ describe("flat 模式会话参数", () => {
     assert.notStrictEqual(closed.isError, true);
     expectDispatch(calls[1], { via: "run", ref: "close", input: {}, sessionId: "lease-1" });
 
-    // MCP SDK 先按合并后的对外 Schema 校验：缺 sessionId 或多出未声明属性都在回调前被拒，不派发执行
+    // 对外 Schema 只约束字符串类型，格式由适配层按核心规则在派发前拒绝，不回显原值
     const before = calls.length;
+    const malformed = parseToolResult(
+      (await client.request("tools/call", { name: "click", arguments: { selector: "#x", sessionId: "bad id" } })).result
+    );
+    assert.strictEqual(malformed.error.code, "INVALID_ARGUMENT");
+    assert.strictEqual(malformed.error.details.reason, "session-argument-invalid");
+    assert.strictEqual(malformed.error.details.cause, "format");
+    assert.ok(!JSON.stringify(malformed).includes("bad id"));
+    assert.strictEqual(calls.length, before);
+
+    // MCP SDK 先按合并后的对外 Schema 校验：缺 sessionId 或多出未声明属性都在回调前被拒，不派发执行
     const missing = (await client.request("tools/call", { name: "click", arguments: { selector: "#x" } })).result;
     assert.strictEqual(missing.isError, true);
     assert.ok(missing.content[0].text?.includes("required property 'sessionId'"));
@@ -545,6 +592,8 @@ describe("gateway 模式会话参数", () => {
       (await client.request("tools/call", { name: "run_action", arguments: { action: "browser/close", sessionId: " " } })).result
     );
     assert.strictEqual(blank.error.details.reason, "session-argument-invalid");
+    assert.strictEqual(blank.error.details.field, "sessionId");
+    assert.strictEqual(blank.error.details.cause, "format");
 
     const onOpen = parseToolResult(
       (await client.request("tools/call", { name: "run_action", arguments: { action: "browser/open", sessionId: "lease-1" } })).result
