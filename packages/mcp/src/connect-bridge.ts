@@ -10,13 +10,16 @@ import {
 } from "@actiondock/core/upstream";
 import {
   applyTransportOptions,
-  discoverReusableServer,
+  buildSharedServerLaunchEnv,
   ensureServerStartedWithLock,
   isLoopbackHost,
   LOCAL_SHARED_SERVER_NAME,
+  probeSharedServer,
+  sharedServerBlockedError,
   type CheckServerLivenessOptions,
   type ServerRegistryRecord,
   type ServerStartupLockOptions,
+  type SharedServerProbe,
 } from "@actiondock/core/server";
 import type { McpExposureMode } from "./types";
 
@@ -41,7 +44,8 @@ export type McpConnectBridgeEvent =
  * `startMcpConnectBridge` 配置选项。
  *
  * 支持两种清晰模式：
- * - 本地共享模式（`serverName`，默认 `"local-shared"`）：通过 `discoverReusableServer` + `ensureServerStartedWithLock` 发现或按需拉起本机共享实例；
+ * - 本地共享模式（`serverName`，默认 `"local-shared"`）：通过 `probeSharedServer` + `ensureServerStartedWithLock` 发现或按需拉起本机共享实例，
+ *   或由宿主注入 `resolveTarget` 回调接管整条发现/对齐/启动流程；
  * - 静态远端目标模式（`serverUrl`）：跳过本地注册表文件与启动锁/自动拉起，直连目标 HTTP/HTTPS 端点（含 `/views/<view>` 虚拟视图路径）。
  */
 export interface McpConnectBridgeOptions {
@@ -66,10 +70,17 @@ export interface McpConnectBridgeOptions {
   /** 诊断日志输出流（默认 `process.stderr`） */
   stderr?: NodeJS.WritableStream;
   /**
-   * 自定义后台启动函数（仅本地共享模式由 `ensureServerStartedWithLock` 在持锁二次验活失败后调用）。
-   * 未提供时默认通过后台脱离终端方式拉起 `ad serve --shared`。
+   * 自定义后台启动函数（仅本地共享模式由 `ensureServerStartedWithLock` 在持锁二次探测仍未就绪时调用）。
+   * 未提供时默认通过后台脱离终端方式拉起 `ad serve --shared`。回调必须在有限时间内自行结束，不依赖调用方取消。
    */
   startServer?: () => Promise<ServerRegistryRecord>;
+  /**
+   * 注入的本地共享目标解析回调（由宿主 CLI 提供统一发现、对齐与启动流程）。
+   * 提供后桥接器不再自行探测、持锁或拉起，`serverName` / `startServer` / `lockOptions` 仅作标签。
+   */
+  resolveTarget?: () => Promise<{ record: ServerRegistryRecord; reused: boolean }>;
+  /** 取消信号：只结束本次发现或启动等待，不影响其他等待者与已拉起的实例 */
+  signal?: AbortSignal;
   /** 默认后台拉起器使用的 CLI 入口脚本或可执行命令（省略时自动探测当前 CLI 或 `ad`） */
   cliExecutable?: string;
   /** 默认后台拉起器附加参数前缀（例如 `[cliEntryPath]`） */
@@ -315,7 +326,8 @@ function waitMs(ms: number): Promise<void> {
 
 /**
  * 默认后台拉起 `ad serve --shared` 启动器。
- * 脱离终端启动并轮询 `discoverReusableServer` 直至 `/health` 验活通过。
+ * 脱离终端启动并轮询 `probeSharedServer` 直至记录就绪；由子进程登记记录，启动器不写入。
+ * 启动任务不绑定调用方取消信号，由 `ensureServerStartedWithLock` 在持锁期间等待其自行结束。
  */
 function createDefaultSharedServerLauncher(
   options: McpConnectBridgeOptions,
@@ -335,13 +347,7 @@ function createDefaultSharedServerLauncher(
       serveArgs.push("--exposure", options.exposure);
     }
 
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ACTIONDOCK_SHARED_AUTO_STARTED: "1",
-    };
-    if (options.customHome) {
-      env.ACTIONDOCK_HOME = options.customHome;
-    }
+    const env = buildSharedServerLaunchEnv(process.env, { customHome: options.customHome });
 
     let spawnError: Error | undefined;
     let exitedCode: number | null | undefined;
@@ -359,23 +365,26 @@ function createDefaultSharedServerLauncher(
     });
     child.unref();
 
+    const liveness: CheckServerLivenessOptions | undefined = options.liveness
+      ? { fetchImpl: options.fetchImpl, ...options.liveness }
+      : options.fetchImpl
+        ? { fetchImpl: options.fetchImpl }
+        : undefined;
     const deadline = Date.now() + (options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
-    while (Date.now() < deadline) {
+    let lastBlocked: Extract<SharedServerProbe, { state: "blocked" }> | undefined;
+    while (true) {
       if (spawnError) {
         throw new ActionDockError(
           UPSTREAM_UNAVAILABLE,
           `Failed to spawn shared server '${serverName}': ${spawnError.message}`
         );
       }
-      const discovered = await discoverReusableServer(serverName, {
-        customHome: options.customHome,
-        liveness: {
-          fetchImpl: options.fetchImpl,
-          ...options.liveness,
-        },
-      });
-      if (discovered.alive) {
-        return discovered.record;
+      const probe = await probeSharedServer(serverName, { customHome: options.customHome, liveness });
+      if (probe.state === "ready") {
+        return probe.record;
+      }
+      if (probe.state === "blocked") {
+        lastBlocked = probe;
       }
       if (exitedCode !== undefined && exitedCode !== null && exitedCode !== 0) {
         throw new ActionDockError(
@@ -383,13 +392,17 @@ function createDefaultSharedServerLauncher(
           `Shared server '${serverName}' exited prematurely with code ${exitedCode}`
         );
       }
+      if (Date.now() >= deadline) {
+        if (lastBlocked) {
+          throw sharedServerBlockedError(serverName, lastBlocked);
+        }
+        throw new ActionDockError(
+          UPSTREAM_UNAVAILABLE,
+          `Timed out waiting for shared server '${serverName}' to become healthy`
+        );
+      }
       await waitMs(DEFAULT_STARTUP_POLL_MS);
     }
-
-    throw new ActionDockError(
-      UPSTREAM_UNAVAILABLE,
-      `Timed out waiting for shared server '${serverName}' to become healthy`
-    );
   };
 }
 
@@ -406,8 +419,12 @@ class McpStdioHttpConnectBridge {
   private readonly liveness?: CheckServerLivenessOptions;
   private readonly lockOptions?: Omit<ServerStartupLockOptions, "customHome">;
   private readonly startServerFn?: () => Promise<ServerRegistryRecord>;
+  private readonly resolveTargetFn?: () => Promise<{ record: ServerRegistryRecord; reused: boolean }>;
   private readonly onEvent?: (event: McpConnectBridgeEvent) => void;
+  /** 关闭桥接器时中止本地发现/启动等待；不传给启动器，锁保留至启动任务自行结束 */
+  private readonly closeAbort = new AbortController();
 
+  private readonly startSignal?: AbortSignal;
   private target?: BridgeTarget;
   private sessionId?: string;
   private protocolVersion?: string;
@@ -471,6 +488,10 @@ class McpStdioHttpConnectBridge {
       this.lockOptions = options.lockOptions;
       this.startServerFn =
         options.startServer ?? createDefaultSharedServerLauncher(options, this.serverName);
+      this.resolveTargetFn = options.resolveTarget;
+      this.startSignal = options.signal
+        ? AbortSignal.any([options.signal, this.closeAbort.signal])
+        : this.closeAbort.signal;
     }
 
     this.onStdinDataBound = (chunk) => this.handleStdinChunk(chunk);
@@ -516,6 +537,7 @@ class McpStdioHttpConnectBridge {
       return;
     }
     this.closed = true;
+    this.closeAbort.abort(new Error("Bridge closed"));
 
     this.stdin.off("data", this.onStdinDataBound);
     this.stdin.off("end", this.onStdinEndBound);
@@ -554,22 +576,29 @@ class McpStdioHttpConnectBridge {
       return { target: this.staticTarget, reused: true };
     }
 
-    const fast = await discoverReusableServer(this.serverName, {
+    if (this.resolveTargetFn) {
+      const resolved = await this.resolveTargetFn();
+      return { target: this.recordToTarget(resolved.record), reused: resolved.reused };
+    }
+
+    const fast = await probeSharedServer(this.serverName, {
       customHome: this.customHome,
       liveness: this.liveness,
     });
-    if (fast.alive) {
-      return {
-        target: this.recordToTarget(fast.record),
-        reused: true,
-      };
+    if (fast.state === "ready") {
+      return { target: this.recordToTarget(fast.record), reused: true };
+    }
+    if (fast.state === "blocked") {
+      throw sharedServerBlockedError(this.serverName, fast);
     }
 
+    // 缺失或原进程已死：持锁二次探测后拉起，记录损坏/无法确认/禁止复用/排空中一律拒绝
     const started = await ensureServerStartedWithLock({
       name: this.serverName,
       customHome: this.customHome,
-      requireReusable: true,
+      shared: true,
       liveness: this.liveness,
+      signal: this.startSignal,
       ...this.lockOptions,
       startServer: this.startServerFn!,
     });
@@ -1636,7 +1665,8 @@ class McpStdioHttpConnectBridge {
 /**
  * 启动薄 STDIO -> HTTP MCP 桥接器（支持本机共享实例与静态远端目标双模式）。
  *
- * - 本地共享模式（`serverName`）：通过 `discoverReusableServer` / `ensureServerStartedWithLock` 发现或按需拉起共享实例，
+ * - 本地共享模式（`serverName`）：通过 `probeSharedServer` / `ensureServerStartedWithLock` 发现或按需拉起共享实例，
+ *   记录损坏、进程存活但无法确认、实例不符、禁止复用或排空中一律拒绝，不覆盖记录也不启动第二个实例；
  *   按 `exposure` 定向访问 `/mcp`、`/mcp/flat` 或 `/mcp/gateway`；
  * - 静态远端模式（`serverUrl`）：跳过本地注册表与文件锁，强制执行 `INSECURE_TRANSPORT` 校验并支持自签名 `insecure` TLS 调度器，
  *   支持根地址与 `/views/<view>` 虚拟视图路径，若目标不支持 `/mcp/gateway`（404）显式报错且不静默降级；

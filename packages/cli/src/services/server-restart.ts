@@ -8,7 +8,6 @@ import { ActionDockError, CAPABILITY_UNAVAILABLE, SERVER_ERROR, STORAGE_BUSY } f
 import {
   acquireServerStartupLock,
   checkServerLiveness,
-  discoverReusableServer,
   parseSemVer,
   readServerRecord,
   type ServerRegistryRecord,
@@ -17,8 +16,6 @@ import {
 } from "@actiondock/core/server";
 import { SERVICE_CLOSED, SERVICE_RESULT_UNKNOWN } from "@actiondock/core/upstream";
 import { CLI_VERSION } from "../commands/index";
-import { writeStderr } from "../renderer";
-import type { CliContext } from "../types";
 import { isObject, requestServerControl } from "./server-control";
 
 const RESTART_ENV = "ACTIONDOCK_RESTART_HANDOFF";
@@ -105,38 +102,54 @@ export async function waitForReplacement(
   }
 }
 
-/** Called by a new local STDIO bridge before binding to the shared service. */
-export async function alignSharedServer(context?: CliContext): Promise<void> {
-  const customHome = context?.customHome;
-  const signal = context?.control?.signal;
-  const live = await discoverReusableServer(undefined, { customHome });
-  if (!live.alive || !isNewerStableVersion(CLI_VERSION, live.health.version)) return;
-  const restart = live.health.restart;
+export interface SharedServerAlignmentOptions {
+  record: ServerRegistryRecord;
+  health: Record<string, unknown>;
+  customHome?: string;
+  signal?: AbortSignal;
+  /** 等待替换实例就绪的截止时间（epoch 毫秒）；缺省 35 秒 */
+  deadline?: number;
+  onNotice?: (message: string) => void;
+}
+
+/**
+ * 新版本 CLI 对自动拉起的同主版本旧稳定版申请对齐，返回已就绪的替换实例记录；
+ * 无需对齐、手动实例、跨主版本、预发布版、延期切换或旧协议时返回 undefined，继续使用原实例。
+ * 不得在持有启动锁时调用：旧实例切换时需要获取同一把锁。
+ */
+export async function alignSharedServer(options: SharedServerAlignmentOptions): Promise<ServerRegistryRecord | undefined> {
+  const { record, health, customHome } = options;
+  const runningVersion = typeof health.version === "string" ? health.version : undefined;
+  if (!runningVersion || !isNewerStableVersion(CLI_VERSION, runningVersion)) return;
+  const restart = health.restart;
   if (!isObject(restart)) {
-    writeStderr(`Shared server ${live.health.version} needs a one-time stop to switch to ${CLI_VERSION}.`, context);
+    options.onNotice?.(`Shared server ${runningVersion} needs a one-time stop to switch to ${CLI_VERSION}.`);
     return;
   }
   if (restart.automatic !== true) return;
   let plan: Awaited<ReturnType<typeof requestRestart>>;
   try {
-    plan = await requestRestart(live.record, true, signal);
+    plan = await requestRestart(record, true, options.signal);
   } catch (err) {
     if ((err as { code?: string })?.code !== CAPABILITY_UNAVAILABLE) throw err;
-    writeStderr(`Shared server ${live.health.version} could not switch to ${CLI_VERSION}: ${String(err)}`, context);
+    options.onNotice?.(`Shared server ${runningVersion} could not switch to ${CLI_VERSION}: ${String(err)}`);
     return;
   }
   if (plan.deferred) {
-    writeStderr(`Shared server will switch to ${CLI_VERSION} after active runs finish.`, context);
+    options.onNotice?.(`Shared server will switch to ${CLI_VERSION} after active runs finish.`);
     return;
   }
-  const deadline = AbortSignal.timeout(RESTART_STARTUP_TIMEOUT_MS + 5_000);
+  const budgetMs = options.deadline === undefined
+    ? RESTART_STARTUP_TIMEOUT_MS + 5_000
+    : Math.max(0, options.deadline - Date.now());
+  const timeout = AbortSignal.timeout(budgetMs);
   try {
-    await waitForReplacement(live.record.name, plan.instanceId, customHome,
-      signal ? AbortSignal.any([signal, deadline]) : deadline);
+    return await waitForReplacement(record.name, plan.instanceId, customHome,
+      options.signal ? AbortSignal.any([options.signal, timeout]) : timeout, undefined, CLI_VERSION);
   } catch {
-    signal?.throwIfAborted();
+    options.signal?.throwIfAborted();
     throw new ActionDockError(SERVICE_RESULT_UNKNOWN, `Could not confirm the shared server switch to ${CLI_VERSION}. Run 'ad serve ps'.`, undefined, undefined,
-      `Check 'ad serve logs ${live.record.name}' for the startup result.`);
+      `Check 'ad serve logs ${record.name}' for the startup result.`);
   }
 }
 

@@ -1,18 +1,9 @@
-import { spawn } from "node:child_process";
-import { resolve } from "node:path";
-import { ActionDockError } from "@actiondock/core";
-import {
-  discoverReusableServer,
-  LOCAL_SHARED_SERVER_NAME,
-  resolveDirectoryPackagesAsync,
-  resolveServerLogPath,
-  type ServerRegistryRecord,
-} from "@actiondock/core/server";
-import { UPSTREAM_UNAVAILABLE } from "@actiondock/core/upstream";
+import { LOCAL_SHARED_SERVER_NAME, resolveDirectoryPackagesAsync } from "@actiondock/core/server";
 import type { McpConnectBridgeOptions } from "@actiondock/mcp";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, wrapAsExecutionError } from "../errors";
-import { alignSharedServer, resolveCliEntrypoint } from "../services/server-restart";
+import { writeStderr } from "../renderer";
+import { resolveSharedServer } from "../services/shared-server";
 import type { CliContext } from "../types";
 import {
   applyTargetOptions,
@@ -23,9 +14,6 @@ import {
 } from "../utils";
 
 type McpExposureMode = "flat" | "gateway";
-
-const SHARED_STARTUP_TIMEOUT_MS = 30_000;
-const SHARED_STARTUP_POLL_MS = 100;
 
 function parseOptionalExposureMode(raw: unknown): McpExposureMode | undefined {
   if (raw === undefined || raw === null || raw === "") {
@@ -38,96 +26,6 @@ function parseOptionalExposureMode(raw: unknown): McpExposureMode | undefined {
   throw new ArgumentError(
     `Invalid --exposure mode '${String(raw)}': expected 'flat' or 'gateway'`
   );
-}
-
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolvePromise) => {
-    // 启动轮询期间必须保持事件循环存活，禁止 unref 导致顶层 await 提前退出（exit code 13）
-    setTimeout(resolvePromise, ms);
-  });
-}
-
-/**
- * 构造默认本地共享桥接使用的后台 `ad serve --shared --auto-idle` 启动器。
- * 严格使用当前 `process.execPath` 与本地 CLI 入口脚本数组参数启动，绝不经过 shell 或 PATH。
- * `local-shared` 同时暴露 `/mcp`、`/mcp/flat` 与 `/mcp/gateway`，多 IDE 按需选择暴露模式互不覆盖。
- */
-function createBackgroundSharedServerLauncher(args: {
-  serverName: string;
-  customHome?: string;
-  dataDir?: string;
-}): () => Promise<ServerRegistryRecord> {
-  const { serverName, customHome, dataDir } = args;
-
-  return async () => {
-    const cliEntry = resolveCliEntrypoint();
-    const logPath = resolveServerLogPath(serverName, customHome);
-
-    const serveArgs: string[] = [
-      cliEntry,
-      "serve",
-      "--shared",
-      "--auto-idle",
-      "--log-file",
-      logPath,
-    ];
-    if (serverName !== LOCAL_SHARED_SERVER_NAME) {
-      serveArgs.push("--name", serverName);
-    }
-    if (dataDir) {
-      serveArgs.push("--data-dir", dataDir);
-    }
-
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ACTIONDOCK_SHARED_AUTO_STARTED: "1",
-    };
-    if (customHome) {
-      env.ACTIONDOCK_HOME = customHome;
-    }
-
-    let spawnError: Error | undefined;
-    let exitedCode: number | null | undefined;
-
-    const child = spawn(process.execPath, serveArgs, {
-      detached: true,
-      stdio: "ignore",
-      env,
-    });
-    child.on("error", (err) => {
-      spawnError = err;
-    });
-    child.on("exit", (code) => {
-      exitedCode = code;
-    });
-    child.unref();
-
-    const deadline = Date.now() + SHARED_STARTUP_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      if (spawnError) {
-        throw new ActionDockError(
-          UPSTREAM_UNAVAILABLE,
-          `Failed to spawn shared server '${serverName}': ${spawnError.message}`
-        );
-      }
-      const discovered = await discoverReusableServer(serverName, { customHome });
-      if (discovered.alive) {
-        return discovered.record;
-      }
-      if (exitedCode !== undefined && exitedCode !== null && exitedCode !== 0) {
-        throw new ActionDockError(
-          UPSTREAM_UNAVAILABLE,
-          `Shared server '${serverName}' exited prematurely with code ${exitedCode}`
-        );
-      }
-      await waitMs(SHARED_STARTUP_POLL_MS);
-    }
-
-    throw new ActionDockError(
-      UPSTREAM_UNAVAILABLE,
-      `Timed out waiting for shared server '${serverName}' to become healthy`
-    );
-  };
 }
 
 /**
@@ -216,7 +114,7 @@ async function resolveStandaloneMcpOptions(options: any): Promise<StandaloneMcpO
  * 注册统一的 `ad mcp` 命令（严格三路分发，零猜测）：
  * - 远端桥接模式（`-p/--profile` 或 `-s/--server`）：静态直连远端 HTTP/HTTPS MCP 端点（含 `/views/<view>`）
  * - 本地独立 STDIO 模式（`-d/--dir`、`-P/--package`、`--all` 或 `--standalone`）：启动独立隔离进程，不触碰 `local-shared`
- * - 默认本地共享桥接模式（上述参数均未传入）：无视 `process.cwd()`，始终桥接并按需拉起 `local-shared`
+ * - 默认本地共享桥接模式（上述参数均未传入）：无视 `process.cwd()`，经统一共享服务入口发现、对齐并按需拉起 `local-shared` 后桥接
  */
 export function registerMcpCommands(program: Command, context?: CliContext): void {
   applyTargetOptions(
@@ -368,19 +266,30 @@ export function registerMcpCommands(program: Command, context?: CliContext): voi
         );
       }
 
-      const effectiveDataDir = options.dataDir || context?.dataDir;
+      const signal = context?.control?.signal;
+      const launch = { dataDir: options.dataDir || context?.dataDir };
+      const onNotice = (message: string) => writeStderr(message, context);
       try {
-        await alignSharedServer(context);
+        // 版本对齐只在建立桥接前申请一次，且不持有启动锁；旧实例缺少共享执行能力时仅提示升级，MCP 照常复用
+        await resolveSharedServer({ mode: "ensure", customHome: context?.customHome, signal, launch, onNotice });
         await runMcpConnectBridge(
           {
             serverName: LOCAL_SHARED_SERVER_NAME,
             customHome: context?.customHome,
             exposure,
-            startServer: createBackgroundSharedServerLauncher({
-              serverName: LOCAL_SHARED_SERVER_NAME,
-              customHome: context?.customHome,
-              dataDir: effectiveDataDir,
-            }),
+            signal,
+            // 后续重连只复用就绪实例或按需拉起，不再触发进程替换
+            resolveTarget: async () => {
+              const connection = await resolveSharedServer({
+                mode: "ensure",
+                customHome: context?.customHome,
+                signal,
+                launch,
+                allowAlign: false,
+                onNotice,
+              });
+              return { record: connection.record, reused: connection.reused };
+            },
           },
           context
         );
