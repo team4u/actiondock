@@ -1,12 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  ActionDockError,
   createNodePlatform,
   findProjectRoot,
   loadProjectConfig,
-  NOT_FOUND,
   parseDuration,
   startActionDockServer,
 } from "@actiondock/core";
@@ -16,7 +14,6 @@ import type { ActionDockManifest } from "@actiondock/core/project";
 import { resolvePackageRoot } from "@actiondock/core/registry";
 import {
   assertValidServerName,
-  checkServerLiveness,
   createActionDockHost,
   createServerRegistryRecord,
   createServerRunOrigin,
@@ -24,11 +21,8 @@ import {
   DefaultActionDockHost,
   formatHostForUrl,
   isLoopbackHost,
-  listServerRecords,
   LOCAL_SHARED_SERVER_NAME,
   PackagesReloader,
-  readRotatingServerLogs,
-  readServerRecord,
   removeServerRecord,
   resolveDirectoryPackagesAsync,
   resolveServerLogPath,
@@ -51,7 +45,7 @@ import {
 } from "@actiondock/core/upstream";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, packageNotFoundError } from "../errors";
-import { renderResult, writeStderr, writeStdout } from "../renderer";
+import { writeStderr, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
 import {
   ensureSelfSignedCertificate,
@@ -67,6 +61,7 @@ import {
   resolveServerToken,
 } from "../utils";
 import { collectRepeatableOption } from "./runs/shared";
+import { registerServeManagementCommands } from "./serve-management";
 
 type McpExposureMode = "flat" | "gateway";
 
@@ -604,36 +599,6 @@ function printServeReadyBanner(args: {
   writeStdout(`Press Ctrl+C to terminate.\n`, context);
 }
 
-async function waitForServerExit(
-  record: { pid: number; url: string; token: string; instanceId: string; name: string },
-  timeoutMs = 5_000
-): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const live = await checkServerLiveness(
-      {
-        version: "1",
-        name: record.name,
-        instanceId: record.instanceId,
-        pid: record.pid,
-        url: record.url,
-        token: record.token,
-        reusable: true,
-        startedAt: new Date().toISOString(),
-      },
-      { timeoutMs: 400 }
-    );
-    if (!live.alive) {
-      return true;
-    }
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  return false;
-}
-
-/**
- * 注册 `ad serve` 命令及其运维控制子命令（ps / reload / stop / logs）。
- */
 export function registerServeCommand(program: Command, context?: CliContext): void {
   const serveCommand = program
     .command("serve")
@@ -1182,270 +1147,5 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       }
     });
 
-  // -------------------------------------------------------------------------
-  // ad serve ps [--json]
-  // -------------------------------------------------------------------------
-  serveCommand
-    .command("ps")
-    .description("List registered local ActionDock servers and their live status")
-    .option("--json", "Output as JSON")
-    .action(async (rawOptions: any, cmd: Command) => {
-      const options = getEffectiveOptions(rawOptions, cmd);
-      const records = await listServerRecords({ customHome: context?.customHome });
-
-      const items = await Promise.all(
-        records.map(async (record) => {
-          const live = await checkServerLiveness(record);
-          return {
-            name: record.name,
-            status: live.alive ? "alive" : "stale",
-            pid: record.pid,
-            url: record.url,
-            instanceId: record.instanceId,
-            reusable: record.reusable,
-            startedAt: record.startedAt,
-            ...(live.alive && typeof live.health?.uptime === "number"
-              ? { uptimeSeconds: Math.round(live.health.uptime) }
-              : {}),
-            ...(!live.alive ? { reason: live.reason } : {}),
-          };
-        })
-      );
-
-      renderResult(
-        { servers: items },
-        {
-          json: options.json,
-          humanFormatter: () => {
-            if (items.length === 0) {
-              return "No registered ActionDock servers found.";
-            }
-            const lines: string[] = [`Registered ActionDock Servers (${items.length}):`];
-            for (const item of items) {
-              const extra = item.status === "alive"
-                ? `reusable=${item.reusable}`
-                : `reusable=${item.reusable}, reason=${item.reason}`;
-              lines.push(
-                `  - ${item.name} [${item.status}] pid=${item.pid} ${item.url} (${extra})`
-              );
-            }
-            return lines.join("\n");
-          },
-          context,
-        }
-      );
-    });
-
-  // -------------------------------------------------------------------------
-  // ad serve reload [name]
-  // -------------------------------------------------------------------------
-  serveCommand
-    .command("reload [name]")
-    .description("Trigger hot reload on a running ActionDock server (default: local-shared)")
-    .option("-P, --package <package-id>", "Reload a specific package ID")
-    .option("--json", "Output as JSON")
-    .action(async (name: string | undefined, rawOptions: any, cmd: Command) => {
-      const options = getEffectiveOptions(rawOptions, cmd);
-      const serverName = assertValidServerName(name || LOCAL_SHARED_SERVER_NAME);
-
-      const record = await readServerRecord(serverName, { customHome: context?.customHome });
-      if (!record) {
-        throw new ActionDockError(
-          NOT_FOUND,
-          `Server '${serverName}' is not registered in servers directory`
-        );
-      }
-
-      const live = await checkServerLiveness(record);
-      if (!live.alive) {
-        throw new ExecutionError(
-          `Server '${serverName}' is not running (${live.reason}: ${live.detail || "unreachable"})`
-        );
-      }
-
-      const baseUrl = record.url.replace(/\/+$/, "");
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      };
-      if (record.token) {
-        headers.Authorization = `Bearer ${record.token}`;
-      }
-
-      const bodyPayload = options.package ? { packageId: String(options.package) } : {};
-      const res = await fetch(`${baseUrl}/_control/reload`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(bodyPayload),
-      });
-
-      const responseJson: any = await res.json().catch(() => ({}));
-      if (!res.ok || responseJson?.ok === false) {
-        const errMsg =
-          responseJson?.error?.message || `HTTP ${res.status} while reloading '${serverName}'`;
-        throw new ExecutionError(`Failed to reload server '${serverName}': ${errMsg}`, responseJson);
-      }
-
-      const payload = {
-        ok: true,
-        name: serverName,
-        url: record.url,
-        ...responseJson,
-      };
-
-      renderResult(payload, {
-        json: options.json,
-        humanFormatter: () => {
-          const lines: string[] = [`[OK] Reloaded server '${serverName}' (${record.url})`];
-          if (responseJson?.packages) {
-            const p = responseJson.packages;
-            lines.push(
-              `  Packages:  +${p.added?.length ?? 0} added, ~${p.reloaded?.length ?? 0} reloaded, -${p.removed?.length ?? 0} removed`
-            );
-          }
-          if (responseJson?.upstreams) {
-            const u = responseJson.upstreams;
-            lines.push(
-              `  Upstreams: +${u.added?.length ?? 0} added, ~${u.reloaded?.length ?? 0} reloaded, -${u.removed?.length ?? 0} removed`
-            );
-          }
-          return lines.join("\n");
-        },
-        context,
-      });
-    });
-
-  // -------------------------------------------------------------------------
-  // ad serve stop [name]
-  // -------------------------------------------------------------------------
-  serveCommand
-    .command("stop [name]")
-    .description("Gracefully drain and stop a running ActionDock server (default: local-shared)")
-    .option("--json", "Output as JSON")
-    .action(async (name: string | undefined, rawOptions: any, cmd: Command) => {
-      const options = getEffectiveOptions(rawOptions, cmd);
-      const serverName = assertValidServerName(name || LOCAL_SHARED_SERVER_NAME);
-
-      const record = await readServerRecord(serverName, { customHome: context?.customHome });
-      if (!record) {
-        throw new ActionDockError(
-          NOT_FOUND,
-          `Server '${serverName}' is not registered in servers directory`
-        );
-      }
-
-      const live = await checkServerLiveness(record);
-      if (!live.alive) {
-        await removeServerRecord(serverName, {
-          customHome: context?.customHome,
-          expectedInstanceId: record.instanceId,
-        });
-        const stalePayload = {
-          ok: true,
-          name: serverName,
-          stopped: true,
-          wasStale: true,
-          reason: live.reason,
-        };
-        renderResult(stalePayload, {
-          json: options.json,
-          humanFormatter: () =>
-            `[OK] Cleaned up stale registry entry for '${serverName}' (reason: ${live.reason}).`,
-          context,
-        });
-        return;
-      }
-
-      const baseUrl = record.url.replace(/\/+$/, "");
-      const headers: Record<string, string> = {
-        Accept: "application/json",
-      };
-      if (record.token) {
-        headers.Authorization = `Bearer ${record.token}`;
-      }
-
-      const res = await fetch(`${baseUrl}/_control/stop`, {
-        method: "POST",
-        headers,
-      });
-      const responseJson: any = await res.json().catch(() => ({}));
-      if (!res.ok || responseJson?.ok === false) {
-        const errMsg =
-          responseJson?.error?.message || `HTTP ${res.status} while stopping '${serverName}'`;
-        throw new ExecutionError(`Failed to stop server '${serverName}': ${errMsg}`, responseJson);
-      }
-
-      const exited = await waitForServerExit(record, 5_000);
-      const payload = {
-        ok: true,
-        name: serverName,
-        pid: record.pid,
-        stopped: exited,
-        stopping: !exited,
-      };
-
-      renderResult(payload, {
-        json: options.json,
-        humanFormatter: () =>
-          exited
-            ? `[OK] Stopped server '${serverName}' (pid=${record.pid}).`
-            : `[OK] Stop signal acknowledged by server '${serverName}' (pid=${record.pid}, draining).`,
-        context,
-      });
-    });
-
-  // -------------------------------------------------------------------------
-  // ad serve logs [name] [-n, --lines <count>]
-  // -------------------------------------------------------------------------
-  serveCommand
-    .command("logs [name]")
-    .description("View bounded rotating logs for a detached ActionDock server (default: local-shared)")
-    .option("-n, --lines <count>", "Number of trailing log lines to display")
-    .option("--json", "Output as JSON")
-    .action(async (name: string | undefined, rawOptions: any, cmd: Command) => {
-      const options = getEffectiveOptions(rawOptions, cmd);
-      const serverName = assertValidServerName(name || LOCAL_SHARED_SERVER_NAME);
-
-      let maxLines: number | undefined;
-      if (options.lines !== undefined) {
-        const parsed = Number.parseInt(String(options.lines), 10);
-        if (!Number.isFinite(parsed) || parsed < 0 || !/^\d+$/.test(String(options.lines).trim())) {
-          throw new ArgumentError(`Invalid --lines value '${options.lines}': expected a non-negative integer`);
-        }
-        maxLines = parsed;
-      }
-
-      const logPath = resolveServerLogPath(serverName, context?.customHome);
-      const backupPath = `${logPath}.1`;
-      const hasLogFile = existsSync(logPath) || existsSync(backupPath);
-      const content = hasLogFile
-        ? await readRotatingServerLogs(logPath, { maxLines })
-        : "";
-
-      const lines = content
-        ? (content.endsWith("\n") ? content.slice(0, -1) : content).split("\n")
-        : [];
-
-      const payload = {
-        name: serverName,
-        logPath,
-        exists: hasLogFile,
-        lineCount: lines.length,
-        content,
-      };
-
-      renderResult(payload, {
-        json: options.json,
-        humanFormatter: () => {
-          if (!hasLogFile) {
-            return `No rotating log file found for server '${serverName}' at ${logPath}.\nForeground 'ad serve' writes logs strictly to stdout/stderr.`;
-          }
-          if (!content) {
-            return `(Log file '${logPath}' is empty)`;
-          }
-          return content.endsWith("\n") ? content.slice(0, -1) : content;
-        },
-        context,
-      });
-    });
+  registerServeManagementCommands(serveCommand, context);
 }
