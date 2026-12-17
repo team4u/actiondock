@@ -141,6 +141,7 @@ ActionDock 支持在单个端口上划分多个具备独立策略的虚拟视图
   ad serve --port 5177 --views-file ./config/views.json
   ```
   外部配置文件支持对象字典、对象数组，或包含 `views` 的包装结构。系统也支持通过 `--views <json>` 选项直接传入 JSON 字符串。
+- 在视图中使用 `"tokenEnv": "ACTIONDOCK_AGENT_TOKEN"` 从环境变量注入令牌。变量未设置或为空时服务拒绝启动。同一来源的同名视图只可声明一种凭据来源。
 - 配置合并优先级：
   命令行 `--views` 优先于 `--views-file`。`--views-file` 优先于 `actiondock.json` 中的声明。同名视图按字段覆盖合并。上层提供的字段整项替换基础值，未提供的字段保留基础值。
 
@@ -358,6 +359,9 @@ ad runs show <runId> --profile prod
 
 # 阻塞等待多个远端任务到达终态后聚合退出（超时仅退出等待，不取消任务）
 ad runs watch <runId1> <runId2> --profile prod --timeout 10m
+
+# 等待终态时查看实时日志和进度
+ad runs watch <runId> --profile prod --follow
 
 # 中止远端正在执行的长任务并级联回收子进程树
 ad runs cancel <runId> --profile prod --reason "手动中止任务"

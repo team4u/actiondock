@@ -344,8 +344,9 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 - 阻塞等待执行终态 (`ad runs watch`)：
   ```bash
-  ad runs watch [ids...] [--request-id <id>] [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--resolve-timeout <duration>] [--interval <duration>] [--timeout <duration>] [-q, --quiet] [--data-dir <path>] [--json]
+  ad runs watch [ids...] [--request-id <id>] [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--resolve-timeout <duration>] [--follow] [--interval <duration>] [--timeout <duration>] [-q, --quiet] [--data-dir <path>] [--json]
   ```
+  - `--follow` 订阅远端日志和进度并输出至 stderr。stdout 保留任务聚合结果。任务终态通过运行记录确认。中断观察只关闭订阅。
   阻塞等待一个或多个执行到达终态后聚合退出。
   - 执行环境解析优先：配置远端目标时直连远端服务。本地模式检索当前工程与链接包。
   - 统一轮询策略：默认间隔两秒，可通过 `--interval` 调整。全部到达终态后退出。人读模式每项执行输出一行终态摘要。等待期间每五秒输出一次未完成计数。机器模式输出聚合对象。`ok` 仅在全部成功终态时为真。
@@ -511,7 +512,7 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
     - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代（`dev` | `version` | `off`；`--shared` 默认 `version`，普通服务默认 `off`）。
     - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。与 `--mcp-only` 严格互斥。
     - `--exposure <mode>`：配置 `/mcp` 与 `/views/<view>/mcp` 的默认暴露模式（`flat` | `gateway`，默认 `flat`）；显式路径 `/mcp/flat` 与 `/mcp/gateway`（及视图对应子路径）始终同时可用。
-    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
+    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时。活动归零后重新计时；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
     - `--shutdown-grace <duration>` 配置停机时允许在途调用自然完成的时长，默认 5 秒。排空期间拒绝新的根调用。
     - `--max-execution-time <duration>` 配置根调用执行时间上限。省略执行时限时采用该上限，显式请求超出上限时返回 `INVALID_ARGUMENT`。
     - `--max-concurrent-runs <count>` 与 `--max-concurrent-runs-per-package <count>` 分别配置宿主根调用及单包运行上限。单包默认上限为 32。

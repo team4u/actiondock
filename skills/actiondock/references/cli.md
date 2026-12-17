@@ -203,8 +203,9 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
 
 - 阻塞等待执行终态 (`ad runs watch`)：
   ```bash
-  ad runs watch [ids...] [--request-id <id>] [-P, --package <id>] [--timeout <duration>] [--interval <duration>] [--resolve-timeout <duration>] [-q, --quiet] [--json]
+  ad runs watch [ids...] [--request-id <id>] [-P, --package <id>] [--timeout <duration>] [--interval <duration>] [--resolve-timeout <duration>] [--follow] [-q, --quiet] [--json]
   ```
+  - `--follow` 订阅远端日志和进度并输出至 stderr。stdout 保留任务聚合结果。任务终态通过运行记录确认。中断观察只关闭订阅。
   阻塞等待一个或多个执行到达终态后聚合退出。本地 shell 并发启动多个 `ad run` 后台进程后，可使用 watch 命令阻塞至全部终态再收集结果。`--request-id` 适用于后台派工后主控无 runId 的场景，反查带有限重试。`--timeout` 为整体上限，超时或中断仅退出等待，不取消任务。机器模式输出聚合对象，`ok` 仅在全部终态且全部执行成功时为真。
 
 - 取消正在执行的异步长任务 (`ad runs cancel`)：
@@ -438,7 +439,7 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
     - `--shared`：以本机共享聚合模式启动 `local-shared`。未指定 `--port` 时强制绑定 `127.0.0.1:0`（内核分配空闲端口），未指定令牌时自动生成高熵随机令牌，强制关闭查询参数令牌（`allowQueryToken: false`），并将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。凡未显式传入 `--shared` 的普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用。
     - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 路由（根路径及 `/views/<view>/mcp*`），对所有 `/api/v2/*` REST 路由返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托），混用时立即报参数错误退出。
     - `--exposure <mode>`：配置内嵌 `/mcp` 根端点与 `/views/<view>/mcp` 的默认暴露模式，可选 `flat`（默认，平铺全部授权工具）或 `gateway`（四元工具检索网关模式，恒定仅注册 `search_actions`、`describe_action`、`run_action`、`read_playbook`，均受视图 `EffectiveServerPolicy` 约束）。无论默认值如何，服务端均同时开放显式子路径 `/mcp/flat` 与 `/mcp/gateway`（及视图对应子路径），共享同一 `InMemoryServerEventBus` 供不同客户端并行接入。
-    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
+    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时。活动归零后重新计时；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
     - `--shutdown-grace <duration>` 配置停机时允许在途调用自然完成的时长，默认 5 秒。排空期间拒绝新的根调用。
     - `--max-execution-time <duration>` 配置根调用执行时间上限。省略执行时限时采用该上限，显式请求超出上限时返回 `INVALID_ARGUMENT`。
     - `--max-concurrent-runs <count>` 与 `--max-concurrent-runs-per-package <count>` 分别配置宿主根调用及单包运行上限。单包默认上限为 32。
@@ -461,9 +462,10 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
   # 查看后台共享实例的有界轮转日志（默认 local-shared）
   ad serve logs [name] [-n, --lines <count>]
   ```
-  `reload` 与 `stop` 经由回环保护且 Bearer 鉴权的控制端点触发，仅接受管理令牌，拒绝查询令牌与受限视图令牌。
+  `status`、`reload` 与 `stop` 经由回环保护且 Bearer 鉴权的控制端点触发，仅接受管理令牌，拒绝查询令牌与受限视图令牌。
   - 单端口多权限与虚拟投影视图：
     - 声明方式：支持在 `actiondock.json` 的 `server.views` 声明多视图配置，或通过 `--views-file <path>` 传入外部配置文件。命令行指定的文件优先级高于清单配置。同名视图按字段覆盖合并。显式提供的字段整项替换基础侧取值。仅覆盖 `token` 等其他字段时，不移除基础视图已有的授权字段。安全字段不会丢失。
+    - 视图可用 `tokenEnv` 引用环境变量。令牌变量未设置或为空时启动失败。同一来源的同一视图只能声明 `token` 或 `tokenEnv`。更高优先级的来源可覆盖凭据来源。
     - 权限完全隔离：在单个监听端口下划分出多个虚拟端点视图。各视图具备独立安全策略。这免去了为不同角色启动多个服务的成本。各视图拥有独立的鉴权 Token 与授权策略。系统会拦截越权调用并返回 403。
     - 并集授权语义：每个视图以 `packageAllowlist` 与 `actionAllowlist` 声明授权范围。两份白名单取并集：
       ```json

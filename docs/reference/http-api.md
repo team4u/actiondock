@@ -81,7 +81,8 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     "version": "2.8.0",
     "instanceId": "8f2a9c10-...",
     "timestamp": "2026-09-12T10:00:00.000Z",
-    "uptime": 3600.5
+    "uptime": 3600.5,
+    "capabilities": { "rest": true, "mcp": true }
   }
   ```
   配置实例标识时返回 `instanceId`，供本机共享服务发现流程结合 `PID` 做防复用验活（若服务端启动时开启了 `--expose-debug-info`，响应中额外包含 `projectRoot` 字段）。
@@ -457,9 +458,11 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 - 响应头：`Content-Type: text/event-stream`
 - 白名单校验：若任务所属包或动作未在允许白名单中，服务端拒绝推送并返回 403 与 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`。
 - 断点续传支持：
-  - 客户端可在请求头携带 `Last-Event-ID: <eventId>`，或在 URL 中添加 `?after=<eventId>`。
-  - 服务端从指定游标之后恢复推送。
-  - 若游标已过期清理，服务端返回 410 与 `EVENT_CURSOR_EXPIRED`。
+  - `Last-Event-ID` 使用服务端发出的完整 SSE `id`。即使标识全为数字，也按事件标识比较。
+  - `?after=` 的数值表示单次运行内的 `sequence`，其他值表示事件标识。请求头优先于查询参数。
+  - 服务端从指定游标之后恢复推送。游标过期时返回 410 与 `EVENT_CURSOR_EXPIRED`。有保留历史时，错误详情包含可恢复范围。
+  - 未提供游标且历史已截断时，首条保留事件附 `historyTruncated`。缓冲之外的日志可能无法取回。终态任务可从运行记录读取结果。
+  - 连接建立时及静默期间发送 SSE 注释帧，心跳间隔为 15 秒。
 - 背压控制：
   - 客户端消费过慢导致队列超限时，服务端推送包含 `EVENT_BACKPRESSURE_LIMIT` 错误码的终止事件并关闭连接。
 

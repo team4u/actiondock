@@ -134,15 +134,15 @@ function parseAutoIdleGraceMs(raw: unknown): { enabled: boolean; graceMs: number
   const trimmed = String(raw).trim();
   if (/^\d+$/.test(trimmed)) {
     const ms = Number.parseInt(trimmed, 10);
-    if (!Number.isFinite(ms) || ms < 0) {
-      throw new ArgumentError(`Invalid --auto-idle value '${trimmed}': must be a non-negative duration`);
+    if (!Number.isSafeInteger(ms) || ms < 0 || ms > 2_147_483_647) {
+      throw new ArgumentError(`Invalid --auto-idle value '${trimmed}': must be a duration from 0 through 2147483647 ms`);
     }
     return { enabled: true, graceMs: ms };
   }
   try {
     const ms = parseDuration(trimmed);
-    if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
-      throw new ArgumentError(`Invalid --auto-idle value '${trimmed}': must be a non-negative duration`);
+    if (ms === undefined || !Number.isSafeInteger(ms) || ms < 0 || ms > 2_147_483_647) {
+      throw new ArgumentError(`Invalid --auto-idle value '${trimmed}': must be a duration from 0 through 2147483647 ms`);
     }
     return { enabled: true, graceMs: ms };
   } catch (err: any) {
@@ -326,9 +326,8 @@ function resolveServeViews(
               | Record<string, ServerViewOptions>
               | ServerViewOptions[])
           : (parsed as Record<string, ServerViewOptions> | ServerViewOptions[]);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new ArgumentError(`Failed to parse --views option: ${msg}`);
+    } catch {
+      throw new ArgumentError("Invalid --views JSON. Check the view configuration syntax.");
     }
   }
 

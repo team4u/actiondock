@@ -193,7 +193,7 @@ Action 业务继续使用 `ctx.process`。
   - 机器信封：程序化消费标准 JSON 信封时传入 `--json`。此时系统忽略默认正文注解。
 - 异步长任务管理：
   - 长耗时任务添加 `--async` 提交并获取凭据。
-  - 通过 `ad runs show <runId>` 追踪事件流。
+  - 使用 `ad runs show <runId>` 查看运行记录。为远端 `ad runs watch <runId>` 添加 `--follow` 可在等待结果时查看实时日志与进度。
   - 通过 `ad runs cancel <runId>` 中途取消任务。
   - 多条后台任务可用 `ad runs watch [ids...]` 阻塞等待，全部到达终态后聚合退出。
   - 主控后台派工拿不到 runId 时，可在派工命令携带 `--request-id`。
@@ -319,7 +319,7 @@ Action 业务继续使用 `ctx.process`。
     - 若只想开放 pkg-a/read，则只填写 `actionAllowlist: ["pkg-a/read"]`。
   - 默认视图未授予权限时不暴露包与动作。
   - 部署时可用 `packageAllowlist: []` 与 `actionAllowlist: []` 显式关闭其 MCP。
-  - 命名视图独立配置，不继承默认视图的 Token 与白名单。
+  - 命名视图独立配置，不继承默认视图的 Token 与白名单。使用 `tokenEnv` 从环境变量读取视图令牌。变量缺失或为空时启动失败。
   - 受限授权不能发起无范围或越权的历史清理。
   - 受限授权也不能通过 `package=global` 绕过包级授权。
   - 安全边界详见 [cli.md](references/cli.md)。
