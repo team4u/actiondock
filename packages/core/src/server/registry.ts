@@ -765,6 +765,34 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
+/** 后台拉起共享实例时必须剔除的调用方作用域变量：远端目标、一次性凭据、传输放宽与重启交接。 */
+const CALLER_SCOPED_ENV_PATTERNS = [
+  /^ACTIONDOCK_(PROFILE|SERVER_URL|TOKEN|RESTART_HANDOFF|ALLOW_INSECURE_HTTP|INSECURE|MCP_OPTIONS)$/,
+  /^ACTIONDOCK_[A-Z0-9_]+_TOKEN$/,
+];
+
+/**
+ * 构造后台共享实例的启动环境：保留宿主运行所需的系统与运行时配置（PATH、代理、Node 选项、安装策略等），
+ * 剔除首个调用者的远端目标、凭据与一次性交接数据，避免带给其他技能。
+ */
+export function buildSharedServerLaunchEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options?: { customHome?: string }
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined || CALLER_SCOPED_ENV_PATTERNS.some((pattern) => pattern.test(key))) {
+      continue;
+    }
+    env[key] = value;
+  }
+  env.ACTIONDOCK_SHARED_AUTO_STARTED = "1";
+  if (options?.customHome) {
+    env.ACTIONDOCK_HOME = options.customHome;
+  }
+  return env;
+}
+
 /**
  * 获取带心跳自动续期的异步服务启动锁（默认等待上限 60 秒）。
  */

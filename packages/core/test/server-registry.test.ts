@@ -31,6 +31,7 @@ import {
   resolveServerLogPath,
   resolveServerRecordPath,
   RotatingFileLogWriter,
+  buildSharedServerLaunchEnv,
   ServerIdleTracker,
   sharedServerBlockedError,
   writeServerRecord,
@@ -689,6 +690,39 @@ describe("ensureServerStartedWithLock startup decisions", () => {
       (err: ActionDockError) => err.code === INVALID_ARGUMENT
     );
     assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
+  });
+});
+
+describe("buildSharedServerLaunchEnv", () => {
+  it("keeps host runtime configuration but drops the caller's remote targets, credentials and handoff data", () => {
+    const env = buildSharedServerLaunchEnv({
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      HTTPS_PROXY: "http://proxy:3128",
+      NODE_OPTIONS: "--max-old-space-size=512",
+      ACTIONDOCK_HOME: "/home/tester",
+      ACTIONDOCK_AUTO_INSTALL: "false",
+      ACTIONDOCK_PROFILE: "team",
+      ACTIONDOCK_SERVER_URL: "https://remote.example",
+      ACTIONDOCK_TOKEN: "{{SECRET_q7tn2xvb}}",
+      ACTIONDOCK_TEAM_TOKEN: "{{SECRET_j5wc8hdp}}",
+      ACTIONDOCK_RESTART_HANDOFF: "{\"instanceId\":\"x\"}",
+      ACTIONDOCK_ALLOW_INSECURE_HTTP: "1",
+      ACTIONDOCK_INSECURE: "true",
+      ACTIONDOCK_MCP_OPTIONS: "{}",
+      ACTIONDOCK_SHARED_AUTO_STARTED: "0",
+      UNDEFINED_VALUE: undefined,
+    });
+    assert.deepEqual(env, {
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      HTTPS_PROXY: "http://proxy:3128",
+      NODE_OPTIONS: "--max-old-space-size=512",
+      ACTIONDOCK_HOME: "/home/tester",
+      ACTIONDOCK_AUTO_INSTALL: "false",
+      ACTIONDOCK_SHARED_AUTO_STARTED: "1",
+    });
+    assert.equal(buildSharedServerLaunchEnv({ ACTIONDOCK_HOME: "/a" }, { customHome: "/b" }).ACTIONDOCK_HOME, "/b");
   });
 });
 
