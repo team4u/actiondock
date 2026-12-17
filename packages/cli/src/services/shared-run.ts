@@ -18,7 +18,6 @@ import {
   type SharedExecutionTarget,
 } from "@actiondock/core/server";
 import { isUpstreamPackageId, type ErrorCode } from "@actiondock/core/upstream";
-import { CLI_VERSION } from "../commands/index";
 import {
   resolveSharedServer,
   type SharedServerConnection,
@@ -88,18 +87,8 @@ export async function resolveSharedRunTarget(args: {
       onNotice: args.onNotice,
     });
   } catch (err) {
-    const failure = err as { code?: string; details?: { reason?: string; version?: unknown }; hint?: string };
+    const failure = err as { details?: { reason?: string } };
     const reason = failure?.details?.reason;
-    // 实例已是当前安装版本仍缺能力：重启无济于事，只能升级安装；旧版本实例才引导切换
-    if (failure?.code === PROTOCOL_UNSUPPORTED && reason === "capability_missing" && failure.details?.version === CLI_VERSION) {
-      throw new ActionDockError(
-        PROTOCOL_UNSUPPORTED,
-        (err as ActionDockError).message,
-        (err as ActionDockError).details,
-        undefined,
-        "The installed CLI does not publish shared execution for its shared service. Upgrade ActionDock."
-      );
-    }
     if (args.mode === "connect" && (reason === "absent" || reason === "dead")) {
       const original = err as ActionDockError;
       throw new ActionDockError(
@@ -125,85 +114,116 @@ export function assertSharedExecutionCapability(connection: SharedServerConnecti
     return;
   }
   const version = typeof health.version === "string" ? health.version : "unknown version";
-  // 实例已是当前安装版本仍缺能力：重启无济于事，只能升级安装；旧版本实例才引导切换
-  const hint = version === CLI_VERSION
-    ? "The installed CLI does not publish shared execution for its shared service. Upgrade ActionDock."
-    : `Upgrade ActionDock and switch the instance with 'ad serve restart ${record.name}', or stop it and start it again with the installed CLI.`;
+  // 统一入口已处理能力缺失的指引；这里只剩未知等级，按原运行配置停启到默认数据目录或升级后切换
   throw new ActionDockError(
     PROTOCOL_UNSUPPORTED,
     `Shared instance '${record.name}' (${version}) does not support verified shared execution (capabilities.sharedExecution must be ${SHARED_EXECUTION_CAPABILITY}, received ${level ?? "none"}). No action was submitted.`,
-    controlDetails({ name: record.name, instanceId: record.instanceId, reason: "capability_missing" }),
+    controlDetails({ name: record.name, instanceId: record.instanceId, reason: "capability_unsupported" }),
     undefined,
-    hint
+    `Upgrade ActionDock and switch the instance with 'ad serve restart ${record.name}', or stop it with 'ad serve stop ${record.name}' and let it start again with the installed CLI and the default data directory.`
   );
 }
 
+/** 判断引用中的包片段是否形如文件系统路径（共享执行只接受已登记的包 ID）。 */
+function looksLikePath(packageId: string): boolean {
+  return packageId.startsWith(".") || packageId.startsWith("/") || packageId.startsWith("~") ||
+    packageId.includes("\\") || packageId.split("/").some((segment) => segment === "..");
+}
+
 /**
- * 把短引用解析为当前用户环境下已登记的唯一包，并求值共享执行身份。
+ * 解析共享执行身份：以当前用户环境下已登记的唯一包为来源，核对真实路径与清单。
  *
- * 只读取注册表与清单元数据，不走当前工程的依赖恢复与安装；当前工程与已登记包同 ID
- * 不同源时报告 `PACKAGE_ID_CONFLICT`；短名命中多个包时要求完整 ID。
+ * - 未给 `sourceRoot` 时按引用在注册表中查找唯一包（短名多候选要求完整 ID）；
+ * - 给定 `sourceRoot`（显式共享调用或清单策略路由已解析的本地来源）时，来源必须是
+ *   已登记包本身：未登记提示 `ad link`，与已登记来源同 ID 异源返回 `PACKAGE_ID_CONFLICT`。
+ * - 只读取注册表与清单元数据，不走当前工程的依赖恢复与安装。
  */
 export async function resolveSharedPackageIdentity(args: {
   ref: string;
   customHome?: string;
+  /** 调用方已解析的本地来源根目录（当前工程或已登记条目） */
+  sourceRoot?: string;
 }): Promise<SharedPackageIdentity> {
   let packageId: string | undefined;
+  let refError: unknown;
   try {
     packageId = parseActionRef(args.ref).packageId;
   } catch (err) {
-    throw err instanceof ActionDockError ? err : new ActionDockError(INVALID_ARGUMENT, String(err));
+    refError = err;
   }
-  if (!packageId) {
+  if (refError !== undefined && !args.sourceRoot) {
+    throw refError instanceof ActionDockError ? refError : new ActionDockError(INVALID_ARGUMENT, String(refError));
+  }
+  if (!packageId && !args.sourceRoot) {
     throw new ActionDockError(
       INVALID_ARGUMENT,
       `Action reference '${args.ref}' must name its package for shared execution: use '<packageId>/<actionId>' or '-P <package-id>'.`
     );
   }
-  if (isUpstreamPackageId(packageId)) {
+  if (packageId && isUpstreamPackageId(packageId)) {
     throw new ActionDockError(
       INVALID_ARGUMENT,
       `Upstream MCP package '${packageId}' is not a registered source package. Run it without --shared.`
     );
   }
 
-  const registered = listLinkedPackages(args.customHome);
-  const exact = registered.filter((entry) => entry.id === packageId);
-  const candidates = exact.length > 0
-    ? exact
-    : registered.filter((entry) => getPackageSlug(entry.id) === packageId);
-  if (candidates.length === 0) {
-    throw new ActionDockError(
-      PACKAGE_NOT_FOUND,
-      `Package '${packageId}' is not registered in the current user environment. Shared execution accepts only registered source packages; paths and unregistered projects cannot be injected.`,
-      controlDetails({ packageId }),
-      undefined,
-      "Run 'ad link <path>' to register the package, then retry."
-    );
+  let sourceRoot: string;
+  if (args.sourceRoot) {
+    sourceRoot = args.sourceRoot;
+  } else {
+    const registered = listLinkedPackages(args.customHome);
+    const exact = registered.filter((entry) => entry.id === packageId);
+    const candidates = exact.length > 0
+      ? exact
+      : registered.filter((entry) => getPackageSlug(entry.id) === packageId);
+    if (candidates.length === 0) {
+      const pathHint = looksLikePath(packageId!)
+        ? ` '${packageId}' looks like a filesystem path; register it with 'ad link <path>' and reference its package ID.`
+        : "";
+      throw new ActionDockError(
+        PACKAGE_NOT_FOUND,
+        `Package '${packageId}' is not registered in the current user environment. Shared execution accepts only registered source packages; paths and unregistered projects cannot be injected.${pathHint}`,
+        controlDetails({ packageId }),
+        undefined,
+        "Run 'ad link <path>' to register the package, then retry."
+      );
+    }
+    if (candidates.length > 1) {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `'${packageId}' matches several registered packages: ${candidates.map((entry) => entry.id).join(", ")}. Use the full package ID.`,
+        controlDetails({ packageId })
+      );
+    }
+    sourceRoot = candidates[0].path;
   }
-  if (candidates.length > 1) {
-    throw new ActionDockError(
-      INVALID_ARGUMENT,
-      `'${packageId}' matches several registered packages: ${candidates.map((entry) => entry.id).join(", ")}. Use the full package ID.`,
-      controlDetails({ packageId })
-    );
-  }
-  const entry = candidates[0];
 
   let realPath: string;
   try {
-    realPath = await realpath(entry.path);
+    realPath = await realpath(sourceRoot);
   } catch (err) {
     throw new ActionDockError(
       PACKAGE_NOT_FOUND,
-      `Registered path of package '${entry.id}' is no longer readable: ${(err as Error).message}`,
-      controlDetails({ packageId: entry.id }),
+      `Source path of package '${packageId ?? args.ref}' is no longer readable: ${(err as Error).message}`,
+      controlDetails({ packageId }),
       undefined,
       "Run 'ad doctor' to inspect the registry, then 'ad unlink' and 'ad link' the package again."
     );
   }
 
-  // 当前工程与已登记包同 ID 不同源时拒绝：共享调用只认已登记的唯一来源
+  let manifest: ProjectConfig;
+  try {
+    manifest = loadProjectConfig(realPath);
+  } catch (err) {
+    throw new ActionDockError(
+      ((err as { code?: string })?.code ?? "MANIFEST_INVALID") as ErrorCode,
+      `Cannot read the manifest of package '${packageId ?? args.ref}' at the registered source: ${(err as Error).message}`,
+      controlDetails({ packageId })
+    );
+  }
+  const resolvedId = manifest.id;
+
+  // 当前工程与来源同 ID 不同源时拒绝：共享调用只认已登记的唯一来源
   const currentRoot = findProjectRoot();
   if (currentRoot) {
     let current: ProjectConfig | undefined;
@@ -213,20 +233,20 @@ export async function resolveSharedPackageIdentity(args: {
       // 当前工程清单损坏时不参与来源比对，由已登记包继续解析
     }
     let sameSource = false;
-    if (current?.id === entry.id) {
+    if (current?.id === resolvedId) {
       try {
         sameSource = (await realpath(currentRoot)) === realPath;
       } catch {
         sameSource = false;
       }
     }
-    if (current?.id === entry.id && !sameSource) {
+    if (current?.id === resolvedId && !sameSource) {
       throw new ActionDockError(
         PACKAGE_ID_CONFLICT,
-        `PACKAGE_ID_CONFLICT: Package ID '${entry.id}' is declared by the registered source '${entry.path}' and by the current project '${currentRoot}'. Shared execution only accepts the registered source.`,
+        `PACKAGE_ID_CONFLICT: Package ID '${resolvedId}' is declared by two different sources: '${realPath}' and the current project '${currentRoot}'. Shared execution only accepts the registered source.`,
         controlDetails({
-          packageId: entry.id,
-          existingPath: entry.path,
+          packageId: resolvedId,
+          existingPath: realPath,
           incomingPath: currentRoot,
           incomingIsCurrentProject: true,
         }),
@@ -236,16 +256,37 @@ export async function resolveSharedPackageIdentity(args: {
     }
   }
 
-  let manifest: ProjectConfig;
-  try {
-    manifest = loadProjectConfig(realPath);
-  } catch (err) {
+  // 来源必须是已登记包：未登记不自动登记，同 ID 异源拒绝
+  const registered = listLinkedPackages(args.customHome);
+  const entry = registered.find((item) => item.id === resolvedId);
+  if (!entry) {
     throw new ActionDockError(
-      ((err as { code?: string })?.code ?? "MANIFEST_INVALID") as ErrorCode,
-      `Cannot read the manifest of registered package '${entry.id}': ${(err as Error).message}`,
-      controlDetails({ packageId: entry.id })
+      PACKAGE_NOT_FOUND,
+      `Package '${resolvedId}' is not registered in the current user environment. Shared execution accepts only registered source packages; the current directory is never registered implicitly.`,
+      controlDetails({ packageId: resolvedId }),
+      undefined,
+      "Run 'ad link <path>' to register the package, then retry."
+    );
+  }
+  let registeredPath: string;
+  try {
+    registeredPath = await realpath(entry.path);
+  } catch {
+    registeredPath = entry.path;
+  }
+  if (registeredPath !== realPath) {
+    throw new ActionDockError(
+      PACKAGE_ID_CONFLICT,
+      `PACKAGE_ID_CONFLICT: Package ID '${resolvedId}' is registered from '${entry.path}' but the requested source is '${realPath}'. Shared execution only accepts the registered source.`,
+      controlDetails({
+        packageId: resolvedId,
+        existingPath: entry.path,
+        incomingPath: realPath,
+      }),
+      undefined,
+      "Run the command from the registered directory, or unlink one source with 'ad unlink <path>' before linking the other."
     );
   }
 
-  return { packageId: manifest.id, realPath, manifest };
+  return { packageId: resolvedId, realPath, manifest };
 }

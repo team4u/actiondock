@@ -12,9 +12,11 @@ import {
   traverseDirectory,
   type ActionDockManifest,
   type ActionManifestEntry,
+  type ActionExecutionPolicy,
   loadManifest,
   loadPlaybooks,
   validateManifest,
+  resolveExecutionPolicy,
   loadActionBindings,
   hasRemoteActionBinding,
   validateCanonicalActionRef,
@@ -133,6 +135,11 @@ interface ClosureResult {
   externalActionRoots: Map<string, string>;
   /** 来自外部已链接包的 Action 清单条目映射 */
   externalActionEntries: Map<string, ActionManifestEntry>;
+  /** 外部 Action 所属包的清单版本与包级 execution 声明（有效策略按其所属包求值） */
+  externalPackagePolicies: Map<
+    string,
+    { schemaVersion?: number; execution?: ActionExecutionPolicy }
+  >;
   /** 经由远端绑定解析的完全限定 Action 引用集合 */
   remoteActionRefs: Set<string>;
 }
@@ -250,6 +257,10 @@ export class SelectionPlanner {
     try {
       return loadProjectConfig(root) as ProjectConfigWithDeclarations;
     } catch (err: any) {
+      // 核心错误模型原样透出（如 MANIFEST_INVALID、UNSUPPORTED_MANIFEST_SCHEMA），保留错误码与字段路径诊断
+      if (err instanceof ActionDockError) {
+        throw err;
+      }
       throw new PlannerError(
         `Failed to load project config: ${err.message}`,
         "CONFIG_LOAD_ERROR"
@@ -396,12 +407,14 @@ export class SelectionPlanner {
     entry?: ActionManifestEntry;
     entryRoot: string;
     targetPkgId?: string;
+    packagePolicy?: { schemaVersion?: number; execution?: ActionExecutionPolicy };
     resolveError: any;
   } {
     const { currentId, currentCallerPkgId, config, graph, catalog, enqueueDependency } = args;
     let entry: ActionManifestEntry | undefined;
     let entryRoot = "";
     let targetPkgId: string | undefined;
+    let packagePolicy: { schemaVersion?: number; execution?: ActionExecutionPolicy } | undefined;
     let resolveError: any = null;
 
     let localResolved: any = null;
@@ -437,6 +450,12 @@ export class SelectionPlanner {
           entry = externalEntry;
           entryRoot = extRoot;
           targetPkgId = resolvedPkgId;
+          // 外部动作的有效策略按其所属包的清单版本与包级声明求值，不继承当前包默认值
+          const policySource = externalManifest || extConfig;
+          packagePolicy = {
+            schemaVersion: policySource?.schemaVersion,
+            execution: policySource?.execution,
+          };
 
           // 依赖包 actiondock.json 中声明的传递依赖闭包（按外部包自身作用域入队，不继承根配置）
           const extPkgUses = extConfig?.uses;
@@ -452,7 +471,7 @@ export class SelectionPlanner {
       }
     }
 
-    return { entry, entryRoot, targetPkgId, resolveError };
+    return { entry, entryRoot, targetPkgId, packagePolicy, resolveError };
   }
 
   /**
@@ -490,6 +509,10 @@ export class SelectionPlanner {
 
     const externalActionRoots = new Map<string, string>();
     const externalActionEntries = new Map<string, ActionManifestEntry>();
+    const externalPackagePolicies = new Map<
+      string,
+      { schemaVersion?: number; execution?: ActionExecutionPolicy }
+    >();
     const manifestActions = manifest.actions || {};
 
     const graph = new PackageGraphBuilder({ root, allowDevLinks: true }).buildSync();
@@ -510,6 +533,9 @@ export class SelectionPlanner {
           : undefined;
       let entryRoot = currentCallerRoot;
       let targetPkgId: string | undefined = currentCallerRoot === root ? config?.id : undefined;
+      let externalPackagePolicy:
+        | { schemaVersion?: number; execution?: ActionExecutionPolicy }
+        | undefined;
 
       if (!entry) {
         const externalResolved = this.resolveExternalEntry({
@@ -525,6 +551,7 @@ export class SelectionPlanner {
         if (entry) {
           entryRoot = externalResolved.entryRoot;
           targetPkgId = externalResolved.targetPkgId;
+          externalPackagePolicy = externalResolved.packagePolicy;
         }
         const resolveError = externalResolved.resolveError;
 
@@ -572,6 +599,9 @@ export class SelectionPlanner {
       if (entryRoot !== root) {
         externalActionRoots.set(currentId, entryRoot);
         externalActionEntries.set(currentId, entry);
+        if (targetPkgId) {
+          externalPackagePolicies.set(currentId, externalPackagePolicy || {});
+        }
       }
 
       // 物化 action 按既有唯一集合去重，若已物化则跳过重复 uses 展开
@@ -590,7 +620,13 @@ export class SelectionPlanner {
       }
     }
 
-    return { resolvedActionIds, externalActionRoots, externalActionEntries, remoteActionRefs };
+    return {
+      resolvedActionIds,
+      externalActionRoots,
+      externalActionEntries,
+      externalPackagePolicies,
+      remoteActionRefs,
+    };
   }
 
   /**
@@ -620,6 +656,11 @@ export class SelectionPlanner {
         );
       }
       const isExternal = closure.externalActionRoots.has(actId) || actId.includes("/");
+      // 有效策略按动作所属包求值：外部动作沿用其所属包的清单版本与包级声明，不继承当前包默认值
+      const policyScope = closure.externalActionRoots.has(actId)
+        ? { ...(closure.externalPackagePolicies.get(actId) || {}), actions: { [actId]: entry } }
+        : manifest;
+      const policy = resolveExecutionPolicy(policyScope, actId);
       actionDependencies.push({
         id: actId,
         entry: entry.entry,
@@ -631,6 +672,10 @@ export class SelectionPlanner {
         outputSchema: entry.outputSchema,
         tags: entry.tags,
         annotations: entry.annotations,
+        execution: policy.execution,
+        executionSource: policy.source,
+        ...(entry.execution !== undefined ? { declaredExecution: entry.execution } : {}),
+        ...(entry.session !== undefined ? { declaredSession: entry.session } : {}),
       });
     }
     return actionDependencies;
@@ -825,6 +870,9 @@ export class SelectionPlanner {
       files: declaredFiles.files,
       configDefs: config.config,
       lockfile: lockfileInfo,
+      // 导出清单保留源清单版本与包级声明：第三版原样保留，旧版维持第二版导出，不升降级
+      manifestSchemaVersion: manifest.schemaVersion === 3 ? 3 : 2,
+      execution: manifest.schemaVersion === 3 ? manifest.execution : undefined,
       externalProjectRoots: externalRoots,
       remoteActionRefs: Array.from(closure.remoteActionRefs || []).sort(),
       metadata: {

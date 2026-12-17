@@ -1,5 +1,15 @@
 import type { ExecutionResult, JsonValue, RunStatus } from "@actiondock/sdk";
-import { ACTION_CANCELLED, INVALID_ARGUMENT, NETWORK_ERROR, REMOTE_REQUEST_FAILED, SERVICE_RESULT_UNKNOWN, UNAUTHORIZED } from "../errors";
+import {
+  ACTION_CANCELLED,
+  ACTION_TIMEOUT,
+  INVALID_ARGUMENT,
+  NETWORK_ERROR,
+  PROTOCOL_UNSUPPORTED,
+  REMOTE_REQUEST_FAILED,
+  SERVICE_RESULT_UNKNOWN,
+  UNAUTHORIZED,
+} from "../errors";
+import { parseSessionId, readSessionLeaseCapability } from "../service/session-lease";
 import type { SharedExecutionTarget } from "../service/types";
 import { sanitizeStringWithToken, sanitizeUrlForLog } from "../security/sanitize";
 import { isTerminalRunStatus } from "../storage/types";
@@ -36,6 +46,12 @@ export interface RemoteExecuteOptions extends RemoteClientRequestOptions {
   async?: boolean;
   /** 共享执行目标校验结构；仅回环共享服务消费，原样放入请求体顶层 */
   sharedTarget?: SharedExecutionTarget;
+  /**
+   * 会话引用；原样放入请求体顶层。发送前先核对目标发布的会话租约能力，
+   * 旧服务会静默忽略该字段，必须在派发前以 PROTOCOL_UNSUPPORTED 拒绝。
+   * 只在选项形态识别：旧的位置形态配置对象里同名键仍按业务配置覆盖发送，不被解释为控制参数。
+   */
+  sessionId?: string;
 }
 
 /**
@@ -100,6 +116,7 @@ export async function executeRemoteAction<T = unknown>(
   let insecure: boolean | undefined;
   let dispatcher: unknown;
   let sharedTarget: SharedExecutionTarget | undefined;
+  let sessionId: string | undefined;
 
   if (configOverridesOrOptions && typeof configOverridesOrOptions === "object") {
     if (
@@ -125,6 +142,7 @@ export async function executeRemoteAction<T = unknown>(
       insecure = opts.insecure;
       dispatcher = opts.dispatcher;
       sharedTarget = opts.sharedTarget;
+      sessionId = opts.sessionId;
     } else {
       configOverrides = configOverridesOrOptions as Record<string, unknown>;
     }
@@ -141,6 +159,18 @@ export async function executeRemoteAction<T = unknown>(
   }
   if (requestId) {
     executionPayload.requestId = requestId;
+  }
+  if (sessionId !== undefined) {
+    try {
+      sessionId = parseSessionId(sessionId);
+    } catch (err: any) {
+      // 校验错误只含字段与原因，不回显会话标识
+      return {
+        ok: false,
+        runId: "",
+        error: { code: INVALID_ARGUMENT, message: err?.message || String(err), details: err?.details },
+      };
+    }
   }
 
   const failed = (code: string, message: string, details?: unknown): RemoteExecutionFailure => ({
@@ -181,6 +211,7 @@ export async function executeRemoteAction<T = unknown>(
           config: configOverrides,
           execution: Object.keys(executionPayload).length > 0 ? executionPayload : undefined,
           ...(sharedTarget ? { sharedTarget } : {}),
+          ...(sessionId !== undefined ? { sessionId } : {}),
         }),
         signal: controller.signal,
         // 自动跟随 307/308 会再次提交 POST。
@@ -204,8 +235,66 @@ export async function executeRemoteAction<T = unknown>(
         controller.abort();
       })
     : undefined;
+  /** 读取目标健康端点：手动重定向、复用同一凭据与传输选项、受同一取消与超时预算约束。 */
+  const fetchHealthProbe = async (path: string): Promise<{ status: number; data: unknown }> => {
+    const init: RequestInit & { dispatcher?: unknown } = {
+      method: "GET",
+      headers: buildHeaders(token),
+      redirect: "manual",
+      signal: controller.signal,
+    };
+    applyTransportOptions(init, { dispatcher, insecure });
+    const probe = await fetch(`${normalizeServerUrl(serverUrl)}${path}`, init);
+    const data = await probe.json().catch(() => undefined);
+    return { status: probe.status, data };
+  };
+
+  /**
+   * 会话租约能力前置校验：读取目标 /health（兼容仅暴露版本化端点的旧代理），
+   * 能力缺失按协议不支持拒绝，健康检查失败按控制阶段错误拒绝；两者都不派发业务请求。
+   * 与业务请求一样不跟随重定向：重定向到其他目标不能替代对配置目标的核对。
+   */
+  const verifySessionLeaseSupport = async (): Promise<RemoteExecutionFailure | undefined> => {
+    try {
+      let probe = await fetchHealthProbe("/health");
+      if (probe.status === 404) probe = await fetchHealthProbe("/api/v2/health");
+      if (probe.status < 200 || probe.status >= 300) {
+        return failed(
+          probe.status === 401 ? UNAUTHORIZED : NETWORK_ERROR,
+          `Remote server HTTP ${probe.status} while verifying session lease capability; the action was not dispatched`,
+          { phase: "control", reason: "capability_check_failed" }
+        );
+      }
+      if (readSessionLeaseCapability(probe.data) === undefined) {
+        return failed(
+          PROTOCOL_UNSUPPORTED,
+          "Remote service does not support session leases; upgrade the service or run the action without a session reference",
+          { phase: "control", reason: "session_leases_unsupported" }
+        );
+      }
+      return undefined;
+    } catch (err) {
+      if (signal?.aborted) return cancelled();
+      if (localTimedOut) {
+        return failed(ACTION_TIMEOUT, `Timed out verifying session lease capability after ${timeoutMs}ms before dispatch`, {
+          phase: "control",
+          reason: "capability_check_timeout",
+        });
+      }
+      return failed(NETWORK_ERROR, `Failed to verify session lease capability before dispatch: ${describeError(err)}`, {
+        phase: "control",
+        reason: "capability_check_failed",
+      });
+    }
+  };
+
   let response: Response | undefined;
   try {
+    // 会话业务请求派发前核对目标能力：旧服务会静默忽略 sessionId，不能让带副作用的会话动作落在不支持的服务上
+    if (sessionId !== undefined) {
+      const rejection = await verifySessionLeaseSupport();
+      if (rejection) return rejection;
+    }
     response = await fetch(request, transport);
     const data = await response.json();
     if (data?.ok === false && isExecutionError(data.error)) {
