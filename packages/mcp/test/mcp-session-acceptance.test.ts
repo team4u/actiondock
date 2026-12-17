@@ -26,8 +26,8 @@ import {
  * - 默认视图的 MCP 客户端经 flat 工具 open 创建会话（真实受管 Node 进程，不访问网络，可安全回收）；
  * - 同一服务上 REST 与 CLI `--session` 续用同一会话，计数递增且 pid 不变；
  * - 包有新版本时租约阻止换代，续用仍落在原代次；
- * - 另一命名视图与匿名调用被拒绝且无副作用：跨主体按不存在同报 NOT_FOUND 防枚举，匿名由鉴权先拒绝，
- *   错误可定位且不回显会话标识；
+ * - 另一命名视图与匿名调用被拒绝且无副作用：异属会话与不存在的会话经 REST 与 MCP 返回完全相同的
+ *   NOT_FOUND 防枚举，匿名由鉴权先拒绝，错误可定位且不回显会话标识；
  * - 关闭后会话不能续用，进程真实退出。
  */
 
@@ -206,8 +206,10 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
   let serveProc: ChildProcess | undefined;
   let baseUrl = "";
   let defaultToken = "";
-  /** 用例中创建的受管进程，收尾时若仍存活按已知 pid 回收 */
+  /** 用例中创建的受管进程，收尾时若仍存活按其自身回报的 pid 回收 */
   let spawnedSessionPid: number | undefined;
+  /** 仍持有的会话：收尾时先经服务释放租约，由宿主按句柄停止进程 */
+  let activeSession: { sessionId: string } | undefined;
   /** 全部失败信封的原文，统一断言不回显会话标识 */
   const errorTexts: string[] = [];
 
@@ -244,6 +246,14 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
   });
 
   after(async () => {
+    // 用例中途失败时仍可能持有会话：先经服务释放租约，宿主按句柄停止受管进程
+    if (activeSession && baseUrl) {
+      try {
+        await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/close`, { input: {}, sessionId: activeSession.sessionId });
+      } catch {
+        // 实例可能已退出
+      }
+    }
     try {
       await runCli(["serve", "stop", LOCAL_SHARED_SERVER_NAME, "--json"], { cwd: tempDir, customHome: fakeHome });
     } catch {
@@ -252,6 +262,7 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     if (serveProc?.pid && !serveProc.killed) {
       serveProc.kill("SIGTERM");
     }
+    // 最后兜底：只回收本用例夹具进程自己回报的 pid，不按名称或猜测回收
     if (spawnedSessionPid !== undefined && isProcessAlive(spawnedSessionPid)) {
       try {
         process.kill(spawnedSessionPid, "SIGTERM");
@@ -287,6 +298,7 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     assert.strictEqual(opened.ok, true, JSON.stringify(opened));
     const sessionId = opened.data!.sessionId as string;
     assert.ok(typeof sessionId === "string" && sessionId.length > 0);
+    activeSession = { sessionId };
     let cursor = opened.data!.cursor as string;
     assert.ok(typeof cursor === "string" && cursor.length > 0);
 
@@ -346,7 +358,7 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     assert.strictEqual(cliAfterReloadJson.data!.pid, sessionPid);
     cursor = cliAfterReloadJson.data!.cursor as string;
 
-    // 另一命名视图持有不同主体：按不存在同报 NOT_FOUND 防枚举，不回显会话标识
+    // 另一命名视图持有不同主体：与对当前主体不存在的会话返回完全相同的错误，杜绝按错误差异枚举会话标识
     const otherView = new McpHttpClient(`${baseUrl}/views/${OTHER_VIEW.name}/mcp`, OTHER_VIEW.token);
     await otherView.initialize();
     const otherTools = (await otherView.request("tools/list")).tools as Array<{ name: string }>;
@@ -357,6 +369,19 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     assert.strictEqual(otherUse.error!.code, "NOT_FOUND");
     assert.strictEqual(otherUse.error!.details?.reason, "session-not-found");
     assert.strictEqual(otherUse.error!.details?.sessionRole, "use");
+
+    const otherViewRest = await restRun(`${baseUrl}/views/${OTHER_VIEW.name}`, OTHER_VIEW.token, `${PACKAGE_ID}/use`, { input: { line: "ops", cursor }, sessionId });
+    errorTexts.push(JSON.stringify(otherViewRest.json));
+    assert.strictEqual(otherViewRest.status, 404);
+    const bogus = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "late", cursor }, sessionId: "lease-bogus-xyz" });
+    errorTexts.push(JSON.stringify(bogus.json));
+    assert.strictEqual(bogus.json.ok, false);
+    assert.strictEqual(bogus.status, 404);
+    // 异属会话、不存在的会话与经 MCP 的异属续用：错误码、消息、细节与提示逐字相同
+    assert.deepStrictEqual(otherViewRest.json.error, bogus.json.error);
+    assert.deepStrictEqual(otherUse.error, bogus.json.error);
+    assert.ok(!JSON.stringify([otherViewRest.json, otherUse]).includes(sessionId));
+    assert.ok(!JSON.stringify([otherViewRest.json, bogus.json, otherUse]).includes("lease-bogus-xyz"));
 
     // 匿名调用在鉴权层被拒，到不了会话逻辑
     const anonymous = await restRun(baseUrl, undefined, `${PACKAGE_ID}/use`, { input: { line: "anon", cursor }, sessionId });
@@ -375,6 +400,8 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     assert.strictEqual(closed.data!.released, true);
     assert.strictEqual(closed.data!.reason, "released");
     assert.ok(await waitProcessExit(sessionPid), "session process must exit after close");
+    activeSession = undefined;
+    spawnedSessionPid = undefined;
 
     const useAfterClose = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "late", cursor }, sessionId });
     errorTexts.push(JSON.stringify(useAfterClose.json));
@@ -387,14 +414,6 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     assert.strictEqual(mcpUseAfterClose.ok, false);
     assert.strictEqual(mcpUseAfterClose.error!.code, "INVALID_STATE");
     assert.strictEqual(mcpUseAfterClose.error!.details?.reason, "released");
-
-    // 对当前主体不存在的会话：按不存在拒绝且不回显
-    const bogus = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "late", cursor }, sessionId: "lease-bogus-xyz" });
-    errorTexts.push(JSON.stringify(bogus.json));
-    assert.strictEqual(bogus.json.ok, false);
-    assert.strictEqual(bogus.json.error!.code, "NOT_FOUND");
-    assert.ok(!JSON.stringify(bogus.json).includes("lease-bogus-xyz"));
-    spawnedSessionPid = undefined;
 
     for (const text of errorTexts) {
       assert.ok(!text.includes(sessionId), `error payload must not echo the session reference: ${text}`);
