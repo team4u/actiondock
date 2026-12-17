@@ -284,7 +284,15 @@ export class DefaultActionDockHost implements ActionDockHost {
     const ensureReady = () => this.ensureInitialized();
     this.discovery = createDiscoveryPort(this, ensureReady);
     this.execution = createExecutionPort(this, ensureReady);
-    this.runs = createRunsPort(this, ensureReady);
+    this.runs = createRunsPort(this, ensureReady, () => {
+      if (
+        this.listRuns === DefaultActionDockHost.prototype.listRuns &&
+        this.countRuns === DefaultActionDockHost.prototype.countRuns
+      ) {
+        return this.runQueryTarget();
+      }
+      return undefined;
+    });
     this.events = createEventsPort(ensureReady, (runId, opts) => this.subscribeEvents(runId, opts));
 
     if (options.enableManagement !== false) {

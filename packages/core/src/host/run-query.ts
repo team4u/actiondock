@@ -1,7 +1,7 @@
 import type { RunRecord } from "@actiondock/sdk";
 import type { CancelResult } from "../execution/types";
-import type { ListRunsOptions } from "../service/types";
-import type { PackageRuntime } from "../package/types";
+import type { ListRunsOptions, RunsPort } from "../service/types";
+import type { PackageRunQueryOptions, PackageRuntime } from "../package/types";
 import { createAbortError } from "../utils/abort-error";
 import { filterByIntent } from "../utils/intent";
 import { applyRunFilters, compareRunsByStartedAtDesc, fetchRunsBatch } from "../utils/run-filter";
@@ -13,6 +13,25 @@ export interface HostRunQueryTarget {
   ensureInitialized(): Promise<void>;
   getRuntime(packageId: string): PackageRuntime | undefined;
   listRuntimes(): PackageRuntime[];
+}
+
+export type RunScopePredicate = (run: Pick<RunRecord, "packageId" | "actionId">) => boolean;
+
+type ScopedRunsPage = { runs: RunRecord[]; total: number };
+type ScopedRunsQuery = (query: ListRunsOptions, allows: RunScopePredicate) => Promise<ScopedRunsPage | undefined>;
+const scopedRunsQueries = new WeakMap<RunsPort, ScopedRunsQuery>();
+
+/** 仅为原始宿主端口绑定下推能力，确保外层替换列表时仍能实施自己的约束。 */
+export function bindScopedRunsQuery(port: RunsPort, page: ScopedRunsQuery): void {
+  const { list, count } = port;
+  scopedRunsQueries.set(port, async (query, allows) => {
+    if (port.list === list && port.count === count) return page(query, allows);
+    return undefined;
+  });
+}
+
+export function getScopedRunsQuery(port: RunsPort): ScopedRunsQuery | undefined {
+  return scopedRunsQueries.get(port);
 }
 
 /**
@@ -33,8 +52,8 @@ function normalizeRunRecord(runtime: PackageRuntime, r: RunRecord): RunRecord {
   };
 }
 
-/** intent 分批扫描的批大小。 */
-const INTENT_SCAN_BATCH_SIZE = 100;
+/** 运行记录分批扫描的批大小。 */
+const RUN_SCAN_BATCH_SIZE = 100;
 
 /**
  * intent 分批扫描生成器（listRuns 与 countRuns 的共享单一事实源）：
@@ -43,7 +62,7 @@ const INTENT_SCAN_BATCH_SIZE = 100;
  */
 async function* scanRunsWithIntent(
   runtimes: PackageRuntime[],
-  query: ListRunsOptions,
+  query: PackageRunQueryOptions,
   intentStr: string,
   signal: AbortSignal | undefined
 ): AsyncGenerator<RunRecord[], void, unknown> {
@@ -56,7 +75,7 @@ async function* scanRunsWithIntent(
         runtime,
         query,
         batchOffset,
-        INTENT_SCAN_BATCH_SIZE,
+        RUN_SCAN_BATCH_SIZE,
         signal
       );
       assertNotAborted(signal);
@@ -200,6 +219,72 @@ export async function countRuns(
     }
   }
   return total;
+}
+
+/** 在包内完成授权过滤后，按宿主既有顺序合并分页。 */
+export async function pageScopedRuns(
+  self: HostRunQueryTarget,
+  query: ListRunsOptions,
+  allows: RunScopePredicate
+): Promise<ScopedRunsPage> {
+  await self.ensureInitialized();
+  const { signal, offset = 0, limit = 50 } = query;
+  assertNotAborted(signal);
+  const runtimes = resolveQueryRuntimes(self, query);
+  const fetchLimit = offset + limit;
+  const runs: RunRecord[] = [];
+  let total = 0;
+
+  for (const runtime of runtimes) {
+    assertNotAborted(signal);
+    const actionIds = await runtime.listRunActionIds?.(signal);
+    assertNotAborted(signal);
+    const allowedActionIds = actionIds?.filter((actionId) => allows({ packageId: runtime.packageId, actionId }));
+    if (allowedActionIds?.length === 0) continue;
+    const filters = { ...query, actionIds: allowedActionIds, offset: undefined, limit: undefined };
+
+    if (query.intent) {
+      for await (const batch of scanRunsWithIntent([runtime], filters, query.intent, signal)) {
+        const allowed = batch.filter(allows);
+        total += allowed.length;
+        runs.push(...allowed);
+      }
+    } else if (allowedActionIds && runtime.countRuns && !query.requestIds?.length) {
+      const singleRuntime = runtimes.length === 1;
+      const page = await runtime.listRuns({
+        ...filters,
+        offset: singleRuntime ? offset : 0,
+        limit: singleRuntime ? limit : fetchLimit,
+      });
+      assertNotAborted(signal);
+      total += await runtime.countRuns(filters);
+      assertNotAborted(signal);
+      const normalized = page.map((run) => normalizeRunRecord(runtime, run));
+      if (singleRuntime) return { runs: normalized, total };
+      for (const run of normalized) runs.push(run);
+    } else {
+      // 反查按幂等关联计数，保留同一运行的多条关联。旧运行时则按原始记录分批读取。
+      const batchSize = allowedActionIds && query.requestIds?.length ? undefined : RUN_SCAN_BATCH_SIZE;
+      let batchOffset = 0;
+      let matched = 0;
+      while (true) {
+        const batch = await runtime.listRuns({ ...filters, offset: batchOffset, limit: batchSize });
+        assertNotAborted(signal);
+        for (const raw of batch) {
+          const run = normalizeRunRecord(runtime, raw);
+          if (!allows(run)) continue;
+          if (matched < fetchLimit) runs.push(run);
+          matched++;
+        }
+        if (batchSize === undefined || batch.length < batchSize) break;
+        batchOffset += batch.length;
+      }
+      total += matched;
+    }
+  }
+
+  if (query.intent || runtimes.length > 1) runs.sort(compareRunsByStartedAtDesc);
+  return { runs: runs.slice(offset, fetchLimit), total };
 }
 
 /** 按条件清空历史运行记录（可选包范围）。 */

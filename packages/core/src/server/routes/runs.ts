@@ -16,6 +16,7 @@ import {
 import { isTerminalRunStatus } from "../../storage/types";
 import type { ExecutionEvent, RunRecord } from "@actiondock/sdk";
 import type { ListRunsOptions } from "../../service/types";
+import { getScopedRunsQuery, type RunScopePredicate } from "../../host/run-query";
 import { createAbortError } from "../../utils/abort-error";
 import { parseDuration } from "../../utils";
 import { readOptionalJsonBody } from "../body";
@@ -185,7 +186,7 @@ export async function handleRunsRoutes(ctx: RouteContext): Promise<Response | nu
   return null;
 }
 
-/** 策略下推的包可见性并集；仍须逐条校验动作，不能丢弃单动作授权包的记录。 */
+/** 按策略顺序收集整包授权及精确动作所属包。 */
 function resolveVisiblePackageIds(policy: EffectiveServerPolicy): string[] {
   return [
     ...(policy.packageAllowlist || []).filter((id) => id !== "*"),
@@ -193,10 +194,7 @@ function resolveVisiblePackageIds(policy: EffectiveServerPolicy): string[] {
   ];
 }
 
-/**
- * 受限策略下分页拉取并逐条鉴权：包可见性拦无关包，动作授权保留单动作授权目标。
- * 返回页内记录与全量匹配总数。
- */
+/** 受限策略先鉴权再分页。旧端口仅通过列表接口逐批计算可见记录与总数。 */
 async function pageRunsWithPolicy(
   ctx: RouteContext,
   policy: EffectiveServerPolicy,
@@ -205,6 +203,19 @@ async function pageRunsWithPolicy(
   limit: number
 ): Promise<{ runs: RunRecord[]; total: number }> {
   const { req, service } = ctx;
+  const allows: RunScopePredicate = (run) =>
+    isPackageVisibleByPolicy(run.packageId, policy) &&
+    isActionAllowedByPolicy({ packageId: run.packageId, actionId: run.actionId }, policy);
+  const queryScoped = getScopedRunsQuery(service.runs);
+  const page = queryScoped && await queryScoped({ ...queryOptions, offset, limit }, allows);
+  if (page) {
+    if (req.signal?.aborted) throw createAbortError(req.signal.reason);
+    if (page.runs.some((run) => !allows(run))) {
+      throw new Error("Scoped run query returned records outside the allowed scope");
+    }
+    return page;
+  }
+
   const BATCH_SIZE = 100;
   let cursorOffset = 0;
   let matchedCount = 0;
@@ -226,10 +237,7 @@ async function pageRunsWithPolicy(
     if (batch.length === 0) break;
 
     for (const run of batch) {
-      if (
-        isPackageVisibleByPolicy(run.packageId, policy) &&
-        isActionAllowedByPolicy({ packageId: run.packageId, actionId: run.actionId }, policy)
-      ) {
+      if (allows(run)) {
         if (matchedCount >= offset && pagedRuns.length < limit) {
           pagedRuns.push(run);
         }
@@ -307,7 +315,6 @@ async function handleRunsList(ctx: RouteContext): Promise<Response> {
       return actionForbiddenResponse({ packageId, actionId }, corsHeaders);
     }
 
-    // 下推的是包可见性并集，仍须逐条校验动作，不能丢弃单动作授权包的记录。
     const hasPolicyFilter = !isFullAccessGranted(policy);
     const backendPackageFilter = hasPolicyFilter ? [...new Set(resolveVisiblePackageIds(policy))] : undefined;
     if (backendPackageFilter?.length === 0) {

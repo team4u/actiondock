@@ -51,8 +51,8 @@ import type {
   ConfigValueView,
   HostManagedPackageRuntime,
   ListActionsOptions,
-  ListRunsOptions,
   PackageInfo,
+  PackageRunQueryOptions,
   PackageRuntime,
   PackageRuntimeOptions,
   PackageRuntimeInternalOptions,
@@ -1141,15 +1141,25 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     return this.clearStateInternal(normalizedOptions);
   }
 
-  async listRuns(options?: ListRunsOptions): Promise<RunRecord[]> {
+  private async prepareRunQueryStorage(options?: PackageRunQueryOptions): Promise<RuntimeStorage> {
     this.assertOpen();
-    if (options?.signal?.aborted) {
-      throw createAbortError(options.signal.reason);
-    }
+    const signal = options?.signal;
+    if (signal?.aborted) throw createAbortError(signal.reason);
     const storage = await this.prepareStorageAsync();
-    if (options?.signal?.aborted) {
-      throw createAbortError(options.signal.reason);
+    if (signal?.aborted) throw createAbortError(signal.reason);
+    if (options?.actionIds !== undefined && (!storage.listRunActionIds || !storage.countRuns)) {
+      throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Run action ID filters require storage support in list and count");
     }
+    return storage;
+  }
+
+  async listRunActionIds(signal?: AbortSignal): Promise<string[] | undefined> {
+    const storage = await this.prepareRunQueryStorage({ signal });
+    return storage.countRuns ? storage.listRunActionIds?.() : undefined;
+  }
+
+  async listRuns(options?: PackageRunQueryOptions): Promise<RunRecord[]> {
+    const storage = await this.prepareRunQueryStorage(options);
 
     // requestId 反查路径：经 idempotency_keys 反查关联运行记录（存储可选能力）
     if (options?.requestIds && options.requestIds.length > 0) {
@@ -1170,6 +1180,7 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
 
     const records = storage.listRuns({
       actionId: options?.actionId,
+      actionIds: options?.actionIds,
       status: options?.status,
       channel: options?.channel,
       view: options?.view,
@@ -1192,18 +1203,12 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     return records;
   }
 
-  async countRuns(options?: ListRunsOptions): Promise<number> {
-    this.assertOpen();
-    if (options?.signal?.aborted) {
-      throw createAbortError(options.signal.reason);
-    }
-    const storage = await this.prepareStorageAsync();
-    if (options?.signal?.aborted) {
-      throw createAbortError(options.signal.reason);
-    }
+  async countRuns(options?: PackageRunQueryOptions): Promise<number> {
+    const storage = await this.prepareRunQueryStorage(options);
     if (typeof storage.countRuns === "function") {
       return storage.countRuns({
         actionId: options?.actionId,
+        actionIds: options?.actionIds,
         status: options?.status,
         channel: options?.channel,
         view: options?.view,
