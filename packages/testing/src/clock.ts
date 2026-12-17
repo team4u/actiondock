@@ -1,4 +1,4 @@
-import type { Clock } from "@actiondock/core/package";
+import type { Clock, LeaseScheduler } from "@actiondock/core/package";
 
 /**
  * 待触发的计划计时器项。
@@ -9,6 +9,8 @@ interface ScheduledSleep {
   targetNow: number;
   resolve: () => void;
   reject: (err: unknown) => void;
+  /** 可取消定时器项的触发回调；缺省为普通休眠 */
+  callback?: () => void;
 }
 
 /**
@@ -25,7 +27,7 @@ export interface FakeClockOptions {
  * 确定性测试模拟时钟实现。
  * 遵循 Clock 接口契约，支持手动单调推进时间并调度计时器。
  */
-export class FakeClock implements Clock {
+export class FakeClock implements Clock, LeaseScheduler {
   private currentNow: number;
   private currentMonotonic: number;
   private nextTimerId = 1;
@@ -77,6 +79,36 @@ export class FakeClock implements Clock {
   }
 
   /**
+   * 注册可取消定时器，随 advance 推进到目标时刻时按序触发。
+   * 实现 LeaseScheduler 契约：取消后立即移出队列，不再触发也不计入 pendingCount。
+   *
+   * @param ms 延迟毫秒数
+   * @param callback 到期回调
+   */
+  schedule(ms: number, callback: () => void): () => void {
+    if (ms <= 0) {
+      queueMicrotask(callback);
+      return () => {};
+    }
+    const entry: ScheduledSleep = {
+      id: this.nextTimerId++,
+      targetMonotonic: this.currentMonotonic + ms,
+      targetNow: this.currentNow + ms,
+      resolve: () => {},
+      reject: () => {},
+      callback,
+    };
+    this.pendingSleeps.push(entry);
+    this.pendingSleeps.sort((a, b) => a.targetMonotonic - b.targetMonotonic);
+    return () => {
+      const index = this.pendingSleeps.indexOf(entry);
+      if (index >= 0) {
+        this.pendingSleeps.splice(index, 1);
+      }
+    };
+  }
+
+  /**
    * 手动向前推进指定毫秒时间。
    * 严格按时间戳递增顺序触发并完成所有到期的休眠计时器；
    * 每轮触发后经排空检查点再复查队列，确保多层 async 边界内链式注册的
@@ -103,7 +135,11 @@ export class FakeClock implements Clock {
       this.pendingSleeps.shift();
       this.currentMonotonic = nextSleep.targetMonotonic;
       this.currentNow = nextSleep.targetNow;
-      nextSleep.resolve();
+      if (nextSleep.callback) {
+        nextSleep.callback();
+      } else {
+        nextSleep.resolve();
+      }
       await this.drainMicrotasks();
     }
 
@@ -163,7 +199,9 @@ export class FakeClock implements Clock {
     const sleeps = this.pendingSleeps;
     this.pendingSleeps = [];
     for (const item of sleeps) {
-      item.reject(new Error("FakeClock timer cancelled"));
+      if (!item.callback) {
+        item.reject(new Error("FakeClock timer cancelled"));
+      }
     }
   }
 }
