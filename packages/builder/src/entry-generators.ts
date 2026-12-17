@@ -14,7 +14,8 @@ import type { SelectionPlan } from "./types";
 export function generateNodeHostEntrySource(plan: SelectionPlan): string {
   // 复用 SelectionPlan 的清单序列化单一事实源（含包内动作筛选与 Schema 字段映射），
   // 不单独复制一份 Schema 字段映射
-  const manifestActions = serializePlanManifest(plan).actions;
+  const serializedManifest = serializePlanManifest(plan);
+  const manifestActions = serializedManifest.actions;
 
   return `#!/usr/bin/env node
 // AUTO-GENERATED HOST ENTRYPOINT BY ACTIONDOCK BUILDER. DO NOT EDIT.
@@ -61,6 +62,8 @@ const service = await createActionDock({
       dataDir,
       configOverrides,
       projectConfig: {
+        // 第三版清单原样携带版本与包级 execution，内嵌清单与落盘 actiondock.json 保持同一事实源
+        ${hostEntryManifestPolicy(serializedManifest)}
         id: ${JSON.stringify(plan.packageId)},
         name: ${JSON.stringify(plan.packageName)},
         version: ${JSON.stringify(plan.version)},
@@ -76,6 +79,21 @@ const service = await createActionDock({
 });
 await serveParentIpc(service);
 `;
+}
+
+/**
+ * 内嵌 projectConfig 的清单版本与包级 execution：第三版原样携带，旧版不输出新字段。
+ * 输出为对象字面量片段（可为空），与 serializePlanManifest 的版本与包级声明保持一致。
+ */
+function hostEntryManifestPolicy(serialized: Record<string, unknown>): string {
+  const fields: string[] = [];
+  if (serialized.schemaVersion === 3) {
+    fields.push(`schemaVersion: 3`);
+    if (serialized.execution !== undefined) {
+      fields.push(`execution: ${JSON.stringify(serialized.execution)}`);
+    }
+  }
+  return fields.length > 0 ? `${fields.join(", ")},` : "";
 }
 
 /**

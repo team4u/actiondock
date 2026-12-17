@@ -6,6 +6,10 @@
 // 错误模型
 export { BuilderError, PlannerError } from "./errors";
 
+// 单次执行交付的执行要求判定（ad validate 静态依赖提示复用）
+export { collectPersistentHostRequirements } from "./execution-policy";
+export type { PersistentHostRequirement } from "./execution-policy";
+
 // 构建、打包与导出主接口
 export { buildProject, buildProjectWithPlan } from "./build";
 export { packProject } from "./pack";
