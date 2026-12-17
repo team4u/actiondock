@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +11,7 @@ import {
   createActionDockHost,
   createServerRegistryRecord,
   LOCAL_SHARED_SERVER_NAME,
+  readServerRecord,
   removeServerRecord,
   ServerIdleTracker,
   startActionDockServer,
@@ -138,6 +139,8 @@ async function startMockLocalSharedServer(options: {
   reusable?: boolean;
   writeRecord?: boolean;
   dropSocketOnTool?: string;
+  /** `/ready` 返回指定状态码（如 503 模拟排空）；缺省返回 404 表示旧服务无就绪端点 */
+  readyStatus?: number;
 }): Promise<MockLocalSharedServer> {
   const serverName = options.serverName ?? LOCAL_SHARED_SERVER_NAME;
   const observedMethods: string[] = [];
@@ -241,8 +244,15 @@ async function startMockLocalSharedServer(options: {
           status: "ok",
           instanceId: record.instanceId,
           serverTag: options.serverTag,
+          capabilities: { mcp: true },
         })
       );
+      return;
+    }
+
+    if (reqUrl.pathname === "/ready" && req.method === "GET" && options.readyStatus !== undefined) {
+      res.writeHead(options.readyStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: { code: "SERVICE_CLOSED", message: "Server is draining" } }));
       return;
     }
 
@@ -522,16 +532,8 @@ describe("startMcpConnectBridge (thin STDIO <-> local-shared HTTP /mcp bridge)",
     }
   });
 
-  it("auto-starts local-shared via ensureServerStartedWithLock when absent or reusable=false", async () => {
+  it("auto-starts local-shared when absent and registers the record returned by a legacy launcher callback", async () => {
     const home = makeTempDir("ad-bridge-autostart-");
-    // 先写入一个 reusable: false 的隔离实例，桥接器绝不能复用它
-    const isolatedServer = await startMockLocalSharedServer({
-      customHome: home,
-      serverTag: "isolated-non-reusable",
-      reusable: false,
-      writeRecord: true,
-    });
-
     let startedServer: MockLocalSharedServer | undefined;
     let launcherCalls = 0;
 
@@ -548,7 +550,7 @@ describe("startMcpConnectBridge (thin STDIO <-> local-shared HTTP /mcp bridge)",
           customHome: home,
           serverTag: "auto-started-shared",
           reusable: true,
-          writeRecord: false, // 由 ensureServerStartedWithLock 原子写入
+          writeRecord: false, // 旧式回调只返回记录，由 ensureServerStartedWithLock 在磁盘无记录时登记
         });
         return startedServer.record;
       },
@@ -558,15 +560,137 @@ describe("startMcpConnectBridge (thin STDIO <-> local-shared HTTP /mcp bridge)",
       assert.equal(launcherCalls, 1);
       assert.ok(startedServer);
       assert.equal(bridge.getRecord()?.instanceId, startedServer!.record.instanceId);
-      assert.notEqual(
-        bridge.getRecord()?.instanceId,
-        isolatedServer.record.instanceId
-      );
+      assert.equal((await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }))?.instanceId, startedServer!.record.instanceId);
     } finally {
       await bridge.close();
       await startedServer?.stop();
-      await isolatedServer.stop();
     }
+  });
+
+  it("refuses to start a second instance when the name is held by a non-reusable, draining or corrupt record", async () => {
+    const home = makeTempDir("ad-bridge-refuse-");
+    let launcherCalls = 0;
+    const startServer = async () => {
+      launcherCalls += 1;
+      throw new Error("must not start");
+    };
+    const launch = () => {
+      const ide = new FakeIdeStdioClient();
+      return startMcpConnectBridge({
+        customHome: home,
+        stdin: ide.stdin,
+        stdout: ide.stdout,
+        stderr: ide.stderr,
+        handleProcessSignals: false,
+        startServer,
+      });
+    };
+
+    // 1. 同名不可复用实例：不得复用、不得覆盖、不得启动
+    const isolated = await startMockLocalSharedServer({
+      customHome: home,
+      serverTag: "isolated-non-reusable",
+      reusable: false,
+      writeRecord: true,
+    });
+    await assert.rejects(launch(), (err: any) => err?.code === "STORAGE_BUSY" && err?.details?.reason === "not_reusable");
+    assert.equal((await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }))?.instanceId, isolated.record.instanceId);
+    await isolated.stop();
+
+    // 2. 损坏记录：保留原样并拒绝
+    const recordPath = join(home, ".actiondock", "servers", `${LOCAL_SHARED_SERVER_NAME}.json`);
+    mkdirSync(dirname(recordPath), { recursive: true });
+    writeFileSync(recordPath, "{broken");
+    await assert.rejects(launch(), (err: any) => err?.code === "SERVER_ERROR" && err?.details?.reason === "record_corrupt");
+    assert.equal(readFileSync(recordPath, "utf-8"), "{broken");
+    rmSync(recordPath, { force: true });
+
+    // 3. 排空中的实例：拒绝启动，不抢占端口
+    const draining = await startMockLocalSharedServer({
+      customHome: home,
+      serverTag: "draining",
+      writeRecord: true,
+      readyStatus: 503,
+    });
+    await assert.rejects(launch(), (err: any) => err?.code === "SERVICE_CLOSED" && err?.details?.reason === "draining");
+    assert.equal((await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }))?.instanceId, draining.record.instanceId);
+    await draining.stop();
+
+    assert.equal(launcherCalls, 0);
+  });
+
+  it("uses an injected resolveTarget callback instead of the built-in discovery, lock and launcher", async () => {
+    const home = makeTempDir("ad-bridge-injected-");
+    const server = await startMockLocalSharedServer({ customHome: home, serverTag: "injected", writeRecord: false });
+    let launcherCalls = 0;
+    const resolveCalls: Array<{ record: ServerRegistryRecord; reused: boolean }> = [];
+    const ide = new FakeIdeStdioClient();
+    const bridge = await startMcpConnectBridge({
+      customHome: home,
+      stdin: ide.stdin,
+      stdout: ide.stdout,
+      stderr: ide.stderr,
+      handleProcessSignals: false,
+      startServer: async () => {
+        launcherCalls += 1;
+        throw new Error("must not start");
+      },
+      resolveTarget: async () => {
+        const resolved = { record: server.record, reused: true };
+        resolveCalls.push(resolved);
+        return resolved;
+      },
+    });
+    try {
+      assert.equal(bridge.getRecord()?.instanceId, server.record.instanceId);
+      assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "injected resolver must not touch the registry");
+      const initRes = await ide.request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+      assert.ok(initRes.result?.protocolVersion);
+      assert.equal(resolveCalls.length, 1);
+      assert.equal(launcherCalls, 0);
+    } finally {
+      await bridge.close();
+      await server.stop();
+    }
+  });
+
+  it("cancelling the start wait rejects the bridge while the launched instance still registers and releases the lock", async () => {
+    const home = makeTempDir("ad-bridge-cancel-");
+    const controller = new AbortController();
+    let started: MockLocalSharedServer | undefined;
+    let enterLaunch!: () => void;
+    const launched = new Promise<void>((resolve) => { enterLaunch = resolve; });
+    const ide = new FakeIdeStdioClient();
+    const startTask = startMcpConnectBridge({
+      customHome: home,
+      stdin: ide.stdin,
+      stdout: ide.stdout,
+      stderr: ide.stderr,
+      handleProcessSignals: false,
+      signal: controller.signal,
+      lockOptions: { acquireTimeoutMs: 5_000, retryDelayMs: 10 },
+      startServer: async () => {
+        enterLaunch();
+        await delay(150);
+        started = await startMockLocalSharedServer({ customHome: home, serverTag: "late-start", writeRecord: true });
+        return started.record;
+      },
+    });
+    await launched;
+    const cancelAt = Date.now();
+    controller.abort();
+    await assert.rejects(startTask, (err: Error) => err.name === "AbortError");
+    assert.ok(Date.now() - cancelAt < 120, "cancellation must not wait for the startup task");
+
+    // 启动任务继续完成并登记；锁在其结束后释放
+    const deadline = Date.now() + 5_000;
+    while (!started && Date.now() < deadline) await delay(10);
+    assert.ok(started);
+    const lockPath = join(home, ".actiondock", "servers", `${LOCAL_SHARED_SERVER_NAME}.lock`);
+    while (existsSync(lockPath) && Date.now() < deadline) await delay(10);
+    assert.equal(existsSync(lockPath), false);
+    assert.equal((await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }))?.instanceId, started!.record.instanceId);
+    await started!.stop();
   });
 
   it("transparently reconnects unsent requests on local-shared restart (new port/token), replays initialize + logging/setLevel, and emits list_changed notifications", async () => {

@@ -5,6 +5,7 @@ import type { CliContext } from "../../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
+  resolvedTargetSuffix,
   withService,
 } from "../../utils";
 
@@ -18,7 +19,8 @@ export function registerRunsCancelCommand(runsCmd: Command, context?: CliContext
   applyTargetOptions(
     runsCmd
       .command("cancel <id>")
-      .description("Cancel a running action execution on a remote server")
+      .description("Cancel a running action execution on a remote server or the local shared instance")
+      .option("--shared", "Send the cancellation to the existing local shared instance (never starts or upgrades it)")
   )
     .option("-r, --reason <reason>", "Reason for cancellation")
     .option("--json", "Output as JSON")
@@ -31,14 +33,14 @@ export function registerRunsCancelCommand(runsCmd: Command, context?: CliContext
       await withService(
         options,
         context,
-        async (service) => {
+        async (service, resolved) => {
           const result = await service.runs.cancel(id, options.reason);
           const isErrorOutcome = result.outcome === "not_found" || result.outcome === "not_owner";
           renderResult(result, {
             json: options.json,
             humanFormatter: () => {
               if (result.outcome === "not_found") {
-                return `Error: Run record '${id}' not found on remote server.`;
+                return `Error: Run record '${id}' not found ${resolvedTargetSuffix(resolved)}.`;
               }
               if (result.outcome === "not_owner") {
                 return `Error: Cannot cancel run '${id}': not the owner.`;

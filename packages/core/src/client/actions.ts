@@ -1,5 +1,6 @@
 import type { ExecutionResult, JsonValue, RunStatus } from "@actiondock/sdk";
 import { ACTION_CANCELLED, INVALID_ARGUMENT, NETWORK_ERROR, REMOTE_REQUEST_FAILED, SERVICE_RESULT_UNKNOWN, UNAUTHORIZED } from "../errors";
+import type { SharedExecutionTarget } from "../service/types";
 import { sanitizeStringWithToken, sanitizeUrlForLog } from "../security/sanitize";
 import { isTerminalRunStatus } from "../storage/types";
 import { scheduleDeadline } from "../utils/deadline-timer";
@@ -33,6 +34,8 @@ export interface RemoteExecuteOptions extends RemoteClientRequestOptions {
   requestId?: string;
   /** 是否异步触发（202 Accepted 立即返回 runId） */
   async?: boolean;
+  /** 共享执行目标校验结构；仅回环共享服务消费，原样放入请求体顶层 */
+  sharedTarget?: SharedExecutionTarget;
 }
 
 /**
@@ -96,6 +99,7 @@ export async function executeRemoteAction<T = unknown>(
   let allowInsecureHttp: boolean | undefined;
   let insecure: boolean | undefined;
   let dispatcher: unknown;
+  let sharedTarget: SharedExecutionTarget | undefined;
 
   if (configOverridesOrOptions && typeof configOverridesOrOptions === "object") {
     if (
@@ -107,7 +111,8 @@ export async function executeRemoteAction<T = unknown>(
       "configOverrides" in configOverridesOrOptions ||
       "allowInsecureHttp" in configOverridesOrOptions ||
       "insecure" in configOverridesOrOptions ||
-      "dispatcher" in configOverridesOrOptions
+      "dispatcher" in configOverridesOrOptions ||
+      "sharedTarget" in configOverridesOrOptions
     ) {
       const opts = configOverridesOrOptions as RemoteExecuteOptions;
       configOverrides = opts.configOverrides;
@@ -119,6 +124,7 @@ export async function executeRemoteAction<T = unknown>(
       allowInsecureHttp = opts.allowInsecureHttp;
       insecure = opts.insecure;
       dispatcher = opts.dispatcher;
+      sharedTarget = opts.sharedTarget;
     } else {
       configOverrides = configOverridesOrOptions as Record<string, unknown>;
     }
@@ -174,6 +180,7 @@ export async function executeRemoteAction<T = unknown>(
           input,
           config: configOverrides,
           execution: Object.keys(executionPayload).length > 0 ? executionPayload : undefined,
+          ...(sharedTarget ? { sharedTarget } : {}),
         }),
         signal: controller.signal,
         // 自动跟随 307/308 会再次提交 POST。
