@@ -243,7 +243,7 @@ describe("PackagesReloader 按需加载（lazyLoad）", () => {
       const failed = await registry.getRuntime("pkg.broken")!.runAction("run", {});
       assert.equal(failed.ok, false);
       assert.equal(failed.error.code, "ACTION_LOAD_FAILED");
-      assert.equal(failed.error.details.packageId, "pkg.broken");
+      assert.equal((failed as any).error.details.packageId, "pkg.broken");
       assert.equal(reloader.getDiagnostic("pkg.broken")?.stage, "preflight");
       assert.deepEqual(reloader.listPendingPackageIds(), ["pkg.broken", "pkg.healthy"]);
       // 预检失败只影响该包：兄弟包照常按需加载
@@ -363,9 +363,10 @@ export default { async run() { return { id: "pkg.upgrade", v: "1.1.0" }; } };`
       const missing = await registry.getRuntime("pkg.deps")!.runAction("run", {});
       assert.equal(missing.ok, false);
       assert.equal(missing.error.code, "DEPENDENCIES_NOT_READY");
-      assert.equal(missing.error.details.packageId, "pkg.deps");
-      assert.equal(missing.error.details.phase, "load");
-      assert.match(String(missing.error.hint ?? missing.error.details.hint), /npm install|bun install/);
+      const missingDetails = (missing as any).error.details;
+      assert.equal(missingDetails.packageId, "pkg.deps");
+      assert.equal(missingDetails.phase, "load");
+      assert.match(String(missingDetails.hint), /npm install|bun install/);
       assert.equal(existsSync(deps.marker), false, "依赖未就绪不得导入模块");
       assert.equal(existsSync(join(deps.dir, "node_modules")), false, "共享路径不安装依赖");
       assert.equal(reloader.getDiagnostic("pkg.deps")?.stage, "load");
@@ -373,7 +374,7 @@ export default { async run() { return { id: "pkg.upgrade", v: "1.1.0" }; } };`
       const pending = await registry.getRuntime("pkg.tx")!.runAction("run", {});
       assert.equal(pending.ok, false);
       assert.equal(pending.error.code, "PROJECT_RECOVERY_REQUIRED");
-      assert.equal(pending.error.details.packageId, "pkg.tx");
+      assert.equal((pending as any).error.details.packageId, "pkg.tx");
       assert.equal(existsSync(tx.marker), false);
       // 事务仍为待恢复：服务不代为恢复
       assert.equal(JSON.parse(readFileSync(join(tx.dir, ".actiondock", "transactions", "tx-1", "transaction.json"), "utf-8")).status, "pending");
@@ -528,6 +529,74 @@ export default { async run() { return { id: "pkg.gate", v: "1.2.0" }; } };`
       assert.equal(existsSync(pkg.marker), true);
       assert.deepEqual(reloader.listPendingPackageIds(), []);
     } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+});
+
+describe("共享执行入口与宿主排空协调", () => {
+  it("真实宿主下共享调用经入口受理；宿主排空后入口受理被拒绝且业务不执行", async () => {
+    const { createActionDockHost } = await import("../src/host/host");
+    const { startActionDockServer } = await import("../src/server/server");
+    const root = makeTempDir("ad-gate-drain-");
+    const home = makeTempDir("ad-gate-drain-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.drain", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+
+    const workerExecutor = new WorkerPackageExecutor();
+    const host = await createActionDockHost({
+      autoLoadCurrentProject: false,
+      scanLinkedPackages: false,
+      inMemory: true,
+      customHome: home,
+      workerExecutor,
+      loadUpstreams: false,
+    });
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry: host as any,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+    });
+    const server = await startActionDockServer({
+      service: host,
+      hostname: "127.0.0.1",
+      port: 0,
+      instanceId: "inst-drain",
+      packageAllowlist: ["*"],
+      sharedExecution: reloader.createSharedExecutionGate("inst-drain"),
+    });
+    try {
+      await reloader.start();
+      const target = targetFor("inst-drain", pkg.dir);
+      const post = (body: unknown) =>
+        fetch(`${server.url}/api/v2/packages/pkg.drain/actions/run/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      assert.equal(existsSync(pkg.marker), false, "启动与登记不加载模块");
+      const ok = await post({ input: {}, sharedTarget: target });
+      assert.equal(ok.status, 200);
+      assert.equal((await ok.json()).ok, true);
+      assert.equal(existsSync(pkg.marker), true);
+      assert.deepEqual(reloader.listPendingPackageIds(), []);
+
+      // 宿主进入排空：路由与入口都以 SERVICE_CLOSED 拒绝，业务不再执行
+      const drain = host.beginDrain();
+      const draining = await post({ input: {}, sharedTarget: target });
+      assert.equal(draining.status, 503);
+      const drainingBody = await draining.json();
+      assert.equal(drainingBody.error.code, "SERVICE_CLOSED");
+      assert.equal(drainingBody.runId, "");
+      void drain;
+    } finally {
+      await server.stop();
       await reloader.close();
       await workerExecutor.close();
     }

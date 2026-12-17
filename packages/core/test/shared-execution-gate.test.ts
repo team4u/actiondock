@@ -111,6 +111,36 @@ describe("共享执行目标单一事实源", () => {
   });
 });
 
+describe("本地宿主对 sharedTarget 的边界", () => {
+  it("本地执行无法核对来源，携带 sharedTarget 时显式拒绝而不静默忽略", async () => {
+    const host = await createMemoryHost([{ id: "pkg.shared", actions: { ping: defineAction({ run: () => ({ ok: true }) }) } }]);
+    try {
+      await assert.rejects(
+        () => host.execution.run("pkg.shared/ping", {}, { sharedTarget: {
+          instanceId: "inst-1",
+          packageId: "pkg.shared",
+          version: "1.0.0",
+          manifestDigest: `sha256-${"a".repeat(64)}`,
+          sourceDigest: `sha256-${"b".repeat(64)}`,
+        } }),
+        (err: any) => err?.code === "INVALID_ARGUMENT" && /only accepted by the remote shared service/.test(err.message)
+      );
+      await assert.rejects(
+        () => host.execution.start("pkg.shared/ping", {}, { sharedTarget: {
+          instanceId: "inst-1",
+          packageId: "pkg.shared",
+          version: "1.0.0",
+          manifestDigest: `sha256-${"a".repeat(64)}`,
+          sourceDigest: `sha256-${"b".repeat(64)}`,
+        } }),
+        (err: any) => err?.code === "INVALID_ARGUMENT"
+      );
+    } finally {
+      await host.close();
+    }
+  });
+});
+
 describe("REST 共享执行目标受理", () => {
   let executions: number;
   let host: any;

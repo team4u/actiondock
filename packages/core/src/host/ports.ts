@@ -6,6 +6,7 @@ import type {
   RunRecord,
 } from "@actiondock/sdk";
 import { parseActionRef } from "../catalog/resolve-action";
+import { ActionDockError, INVALID_ARGUMENT } from "../errors";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import type { CancelResult, ExecutionTicket } from "../execution/types";
 import type { RunOptions } from "../invocation/types";
@@ -51,13 +52,23 @@ export function createDiscoveryPort(
   };
 }
 
-/** 构造受信任的执行参数：在首个 await 前快照来源、等待就绪、解析引用并按白名单清洗 RunOptions。 */
+/**
+ * 构造受信任的执行参数：在首个 await 前快照来源、等待就绪、解析引用并按白名单清洗 RunOptions。
+ * 共享执行目标只能由回环共享服务的 REST 入口校验，本地宿主无法核对来源，显式拒绝而非静默忽略。
+ */
 async function prepareExecution(
   ensureReady: () => Promise<void>,
   ref: ActionRef | string,
   input: unknown,
   opts?: RunOptions
 ): Promise<[ActionRef, JsonValue, RunOptions]> {
+  if (opts?.sharedTarget !== undefined) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      "sharedTarget is only accepted by the remote shared service execution port; local host execution cannot validate a shared target",
+      { option: "sharedTarget" }
+    );
+  }
   const origin = snapshotRunOrigin(opts?.origin);
   await ensureReady();
   const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
