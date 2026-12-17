@@ -1,6 +1,4 @@
-import { ActionDockError } from "@actiondock/core";
 import { LOCAL_SHARED_SERVER_NAME, resolveDirectoryPackagesAsync } from "@actiondock/core/server";
-import { UPSTREAM_UNAVAILABLE } from "@actiondock/core/upstream";
 import type { McpConnectBridgeOptions } from "@actiondock/mcp";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, wrapAsExecutionError } from "../errors";

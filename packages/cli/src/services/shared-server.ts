@@ -16,7 +16,7 @@ import {
   type ServerStartupLockOptions,
   type SharedServerProbe,
 } from "@actiondock/core/server";
-import { SERVICE_CLOSED, UPSTREAM_UNAVAILABLE } from "@actiondock/core/upstream";
+import { SERVICE_CLOSED, SERVICE_RESULT_UNKNOWN, UPSTREAM_UNAVAILABLE } from "@actiondock/core/upstream";
 import { alignSharedServer, resolveCliEntrypoint } from "./server-restart";
 
 /**
@@ -249,7 +249,7 @@ async function confirmAlignedReplacement(
   const probe = await probeSharedServer(name, probeOptions(request));
   if (probe.state !== "ready" || probe.record.instanceId !== replacement.instanceId) {
     throw new ActionDockError(
-      UPSTREAM_UNAVAILABLE,
+      SERVICE_RESULT_UNKNOWN,
       `Could not confirm the shared server switch to the replacement instance '${replacement.instanceId}'`,
       { name, reason: "alignment_unconfirmed", instanceId: replacement.instanceId, pid: replacement.pid, phase: "control" },
       undefined,
