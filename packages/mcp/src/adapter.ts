@@ -7,6 +7,7 @@ import {
   NOT_FOUND,
   PACKAGE_NOT_ALLOWED,
   type ActionDockService,
+  type RunOptions,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
 import {
@@ -40,6 +41,18 @@ import {
 import { resolveExecutionTimeout } from "./execution-mode";
 import { toMcpSchema } from "./schemas";
 import { resolveService } from "./service-resolver";
+import {
+  describeSessionArgument,
+  flatToolInputSchema,
+  readActionSessionRole,
+  resolveFlatSessionBinding,
+  resolveGatewaySessionArgument,
+  sessionRoleSignature,
+  splitSessionArgument,
+  type AdapterRejection,
+  type FlatSessionBinding,
+  type SessionRoleRead,
+} from "./session-argument";
 import { mapAndFilterActions, splitActionRef } from "./tool-mapper";
 import type { ActionDockMcpOptions, McpExposureMode } from "./types";
 
@@ -274,6 +287,30 @@ function gatewayErrorResult(code: string, message: string): CallToolResult {
   };
 }
 
+/**
+ * 适配层拒绝：派发前返回带 phase 与 reason 的结构化错误，无 runId，
+ * 与宿主返回的运行错误可辨识区分。
+ */
+function adapterRejectionResult(rejection: AdapterRejection): CallToolResult {
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          ok: false,
+          error: {
+            code: rejection.code,
+            message: rejection.message,
+            details: rejection.details,
+            hint: rejection.hint,
+          },
+        }),
+      },
+    ],
+  };
+}
+
 function encodeCursor(offset: number): string {
   return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64url");
 }
@@ -376,7 +413,8 @@ export type ActionDockMcpServer = McpServer & {
 
 function toolSignature(
   action: ActionSummary,
-  description: string | undefined
+  description: string | undefined,
+  sessionRole: SessionRoleRead
 ): string {
   return JSON.stringify({
     id: action.id,
@@ -384,6 +422,8 @@ function toolSignature(
     description: description ?? null,
     inputSchema: action.inputSchema ?? null,
     outputSchema: action.outputSchema ?? null,
+    // 会话角色决定保留参数的合并与拆出，变化时必须更新对外 Schema 与回调
+    sessionRole: sessionRoleSignature(sessionRole),
   });
 }
 
@@ -458,14 +498,22 @@ export async function createActionDockMcpServer(
     packageId: string | undefined,
     input: unknown,
     ctx: ToolCallbackContext | undefined,
-    explicitTimeoutMs?: number
+    dispatch: { explicitTimeoutMs?: number; sessionId?: string } = {}
   ): Promise<CallToolResult> => {
     const signal = extractCancelSignal(ctx);
     const effectiveTimeoutMs =
-      typeof explicitTimeoutMs === "number" && explicitTimeoutMs > 0
-        ? explicitTimeoutMs
+      typeof dispatch.explicitTimeoutMs === "number" && dispatch.explicitTimeoutMs > 0
+        ? dispatch.explicitTimeoutMs
         : resolveExecutionTimeout(options, ctx);
     const requestId = randomUUID();
+    // 会话引用只随执行选项交给宿主定位原代次，不进入业务 input；普通动作不携带该字段
+    const executionOptions: RunOptions = {
+      signal,
+      timeoutMs: effectiveTimeoutMs,
+      origin: options.origin,
+      requestId,
+      ...(dispatch.sessionId !== undefined ? { sessionId: dispatch.sessionId } : {}),
+    };
 
     const bridgeSession: BridgeSession = {
       requestId,
@@ -494,12 +542,7 @@ export async function createActionDockMcpServer(
       );
 
       if ((hasProgressToken || hasLogging) && canStreamEvents) {
-        const ticket = await service.execution.start(actionRef, input as JsonValue, {
-          signal,
-          timeoutMs: effectiveTimeoutMs,
-          origin: options.origin,
-          requestId,
-        });
+        const ticket = await service.execution.start(actionRef, input as JsonValue, executionOptions);
 
         const eventAbort = new AbortController();
         const onOuterAbort = () => {
@@ -596,12 +639,7 @@ export async function createActionDockMcpServer(
         }
       }
 
-      const result = await service.execution.run(actionRef, input as JsonValue, {
-        signal,
-        timeoutMs: effectiveTimeoutMs,
-        origin: options.origin,
-        requestId,
-      });
+      const result = await service.execution.run(actionRef, input as JsonValue, executionOptions);
       return toMcpResult(result);
     });
   };
@@ -615,15 +653,31 @@ export async function createActionDockMcpServer(
   const resourceHandleView = new Map<string, RegisteredResource>();
   const promptHandleView = new Map<string, RegisteredPrompt>();
 
-  const buildFlatToolCallback = (action: ActionSummary) => {
+  /**
+   * flat 工具回调：use 与 close 在业务 input 校验前拆出保留的 sessionId 并随执行选项下发，
+   * open 与普通动作不接会话参数；声明非法或 Schema 无法合并时调用即明确拒绝。
+   */
+  const buildFlatToolCallback = (action: ActionSummary, binding: FlatSessionBinding) => {
     const resolved = resolveActionPackageAndId(action);
-    return async (input: unknown, ctx: ServerContext) =>
-      executeActionForMcp(
+    return async (input: unknown, ctx: ServerContext) => {
+      if (binding.kind === "rejected") {
+        return adapterRejectionResult(binding.rejection);
+      }
+      if (binding.kind !== "session") {
+        return executeActionForMcp(action.id, resolved.packageId, input, ctx as unknown as ToolCallbackContext);
+      }
+      const split = splitSessionArgument(input, resolved.qualifiedRef, binding.role);
+      if (!split.ok) {
+        return adapterRejectionResult(split.rejection);
+      }
+      return executeActionForMcp(
         action.id,
         resolved.packageId,
-        input,
-        ctx as unknown as ToolCallbackContext
+        split.input,
+        ctx as unknown as ToolCallbackContext,
+        { sessionId: split.sessionId }
       );
+    };
   };
 
   const registerGatewayMetaTools = () => {
@@ -769,11 +823,14 @@ export async function createActionDockMcpServer(
 
         const pageActions = matchedActions.slice(offset, offset + limit).map((act) => {
           const ref = resolveActionPackageAndId(act);
+          const sessionRole = readActionSessionRole(act);
           return {
             action: ref.qualifiedRef,
             id: act.id,
             ...(ref.packageId ? { packageId: ref.packageId } : {}),
             ...(act.description ? { description: act.description } : {}),
+            // 仅有效角色进入检索结果，非法声明由 describe 与 run_action 明确报告
+            ...(sessionRole.kind === "role" ? { session: sessionRole.role } : {}),
           };
         });
         const nextCursor =
@@ -879,7 +936,12 @@ export async function createActionDockMcpServer(
           );
         }
 
-        const payload = spec as unknown as Record<string, unknown>;
+        // 会话参数用法提示只描述 MCP 调用层如何传递 sessionId，角色本身仍由规范中的声明字段表达
+        const sessionHint = describeSessionArgument(readActionSessionRole(target));
+        const payload: Record<string, unknown> = {
+          ...(spec as unknown as Record<string, unknown>),
+          ...(sessionHint ? { sessionArgument: sessionHint } : {}),
+        };
         return {
           content: [{ type: "text", text: JSON.stringify(payload) }],
           structuredContent: payload,
@@ -887,12 +949,13 @@ export async function createActionDockMcpServer(
       }
     );
 
-    // 3. run_action：按完全限定引用执行目标动作，支持实时进度/日志推送与多模态原生透传
+    // 3. run_action：按完全限定引用执行目标动作，支持实时进度/日志推送与多模态原生透传；
+    //    会话动作经独立 sessionId 参数定位既有会话，业务 input 原样透传
     const runHandle = server.registerTool(
       "run_action",
       {
         description:
-          "Execute an authorized action by fully qualified reference (packageId/actionId) with progress, logging, and native multimodal content passthrough.",
+          "Execute an authorized action by fully qualified reference (packageId/actionId) with progress, logging, and native multimodal content passthrough. Pass the independent 'sessionId' argument only for actions whose session role is 'use' or 'close'; 'open' and ordinary actions must omit it.",
         inputSchema: toMcpSchema({
           type: "object",
           properties: {
@@ -901,7 +964,12 @@ export async function createActionDockMcpServer(
               description: "Fully qualified action reference (packageId/actionId)",
             },
             input: {
-              description: "Action input payload",
+              description: "Action input payload (business input only; the session reference is never part of it)",
+            },
+            sessionId: {
+              type: "string",
+              description:
+                "Session reference for actions with session role 'use' or 'close' (returned as data.sessionId by the open action). Required for them and must be omitted otherwise.",
             },
             timeoutMs: {
               type: "integer",
@@ -988,12 +1056,22 @@ export async function createActionDockMcpServer(
             ? args.timeoutMs
             : undefined;
 
+        // 会话参数按目标角色要求或拒绝，在派发前完成；业务 input 不因会话参数而改变
+        const sessionArgument = resolveGatewaySessionArgument(
+          args,
+          resolveActionPackageAndId(targetAction).qualifiedRef,
+          readActionSessionRole(targetAction)
+        );
+        if (!sessionArgument.ok) {
+          return adapterRejectionResult(sessionArgument.rejection);
+        }
+
         return executeActionForMcp(
           targetAction.id,
           resolvedPkgId,
           args.input,
           ctx as unknown as ToolCallbackContext,
-          explicitTimeoutMs
+          { explicitTimeoutMs, sessionId: sessionArgument.sessionId }
         );
       }
     );
@@ -1088,32 +1166,36 @@ export async function createActionDockMcpServer(
 
     for (const [toolName, mapped] of nextByName.entries()) {
       const { action, description } = mapped;
-      const sig = toolSignature(action, description);
+      const sessionRole = readActionSessionRole(action);
+      const sig = toolSignature(action, description, sessionRole);
       const existing = toolEntries.get(toolName);
       if (!existing) {
+        // 仅 use 与 close 合并保留的 sessionId；其余绑定一律保持业务 Schema 原样
+        const binding = resolveFlatSessionBinding(action, sessionRole);
         const handle = server.registerTool(
           toolName,
           {
             description,
-            inputSchema: toMcpSchema(action.inputSchema),
+            inputSchema: toMcpSchema(flatToolInputSchema(action, binding)),
             outputSchema: action.outputSchema
               ? toMcpSchema(action.outputSchema)
               : undefined,
           },
-          buildFlatToolCallback(action)
+          buildFlatToolCallback(action, binding)
         );
         toolEntries.set(toolName, { handle, signature: sig });
         toolHandleView.set(toolName, handle);
         changed = true;
       } else if (existing.signature !== sig) {
+        const binding = resolveFlatSessionBinding(action, sessionRole);
         // SDK 2.0.0 RegisteredTool.update 入参模式字段名为 paramsSchema（非 inputSchema）
         existing.handle.update({
           description,
-          paramsSchema: toMcpSchema(action.inputSchema),
+          paramsSchema: toMcpSchema(flatToolInputSchema(action, binding)),
           outputSchema: action.outputSchema
             ? toMcpSchema(action.outputSchema)
             : undefined,
-          callback: buildFlatToolCallback(action),
+          callback: buildFlatToolCallback(action, binding),
         });
         existing.signature = sig;
         changed = true;
