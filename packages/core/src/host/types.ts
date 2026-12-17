@@ -126,6 +126,13 @@ export interface ActionDockHostOptions {
   workerExecutor?: WorkerPackageExecutor;
   /** 显式工程或工作区目录列表（经 resolveDirectoryPackagesAsync 展开并校验 PACKAGE_ID_CONFLICT） */
   projectDirs?: string[];
+  /**
+   * 是否以持久宿主身份承载动作：宿主在当前调用结束后继续承载后续请求。
+   * 可信开关，只由装配宿主的代码按真实生命周期注入，不接受请求方自报；缺省为 false，即一次性执行入口。
+   * 有效执行策略为 required 的动作只能由持久宿主执行，一次性宿主在依赖准备与业务代码之前
+   * 以 CAPABILITY_UNAVAILABLE 拒绝；direct 与 prefer 不受影响。
+   */
+  persistentHost?: boolean;
 }
 
 /**
