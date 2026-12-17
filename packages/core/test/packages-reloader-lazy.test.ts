@@ -447,7 +447,8 @@ describe("PackagesReloader 共享执行校验入口", () => {
         }, runInDispatch)
       );
       assert.equal(wrongSource.code, "PACKAGE_ID_CONFLICT");
-      assert.equal(wrongSource.details.registeredPath, realpathSync(pkg.dir));
+      assert.equal(wrongSource.details.registeredPath, undefined, "不回传服务端登记路径");
+      assert.equal(wrongSource.details.registeredSourceDigest, computeSourceDigest(realpathSync(pkg.dir)));
       assert.equal(existsSync(pkg.marker), false, "校验失败不得加载或执行");
       assert.equal(dispatched, 0);
 

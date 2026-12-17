@@ -1589,6 +1589,7 @@ export class PackagesReloader {
     // 注册来源：只接受本机注册表已登记的唯一来源，摘要不同即拒绝，不改投其他目录
     const registeredDigest = computeSourceDigest(state.realPath);
     if (registeredDigest !== target.sourceDigest) {
+      // 不回传服务端登记路径（与 /api/v2/info 默认隐藏 packageRoot 的口径一致），只给摘要比对与排查指引
       throw new ActionDockError(
         PACKAGE_ID_CONFLICT,
         `Package '${packageId}' is registered from a different source on this shared service; refusing to execute the requested implementation`,
@@ -1596,7 +1597,6 @@ export class PackagesReloader {
           phase: "control",
           packageId,
           actionId,
-          registeredPath: state.realPath,
           registeredSourceDigest: registeredDigest,
           requestedSourceDigest: target.sourceDigest,
         },
@@ -1662,7 +1662,7 @@ export class PackagesReloader {
       throw new ActionDockError(
         err?.code || "MANIFEST_LOAD_FAILED",
         `Manifest for package '${packageId}' can no longer be read: ${err?.message || String(err)}`,
-        { phase: "control", packageId, path: state.packageRoot },
+        { phase: "control", packageId },
         undefined,
         "Restore a valid actiondock.json or run 'ad serve reload --package <package-id>' after fixing the package."
       );
