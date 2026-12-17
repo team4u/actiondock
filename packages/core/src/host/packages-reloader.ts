@@ -267,7 +267,10 @@ interface ManagedPackageState {
   /** 按需加载包尚未完成首次加载（无 Worker 代次） */
   pendingLoad: boolean;
   /** 有租约时延期换代的待更新信息；租约归零后自动重试 */
-  pendingUpdate?: { version: string; manifestDigest: string };
+  pendingUpdate?: Pick<DiscoveredPackageDir, "version" | "manifestDigest" | "playbooksDigest" | "realPath"> & {
+    retryOnLeaseRelease: boolean;
+    failed?: true;
+  };
   /** 登记时读取的清单快照（按需加载时预检使用） */
   projectConfig: ProjectConfig;
   version: string;
@@ -680,16 +683,20 @@ export class PackagesReloader {
   }
 
   /**
-   * 租约计数变化后复核延期换代：待更新包的当前代次不再持有有效或清理中租约时，在换代队列内重试换代替换。
-   * 由宿主在租约表 onChange 时调用，重复调用安全。
+   * 只在使换代延期的租约归零时入队一次。租约表也会通知封禁原因变化，这些通知不能重复安排换代。
    */
   onLeasesSettled(summary: LeaseSummaryView): void {
     if (this.closed) return;
     for (const state of this.managed.values()) {
-      if (!state.pendingUpdate || state.pendingLoad) continue;
-      if (this.heldLeases(summary, state) > 0) continue;
+      const update = state.pendingUpdate;
+      if (!update?.retryOnLeaseRelease || this.heldLeases(summary, state) > 0) continue;
+      update.retryOnLeaseRelease = false;
       const packageId = state.packageId;
-      void this.enqueueOp(() => this.reloadSinglePackageInternal(packageId, true)).catch((err) => {
+      void this.enqueueOp(async () => {
+        if (!this.closed && this.managed.get(packageId)?.pendingUpdate === update) {
+          await this.reloadSinglePackageInternal(packageId, true);
+        }
+      }).catch((err) => {
         this.options.onError?.(err instanceof Error ? err : new Error(String(err)), { packageId });
       });
     }
@@ -1205,6 +1212,13 @@ export class PackagesReloader {
         continue;
       }
 
+      if (args.onlyIfManifestChanged && this.isFailedPendingUpdate(prev, pkg)) {
+        const diagnostic = this.diagnostics.get(pkg.packageId);
+        if (diagnostic) summary.failed.push(diagnostic);
+        summary.unchanged.push(pkg.packageId);
+        continue;
+      }
+
       const result = await this.activateAndSwapPackage(pkg, prev);
       if (result.ok) {
         summary.reloaded.push(pkg.packageId);
@@ -1212,7 +1226,7 @@ export class PackagesReloader {
         summary.deferred.push(pkg.packageId);
         summary.unchanged.push(pkg.packageId);
       } else {
-        // 失败时保留待更新记录与封禁：磁盘版本仍未生效，待修复后由巡检或租约归零重试
+        // 失败时保留诊断，待修复后重新发现清单变动或显式重载
         summary.failed.push(result.diagnostic);
         summary.unchanged.push(pkg.packageId);
       }
@@ -1338,7 +1352,13 @@ export class PackagesReloader {
     this.diagnostics.delete(prev.packageRoot);
   }
 
-  /** 清除待更新记录并解除对该代次的封禁（换代成功、失败或磁盘回到已加载版本时调用）。 */
+  private isFailedPendingUpdate(state: ManagedPackageState, pkg: DiscoveredPackageDir): boolean {
+    const update = state.pendingUpdate;
+    return update?.failed === true && update.manifestDigest === pkg.manifestDigest &&
+      update.playbooksDigest === pkg.playbooksDigest && update.realPath === pkg.realPath;
+  }
+
+  /** 清除待更新记录并解除对该代次的封禁。 */
   private clearPendingUpdate(state: ManagedPackageState): void {
     if (!state.pendingUpdate) return;
     state.pendingUpdate = undefined;
@@ -1361,18 +1381,20 @@ export class PackagesReloader {
 
     if (prev && this.leases) {
       const identity = this.identityOf(prev);
+      const { version, manifestDigest, playbooksDigest, realPath } = pkg;
       if (this.heldLeases(this.leases.summary(), prev) > 0) {
         // 同步封禁新增租约：旧会话可继续或关闭，待租约归零后再换代
+        prev.pendingUpdate = { version, manifestDigest, playbooksDigest, realPath, retryOnLeaseRelease: true };
         this.leases.suspendAcquisition(identity, "package-update-pending");
-        prev.pendingUpdate = { version: pkg.version, manifestDigest: pkg.manifestDigest };
         return { ok: false, deferred: true };
       }
       // 无租约：预检 await 之前同步封禁，杜绝预检期间新建租约
       this.leases.suspendAcquisition(identity, "package-update");
       const result = await this.swapLoadedGeneration(pkg, prev, identity);
       if (!result.ok && "diagnostic" in result) {
-        // 失败时若仍是待更新包（磁盘版本尚未生效）保持封禁，不再接受新租约；否则解除封禁
+        // 失败的待更新包保持封禁，等待显式重载或磁盘更新。
         if (prev.pendingUpdate) {
+          prev.pendingUpdate = { version, manifestDigest, playbooksDigest, realPath, retryOnLeaseRelease: false, failed: true };
           this.leases.suspendAcquisition(identity, "package-update-pending");
         } else {
           this.leases.resumeAcquisition(identity);
@@ -1843,7 +1865,9 @@ export class PackagesReloader {
         });
       } else {
         const hint = pending
-          ? `Version ${pending.version} is waiting for the active sessions on the loaded generation to close. Retry after the sessions are released, or keep using the loaded version ${state.version}; do not replay side-effecting calls.`
+          ? pending.failed
+            ? `Version ${pending.version} failed to load. Check 'ad serve status', then fix the package and run 'ad serve reload --package ${packageId}'.`
+            : `Version ${pending.version} is waiting for the active sessions on the loaded generation to close. Retry after the sessions are released, or keep using the loaded version ${state.version}; do not replay side-effecting calls.`
           : "Publishing a source skill requires bumping the package version; for development run 'ad serve reload --package <package-id>' or use a dedicated development service with --reload dev.";
         throw new ActionDockError(
         ACTION_PACKAGE_VERSION_CONFLICT,
@@ -1958,7 +1982,9 @@ export class PackagesReloader {
       );
     }
     // 刷新失败或因租约延期时已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝本次执行
-    await this.activateAndSwapPackage(pkg, state);
+    if (!this.isFailedPendingUpdate(state, pkg)) {
+      await this.activateAndSwapPackage(pkg, state);
+    }
     return this.managed.get(packageId) ?? state;
   }
 
