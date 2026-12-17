@@ -103,6 +103,16 @@ test("prepare 通过后、停机前才出现租约：切换安全取消并精确
     assert.equal(shutdowns, 0, "未停止旧实例");
     assert.equal(completed, 0, "未进入切换完成流程");
     assert.ok(logs.some((line) => line.includes("cancelled before shutdown") && line.includes("browser: 1 active")), logs.join("\n"));
+
+    // 取消后 pending 已清除：租约归零不会自动重放这次手动请求，实例继续存活；操作者可重新发起
+    blocks = [];
+    restarter.onRunsSettled();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(shutdowns, 0, "没有自动重放被取消的手动重启");
+    assert.equal(logs.length, 1, "没有再次进入切换流程");
+    const retried = await restarter.prepare({ instanceId: "inst-1", expectedVersion: CLI_VERSION, automatic: false });
+    assert.equal(typeof retried.activate, "function");
+    assert.equal(shutdowns, 0);
   } finally {
     rmSync(customHome, { recursive: true, force: true });
   }

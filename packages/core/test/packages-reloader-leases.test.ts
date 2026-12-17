@@ -445,6 +445,103 @@ describe("PackagesReloader 租约生命周期", () => {
     }
   });
 
+  it("待换代期间：请求摘要恰为待更新版本的续用经宿主前置校验后按已加载快照受理，其余仍按版本冲突拒绝", async () => {
+    const root = makeTempDir("ad-lease-continue-");
+    const home = makeTempDir("ad-lease-continue-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.continue", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+    });
+    const instanceId = "inst-continue";
+    try {
+      await reloader.start();
+      const runtime = registry.getRuntime("pkg.continue")!;
+      await runtime.runAction("run", {});
+      const identity = { packageInstanceId: runtime.identity.instanceId, generationId: reloader.getGenerationId("pkg.continue")! };
+      const loadedTarget = buildSharedExecutionTarget({ instanceId, manifest: loadProjectConfig(pkg.dir), realPath: pkg.dir });
+      leases.hold(identity.packageInstanceId, identity.generationId, 1);
+
+      publish(pkg.dir, { id: "pkg.continue", version: "2.0.0" });
+      const deferred = await reloader.reload("pkg.continue");
+      assert.deepEqual(deferred.deferred, ["pkg.continue"]);
+      const pendingTarget = buildSharedExecutionTarget({ instanceId, manifest: loadProjectConfig(pkg.dir), realPath: pkg.dir });
+      assert.equal(reloader.listPendingUpdates()[0]?.manifestDigest, pendingTarget.manifestDigest);
+
+      const prechecks: unknown[] = [];
+      let rejectNext: Error | undefined;
+      const origin = { channel: "http" as const, viewName: "default", authenticated: true };
+      const gate = reloader.createSharedExecutionGate(instanceId, {
+        validateSessionContinuation: (args) => {
+          prechecks.push(args);
+          if (rejectNext) throw rejectNext;
+        },
+      });
+      let dispatched = 0;
+      const dispatch = async (acceptance: SharedExecutionAcceptance) => {
+        dispatched += 1;
+        return `${acceptance.version}:${acceptance.generationId}`;
+      };
+
+      // 非会话动作：sessionId 自述缺失，仍按版本冲突拒绝
+      const plain = await expectRejection(gate.accept({ target: pendingTarget, packageId: "pkg.continue", actionId: "run" }, dispatch));
+      assert.equal(plain.code, "ACTION_PACKAGE_VERSION_CONFLICT");
+      assert.equal(prechecks.length, 0);
+
+      // 任意错误摘要：不是待更新版本，拒绝且不进入前置校验
+      const arbitrary = await expectRejection(
+        gate.accept({ target: { ...pendingTarget, manifestDigest: `sha256-${"e".repeat(64)}` }, packageId: "pkg.continue", actionId: "run", sessionId: "lease-1" }, dispatch)
+      );
+      assert.equal(arbitrary.code, "ACTION_PACKAGE_VERSION_CONFLICT");
+      assert.equal(prechecks.length, 0);
+
+      // 无效会话：宿主前置校验拒绝，业务不受理
+      rejectNext = new Error("session rejected by host");
+      const invalid = await expectRejection(
+        gate.accept({ target: pendingTarget, packageId: "pkg.continue", actionId: "run", sessionId: "lease-stale", origin }, dispatch)
+      );
+      assert.equal(invalid.message, "session rejected by host");
+      assert.equal(prechecks.length, 1);
+      assert.deepEqual(prechecks[0], { sessionId: "lease-stale", packageId: "pkg.continue", actionId: "run", origin });
+
+      // 有效续用：按已加载快照受理，代次与版本都是原代次，租约仍在、未换代替换
+      rejectNext = undefined;
+      const accepted = await gate.accept(
+        { target: pendingTarget, packageId: "pkg.continue", actionId: "run", sessionId: "lease-1", origin },
+        dispatch
+      );
+      assert.equal(accepted, `1.0.0:${identity.generationId}`);
+      assert.equal(dispatched, 1);
+      assert.equal(reloader.getGenerationId("pkg.continue"), identity.generationId);
+      assert.equal(reloader.listPendingUpdates().length, 1);
+
+      // 未提供前置校验的入口不能因 sessionId 放行
+      const bareGate = reloader.createSharedExecutionGate(instanceId);
+      await assert.rejects(
+        bareGate.accept({ target: pendingTarget, packageId: "pkg.continue", actionId: "run", sessionId: "lease-1", origin }, dispatch),
+        (err: any) => err.code === "ACTION_PACKAGE_VERSION_CONFLICT"
+      );
+      assert.equal(dispatched, 1);
+
+      // 与已加载版本一致的普通调用不受影响
+      const sameLoaded = await bareGate.accept({ target: loadedTarget, packageId: "pkg.continue", actionId: "run" }, dispatch);
+      assert.equal(sameLoaded, `1.0.0:${identity.generationId}`);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
   it("续用必须已有活动代次：未首次加载的包不为会话引用触发加载", async () => {
     const root = makeTempDir("ad-lease-resume-");
     const home = makeTempDir("ad-lease-resume-home-");

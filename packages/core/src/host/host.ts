@@ -7,6 +7,7 @@ import type {
   ExecutionEvent,
   ExecutionResult,
   JsonValue,
+  RunOrigin,
   RunRecord,
 } from "@actiondock/sdk";
 import { DefaultPackageRuntime } from "../package/runtime";
@@ -1297,6 +1298,54 @@ export class DefaultActionDockHost implements ActionDockHost {
       input,
       rootContext
     ));
+  }
+
+  /**
+   * 待换代期间续用的可信前置校验（共享校验入口的例外路径调用）：只接受 use 或 close 角色，
+   * 经与根调用相同的无副作用校验；非会话动作与无效会话抛出结构化错误，不回显会话标识。
+   */
+  async validateSessionContinuation(args: {
+    sessionId: string;
+    packageId: string;
+    actionId: string;
+    origin?: RunOrigin;
+  }): Promise<void> {
+    await this.ensureInitialized();
+    const targetRuntime = this.getRuntime(args.packageId);
+    if (!targetRuntime) {
+      throw new ActionDockError(PACKAGE_NOT_FOUND, `Package '${args.packageId}' not found in host`, {
+        phase: "control",
+        packageId: args.packageId,
+        actionId: args.actionId,
+      });
+    }
+    const resolution = this.resolveSessionCall({
+      sessionId: args.sessionId,
+      targetRuntime,
+      targetActionId: args.actionId,
+      origin: snapshotRunOrigin(args.origin),
+    });
+    if (resolution.kind === "rejected") {
+      const result = await resolution.ticket.result;
+      if (!result || result.ok) {
+        throw new ActionDockError(EXECUTION_FAILED, "Unexpected successful result for a rejected session continuation");
+      }
+      const details = result.error.details as Record<string, unknown> | undefined;
+      throw new ActionDockError(
+        result.error.code as ErrorCode,
+        result.error.message,
+        result.error.details,
+        undefined,
+        typeof details?.hint === "string" ? details.hint : undefined
+      );
+    }
+    if (resolution.kind !== "use" && resolution.kind !== "close") {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `Action '${args.packageId}/${args.actionId}' does not continue a session; the pending-update continuation only applies to session use or close`,
+        { phase: "control", packageId: args.packageId, actionId: args.actionId, reason: "session-continuation-required" }
+      );
+    }
   }
 
   /**

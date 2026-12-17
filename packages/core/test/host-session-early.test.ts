@@ -171,6 +171,34 @@ describe("宿主会话早拒绝", () => {
     assert.equal(host.executions(), 2);
   });
 
+  it("待换代续用的前置校验：有效会话放行，无效会话与无角色或 open 动作拒绝且不回显标识", async () => {
+    const host = await boot();
+    const valid = await host.grant();
+    await host.validateSessionContinuation({ sessionId: valid.leaseId, packageId: "pkg.sessions", actionId: "use", origin: origin() });
+    await host.validateSessionContinuation({ sessionId: valid.leaseId, packageId: "pkg.sessions", actionId: "close", origin: origin() });
+
+    const unknownId = "lease-unknown-xyz";
+    await assert.rejects(
+      () => host.validateSessionContinuation({ sessionId: unknownId, packageId: "pkg.sessions", actionId: "use", origin: origin() }),
+      (err: any) => {
+        assert.equal(err.code, "NOT_FOUND");
+        assert.equal(err.details.reason, "session-not-found");
+        assert.ok(!err.message.includes(unknownId) && !JSON.stringify(err.details).includes(unknownId));
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => host.validateSessionContinuation({ sessionId: valid.leaseId, packageId: "pkg.sessions", actionId: "plain", origin: origin() }),
+      (err: any) => err.code === "INVALID_ARGUMENT" && err.details.reason === "session-not-declared"
+    );
+    await assert.rejects(
+      () => host.validateSessionContinuation({ sessionId: valid.leaseId, packageId: "pkg.sessions", actionId: "open", origin: origin() }),
+      (err: any) => err.code === "INVALID_ARGUMENT" && err.details.reason === "open-rejects-session"
+    );
+    assert.equal(host.executions(), 0);
+    assert.equal(host.leases.summary().active, 1, "前置校验不登记使用、不触发清理");
+  });
+
   it("REST 对缺少承载能力的已选宿主返回 424 CAPABILITY_UNAVAILABLE，业务不执行", async () => {
     let executions = 0;
     const ping = defineAction({

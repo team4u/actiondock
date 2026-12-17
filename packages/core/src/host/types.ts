@@ -187,6 +187,18 @@ export interface ActionDockHost extends ActionDockService {
   /** 立即停止接纳新根任务，等待已接纳的根任务结算 */
   beginDrain(): Promise<void>;
 
+  /**
+   * 待换代期间续用的可信前置校验：按清单角色、真实主体、视图与当前活动代次无副作用验证
+   * 会话可被该调用方续用或关闭；不通过时抛出结构化错误且不回显会话标识。
+   * 通过不代表已取得使用权，执行阶段仍原子 beginUse。
+   */
+  validateSessionContinuation(args: {
+    sessionId: string;
+    packageId: string;
+    actionId: string;
+    origin?: RunOrigin;
+  }): Promise<void>;
+
   /** 统一事件订阅端口（兼作原生订阅函数与事件服务端口） */
   readonly events: HostEventsPort;
 

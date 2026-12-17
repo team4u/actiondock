@@ -237,6 +237,20 @@ export interface ReloadSummary {
   skippedByThrottle?: boolean;
 }
 
+/**
+ * 共享校验入口的宿主侧可信前置校验。
+ * 待换代期间的续用只有经宿主按真实主体、视图与角色验证原代次上的会话可用后，才允许按已加载快照受理。
+ */
+export interface SharedExecutionGateHooks {
+  /** 无副作用校验会话在原代次上可被该调用方续用或关闭；不通过时抛出结构化错误，不回显会话标识 */
+  validateSessionContinuation?(args: {
+    sessionId: string;
+    packageId: string;
+    actionId: string;
+    origin?: SharedExecutionRequest["origin"];
+  }): Promise<void> | void;
+}
+
 /** 换代替换点的结果：成功、失败诊断或因租约延期。 */
 type ActivateResult = { ok: true } | { ok: false; diagnostic: PackageDiagnostic } | { ok: false; deferred: true };
 
@@ -729,10 +743,10 @@ export class PackagesReloader {
    * 构造绑定到当前服务实例的共享执行校验入口。
    * 实例标识由服务启动方提供，用于拒绝验活后已被替换实例的过期身份。
    */
-  createSharedExecutionGate(instanceId: string): SharedExecutionGate {
+  createSharedExecutionGate(instanceId: string, hooks: SharedExecutionGateHooks = {}): SharedExecutionGate {
     return {
       accept: <T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>) =>
-        this.acceptSharedExecution(instanceId, request, dispatch),
+        this.acceptSharedExecution(instanceId, request, dispatch, hooks),
     };
   }
 
@@ -1741,18 +1755,20 @@ export class PackagesReloader {
   private async acceptSharedExecution<T>(
     instanceId: string,
     request: SharedExecutionRequest,
-    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>,
+    hooks: SharedExecutionGateHooks
   ): Promise<T> {
     if (this.closed) {
       throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed", { phase: "control" });
     }
-    return this.enqueueOp(() => this.acceptSharedExecutionInternal(instanceId, request, dispatch));
+    return this.enqueueOp(() => this.acceptSharedExecutionInternal(instanceId, request, dispatch, hooks));
   }
 
   private async acceptSharedExecutionInternal<T>(
     instanceId: string,
     request: SharedExecutionRequest,
-    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>,
+    hooks: SharedExecutionGateHooks
   ): Promise<T> {
     const { target, packageId, actionId, signal } = request;
     if (target.instanceId !== instanceId) {
@@ -1807,25 +1823,43 @@ export class PackagesReloader {
     }
 
     if (state.version !== target.version || state.manifestDigest !== target.manifestDigest) {
-      // 待换代期间：新清单摘要的普通调用仍拒绝执行旧实现；会话续用须与当前代次清单一致并交由宿主校验会话归属
       const pending = state.pendingUpdate;
-      const hint = pending
-        ? `Version ${pending.version} is waiting for the active sessions on the loaded generation to close. Retry after the sessions are released, or keep using the loaded version ${state.version}; do not replay side-effecting calls.`
-        : "Publishing a source skill requires bumping the package version; for development run 'ad serve reload --package <package-id>' or use a dedicated development service with --reload dev.";
-      throw new ActionDockError(
-        ACTION_PACKAGE_VERSION_CONFLICT,
-        `Package '${packageId}' version ${target.version} (${target.manifestDigest}) does not match the loaded ${state.version} (${state.manifestDigest}); refusing to run a different implementation`,
-        {
-          phase: "control",
+      // 待换代期间的严格例外：请求摘要恰为已记录的待更新版本、当前代次仍活跃且同源，并携带会话引用时，
+      // 由宿主对原代次做真实 lease/role/owner 前置校验，通过后才按已加载快照受理续用；执行阶段仍原子 beginUse。
+      // 无效会话、任意错误摘要、其他来源与非会话动作仍按版本冲突拒绝，sessionId 自述不能放行。
+      const continuesPendingSession =
+        pending !== undefined &&
+        !state.pendingLoad &&
+        request.sessionId !== undefined &&
+        target.version === pending.version &&
+        target.manifestDigest === pending.manifestDigest &&
+        hooks.validateSessionContinuation !== undefined;
+      if (continuesPendingSession) {
+        await hooks.validateSessionContinuation!({
+          sessionId: request.sessionId!,
           packageId,
           actionId,
-          requested: { version: target.version, manifestDigest: target.manifestDigest },
-          loaded: { version: state.version, manifestDigest: state.manifestDigest },
-          ...(pending ? { pendingUpdate: { version: pending.version, manifestDigest: pending.manifestDigest } } : {}),
-        },
-        undefined,
-        hint
-      );
+          origin: request.origin,
+        });
+      } else {
+        const hint = pending
+          ? `Version ${pending.version} is waiting for the active sessions on the loaded generation to close. Retry after the sessions are released, or keep using the loaded version ${state.version}; do not replay side-effecting calls.`
+          : "Publishing a source skill requires bumping the package version; for development run 'ad serve reload --package <package-id>' or use a dedicated development service with --reload dev.";
+        throw new ActionDockError(
+        ACTION_PACKAGE_VERSION_CONFLICT,
+        `Package '${packageId}' version ${target.version} (${target.manifestDigest}) does not match the loaded ${state.version} (${state.manifestDigest}); refusing to run a different implementation`,
+          {
+            phase: "control",
+            packageId,
+            actionId,
+            requested: { version: target.version, manifestDigest: target.manifestDigest },
+            loaded: { version: state.version, manifestDigest: state.manifestDigest },
+            ...(pending ? { pendingUpdate: { version: pending.version, manifestDigest: pending.manifestDigest } } : {}),
+          },
+          undefined,
+          hint
+        );
+      }
     }
 
     // 动作必须在登记清单中存在：不存在的动作不得触发按包加载
