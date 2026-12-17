@@ -38,6 +38,7 @@ import type { ActionBindings } from "../invocation/bindings";
 import type { UpstreamMcpConnector } from "../upstream/types";
 import type { WorkerPackageExecutor } from "../execution/worker-executor";
 import type { ProcessOwner } from "../process/process-manager";
+import type { SessionLeaseRegistry } from "../process/session-leases";
 
 /**
  * 宿主外部 MCP 上游热重载结果（同时兼容 PackagesReloader CatalogChangeFlags）。
@@ -160,14 +161,14 @@ export interface HostSessionLeaseView {
 }
 
 /**
- * 宿主依赖的会话租约能力（由装配代码注入真实租约表的结构子集）。
- * `get` 只读；`validateUse` 是租约表的无副作用校验，按真实归属、视图、代次、状态与截止时间
- * 判定会话可否续用，不登记在用、不触发清理。执行阶段的原子 beginUse 与运行时装配在执行服务内完成。
+ * 宿主依赖的会话租约能力：真实租约表的结构子集。
+ * `get` 只读、`validateUse` 无副作用校验，用于在任何延迟包初始化之前早拒绝；
+ * `beginUse`/`forCall`/`settleRun` 由执行阶段的授权工厂在确定运行身份后原子登记、装配运行时并收尾。
  */
-export interface HostSessionLeasePort {
-  get(leaseId: string): HostSessionLeaseView | undefined;
-  validateUse(sessionId: string, caller: { owner: ProcessOwner; viewName: string }): unknown;
-}
+export type HostSessionLeasePort = Pick<
+  SessionLeaseRegistry,
+  "get" | "validateUse" | "beginUse" | "forCall" | "settleRun"
+>;
 
 /**
  * ActionDock 多包宿主容器领域契约。

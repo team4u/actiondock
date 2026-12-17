@@ -26,6 +26,9 @@ import type {
   CancelResult,
   ExecutionTicket,
   LocalActionResolver,
+  SessionCallAuthorizer,
+  SessionCallBinding,
+  SessionCallScope,
 } from "../execution/types";
 import { WorkerGenerationRunner } from "../execution/worker-executor";
 import {
@@ -1289,6 +1292,16 @@ export class DefaultActionDockHost implements ActionDockHost {
       origin: effectiveOptions.origin,
       // 会话调用的主体来自服务派生的可信标识，进程与租约归属据此区分；普通调用沿用缺省主体
       ...(sessionCall.kind === "none" ? {} : { principalId: sessionCall.principalId }),
+      // 会话授权工厂只挂在根调用：执行服务在输入校验与幂等回放之后、确定运行身份时恰好调用一次
+      ...(sessionCall.kind === "none"
+        ? {}
+        : {
+            session: this.createSessionAuthorizer({
+              operation: sessionCall.kind,
+              sessionId: effectiveOptions.sessionId,
+              viewName: effectiveOptions.origin?.viewName ?? "default",
+            }),
+          }),
     });
 
     // 调度目标包执行服务（经由本地分发中枢统一准备与复核）
@@ -1298,6 +1311,52 @@ export class DefaultActionDockHost implements ActionDockHost {
       input,
       rootContext
     ));
+  }
+
+  /**
+   * 为根调用装配会话授权工厂。
+   * 工厂在执行服务确定实际 owner、runId 与取消信号后调用：use 与 close 先原子 beginUse 验明归属，
+   * 再经租约表装配本次调用的 ctx.runtime；open 不带会话。close 以租约自身代次验明，允许关闭已退役代次上的会话。
+   * 幂等指纹对 operation 与 sessionId 计算摘要，使同一 requestId 换会话不复用原运行。
+   * 收尾先释放在用标记再结算：open 显式声明 operation 以补偿未交付进程，use 与 close 只释放在用。
+   */
+  private createSessionAuthorizer(args: {
+    operation: "open" | "use" | "close";
+    sessionId: string | undefined;
+    viewName: string;
+  }): SessionCallAuthorizer {
+    const leases = this.sessionLeases!;
+    const { operation, sessionId, viewName } = args;
+    return Object.assign(
+      (scope: SessionCallScope): SessionCallBinding => {
+        let use: ReturnType<typeof leases.beginUse> | undefined;
+        let runtime: ReturnType<typeof leases.forCall>;
+        if (operation === "open") {
+          runtime = leases.forCall({ owner: scope.owner, viewName, runId: scope.runId, operation, signal: scope.signal });
+        } else {
+          const lease = operation === "close" && sessionId !== undefined ? leases.get(sessionId) : undefined;
+          const owner = lease ? { ...scope.owner, generationId: lease.owner.generationId } : scope.owner;
+          use = leases.beginUse(sessionId!, { owner, viewName, runId: scope.runId });
+          runtime = leases.forCall({ owner, viewName, runId: scope.runId, operation, signal: scope.signal, use });
+        }
+        let settled = false;
+        return {
+          operation,
+          runtime,
+          settle: async (outcome) => {
+            if (settled) return;
+            settled = true;
+            use?.end();
+            // 租约表只区分成功交付与失败交付：取消与崩溃都按失败交付补偿未交付的进程
+            await leases.settleRun(scope.runId, {
+              outcome: outcome === "succeeded" ? "succeeded" : "failed",
+              ...(operation === "open" ? { operation: "open" as const } : {}),
+            });
+          },
+        };
+      },
+      { fingerprint: computeDigest({ operation, sessionId: sessionId ?? null }) }
+    );
   }
 
   /**
