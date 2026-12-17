@@ -1,10 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { ACTION_ID_REGEX, getPackageSlug } from "@actiondock/core/project";
+import { ACTION_ID_REGEX, EXECUTION_SCHEMA_VERSION, getPackageSlug } from "@actiondock/core/project";
 import { BuilderError } from "./errors";
 import { getInternalDependencyVersion } from "./fs-utils";
 import { isOwnAction } from "./types";
 import type { ActionDependency, PlaybookPlanEntry } from "./types";
+import type { ActionExecutionPolicy } from "@actiondock/core/project";
+
+/** npm pack 产物的历史 `$schema` 地址（仅第二版清单有已发布地址） */
+const MANIFEST_V2_SCHEMA_URL = "https://actiondock.dev/schema/v2.json";
 
 /**
  * 校验清单 actions 字典中的所有 Action ID 是否符合规范。
@@ -29,11 +33,13 @@ export function assertValidManifestActionIds(actions: Record<string, unknown>): 
 
 /**
  * 构造单个 Action 的清单声明项（字段顺序为产物契约的一部分）。
+ * 仅写出动作自身的 execution 声明；沿用包声明的动作不写出，避免裁剪或改默认值后产生多余覆盖。
  */
 export function serializeManifestAction(action: ActionDependency): Record<string, unknown> {
   return {
     entry: action.entry,
     description: action.description,
+    ...(action.declaredExecution !== undefined ? { execution: action.declaredExecution } : {}),
     inputSchema: action.inputSchema,
     outputSchema: action.outputSchema,
     uses: action.uses,
@@ -81,8 +87,11 @@ export interface SerializePlanManifestOptions {
 
 /**
  * 将 SelectionPlan 组装为 actiondock.json 清单对象。
- * 标准字段顺序：schemaVersion、id、name、version、description、
+ * 标准字段顺序：$schema、schemaVersion、id、name、version、description、execution、
  * actionsDir、playbooksDir、actions、playbooks、config、files、assets。
+ *
+ * 清单版本保留源声明：第三版原样输出且不生成不存在的第三版 `$schema` 地址，
+ * 旧版维持历史第二版输出；包级与动作级 execution 声明按原有效值写出，不升降级。
  */
 export function serializePlanManifest(
   plan: {
@@ -90,6 +99,8 @@ export function serializePlanManifest(
     packageName: string;
     version: string;
     description?: string;
+    manifestSchemaVersion?: number;
+    execution?: ActionExecutionPolicy;
     actions: ActionDependency[];
     playbooks: PlaybookPlanEntry[];
     playbooksDir?: string;
@@ -121,14 +132,18 @@ export function serializePlanManifest(
   );
 
   const manifest: Record<string, unknown> = {};
-  if (options.includeSchema) {
-    manifest.$schema = "https://actiondock.dev/schema/v2.json";
+  const isExecutionSchema = plan.manifestSchemaVersion === EXECUTION_SCHEMA_VERSION;
+  if (options.includeSchema && !isExecutionSchema) {
+    manifest.$schema = MANIFEST_V2_SCHEMA_URL;
   }
-  manifest.schemaVersion = 2;
+  manifest.schemaVersion = isExecutionSchema ? EXECUTION_SCHEMA_VERSION : 2;
   manifest.id = plan.packageId;
   manifest.name = plan.packageName;
   manifest.version = plan.version;
   manifest.description = plan.description;
+  if (isExecutionSchema && plan.execution !== undefined) {
+    manifest.execution = plan.execution;
+  }
   if (options.includeDirs?.actionsDir) {
     manifest.actionsDir = options.includeDirs.actionsDir;
   }

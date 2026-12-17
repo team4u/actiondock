@@ -53,13 +53,28 @@ export interface FixturePackageSpec {
   name?: string;
   version?: string;
   description?: string;
-  actions: Record<string, { entry?: string; description?: string; uses?: string[]; inputSchema?: Record<string, unknown>; source?: string }>;
+  actions: Record<
+    string,
+    {
+      entry?: string;
+      description?: string;
+      uses?: string[];
+      inputSchema?: Record<string, unknown>;
+      source?: string;
+      /** 动作级执行策略声明（需配合 schemaVersion 3） */
+      execution?: string;
+    }
+  >;
   playbooks?: Record<string, { entry?: string; description?: string; actions?: string[]; content?: string }>;
   dependencies?: Record<string, string>;
   files?: string[];
   assets?: string[];
   actionsDir?: string;
   playbooksDir?: string;
+  /** 清单规范版本（默认 2） */
+  schemaVersion?: number;
+  /** 包级执行策略声明（需配合 schemaVersion 3） */
+  execution?: string;
   packageJson?: Record<string, unknown>;
   bindings?: Record<string, unknown>;
   profiles?: Record<string, unknown>;
@@ -69,7 +84,13 @@ export function writeFixturePackage(pkgDir: string, spec: FixturePackageSpec): s
   const actions: Record<string, unknown> = {};
   for (const [id, action] of Object.entries(spec.actions)) {
     const entry = action.entry ?? `actions/${id}.js`;
-    actions[id] = { entry, description: action.description, uses: action.uses, inputSchema: action.inputSchema };
+    actions[id] = {
+      entry,
+      description: action.description,
+      uses: action.uses,
+      inputSchema: action.inputSchema,
+      ...(action.execution !== undefined ? { execution: action.execution } : {}),
+    };
     const actionPath = join(pkgDir, entry);
     mkdirSync(dirname(actionPath), { recursive: true });
     writeFileSync(actionPath, action.source ?? "export default { run: async () => ({ ok: true }) };\n", "utf-8");
@@ -88,11 +109,12 @@ export function writeFixturePackage(pkgDir: string, spec: FixturePackageSpec): s
   }
 
   writeJson(join(pkgDir, "actiondock.json"), {
-    schemaVersion: 2,
+    schemaVersion: spec.schemaVersion ?? 2,
     id: spec.id,
     name: spec.name,
     version: spec.version ?? "1.0.0",
     description: spec.description,
+    ...(spec.execution !== undefined ? { execution: spec.execution } : {}),
     actionsDir: spec.actionsDir,
     playbooksDir: spec.playbooksDir,
     dependencies: spec.dependencies,
