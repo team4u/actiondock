@@ -392,6 +392,59 @@ describe("PackagesReloader 租约生命周期", () => {
     }
   });
 
+  it("待更新包重试预检失败时保持封禁与待更新记录，修复后才换代并解除", async () => {
+    const root = makeTempDir("ad-lease-retry-");
+    const home = makeTempDir("ad-lease-retry-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.retry", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+    });
+    try {
+      await reloader.start();
+      const runtime = registry.getRuntime("pkg.retry")!;
+      await runtime.runAction("run", {});
+      const identity = { packageInstanceId: runtime.identity.instanceId, generationId: reloader.getGenerationId("pkg.retry")! };
+      leases.hold(identity.packageInstanceId, identity.generationId, 1);
+
+      // 新版本损坏且有租约：延期；租约归零后的重试预检失败，仍不换代替换
+      publish(pkg.dir, { id: "pkg.retry", version: "2.0.0", broken: true });
+      const deferred = await reloader.reload("pkg.retry");
+      assert.deepEqual(deferred.deferred, ["pkg.retry"]);
+      leases.release(identity.packageInstanceId, identity.generationId);
+      const resumedBefore = leases.resumed.length;
+      reloader.onLeasesSettled(leases.summary());
+      await waitUntil(() => reloader.getDiagnostics().some((d) => d.packageId === "pkg.retry" && d.stage === "preflight"));
+      assert.equal(reloader.getGenerationId("pkg.retry"), identity.generationId, "预检失败不换代替换");
+      assert.equal(reloader.listPendingUpdates().length, 1, "待更新记录保留");
+      assert.equal(leases.suspended.at(-1)?.reason, "package-update-pending", "失败后仍封禁新增租约");
+      assert.equal(leases.resumed.length, resumedBefore, "失败后不解除封禁");
+      const stillOld = await registry.getRuntime("pkg.retry")!.runAction("run", {});
+      assert.equal((stillOld as any).data.v, "1.0.0");
+
+      // 修复后显式重载成功：切换代次、清除待更新并解除对退役代次的封禁
+      publish(pkg.dir, { id: "pkg.retry", version: "2.0.0" });
+      const fixed = await reloader.reload("pkg.retry");
+      assert.deepEqual(fixed.reloaded, ["pkg.retry"]);
+      assert.notEqual(reloader.getGenerationId("pkg.retry"), identity.generationId);
+      assert.deepEqual(reloader.listPendingUpdates(), []);
+      assert.deepEqual(leases.resumed.at(-1), identity);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
   it("续用必须已有活动代次：未首次加载的包不为会话引用触发加载", async () => {
     const root = makeTempDir("ad-lease-resume-");
     const home = makeTempDir("ad-lease-resume-home-");

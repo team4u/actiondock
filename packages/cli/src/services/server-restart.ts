@@ -239,6 +239,8 @@ export function createServerRestarter(owner: RestartOwner) {
       const entry = resolveCliEntrypoint();
       if (plan.deferred) await checkInstalledVersion(entry, plan.expectedVersion);
       if (owner.isStopping() || (plan.automatic && busy())) return;
+      // 显式重启在停机前的同步段再查一次租约，封住 prepare 通过后到排空前的一拍窗口
+      if (!plan.automatic) assertNoLeasesForManualRestart();
       const argv = owner.launchArgs();
       const handoff: RestartHandoff = { instanceId: plan.instanceId, port: owner.port(), version: plan.expectedVersion };
       const env = { ...owner.launchEnv, [RESTART_ENV]: JSON.stringify(handoff) };

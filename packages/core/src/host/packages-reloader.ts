@@ -1198,7 +1198,7 @@ export class PackagesReloader {
         summary.deferred.push(pkg.packageId);
         summary.unchanged.push(pkg.packageId);
       } else {
-        if (prev.pendingUpdate) this.clearPendingUpdate(prev);
+        // 失败时保留待更新记录与封禁：磁盘版本仍未生效，待修复后由巡检或租约归零重试
         summary.failed.push(result.diagnostic);
         summary.unchanged.push(pkg.packageId);
       }
@@ -1295,7 +1295,6 @@ export class PackagesReloader {
       summary.deferred.push(packageId);
       summary.unchanged.push(packageId);
     } else {
-      if (prev.pendingUpdate) this.clearPendingUpdate(prev);
       summary.failed.push(result.diagnostic);
       summary.unchanged.push(packageId);
     }
@@ -1354,11 +1353,16 @@ export class PackagesReloader {
         prev.pendingUpdate = { version: pkg.version, manifestDigest: pkg.manifestDigest };
         return { ok: false, deferred: true };
       }
-      // 无租约：预检 await 之前同步封禁，杜绝预检期间新建租约；失败路径解除
+      // 无租约：预检 await 之前同步封禁，杜绝预检期间新建租约
       this.leases.suspendAcquisition(identity, "package-update");
       const result = await this.swapLoadedGeneration(pkg, prev, identity);
       if (!result.ok && "diagnostic" in result) {
-        this.leases.resumeAcquisition(identity);
+        // 失败时若仍是待更新包（磁盘版本尚未生效）保持封禁，不再接受新租约；否则解除封禁
+        if (prev.pendingUpdate) {
+          this.leases.suspendAcquisition(identity, "package-update-pending");
+        } else {
+          this.leases.resumeAcquisition(identity);
+        }
       }
       return result;
     }
@@ -1920,10 +1924,7 @@ export class PackagesReloader {
       );
     }
     // 刷新失败或因租约延期时已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝本次执行
-    const result = await this.activateAndSwapPackage(pkg, state);
-    if (!result.ok && "diagnostic" in result && state.pendingUpdate) {
-      this.clearPendingUpdate(state);
-    }
+    await this.activateAndSwapPackage(pkg, state);
     return this.managed.get(packageId) ?? state;
   }
 
