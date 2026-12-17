@@ -221,7 +221,16 @@ export class NodeHttpServer {
         : undefined;
 
     this.tlsOptions = tls;
-    const requestListener = createRequestListener(handler, { baseOrigin });
+    const handleRequest = createRequestListener(handler, { baseOrigin });
+    const requestListener = (req: IncomingMessage, res: ServerResponse): void => {
+      res.once("finish", () => {
+        if (this.closePromise) {
+          // The socket may only become idle after Node finishes the response callback.
+          setImmediate(() => { if (this.closePromise) this.server.closeIdleConnections(); });
+        }
+      });
+      handleRequest(req, res);
+    };
 
     if (tls) {
       let cert = tls.cert;

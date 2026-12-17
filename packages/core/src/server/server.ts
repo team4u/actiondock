@@ -171,19 +171,19 @@ function resolveHostAddress(options: ServerOptions): string {
 function ensureLoopbackAuthPolicy(
   host: string,
   options: ServerOptions,
-  defaultView: NormalizedServerView,
   views: Map<string, NormalizedServerView>
 ): void {
-  const hasTokenConfigured = Boolean(
-    options.token ||
-    defaultView.policy.token ||
-    Array.from(views.values()).some((v) => Boolean(v.policy.token))
-  );
-  if (!isLoopbackHost(host) && !hasTokenConfigured && !options.allowInsecureNoAuth) {
+  if (isLoopbackHost(host) || options.allowInsecureNoAuth) return;
+  if (!Array.from(views.values()).some(({ policy }) => Boolean(policy.token))) {
     throw new ActionDockError(
       ACCESS_DENIED,
       "Authentication token is required when binding to a non-loopback address. Use --allow-insecure-no-auth to override."
     );
+  }
+  for (const { name, policy } of views.values()) {
+    if (!policy.token && (policy.packageAllowlist?.length || policy.actionAllowlist?.length || policy.enableManagement)) {
+      throw new ActionDockError(ACCESS_DENIED, `View '${name}' requires a token to grant access on a non-loopback listener`);
+    }
   }
 }
 
@@ -205,7 +205,7 @@ export async function startActionDockServer(
 
   // 1. 归一化解析视图配置集合（含默认视图与自定义视图）
   const { defaultView, views } = normalizeServerViews(options);
-  ensureLoopbackAuthPolicy(host, options, defaultView, views);
+  ensureLoopbackAuthPolicy(host, options, views);
 
   // 2. 服务自举：包授权与单动作引用都参与自建服务的装载；外部注入服务自行负责能力装配。
   const serviceInstance = options.service ??

@@ -93,3 +93,12 @@ it("reports view capabilities and uses the same version check after REST and MCP
     await server.stop();
   }
 });
+
+it("requires independent credentials for views that grant access on a non-loopback server", async () => {
+  await assert.rejects(startActionDockServer({
+    port: 0,
+    host: "0.0.0.0",
+    packageAllowlist: ["*"],
+    views: { agent: { token: "test-agent-token", actionAllowlist: ["demo/tool"] } },
+  }), { code: "ACCESS_DENIED", message: /default.*requires a token/ });
+});

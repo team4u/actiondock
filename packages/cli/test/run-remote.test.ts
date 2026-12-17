@@ -86,6 +86,19 @@ it("显式 requestId 优先，异步提交失败按两种输出模式保留真�
   assert.deepEqual(requests, ["explicit-key", "explicit-key"]);
 });
 
+it("异步受理结果丢失时报告未知状态和用于反查的标识", async (t) => {
+  const { workspace, url } = await fixture(t, (_req, res) => {
+    res.writeHead(202).end("{");
+  });
+  const proc = await workspace.runInproc(["run", "tool/write", "--server", url, "--async", "--json"]);
+  assert.equal(proc.exitCode, 1);
+  const result = JSON.parse(proc.stdout.toString());
+  assert.equal(result.status, "unknown");
+  assert.equal(result.runId, "");
+  assert.equal(result.error.code, "SERVICE_RESULT_UNKNOWN");
+  assert.match(result.error.details.requestId, /^[a-f0-9-]{36}$/);
+});
+
 it("异步提交成功只返回受理凭据", async (t) => {
   const requests: string[] = [];
   const { workspace, url } = await fixture(t, (req, res) => {

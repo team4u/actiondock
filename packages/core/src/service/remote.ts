@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "../utils/deadline-timer";
 import type { ExecutionResult } from "@actiondock/sdk";
 import type { PackageInfo } from "../package/types";
 import { ActionDockError, INVALID_ARGUMENT, SERVICE_CLOSED, SERVICE_RESULT_UNKNOWN, TIMEOUT } from "../errors";
@@ -127,9 +128,9 @@ export class RemoteActionDockService implements ActionDockService {
       deadline.signal,
       ...(signal ? [signal] : []),
     ]);
-    const timer = maxWaitMs > 0 && Number.isFinite(maxWaitMs) ? setTimeout(() => {
+    const cancelTimeout = maxWaitMs > 0 && Number.isFinite(maxWaitMs) ? scheduleDeadline(Date.now() + maxWaitMs, () => {
       deadline.abort(new ActionDockError(TIMEOUT, `Timed out waiting for run '${runId}' after ${maxWaitMs}ms`));
-    }, maxWaitMs) : undefined;
+    }) : undefined;
     const expiresAt = this.clock.monotonic() + (maxWaitMs > 0 ? maxWaitMs : Infinity);
     const describeError = (err: unknown) => sanitizeStringWithToken(
       err instanceof Error ? err.message : String(err), this.token
@@ -165,7 +166,7 @@ export class RemoteActionDockService implements ActionDockService {
         },
       };
     } finally {
-      clearTimeout(timer);
+      cancelTimeout?.();
       deadline.abort();
     }
   }

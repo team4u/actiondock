@@ -2,6 +2,7 @@ import type { ExecutionResult, JsonValue, RunStatus } from "@actiondock/sdk";
 import { ACTION_CANCELLED, INVALID_ARGUMENT, NETWORK_ERROR, REMOTE_REQUEST_FAILED, SERVICE_RESULT_UNKNOWN, UNAUTHORIZED } from "../errors";
 import { sanitizeStringWithToken, sanitizeUrlForLog } from "../security/sanitize";
 import { isTerminalRunStatus } from "../storage/types";
+import { scheduleDeadline } from "../utils/deadline-timer";
 import {
   applyTransportOptions,
   assertSecureTransport,
@@ -190,11 +191,11 @@ export async function executeRemoteAction<T = unknown>(
   const onExternalAbort = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", onExternalAbort, { once: true });
   let localTimedOut = false;
-  const timeoutTimer = typeof timeoutMs === "number" && timeoutMs > 0 && Number.isFinite(timeoutMs)
-    ? setTimeout(() => {
+  const cancelTimeout = typeof timeoutMs === "number" && timeoutMs > 0 && Number.isFinite(timeoutMs)
+    ? scheduleDeadline(Date.now() + timeoutMs, () => {
         localTimedOut = true;
         controller.abort();
-      }, timeoutMs)
+      })
     : undefined;
   let response: Response | undefined;
   try {
@@ -240,7 +241,7 @@ export async function executeRemoteAction<T = unknown>(
     const reason = err instanceof SyntaxError ? "Response body is not valid JSON" : describeError(err);
     return unknown(message, { reason });
   } finally {
-    clearTimeout(timeoutTimer);
+    cancelTimeout?.();
     signal?.removeEventListener("abort", onExternalAbort);
   }
 }

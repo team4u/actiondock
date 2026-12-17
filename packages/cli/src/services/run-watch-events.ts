@@ -46,6 +46,13 @@ export async function followRunEvents(
           }
         }
 
+        if (event.historyTruncated) {
+          const dropped = event.historyTruncated.droppedCount;
+          const description = dropped === undefined
+            ? "Earlier events are unavailable" : `${dropped} earlier events are unavailable`;
+          writeStderr(`Warning: Run ${runId}: ${description}.`, context);
+        }
+
         // 旧服务可能发送没有序号的完成事件，仍可据此唤醒状态查询。
         if (event.type !== "finish" || event.sequence !== undefined) {
           const expected = (lastSequence ?? -1) + 1;
@@ -53,7 +60,7 @@ export async function followRunEvents(
             throw new Error("Received event without a valid sequence");
           }
           if (event.sequence < expected) continue;
-          if (event.sequence > expected) {
+          if (event.sequence > expected && !event.historyTruncated) {
             throw new Error(`Event sequence gap (expected ${expected}, received ${event.sequence})`);
           }
           lastSequence = event.sequence;

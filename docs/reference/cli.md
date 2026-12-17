@@ -117,6 +117,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
   # ad run <id> [-i, --input <json> | -f, --input-file <path|->] [control-options]
   ```
   本地或远程执行指定 Action。支持 `--async` 异步启动（需远程服务支持）。
+  - 远端调用默认生成一次 `requestId`，可用 `--request-id` 指定。异步受理失败会保留服务端错误。若未取得票据而执行结果无法确认，`--async --json` 输出 `status: "unknown"` 与 `SERVICE_RESULT_UNKNOWN`。使用错误详情中的 `requestId` 在原服务或视图反查。
   - 协议边界：`--` 分隔符隔离控制平面与数据平面。选项如 `--text-field` 属于控制平面。Action 入参属于数据平面。
   - 原始文本输入：`--stdin-field <field>` 将标准输入完整正文原样绑定为指定顶层入参字段的字符串值。该选项适合管道传入 Markdown、CSV 或补丁等原始文本。示例如下：
     ```bash
@@ -528,7 +529,7 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
   ad serve stop [name]
   ad serve logs [name] [-n, --lines <count>]
   ```
-  `[name]` 默认为 `local-shared`。前台 `ad serve` 日志输出至 stdout 与 stderr；后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
+  `[name]` 默认为 `local-shared`。普通服务启动时传入 `--name <name>` 即可通过此名称管理。前台 `ad serve` 日志输出至 stdout 与 stderr；后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
 
 ---
 

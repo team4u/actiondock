@@ -170,6 +170,24 @@ it("事件序号有缺口时用数字序号续订，跳过重放的重复事件"
   ]);
 });
 
+it("已截断历史告警后仍显示保留的日志并等待终态", async () => {
+  const stderr: string[] = [];
+  let finished = false;
+  await followRunEvents({
+    async *events(runId) {
+      yield { ...log(runId, 200, "still retained"), historyTruncated: { droppedCount: 200 } };
+      yield finish(runId, 201);
+    },
+  }, "run-a", new AbortController().signal, () => { finished = true; }, {
+    stderr: (line) => stderr.push(line),
+  });
+  assert.equal(finished, true);
+  assert.deepEqual(stderr, [
+    "Warning: Run run-a: 200 earlier events are unavailable.",
+    "[run-a] info: still retained",
+  ]);
+});
+
 it("订阅背压后游标过期，明确告警并继续轮询直到运行终态", { timeout: 2000 }, async () => {
   const cursors: Array<number | string | undefined> = [];
   const stderr: string[] = [];

@@ -113,6 +113,7 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
   # printf '正文' | ad run <id> --stdin-field <field> [-- <assignments...>]
   ```
   本地或远程执行指定 Action，支持 `--async` 异步启动。
+  - 远端调用默认生成一次 `requestId`，可用 `--request-id` 指定。异步受理失败会保留服务端错误。若未取得票据而执行结果无法确认，`--async --json` 输出 `status: "unknown"` 与 `SERVICE_RESULT_UNKNOWN`。使用错误详情中的 `requestId` 在原服务或视图反查。
   - 协议边界：`--` 分隔符是控制平面与数据平面的协议边界。控制平面包含 ActionDock 选项（如 `--text-field`、`--json`、`--config`、`--data-dir`、`--profile`、`--timeout` 等）。数据平面包含 Action 入参。
   - 两种赋值操作符：
     - `path=value`：严格保留为字符串，不执行 JSON 解析与类型猜测。

@@ -521,6 +521,7 @@ function printServeReadyBanner(args: {
   resolvedPackageIds: string[];
   actionAllowlist?: string[];
   viewsConfig?: Record<string, ServerViewOptions> | ServerViewOptions[];
+  defaultMcpEnabled: boolean;
   catalog: { packages: number; actions: number; allowed: [name: string, count: number][] };
   maxBodyOption?: string;
   reloadMode: ReloadMode;
@@ -546,6 +547,7 @@ function printServeReadyBanner(args: {
     actionAllowlist,
     viewsConfig,
     catalog,
+    defaultMcpEnabled,
     maxBodyOption,
     reloadMode,
     exposure,
@@ -599,7 +601,7 @@ function printServeReadyBanner(args: {
     writeStdout(`  * Discovery:       ${connectionHint}`, context);
   }
   writeStdout(`  * Reload Mode:     ${reloadMode}`, context);
-  if (enableMcp) {
+  if (defaultMcpEnabled) {
     writeStdout(`  * MCP Exposure:    ${exposure} (default for /mcp)`, context);
   }
   if (tls) {
@@ -619,7 +621,7 @@ function printServeReadyBanner(args: {
     `  * Health Endpoint: ${scheme}://${actualEndpointHost}:${server.port}${mcpOnly ? "/health" : "/api/v2/health"}`,
     context
   );
-  if (enableMcp) {
+  if (defaultMcpEnabled) {
     writeStdout(
       `  * MCP Endpoint:    ${scheme}://${actualEndpointHost}:${server.port}/mcp`,
       context
@@ -1133,18 +1135,18 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
               return { upstreams: upstreamResult };
             }
 
-            if (packageId && !reloader) {
+            if (!reloader) {
               throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Package reload is unavailable with --reload off. Restart this server to update local packages.");
             }
-            const pkgSummary = reloader ? await reloader.reload(packageId) : undefined;
+            const pkgSummary = await reloader.reload(packageId);
             const upstreamResult = await hostInstance!.reloadUpstreamsAsync();
             notifyCatalogChange(upstreamResult);
             lastReloadAt = new Date().toISOString();
             logInfo(
-              `Reload finished (packages: ${pkgSummary ? `+${pkgSummary.added.length} ~${pkgSummary.reloaded.length} -${pkgSummary.removed.length}; ${pkgSummary.failed.length} failed` : "static"}, upstreams: +${upstreamResult.added.length} ~${upstreamResult.reloaded.length} -${upstreamResult.removed.length})`
+              `Reload finished (packages: +${pkgSummary.added.length} ~${pkgSummary.reloaded.length} -${pkgSummary.removed.length}; ${pkgSummary.failed.length} failed, upstreams: +${upstreamResult.added.length} ~${upstreamResult.reloaded.length} -${upstreamResult.removed.length})`
             );
             return {
-              ...(pkgSummary ? { packages: pkgSummary } : {}),
+              packages: pkgSummary,
               upstreams: upstreamResult,
             };
           },
@@ -1192,6 +1194,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             actionAllowlist: allowlists.actionAllowlist,
             viewsConfig,
             catalog,
+            defaultMcpEnabled: enableMcp && effectiveViews.defaultView.enableMcp,
             maxBodyOption: options.maxBody,
             reloadMode,
             exposure,

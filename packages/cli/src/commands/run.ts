@@ -558,7 +558,8 @@ async function renderExecutionOutcome(args: {
 
   if (isMachine) {
     const hint = result.ok ? undefined : resolveExecutionHint(targetRef, result.error);
-    const status = options.async ? { status: "failed" } : undefined;
+    const resultUnknown = !result.ok && !result.runId && result.error.code === SERVICE_RESULT_UNKNOWN;
+    const status = options.async ? { status: resultUnknown ? "unknown" : "failed" } : undefined;
     writeStdout(JSON.stringify({ ...result, ...status, ...(hint === undefined ? {} : { hint }) }, null, 2), context);
   } else {
     renderRawExecutionResult(targetRef, result, context, { textField: effectiveTextField });

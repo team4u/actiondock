@@ -49,6 +49,8 @@ ad serve stop [name]
 ad serve logs [name] [-n, --lines <count>]
 ```
 
+普通服务可用 `--name <name>` 注册本机管理名称。`--reload off` 的服务可通过 `ad upstream sync` 刷新上游，本地包更新使用服务重启。
+
 停止服务时，服务先拒绝新的根调用，并允许已接受的任务继续执行。默认等待 5 秒。超过宽限期后，服务关闭连接并向未完成的任务发出协作式取消。使用 `--shutdown-grace <duration>` 调整宽限期。
 
 按需使用 `--max-execution-time <duration>` 限制根调用的执行时长。未声明时长的请求使用服务上限，显式超过上限的请求会被拒绝。使用 `--max-concurrent-runs <count>` 限制宿主的根调用总数，使用 `--max-concurrent-runs-per-package <count>` 调整单包执行上限。并发满载时，HTTP 返回 429 与 `EXECUTION_CONCURRENCY_LIMIT`。
@@ -210,7 +212,7 @@ ActionDock 服务端支持 TLS 加密，提供两种证书模式：
 
 ## 安全机制与身份鉴权
 
-- 非回环强制令牌鉴权：`--host` 配置为非回环地址时，框架强制要求配置鉴权令牌。可通过 `--token` 或环境变量 `ACTIONDOCK_TOKEN` 注入，否则拒绝启动。
+- 非回环监听需要鉴权令牌。每个授予包、动作或管理权限的视图都需要配置自己的令牌。默认视图可用 `--token` 或 `ACTIONDOCK_TOKEN` 注入。命名视图可用 `tokenEnv` 引用环境变量。
 - 单端口多权限与虚拟视图：支持通过虚拟投影视图定义细粒度策略。各视图独立的令牌与授权由统一策略把关。
 - 权限隔离与授权保护：通过 `-P` 与 `-A` 声明白名单（取并集），仅暴露受信任能力。访问未授权包返回 403 `PACKAGE_NOT_ALLOWED`，访问未授权动作返回 403 `ACTION_FORBIDDEN`。
 - 常数时间比对防范时序攻击：使用常数时间算法验证请求令牌。系统遍历已注册视图比对全部令牌，防范时序侧信道攻击。
@@ -366,6 +368,8 @@ ad runs watch <runId> --profile prod --follow
 # 中止远端正在执行的长任务并级联回收子进程树
 ad runs cancel <runId> --profile prod --reason "手动中止任务"
 ```
+
+当返回 `SERVICE_RESULT_UNKNOWN` 时，在同一目标使用 `ad runs watch --profile prod --request-id <id>` 反查。即使暂时没有查到记录，也应先核实远端状态再决定是否重新提交。CLI 不自动重放执行请求。
 
 ### 切换默认执行环境
 

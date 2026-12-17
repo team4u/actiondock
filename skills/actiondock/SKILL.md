@@ -197,7 +197,7 @@ Action 业务继续使用 `ctx.process`。
   - 通过 `ad runs cancel <runId>` 中途取消任务。
   - 多条后台任务可用 `ad runs watch [ids...]` 阻塞等待，全部到达终态后聚合退出。
   - 主控后台派工拿不到 runId 时，可在派工命令携带 `--request-id`。
-  - 使用同标识 `ad runs watch --request-id <id>` 反查并等待。
+  - 远端执行默认生成请求标识。若返回 `SERVICE_RESULT_UNKNOWN`，使用原目标和错误详情中的 `requestId` 运行 `ad runs watch --request-id <id>`。没有查到记录时继续核实远端状态。
 - 配置覆盖：
   - 调试时使用 `-c KEY=value` 传入字符串覆盖配置。
   - 或使用 `-c KEY:=json` 传入严格 JSON 覆盖配置。

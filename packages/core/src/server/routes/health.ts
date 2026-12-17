@@ -32,11 +32,11 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
   }
 
   if (pathname === "/ready") {
-    if (ctx.draining?.()) {
-      return jsonResponse({ ok: false, error: { code: SERVICE_CLOSED, message: "Server is draining" } }, 503, corsHeaders);
-    }
     try {
-      await ctx.service.discovery.listPackages();
+      if (!ctx.draining?.()) await ctx.service.discovery.listPackages();
+      if (ctx.draining?.()) {
+        return jsonResponse({ ok: false, error: { code: SERVICE_CLOSED, message: "Server is draining" } }, 503, corsHeaders);
+      }
       return jsonResponse({ ok: true, status: "ready" }, 200, corsHeaders);
     } catch {
       return jsonResponse({ ok: false, error: { code: SERVICE_ERROR, message: "Package catalog is unavailable" } }, 503, corsHeaders);

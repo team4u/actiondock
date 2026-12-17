@@ -526,7 +526,17 @@ async function handleRunEvents(ctx: RouteContext, runId: string): Promise<Respon
     if (after !== undefined) {
       // 即使游标位于活跃流末尾，也能在提交响应头前校验游标。
       firstPull = Promise.resolve(iterator.next());
-      await Promise.race([firstPull, ready.promise]);
+      // Older event sources may yield nothing until the next event and lack onReady.
+      let probe: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          firstPull,
+          ready.promise,
+          new Promise<void>((resolve) => { probe = setTimeout(resolve, 250); probe.unref(); }),
+        ]);
+      } finally {
+        clearTimeout(probe);
+      }
       if (signal.aborted) throw createAbortError(signal.reason);
     }
   } catch (err) {

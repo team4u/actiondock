@@ -61,7 +61,7 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 | `INVALID_ARGUMENT` | 绑定配置或第三参数非法，或远端同名动作的输入输出模式与本地参照不一致。 | 第三参数仅保留 `binding`。远端目标只配置 `type` 与 `profile`，不放地址或令牌。若是契约不一致，核验两端模式，不绕过校验降级。 |
 | `EXECUTION_CONCURRENCY_LIMIT` | 包或宿主达到并发上限，本次请求未启动。 | 查看 `ad runs list`，等待已有任务结束后再提交。 |
 | `SERVICE_CLOSED` | 服务已关闭或正在排空，本次新调用被拒绝。 | 使用 `ad serve status` 或 `ad profile test` 检查目标状态。 |
-| `SERVICE_RESULT_UNKNOWN` | 远端服务、外部 MCP 上游或 `local-shared` 在请求已发出后发生断链、超时或未能确认结果。 | 保留 `profile`、`requestId`、`remoteRunId` 与 `resultUnknown`，核验远端实际状态后再决定是否人工重试。框架对已发出调用严禁自动重试或静默重放，严禁无幂等保障地重跑有副作用操作。 |
+| `SERVICE_RESULT_UNKNOWN` | 远端服务、外部 MCP 上游或 `local-shared` 在请求已发出后发生断链、超时或未能确认结果。 | 保留 `profile`、`requestId`、`remoteRunId` 与 `resultUnknown`。使用 `ad runs watch --request-id <id>` 查询原目标。核验远端实际状态后再决定是否人工重试。框架对已发出调用严禁自动重试或静默重放，严禁无幂等保障地重跑有副作用操作。 |
 | `ACTION_CANCELLED` | 父任务取消或执行中止。 | 停止发起新调用，不进入降级分支。`cancelOutcome: requested` 仅表示已请求，结合 `resultUnknown` 核验远端是否终止。 |
 | `PACKAGE_NOT_ALLOWED` | 目标包未列入服务端启动白名单。 | 确认服务端启动参数 `-P, --package` 是否包含该包标识，或调整调用的包名。 |
 | `ACTION_FORBIDDEN` | 目标动作未列入服务端允许白名单。 | 确认服务端启动参数 `-A, --action` 是否包含该动作标识（短名或全限定名），或调整调用的动作名。 |
