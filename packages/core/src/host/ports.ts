@@ -10,6 +10,7 @@ import { ActionDockError, INVALID_ARGUMENT } from "../errors";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import type { CancelResult, ExecutionTicket } from "../execution/types";
 import type { RunOptions } from "../invocation/types";
+import { parseSessionId } from "../service/session-lease";
 import type { RunsRetentionPolicy, StateEntry } from "../storage/types";
 import type {
   ConfigPort,
@@ -53,8 +54,9 @@ export function createDiscoveryPort(
 }
 
 /**
- * 构造受信任的执行参数：在首个 await 前快照来源、等待就绪、解析引用并按白名单清洗 RunOptions。
+ * 构造受信任的执行参数：在首个 await 前快照来源与会话引用、等待就绪、解析引用并按白名单清洗 RunOptions。
  * 共享执行目标只能由回环共享服务的 REST 入口校验，本地宿主无法核对来源，显式拒绝而非静默忽略。
+ * 会话引用在此完成严格校验并快照，后续宿主按自身保存的租约校验，不采用调用方后续修改的对象。
  */
 async function prepareExecution(
   ensureReady: () => Promise<void>,
@@ -70,6 +72,7 @@ async function prepareExecution(
     );
   }
   const origin = snapshotRunOrigin(opts?.origin);
+  const sessionId = opts?.sessionId === undefined ? undefined : parseSessionId(opts.sessionId);
   await ensureReady();
   const actionRef: ActionRef = typeof ref === "string" ? parseActionRef(ref) : ref;
   const cleanOpts: RunOptions = {
@@ -77,6 +80,7 @@ async function prepareExecution(
     timeoutMs: opts?.timeoutMs,
     config: opts?.config,
     requestId: opts?.requestId,
+    sessionId,
     origin,
   };
   return [actionRef, (input ?? {}) as JsonValue, cleanOpts];

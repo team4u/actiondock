@@ -1,5 +1,16 @@
 import type { ExecutionResult, JsonValue, RunStatus } from "@actiondock/sdk";
-import { ACTION_CANCELLED, INVALID_ARGUMENT, NETWORK_ERROR, REMOTE_REQUEST_FAILED, SERVICE_RESULT_UNKNOWN, UNAUTHORIZED } from "../errors";
+import {
+  ACTION_CANCELLED,
+  ACTION_TIMEOUT,
+  INVALID_ARGUMENT,
+  NETWORK_ERROR,
+  NOT_FOUND,
+  PROTOCOL_UNSUPPORTED,
+  REMOTE_REQUEST_FAILED,
+  SERVICE_RESULT_UNKNOWN,
+  UNAUTHORIZED,
+} from "../errors";
+import { parseSessionId, readSessionLeaseCapability } from "../service/session-lease";
 import type { SharedExecutionTarget } from "../service/types";
 import { sanitizeStringWithToken, sanitizeUrlForLog } from "../security/sanitize";
 import { isTerminalRunStatus } from "../storage/types";
@@ -36,6 +47,11 @@ export interface RemoteExecuteOptions extends RemoteClientRequestOptions {
   async?: boolean;
   /** 共享执行目标校验结构；仅回环共享服务消费，原样放入请求体顶层 */
   sharedTarget?: SharedExecutionTarget;
+  /**
+   * 会话引用；原样放入请求体顶层。发送前先核对目标发布的会话租约能力，
+   * 旧服务会静默忽略该字段，必须在派发前以 PROTOCOL_UNSUPPORTED 拒绝。
+   */
+  sessionId?: string;
 }
 
 /**
@@ -100,6 +116,7 @@ export async function executeRemoteAction<T = unknown>(
   let insecure: boolean | undefined;
   let dispatcher: unknown;
   let sharedTarget: SharedExecutionTarget | undefined;
+  let sessionId: string | undefined;
 
   if (configOverridesOrOptions && typeof configOverridesOrOptions === "object") {
     if (
@@ -112,7 +129,8 @@ export async function executeRemoteAction<T = unknown>(
       "allowInsecureHttp" in configOverridesOrOptions ||
       "insecure" in configOverridesOrOptions ||
       "dispatcher" in configOverridesOrOptions ||
-      "sharedTarget" in configOverridesOrOptions
+      "sharedTarget" in configOverridesOrOptions ||
+      "sessionId" in configOverridesOrOptions
     ) {
       const opts = configOverridesOrOptions as RemoteExecuteOptions;
       configOverrides = opts.configOverrides;
@@ -125,6 +143,7 @@ export async function executeRemoteAction<T = unknown>(
       insecure = opts.insecure;
       dispatcher = opts.dispatcher;
       sharedTarget = opts.sharedTarget;
+      sessionId = opts.sessionId;
     } else {
       configOverrides = configOverridesOrOptions as Record<string, unknown>;
     }
@@ -141,6 +160,18 @@ export async function executeRemoteAction<T = unknown>(
   }
   if (requestId) {
     executionPayload.requestId = requestId;
+  }
+  if (sessionId !== undefined) {
+    try {
+      sessionId = parseSessionId(sessionId);
+    } catch (err: any) {
+      // 校验错误只含字段与原因，不回显会话标识
+      return {
+        ok: false,
+        runId: "",
+        error: { code: INVALID_ARGUMENT, message: err?.message || String(err), details: err?.details },
+      };
+    }
   }
 
   const failed = (code: string, message: string, details?: unknown): RemoteExecutionFailure => ({
@@ -181,6 +212,7 @@ export async function executeRemoteAction<T = unknown>(
           config: configOverrides,
           execution: Object.keys(executionPayload).length > 0 ? executionPayload : undefined,
           ...(sharedTarget ? { sharedTarget } : {}),
+          ...(sessionId !== undefined ? { sessionId } : {}),
         }),
         signal: controller.signal,
         // 自动跟随 307/308 会再次提交 POST。
@@ -204,8 +236,61 @@ export async function executeRemoteAction<T = unknown>(
         controller.abort();
       })
     : undefined;
+  /**
+   * 会话租约能力前置校验：读取目标 /health（兼容仅暴露版本化端点的旧代理），
+   * 能力缺失按协议不支持拒绝，健康检查失败按控制阶段网络错误拒绝；两者都不派发业务请求。
+   */
+  const verifySessionLeaseSupport = async (): Promise<RemoteExecutionFailure | undefined> => {
+    try {
+      let health: unknown;
+      try {
+        health = await fetchRemoteJson(serverUrl, "/health", token, {
+          errorPrefix: "Failed to verify session lease capability",
+          allowInsecureHttp,
+          insecure,
+          dispatcher,
+          signal: controller.signal,
+        });
+      } catch (err: any) {
+        if (err?.code !== NOT_FOUND || err?.status !== 404) throw err;
+        health = await fetchRemoteJson(serverUrl, "/api/v2/health", token, {
+          errorPrefix: "Failed to verify session lease capability",
+          allowInsecureHttp,
+          insecure,
+          dispatcher,
+          signal: controller.signal,
+        });
+      }
+      if (readSessionLeaseCapability(health) === undefined) {
+        return failed(
+          PROTOCOL_UNSUPPORTED,
+          "Remote service does not support session leases; upgrade the service or run the action without a session reference",
+          { phase: "control", reason: "session_leases_unsupported" }
+        );
+      }
+      return undefined;
+    } catch (err) {
+      if (signal?.aborted) return cancelled();
+      if (localTimedOut) {
+        return failed(ACTION_TIMEOUT, `Timed out verifying session lease capability after ${timeoutMs}ms before dispatch`, {
+          phase: "control",
+          reason: "capability_check_timeout",
+        });
+      }
+      return failed(NETWORK_ERROR, `Failed to verify session lease capability before dispatch: ${describeError(err)}`, {
+        phase: "control",
+        reason: "capability_check_failed",
+      });
+    }
+  };
+
   let response: Response | undefined;
   try {
+    // 会话业务请求派发前核对目标能力：旧服务会静默忽略 sessionId，不能让带副作用的会话动作落在不支持的服务上
+    if (sessionId !== undefined) {
+      const rejection = await verifySessionLeaseSupport();
+      if (rejection) return rejection;
+    }
     response = await fetch(request, transport);
     const data = await response.json();
     if (data?.ok === false && isExecutionError(data.error)) {

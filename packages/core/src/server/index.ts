@@ -17,6 +17,13 @@ export {
   resolveManifestVersion,
 } from "../service/shared-target";
 export type { SharedExecutionTarget } from "../service/types";
+export {
+  parseSessionId,
+  readSessionLeaseCapability,
+  SESSION_ID_MAX_LENGTH,
+  SESSION_LEASE_CAPABILITY,
+  SESSION_LEASE_CAPABILITY_KEY,
+} from "../service/session-lease";
 export * from "../host/packages-reloader";
 export * from "../execution/worker-executor";
 export { serveParentIpc } from "../ipc/host";
