@@ -53,7 +53,7 @@ import {
 } from "../client";
 import { isRemoteStateKeyNotFound, wrapRemoteError } from "./remote-errors";
 import { streamRemoteEvents } from "./sse-stream";
-import { readRemoteExecutionPolicy } from "../package/static-index";
+import { readRemoteActionMetadata } from "../package/static-index";
 import { isTerminalRunStatus, type RunsRetentionPolicy, type StateEntry, type TerminalRunStatus } from "../storage/types";
 import {
   ACTIONDOCK_PROTOCOL_VERSION,
@@ -174,8 +174,8 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
         inputSchema: item.inputSchema,
         outputSchema: item.outputSchema,
         packageId: item.packageId,
-        // 远端执行策略经边界校验入口转发：旧服务缺字段为 undefined，残缺或非法值抛 PROTOCOL_UNSUPPORTED
-        ...readRemoteExecutionPolicy(item, remoteSummaryRef(item)),
+        // 远端执行策略与会话角色经边界校验入口转发：旧服务缺字段为 undefined，残缺或非法值抛 PROTOCOL_UNSUPPORTED
+        ...readRemoteActionMetadata(item, remoteSummaryRef(item)),
       }));
 
       if (opts?.prefix) {
@@ -204,8 +204,8 @@ export function createRemoteDiscovery(self: RemoteServiceCore): DiscoveryPort {
         entry: raw.entry,
         filePath: raw.filePath,
         packageId: raw.packageId ?? parsed.packageId,
-        // 远端执行策略经边界校验入口转发：旧服务缺字段为 undefined，残缺或非法值抛 PROTOCOL_UNSUPPORTED
-        ...readRemoteExecutionPolicy(raw, actionRef),
+        // 远端执行策略与会话角色经边界校验入口转发：旧服务缺字段为 undefined，残缺或非法值抛 PROTOCOL_UNSUPPORTED
+        ...readRemoteActionMetadata(raw, actionRef),
       };
     },
 
