@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { after, describe, it } from "node:test";
-import { defineAction } from "@actiondock/sdk";
+import { defineAction, type RunOrigin } from "@actiondock/sdk";
 import { createMemoryHost, startTestHttpServer } from "./helpers/runtime-fixtures";
 import { createExecutionPort } from "../src/host/ports";
 import type { ActionDockHost } from "../src/host/types";
+import { MemoryProcessDriver } from "../src/process/driver";
+import { ProcessManager } from "../src/process/process-manager";
+import { SessionLeaseRegistry } from "../src/process/session-leases";
+import { randomUUID } from "node:crypto";
 import { executeRemoteAction } from "../src/client/actions";
 import { createRemoteExecution, type RemoteServiceCore } from "../src/service/remote-ports";
 import type { ActionDockService } from "../src/service/types";
@@ -279,17 +283,54 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
   let sessionIds: Array<string | undefined>;
   let server: ActionDockServerInstance | undefined;
 
+  /**
+   * 真实租约表夹具：宿主在业务前按真实角色与归属早拒绝，传输用例据此为 use 角色动作登记真实会话。
+   */
+  const cleanups: Array<() => Promise<void>> = [];
+  function createLeaseFixture() {
+    const processManager = new ProcessManager({ driver: new MemoryProcessDriver() });
+    const registry = new SessionLeaseRegistry({ processManager });
+    cleanups.push(async () => {
+      await registry.close();
+      await processManager.shutdown();
+    });
+    return {
+      registry,
+      async grant(target: ActionDockHost, packageId: string, principalId = "principal-a") {
+        const identity = target.getRuntime(packageId)!.identity;
+        const owner = { tenantId: "default", principalId, packageInstanceId: identity.instanceId, generationId: identity.generation };
+        const runId = `run-open-${randomUUID()}`;
+        const started = await processManager.forOwner(owner, runId).start({
+          requestId: `start-${runId}`,
+          spec: { executable: "fake", args: [], io: { mode: "pipe" } },
+        });
+        const lease = await registry.forCall({ owner, viewName: "default", runId, operation: "open" }).acquireLease({
+          processId: started.process.id,
+          ttl: "15m",
+        });
+        return lease.leaseId;
+      },
+    };
+  }
+
   async function boot(options: { sessionLeases?: boolean; sharedExecution?: SharedExecutionGate } = {}) {
     executions = 0;
     sessionIds = [];
-    host = await createMemoryHost([
-      {
-        id: "pkg.browser",
-        actions: {
-          click: defineAction({ run: () => { executions += 1; return { ok: true }; } }),
+    const leaseFixture = createLeaseFixture();
+    host = await createMemoryHost(
+      [
+        {
+          id: "pkg.browser",
+          manifestActions: { click: { entry: "", session: "use" }, ping: { entry: "" } },
+          actions: {
+            click: defineAction({ run: () => { executions += 1; return { ok: true }; } }),
+            ping: defineAction({ run: () => { executions += 1; return { ok: true }; } }),
+          },
         },
-      },
-    ]);
+      ],
+      { persistentHost: true, sessionLeases: leaseFixture.registry, resolvePrincipal: () => "principal-a" }
+    );
+    const leaseId = await leaseFixture.grant(host, "pkg.browser");
     // 在宿主入口记录执行选项中的会话引用，验证端口层的校验与快照
     const originalStart = host.startAction.bind(host);
     (host as any).startAction = async (ref: any, input: any, opts: any) => {
@@ -298,7 +339,7 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
     };
     service = host as unknown as ActionDockService;
     server = await startTestHttpServer(host, { packageAllowlist: ["*"], ...options });
-    return server.url;
+    return { url: server.url, leaseId };
   }
 
   async function post(url: string, path: string, body: unknown) {
@@ -315,22 +356,23 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
       await server.stop();
       server = undefined;
     }
+    while (cleanups.length > 0) await cleanups.pop()!().catch(() => {});
   }
 
   it("接线后 health 发布 sessionLeases:1，同步 run 与异步 start 都把顶层 sessionId 透传到宿主", async () => {
-    const url = await boot({ sessionLeases: true });
+    const { url, leaseId } = await boot({ sessionLeases: true });
     try {
       const health = await (await fetch(`${url}/api/v2/health`)).json();
       assert.equal(health.capabilities[SESSION_LEASE_CAPABILITY_KEY], SESSION_LEASE_CAPABILITY);
       assert.equal(readSessionLeaseCapability(health), 1);
 
-      const sync = await post(url, "/api/v2/actions/pkg.browser/click/run", { input: {}, sessionId: "lease-abc123" });
+      const sync = await post(url, "/api/v2/actions/pkg.browser/click/run", { input: {}, sessionId: leaseId });
       assert.equal(sync.status, 200);
       assert.equal(executions, 1);
 
-      const start = await post(url, "/api/v2/actions/pkg.browser/click/start", { input: {}, sessionId: "lease-abc123" });
+      const start = await post(url, "/api/v2/actions/pkg.browser/click/start", { input: {}, sessionId: leaseId });
       assert.equal(start.status, 202);
-      assert.deepEqual(sessionIds, ["lease-abc123", "lease-abc123"]);
+      assert.deepEqual(sessionIds, [leaseId, leaseId]);
     } finally {
       await shutdown();
     }
@@ -344,7 +386,7 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
         return dispatch({ generationId: "gen-test", version: request.target.version, manifestDigest: request.target.manifestDigest });
       },
     };
-    const sharedUrl = await boot({ sessionLeases: true, sharedExecution: gate });
+    const { url: sharedUrl, leaseId } = await boot({ sessionLeases: true, sharedExecution: gate });
     const target = {
       instanceId: "inst-server",
       packageId: "pkg.browser",
@@ -353,21 +395,24 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
       sourceDigest: `sha256-${"b".repeat(64)}`,
     };
     try {
-      const withSession = await post(sharedUrl, "/api/v2/actions/pkg.browser/click/run", { input: {}, sharedTarget: target, sessionId: "lease-abc123" });
+      const withSession = await post(sharedUrl, "/api/v2/actions/pkg.browser/click/run", { input: {}, sharedTarget: target, sessionId: leaseId });
       assert.equal(withSession.status, 200);
-      const plain = await post(sharedUrl, "/api/v2/actions/pkg.browser/click/run", { input: {}, sharedTarget: target });
+      // 不携带会话引用的普通动作经同一 gate 受理，请求对象上没有 sessionId 键
+      const plain = await post(sharedUrl, "/api/v2/actions/pkg.browser/ping/run", { input: {}, sharedTarget: target });
       assert.equal(plain.status, 200);
       assert.equal(gateCalls.length, 2);
-      assert.equal(gateCalls[0].sessionId, "lease-abc123");
+      assert.equal(gateCalls[0].sessionId, leaseId);
       assert.ok(!("sessionId" in gateCalls[1]));
-      assert.deepEqual(sessionIds, ["lease-abc123", undefined]);
+      assert.deepEqual(sessionIds, [leaseId, undefined]);
+      // 共享请求携带服务端构造的运行来源，供宿主在待换代续用中派生主体
+      assert.equal(gateCalls[0].origin?.channel, "http");
     } finally {
       await shutdown();
     }
   });
 
   it("未接线时不发布能力，携带 sessionId 的请求按协议不支持拒绝且不执行", async () => {
-    const url = await boot();
+    const { url } = await boot();
     try {
       const health = await (await fetch(`${url}/api/v2/health`)).json();
       assert.ok(!(SESSION_LEASE_CAPABILITY_KEY in health.capabilities));
@@ -385,7 +430,7 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
   });
 
   it("非法形态与嵌套位置均以 INVALID_ARGUMENT 拒绝，响应不回显原值，不执行动作", async () => {
-    const url = await boot({ sessionLeases: true });
+    const { url } = await boot({ sessionLeases: true });
     try {
       const cases = [
         { body: { input: {}, sessionId: 42 }, expect: /sessionId must be/ },
@@ -410,9 +455,28 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
 describe("宿主执行入口：会话引用校验与快照", () => {
   it("在首个 await 前快照 sessionId，非法即拒且不回显原值", async () => {
     const seen: Array<string | undefined> = [];
-    const host = await createMemoryHost([
-      { id: "pkg.snapshot", actions: { ping: defineAction({ run: () => "ok" }) } },
-    ]);
+    const processManager = new ProcessManager({ driver: new MemoryProcessDriver() });
+    const registry = new SessionLeaseRegistry({ processManager });
+    const host = await createMemoryHost(
+      [
+        {
+          id: "pkg.snapshot",
+          manifestActions: { ping: { entry: "", session: "use" }, plain: { entry: "" } },
+          actions: { ping: defineAction({ run: () => "ok" }), plain: defineAction({ run: () => "ok" }) },
+        },
+      ],
+      { persistentHost: true, sessionLeases: registry, resolvePrincipal: () => "principal-a" }
+    );
+    const identity = host.getRuntime("pkg.snapshot")!.identity;
+    const owner = { tenantId: "default", principalId: "principal-a", packageInstanceId: identity.instanceId, generationId: identity.generation };
+    const started = await processManager.forOwner(owner, "run-open").start({
+      requestId: "start-1",
+      spec: { executable: "fake", args: [], io: { mode: "pipe" } },
+    });
+    const granted = await registry.forCall({ owner, viewName: "default", runId: "run-open", operation: "open" }).acquireLease({
+      processId: started.process.id,
+      ttl: "15m",
+    });
     const originalStart = host.startAction.bind(host);
     (host as any).startAction = async (ref: any, input: any, opts: any) => {
       seen.push(opts?.sessionId);
@@ -420,14 +484,18 @@ describe("宿主执行入口：会话引用校验与快照", () => {
     };
     const port = createExecutionPort(host, async () => {});
 
-    const opts: { sessionId?: string } = { sessionId: "lease-original" };
+    // 会话主体来自已验证的运行来源（无来源的匿名调用不能续用）
+    const opts: { sessionId?: string; origin?: RunOrigin } = {
+      sessionId: granted.leaseId,
+      origin: { channel: "http", viewName: "default", authenticated: true },
+    };
     const pending = port.run("pkg.snapshot/ping", {}, opts);
     opts.sessionId = "lease-mutated";
     const result = await pending;
-    assert.equal(result.ok, true);
-    assert.deepEqual(seen, ["lease-original"]);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(seen, [granted.leaseId]);
 
-    const clean = await port.run("pkg.snapshot/ping", {}, { requestId: "req-1" });
+    const clean = await port.run("pkg.snapshot/plain", {}, { requestId: "req-1" });
     assert.equal(clean.ok, true);
     assert.equal(seen[1], undefined);
 
@@ -435,8 +503,10 @@ describe("宿主执行入口：会话引用校验与快照", () => {
       port.run("pkg.snapshot/ping", {}, { sessionId: "bad value" }),
       (err: any) => err?.code === "INVALID_ARGUMENT" && !err.message.includes("bad value") && err.details?.field === "sessionId"
     );
-    assert.deepEqual(seen, ["lease-original", undefined]);
+    assert.deepEqual(seen, [granted.leaseId, undefined]);
     await host.close();
+    await registry.close();
+    await processManager.shutdown();
   });
 
   it("parseSessionId 与能力读取的边界", () => {

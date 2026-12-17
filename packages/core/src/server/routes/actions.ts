@@ -5,8 +5,10 @@ import { filterByIntent } from "../../utils/intent";
 import { isLoopbackHost } from "../../utils";
 import {
   ACTION_PACKAGE_VERSION_CONFLICT,
+  ACCESS_DENIED,
   ActionDockError,
   ACTION_CANCELLED,
+  CAPABILITY_UNAVAILABLE,
   ACTION_EXECUTION_ERROR,
   ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
@@ -17,10 +19,12 @@ import {
   EXECUTION_CONCURRENCY_LIMIT,
   IDEMPOTENCY_CONFLICT,
   INVALID_ARGUMENT,
+  INVALID_STATE,
   INPUT_VALIDATION_FAILED,
   INVALID_JSON,
   PACKAGE_FORBIDDEN,
   PACKAGE_ID_CONFLICT,
+  NOT_FOUND,
   PACKAGE_NOT_FOUND,
   PROJECT_RECOVERY_REQUIRED,
   PROTOCOL_UNSUPPORTED,
@@ -238,7 +242,12 @@ const EXECUTION_ERROR_HTTP_STATUS: Record<string, number> = {
   // 客户端在派发前取消：沿用“客户端已关闭请求”的非标准状态码，便于日志与代理识别
   [ACTION_CANCELLED]: 499,
   [PACKAGE_FORBIDDEN]: 403,
+  [ACCESS_DENIED]: 403,
+  [INVALID_STATE]: 409,
+  [NOT_FOUND]: 404,
   [PROTOCOL_UNSUPPORTED]: 501,
+  // 已选宿主缺少承载能力（持久宿主、会话租约等）：业务未执行，按“失败依赖”语义返回
+  [CAPABILITY_UNAVAILABLE]: 424,
   [PACKAGE_ID_CONFLICT]: 409,
   [ACTION_PACKAGE_VERSION_CONFLICT]: 409,
   [DEPENDENCIES_NOT_READY]: 409,
@@ -412,12 +421,14 @@ async function handleActionExecution(
     if (target.packageId !== pkgId) {
       return invalid(`sharedTarget.packageId '${target.packageId}' does not match the requested action '${actionRef}'`);
     }
+    // 运行来源由服务端按已验证视图构造：待换代续用的宿主前置校验据此派生主体，不接受请求方自报
     sharedRequest = {
       target,
       packageId: pkgId!,
       actionId: actId!,
       signal: req.signal,
       ...(sessionId !== undefined ? { sessionId } : {}),
+      origin: createServerRunOrigin(policy, "http"),
     };
   }
 

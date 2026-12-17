@@ -1215,6 +1215,8 @@ export interface ServerIdleTrackerSnapshot {
   activeStreams: number;
   activeRequests: number;
   activeRuns: number;
+  /** 有效与清理中的租约总数：跨调用资源仍被持有时不进入空闲计时 */
+  activeLeases: number;
   totalActive: number;
   idleSince: number | null;
   graceTimerActive: boolean;
@@ -1239,6 +1241,7 @@ export class ServerIdleTracker {
   private activeStreams = 0;
   private activeRequests = 0;
   private activeRuns = 0;
+  private activeLeases = 0;
   private idleSince: number | null = null;
   private timer?: NodeJS.Timeout;
   private triggered = false;
@@ -1283,8 +1286,14 @@ export class ServerIdleTracker {
     this.maybeScheduleIdleTimeout();
   }
 
+  /** 从租约表接收有效与清理中的租约数：两次调用之间仍被持有的资源阻止空闲退出。 */
+  setActiveLeases(active: number): void {
+    this.activeLeases = Math.max(0, active);
+    this.maybeScheduleIdleTimeout();
+  }
+
   private get totalActive(): number {
-    return this.activeStreams + this.activeRequests + this.activeRuns;
+    return this.activeStreams + this.activeRequests + this.activeRuns + this.activeLeases;
   }
 
   /** 若当前活跃数为 0 且已启用空闲自退，立即启动宽限期计时。 */
@@ -1298,6 +1307,7 @@ export class ServerIdleTracker {
       activeStreams: this.activeStreams,
       activeRequests: this.activeRequests,
       activeRuns: this.activeRuns,
+      activeLeases: this.activeLeases,
       totalActive: this.totalActive,
       idleSince: this.idleSince,
       graceTimerActive: this.timer !== undefined,

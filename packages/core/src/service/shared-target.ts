@@ -11,6 +11,7 @@ import { ActionDockError, INVALID_ARGUMENT } from "../errors";
 import type { ProjectConfig } from "../project/types";
 import { computeDigest, computeManifestDigest } from "../project/digest";
 import { assertValidPackageId } from "../utils";
+import type { RunOrigin } from "@actiondock/sdk";
 import type { SharedExecutionTarget } from "./types";
 
 /** `/health` 响应中共享执行能力等级的键名。 */
@@ -157,6 +158,8 @@ export interface SharedExecutionRequest {
    * 字段本身不构成授权：实例、来源与代次仍须照常核对，会话归属由宿主校验。
    */
   sessionId?: string;
+  /** 服务端按已验证视图构造的运行来源，供宿主在待换代续用的前置校验中派生主体；不接受请求方自报 */
+  origin?: RunOrigin;
 }
 
 /**
