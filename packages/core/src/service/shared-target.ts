@@ -152,6 +152,11 @@ export interface SharedExecutionRequest {
   actionId: string;
   /** 请求取消信号 */
   signal?: AbortSignal;
+  /**
+   * 已通过格式校验的会话引用，仅在请求携带时存在，供校验入口识别续用路径。
+   * 字段本身不构成授权：实例、来源与代次仍须照常核对，会话归属由宿主校验。
+   */
+  sessionId?: string;
 }
 
 /**

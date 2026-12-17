@@ -4,7 +4,6 @@ import {
   ACTION_TIMEOUT,
   INVALID_ARGUMENT,
   NETWORK_ERROR,
-  NOT_FOUND,
   PROTOCOL_UNSUPPORTED,
   REMOTE_REQUEST_FAILED,
   SERVICE_RESULT_UNKNOWN,
@@ -50,6 +49,7 @@ export interface RemoteExecuteOptions extends RemoteClientRequestOptions {
   /**
    * 会话引用；原样放入请求体顶层。发送前先核对目标发布的会话租约能力，
    * 旧服务会静默忽略该字段，必须在派发前以 PROTOCOL_UNSUPPORTED 拒绝。
+   * 只在选项形态识别：旧的位置形态配置对象里同名键仍按业务配置覆盖发送，不被解释为控制参数。
    */
   sessionId?: string;
 }
@@ -129,8 +129,7 @@ export async function executeRemoteAction<T = unknown>(
       "allowInsecureHttp" in configOverridesOrOptions ||
       "insecure" in configOverridesOrOptions ||
       "dispatcher" in configOverridesOrOptions ||
-      "sharedTarget" in configOverridesOrOptions ||
-      "sessionId" in configOverridesOrOptions
+      "sharedTarget" in configOverridesOrOptions
     ) {
       const opts = configOverridesOrOptions as RemoteExecuteOptions;
       configOverrides = opts.configOverrides;
@@ -236,32 +235,37 @@ export async function executeRemoteAction<T = unknown>(
         controller.abort();
       })
     : undefined;
+  /** 读取目标健康端点：手动重定向、复用同一凭据与传输选项、受同一取消与超时预算约束。 */
+  const fetchHealthProbe = async (path: string): Promise<{ status: number; data: unknown }> => {
+    const init: RequestInit & { dispatcher?: unknown } = {
+      method: "GET",
+      headers: buildHeaders(token),
+      redirect: "manual",
+      signal: controller.signal,
+    };
+    applyTransportOptions(init, { dispatcher, insecure });
+    const probe = await fetch(`${normalizeServerUrl(serverUrl)}${path}`, init);
+    const data = await probe.json().catch(() => undefined);
+    return { status: probe.status, data };
+  };
+
   /**
    * 会话租约能力前置校验：读取目标 /health（兼容仅暴露版本化端点的旧代理），
-   * 能力缺失按协议不支持拒绝，健康检查失败按控制阶段网络错误拒绝；两者都不派发业务请求。
+   * 能力缺失按协议不支持拒绝，健康检查失败按控制阶段错误拒绝；两者都不派发业务请求。
+   * 与业务请求一样不跟随重定向：重定向到其他目标不能替代对配置目标的核对。
    */
   const verifySessionLeaseSupport = async (): Promise<RemoteExecutionFailure | undefined> => {
     try {
-      let health: unknown;
-      try {
-        health = await fetchRemoteJson(serverUrl, "/health", token, {
-          errorPrefix: "Failed to verify session lease capability",
-          allowInsecureHttp,
-          insecure,
-          dispatcher,
-          signal: controller.signal,
-        });
-      } catch (err: any) {
-        if (err?.code !== NOT_FOUND || err?.status !== 404) throw err;
-        health = await fetchRemoteJson(serverUrl, "/api/v2/health", token, {
-          errorPrefix: "Failed to verify session lease capability",
-          allowInsecureHttp,
-          insecure,
-          dispatcher,
-          signal: controller.signal,
-        });
+      let probe = await fetchHealthProbe("/health");
+      if (probe.status === 404) probe = await fetchHealthProbe("/api/v2/health");
+      if (probe.status < 200 || probe.status >= 300) {
+        return failed(
+          probe.status === 401 ? UNAUTHORIZED : NETWORK_ERROR,
+          `Remote server HTTP ${probe.status} while verifying session lease capability; the action was not dispatched`,
+          { phase: "control", reason: "capability_check_failed" }
+        );
       }
-      if (readSessionLeaseCapability(health) === undefined) {
+      if (readSessionLeaseCapability(probe.data) === undefined) {
         return failed(
           PROTOCOL_UNSUPPORTED,
           "Remote service does not support session leases; upgrade the service or run the action without a session reference",
