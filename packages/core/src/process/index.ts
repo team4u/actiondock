@@ -9,6 +9,7 @@ export * from "./managed-record";
 export * from "./input-dispatcher";
 export * from "./process-manager";
 export * from "./context-process";
+export * from "./session-leases";
 export * from "./process-driver";
 export * from "./command-executor";
 export * from "./converters";
