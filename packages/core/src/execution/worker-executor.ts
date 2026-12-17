@@ -15,6 +15,7 @@ import {
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
   ActionDockError,
+  CAPABILITY_UNAVAILABLE,
   EXECUTION_FAILED,
   INVALID_ARGUMENT,
   ProcessError,
@@ -34,10 +35,11 @@ import type {
   SerializedWorkerError,
   WorkerBootstrapData,
   WorkerConfigSnapshot,
+  WorkerRuntimeSession,
   WorkerToMainMessage,
 } from "./worker-bootstrap";
 
-export type { SerializedWorkerError, WorkerConfigSnapshot } from "./worker-bootstrap";
+export type { SerializedWorkerError, WorkerConfigSnapshot, WorkerRuntimeSession } from "./worker-bootstrap";
 
 /** 默认 Worker 连续崩溃熔断阈值（达到后停止拉起并立即返回明确诊断）。 */
 export const DEFAULT_WORKER_MAX_CONSECUTIVE_CRASHES = 3;
@@ -318,6 +320,48 @@ const ALLOWED_PROCESS_METHODS = new Set([
   "stop",
 ]);
 
+/** 租约运行时 RPC 白名单：仅三个 SDK 方法，不开放任何身份或会话字段 */
+const ALLOWED_RUNTIME_METHODS = new Set(["acquireLease", "renewLease", "releaseLease"]);
+
+/** 各租约方法允许的输入键；owner、session、use 等身份字段一律不得由 Worker 自报 */
+const RUNTIME_RPC_INPUT_KEYS: Record<string, readonly string[]> = {
+  acquireLease: ["processId", "ttl"],
+  renewLease: ["leaseId", "ttl"],
+  releaseLease: ["leaseId", "graceMs"],
+};
+
+/**
+ * 校验 Worker 发起的租约 RPC 入参：必须是单个普通对象且只含该方法允许的输入键。
+ * 身份、会话与调用标识只能来自主线程已验明的调用上下文，Worker 自报即拒绝。
+ */
+export function assertRuntimeRpcInput(method: string, args: unknown[]): void {
+  const allowedKeys = RUNTIME_RPC_INPUT_KEYS[method];
+  if (!ALLOWED_RUNTIME_METHODS.has(method) || !allowedKeys) {
+    throw new ActionDockError(INVALID_ARGUMENT, `Unsupported runtime RPC method '${method}'`);
+  }
+  const [input, ...rest] = args;
+  if (
+    rest.length > 0 ||
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null)
+  ) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Runtime RPC '${method}' accepts a single plain input object with keys ${allowedKeys.join(", ")}`
+    );
+  }
+  for (const key of Reflect.ownKeys(input)) {
+    if (typeof key !== "string" || !allowedKeys.includes(key)) {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `Runtime RPC '${method}' rejects field '${String(key)}': only ${allowedKeys.join(", ")} are accepted; identity and session references cannot be supplied by the Worker`
+      );
+    }
+  }
+}
+
 /**
  * 单包单代次 Worker 线程执行器。
  *
@@ -514,6 +558,16 @@ export class WorkerGenerationRunner {
           rootId: ctx.run.rootId,
           ...(ctx.run.parentId !== undefined ? { parentId: ctx.run.parentId } : {}),
         },
+        // 仅宿主已注入运行时能力时下发：Worker 内 ctx.runtime 由只读 session 与 RPC 代理组成
+        ...(ctx.runtime
+          ? {
+              runtime: {
+                ...(ctx.runtime.session
+                  ? { session: toCloneSafe({ ...ctx.runtime.session }) as WorkerRuntimeSession }
+                  : {}),
+              },
+            }
+          : {}),
         aborted: Boolean(signal?.aborted),
         abortReason:
           signal?.aborted && signal.reason !== undefined
@@ -888,6 +942,19 @@ export class WorkerGenerationRunner {
         }
         const [actionRef, actionInput, invokeOpts] = msg.args || [];
         result = await call.ctx.actions.invoke(actionRef as any, actionInput, invokeOpts as any);
+      } else if (msg.domain === "runtime") {
+        // 身份只来自主线程已验明的 call.ctx.runtime；入参形状先于调用校验，Worker 不能自报 owner 或 session
+        assertRuntimeRpcInput(msg.method, msg.args || []);
+        const runtime = call.ctx.runtime;
+        if (!runtime) {
+          throw new ActionDockError(
+            CAPABILITY_UNAVAILABLE,
+            `Runtime lease capability is not available for this call: '${msg.method}' rejected`,
+            { domain: "runtime", method: msg.method }
+          );
+        }
+        // 取消由调用级 signal 驱动（装配 runtime 时已交给宿主），不接受 Worker 单独传入的 RPC 信号
+        result = await (runtime as any)[msg.method](msg.args![0]);
       } else if (msg.domain === "process") {
         if (!ALLOWED_PROCESS_METHODS.has(msg.method)) {
           throw new ActionDockError(
