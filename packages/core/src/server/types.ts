@@ -167,6 +167,11 @@ export interface ServerOptions {
   beforeDispatch?: () => Promise<void>;
   /** 共享执行目标校验入口；缺省不发布共享执行能力，携带 sharedTarget 的请求按协议不支持拒绝。 */
   sharedExecution?: SharedExecutionGate;
+  /**
+   * 会话租约能力：仅在宿主运行时明确接线租约表后置为 true，`/health` 才发布 capabilities.sessionLeases，
+   * REST 才受理 sessionId；缺省携带 sessionId 的请求按协议不支持拒绝，不被静默忽略。
+   */
+  sessionLeases?: boolean;
   /** HTTP 处理结果元数据，不包含 URL、请求头或请求体。 */
   onRequestComplete?: (entry: { method: string; status: number; durationMs: number }) => void;
   /** 额外的本机服务状态，经 GET /_control/status 返回。 */

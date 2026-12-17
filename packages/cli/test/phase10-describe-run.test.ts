@@ -72,10 +72,16 @@ describe("Phase 10: CLI Describe / Run 集成与普通 CLI / Standalone 行为�
         age: ":=",
       });
 
+      // 无清单声明的内存注入动作回落 direct / default，并在载荷中显式展示
+      assert.strictEqual(parsed.execution, "direct");
+      assert.strictEqual(parsed.executionSource, "default");
+
       const expectedPayload = buildActionDescribePayload({
         id: "greet",
         packageId: "test.phase10",
         inputSchema: sampleAction.inputSchema,
+        execution: "direct",
+        executionSource: "default",
       });
       assert.deepStrictEqual(parsed, expectedPayload);
     });

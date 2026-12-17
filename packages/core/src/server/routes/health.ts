@@ -1,5 +1,6 @@
 import { ACTIONDOCK_VERSION } from "../../version";
 import { SERVICE_CLOSED, SERVICE_ERROR, UNAUTHORIZED } from "../../errors";
+import { SESSION_LEASE_CAPABILITY, SESSION_LEASE_CAPABILITY_KEY } from "../../service/session-lease";
 import { SHARED_EXECUTION_CAPABILITY, SHARED_EXECUTION_CAPABILITY_KEY } from "../../service/shared-target";
 import { verifyBearerToken } from "../security";
 import { type RouteContext, jsonResponse } from "./common";
@@ -56,6 +57,8 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
       rest: !options.mcpOnly,
       mcp: ctx.mcpAvailable === true,
       ...(options.sharedExecution ? { [SHARED_EXECUTION_CAPABILITY_KEY]: SHARED_EXECUTION_CAPABILITY } : {}),
+      // 会话租约能力标记仅在宿主运行时明确接线后发布，不能由 sharedExecution 推断
+      ...(options.sessionLeases === true ? { [SESSION_LEASE_CAPABILITY_KEY]: SESSION_LEASE_CAPABILITY } : {}),
     },
   };
 
