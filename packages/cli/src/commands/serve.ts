@@ -993,6 +993,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
 
           hostInstance = await createActionDockHost({
             ...executionLimits,
+            // 常驻服务在当前调用结束后继续承载后续请求，按真实生命周期声明持久宿主能力
+            persistentHost: true,
             autoLoadCurrentProject: false,
             scanLinkedPackages: false,
             packages: extraExplicitPackages.length > 0 ? extraExplicitPackages : undefined,
@@ -1007,6 +1009,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         } else {
           hostInstance = await createActionDockHost({
             ...executionLimits,
+            persistentHost: true,
             projectRoot: hasExplicitDirs ? undefined : projectRoot || undefined,
             projectDirs: hasExplicitDirs ? explicitDirs : undefined,
             autoLoadCurrentProject: !isShared && !hasExplicitDirs,

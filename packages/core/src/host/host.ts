@@ -41,9 +41,11 @@ import {
   ACTION_CANCELLED,
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
+  CAPABILITY_UNAVAILABLE,
   EXECUTION_FAILED,
   INVALID_ACTION_REF,
   INVALID_ARGUMENT,
+  MANIFEST_INVALID,
   PACKAGE_NOT_FOUND,
   SERVICE_CLOSED,
   UNDECLARED_ACTION_DEPENDENCY,
@@ -79,6 +81,8 @@ import { resolveDirectoryPackagesAsync } from "./packages-reloader";
 import { loadUpstreamPackageRuntimes, parseUpstreamNameFromPackageId } from "../upstream";
 import { loadProjectConfig } from "../project/loader";
 import { computeDigest } from "../project/digest";
+import { resolveExecutionPolicy } from "../project/manifest";
+import type { EffectiveExecutionPolicy } from "../project/types";
 import {
   createDiscoveryPort,
   createEventsPort,
@@ -188,6 +192,8 @@ function classifyPrepareError(args: {
 export class DefaultActionDockHost implements ActionDockHost {
   public readonly hostSessionId: string;
   public readonly options: ActionDockHostOptions;
+  /** 可信宿主能力开关：是否以持久宿主身份承载 required 动作（只由装配代码按真实生命周期注入） */
+  public readonly persistentHost: boolean;
   public readonly allowInstall?: boolean;
   public readonly policy: InvocationPolicy;
   /** 运行时注册表：包登记、身份路由与图目录重建的单一事实源 */
@@ -255,6 +261,12 @@ export class DefaultActionDockHost implements ActionDockHost {
         throw new ActionDockError(INVALID_ARGUMENT, `${key} must be a positive safe integer`, { option: key });
       }
     }
+    if (options.persistentHost !== undefined && typeof options.persistentHost !== "boolean") {
+      throw new ActionDockError(INVALID_ARGUMENT, "persistentHost must be a boolean when provided", {
+        option: "persistentHost",
+      });
+    }
+    this.persistentHost = options.persistentHost === true;
     this.rootRuns = new HostRootRuns(options.maxConcurrentRuns, options.onActiveRunsChange);
     this.maxActiveRunsPerPackage = options.maxActiveRunsPerPackage;
     this.maxExecutionTimeMs = options.maxExecutionTimeMs;
@@ -1255,9 +1267,67 @@ export class DefaultActionDockHost implements ActionDockHost {
   }
 
   /**
+   * 本地派发边界的宿主能力校验（根调用与已授权子调用共用）。
+   *
+   * 有效策略总是经唯一求值函数 resolveExecutionPolicy 求值，非法声明按原错误码拒绝而不回落为 direct；
+   * required 只能由持久宿主承载，一次性宿主以 CAPABILITY_UNAVAILABLE 拒绝，附字段、调用链与修复指引。
+   * prefer 与 direct 在两种宿主上都不受影响：prefer 在一次性宿主按本地前台执行，不探测共享服务。
+   * 显式绑定到远端的子调用不经过这里，由原目标自行校验。
+   */
+  private checkExecutionHostCapability(
+    targetRuntime: PackageRuntime,
+    targetActionId: string,
+    context: InvocationContext
+  ): ExecutionTicket | undefined {
+    let policy: EffectiveExecutionPolicy;
+    try {
+      policy = resolveExecutionPolicy(targetRuntime.projectConfig, targetActionId);
+    } catch (err: any) {
+      return failTicket(context.runId, err?.code ?? MANIFEST_INVALID, err?.message || String(err), {
+        ...(err?.details || {}),
+        phase: "control",
+        packageId: targetRuntime.packageId,
+        actionId: targetActionId,
+      });
+    }
+    if (this.persistentHost || policy.execution !== "required") {
+      return undefined;
+    }
+    const actionRef = `${targetRuntime.packageId}/${targetActionId}`;
+    const declaredOn = policy.source === "action" ? "declared on the action" : "declared on the package";
+    const caller = context.caller;
+    const callerRef = caller ? `${caller.packageId}/${caller.actionId}` : undefined;
+    const requirement = `requires a persistent host (execution 'required', ${declaredOn}), but this host is a one-shot execution host`;
+    const message = callerRef
+      ? `Sub-call '${actionRef}' ${requirement}; caller '${callerRef}' may already have side effects and must not be re-run automatically`
+      : `Action '${actionRef}' ${requirement}`;
+    const hint = callerRef
+      ? `Tip: Declare '${callerRef}' as execution 'required' so the whole call chain runs on a shared-capable host, or bind '${actionRef}' to an explicit remote profile in .actiondock/bindings.json. Do not re-run '${callerRef}' automatically: it may already have produced side effects before this sub-call was rejected.`
+      : `Tip: Run '${actionRef}' on a host that keeps serving across calls: 'ad run ${actionRef} --shared' (link the package with 'ad link' first) or a deployed service selected with --profile/--server. Actions with execution 'required' cannot run in a one-shot local process.`;
+    return failTicket(context.runId, CAPABILITY_UNAVAILABLE, message, {
+      phase: "control",
+      reason: "persistent-host-required",
+      // 能力判别字段：与 guidance 的 resolveExecutionHint 兜底约定一致，hint 缺失时仍能命中共享执行指引
+      capability: "sharedExecution",
+      packageId: targetRuntime.packageId,
+      actionId: targetActionId,
+      execution: policy.execution,
+      executionSource: policy.source,
+      persistentHost: false,
+      callChain: [...context.callStack],
+      ...(callerRef ? { caller: callerRef } : {}),
+      ...(caller?.runId ? { callerRunId: caller.runId } : {}),
+      ...(context.rootRunId ? { rootRunId: context.rootRunId } : {}),
+      ...(context.requestId ? { requestId: context.requestId } : {}),
+      hint,
+    });
+  }
+
+  /**
    * 私有本地 Action 调度中枢。
-   * 统一处理本地已授权目标的准备（若已注入 prepareLocalPackage 且存在物理包根路径）、
+   * 统一处理本地已授权目标的宿主能力校验、准备（若已注入 prepareLocalPackage 且存在物理包根路径）、
    * 中断与关闭复核，并分发至目标 Runtime 的 startInvocation。
+   * 根调用与已授权的本地子调用都经过这里，是 required 执行策略在业务代码前的唯一拦截点。
    */
   private async dispatchLocalInvocation(
     targetRuntime: PackageRuntime,
@@ -1287,6 +1357,12 @@ export class DefaultActionDockHost implements ActionDockHost {
           : "Action execution was cancelled before starting",
         { package: targetRuntime.packageId, action: targetActionId, phase: "dispatch" }
       );
+    }
+
+    // 执行决策先于依赖准备与业务代码：required 在一次性宿主上到此为止，不安装、不导入、不执行
+    const capabilityFailure = this.checkExecutionHostCapability(targetRuntime, targetActionId, context);
+    if (capabilityFailure) {
+      return capabilityFailure;
     }
 
     let timeoutController: AbortController | undefined;
