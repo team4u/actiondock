@@ -7,6 +7,23 @@ export * from "./server";
 export * from "./mcp-endpoint";
 export * from "./http-server";
 export * from "./registry";
+export {
+  SHARED_EXECUTION_CAPABILITY,
+  SHARED_EXECUTION_CAPABILITY_KEY,
+  buildSharedExecutionTarget,
+  computeSourceDigest,
+  parseSharedExecutionTarget,
+  readSharedExecutionCapability,
+  resolveManifestVersion,
+} from "../service/shared-target";
+export type { SharedExecutionTarget } from "../service/types";
+export {
+  parseSessionId,
+  readSessionLeaseCapability,
+  SESSION_ID_MAX_LENGTH,
+  SESSION_LEASE_CAPABILITY,
+  SESSION_LEASE_CAPABILITY_KEY,
+} from "../service/session-lease";
 export * from "../host/packages-reloader";
 export * from "../execution/worker-executor";
 export { serveParentIpc } from "../ipc/host";

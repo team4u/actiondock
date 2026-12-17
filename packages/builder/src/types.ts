@@ -3,6 +3,7 @@ import type {
   ActionDockManifest,
   ActionExecutionPolicy,
   ActionExecutionPolicySource,
+  ActionSessionRole,
 } from "@actiondock/core/project";
 
 /**
@@ -49,6 +50,8 @@ export interface ActionDependency {
   executionSource: ActionExecutionPolicySource;
   /** 动作自身声明的执行策略；未声明（沿用包声明或缺省）时省略 */
   declaredExecution?: ActionExecutionPolicy;
+  /** 动作自身声明的会话入口角色；未声明时省略（导出原样保留，不被裁剪吞掉） */
+  declaredSession?: ActionSessionRole;
 }
 
 /**

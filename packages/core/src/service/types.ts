@@ -33,6 +33,26 @@ import {
 } from "../errors";
 
 /**
+ * 共享执行目标身份。
+ *
+ * 由 CLI 依据本机注册表中的唯一包来源与本地清单计算，随 `run` / `start` 请求
+ * 交给回环共享服务；服务端在受理前核对实例、注册来源、版本与摘要。
+ * 请求不传明文路径，`sourceDigest` 只用于同机来源比对，不是授权凭据。
+ */
+export interface SharedExecutionTarget {
+  /** 调用方验活通过的服务实例标识 */
+  instanceId: string;
+  /** 目标包唯一标识 */
+  packageId: string;
+  /** 本地清单版本（缺省按包加载规则采用 0.1.0） */
+  version: string;
+  /** 本地清单摘要（computeManifestDigest） */
+  manifestDigest: string;
+  /** 已登记包真实根路径摘要（computeSourceDigest） */
+  sourceDigest: string;
+}
+
+/**
  * 公开运行控制选项（RunOptions）。
  * 面向外部调用方的公开契约，彻底剥离内部 Lineage 字段，严禁污染内部运行时状态。
  */
@@ -47,6 +67,17 @@ export interface RunOptions {
   requestId?: string;
   /** 运行来源追踪快照 */
   origin?: RunOrigin;
+  /**
+   * 共享执行目标校验结构。仅由远端连接端口随请求发送给回环共享服务的 REST 入口，
+   * 本地宿主执行不消费该字段；普通调用保持原行为。
+   */
+  sharedTarget?: SharedExecutionTarget;
+  /**
+   * 会话引用：续用或关闭已存在的会话租约，只允许续用已有实例。
+   * 由会话入口在鉴权后透传，宿主按自身保存的租约与原代次校验，不按客户端声称的代次分派；
+   * 远端客户端发送前必须确认目标发布独立的会话租约能力，旧服务不会被静默忽略。
+   */
+  sessionId?: string;
 }
 
 /**

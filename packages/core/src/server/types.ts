@@ -1,6 +1,13 @@
 import type { ActionDockService } from "../service/types";
+import type { SharedExecutionGate } from "../service/shared-target";
 import type { McpDelegateContext } from "./mcp-endpoint";
 import type { ServerIdleTracker } from "./registry";
+
+export type {
+  SharedExecutionAcceptance,
+  SharedExecutionGate,
+  SharedExecutionRequest,
+} from "../service/shared-target";
 
 export interface CoreHttpServerInstance {
   port: number;
@@ -158,6 +165,13 @@ export interface ServerOptions {
   idleTracker?: ServerIdleTracker;
   /** 在已鉴权的业务请求进入 REST 或 MCP 前执行，例如检查包版本。 */
   beforeDispatch?: () => Promise<void>;
+  /** 共享执行目标校验入口；缺省不发布共享执行能力，携带 sharedTarget 的请求按协议不支持拒绝。 */
+  sharedExecution?: SharedExecutionGate;
+  /**
+   * 会话租约能力：仅在宿主运行时明确接线租约表后置为 true，`/health` 才发布 capabilities.sessionLeases，
+   * REST 才受理 sessionId；缺省携带 sessionId 的请求按协议不支持拒绝，不被静默忽略。
+   */
+  sessionLeases?: boolean;
   /** HTTP 处理结果元数据，不包含 URL、请求头或请求体。 */
   onRequestComplete?: (entry: { method: string; status: number; durationMs: number }) => void;
   /** 额外的本机服务状态，经 GET /_control/status 返回。 */
@@ -200,6 +214,8 @@ export interface RouteContext {
   viewPrefix?: string;
   draining?: () => boolean;
   mcpAvailable?: boolean;
+  /** 实际到达本请求的对端地址（仅真实连接可得；视图命名空间请求沿用原始连接对端） */
+  peerAddress?: string;
 }
 
 /**

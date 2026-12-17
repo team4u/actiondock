@@ -2,23 +2,33 @@
 import type { ActionRef } from "@actiondock/sdk";
 import { parseActionRef } from "../../catalog/resolve-action";
 import { filterByIntent } from "../../utils/intent";
+import { isLoopbackHost } from "../../utils";
 import {
+  ACTION_PACKAGE_VERSION_CONFLICT,
   ActionDockError,
   ACTION_EXECUTION_ERROR,
+  ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
   ACTION_START_FAILED,
   ACTION_TIMEOUT,
   ACTIONS_LIST_ERROR,
+  DEPENDENCIES_NOT_READY,
   EXECUTION_CONCURRENCY_LIMIT,
   IDEMPOTENCY_CONFLICT,
   INVALID_ARGUMENT,
   INPUT_VALIDATION_FAILED,
   INVALID_JSON,
   PACKAGE_FORBIDDEN,
+  PACKAGE_ID_CONFLICT,
   PACKAGE_NOT_FOUND,
+  PROJECT_RECOVERY_REQUIRED,
+  PROTOCOL_UNSUPPORTED,
   REQUEST_TOO_LARGE,
   SERVICE_CLOSED,
 } from "../../errors";
+import { parseSessionId } from "../../service/session-lease";
+import { parseSharedExecutionTarget } from "../../service/shared-target";
+import type { SharedExecutionAcceptance, SharedExecutionRequest } from "../types";
 import { readOptionalJsonBody } from "../body";
 import { createServerRunOrigin } from "../policy";
 import {
@@ -224,6 +234,13 @@ const EXECUTION_ERROR_HTTP_STATUS: Record<string, number> = {
   [EXECUTION_CONCURRENCY_LIMIT]: 429,
   [SERVICE_CLOSED]: 503,
   [ACTION_TIMEOUT]: 504,
+  [PACKAGE_FORBIDDEN]: 403,
+  [PROTOCOL_UNSUPPORTED]: 501,
+  [PACKAGE_ID_CONFLICT]: 409,
+  [ACTION_PACKAGE_VERSION_CONFLICT]: 409,
+  [DEPENDENCIES_NOT_READY]: 409,
+  [PROJECT_RECOVERY_REQUIRED]: 409,
+  [ACTION_LOAD_FAILED]: 500,
 };
 
 function executionHttpStatus(code?: string): number {
@@ -332,6 +349,10 @@ async function handleActionExecution(
   if (body.execution !== undefined && !isObject(body.execution)) return invalid("execution must be an object");
   if (body.config !== undefined && !isObject(body.config)) return invalid("config must be an object");
   if (body.async !== undefined && typeof body.async !== "boolean") return invalid("async must be a boolean");
+  // 会话引用只接受顶层 sessionId；嵌套形态会被静默忽略，显式拒绝以免会话动作在无会话语义下执行
+  if (body.execution && typeof body.execution === "object" && "sessionId" in body.execution) {
+    return invalid("sessionId must be a top-level field, not inside execution");
+  }
 
   const execution = body.execution as Record<string, unknown> | undefined;
   const mode = execution?.mode;
@@ -340,6 +361,55 @@ async function handleActionExecution(
   const timeoutMs = execution?.timeoutMs;
   if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) {
     return invalid("execution.timeoutMs must be a positive safe integer");
+  }
+
+  // 共享执行目标：仅在服务装配了完整校验入口、请求来自回环连接且包标识与动作引用一致时受理；
+  // 请求对象不能改变包来源、执行策略或授权。
+  let sharedRequest: SharedExecutionRequest | undefined;
+  if (body.sharedTarget !== undefined) {
+    let target;
+    try {
+      target = parseSharedExecutionTarget(body.sharedTarget);
+    } catch (err) {
+      return executionErrorResponse(ctx, err, ACTION_START_FAILED);
+    }
+    if (!options.sharedExecution) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        PROTOCOL_UNSUPPORTED,
+        "This service does not validate shared execution targets; upgrade the shared service or run without --shared",
+        { phase: "control", packageId: target.packageId }
+      ), ACTION_START_FAILED);
+    }
+    const peer = ctx.peerAddress?.replace(/^::ffff:/i, "");
+    if (!peer || !isLoopbackHost(peer)) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        PROTOCOL_UNSUPPORTED,
+        "Shared execution targets are only accepted from loopback connections",
+        { phase: "control", packageId: target.packageId }
+      ), ACTION_START_FAILED);
+    }
+    if (target.packageId !== pkgId) {
+      return invalid(`sharedTarget.packageId '${target.packageId}' does not match the requested action '${actionRef}'`);
+    }
+    sharedRequest = { target, packageId: pkgId!, actionId: actId!, signal: req.signal };
+  }
+
+  // 会话引用：服务端只在宿主明确接线租约能力时受理，否则按协议不支持拒绝；
+  // 校验失败只回字段与原因，不回显会话标识；宿主自行按已保存的租约与代次校验，不信任客户端声称的代次
+  let sessionId: string | undefined;
+  if (body.sessionId !== undefined) {
+    try {
+      sessionId = parseSessionId(body.sessionId);
+    } catch (err) {
+      return executionErrorResponse(ctx, err, ACTION_START_FAILED);
+    }
+    if (!options.sessionLeases) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        PROTOCOL_UNSUPPORTED,
+        "This service does not support session leases; upgrade the service or run the action without a session reference",
+        { phase: "control", ...(pkgId ? { packageId: pkgId } : {}) }
+      ), ACTION_START_FAILED);
+    }
   }
 
   const input = "input" in body ? body.input : {};
@@ -361,9 +431,23 @@ async function handleActionExecution(
     return executionErrorResponse(ctx, new ActionDockError(SERVICE_CLOSED, "Server is draining"), ACTION_START_FAILED);
   }
   if (isAsync) {
-    return executeAsyncStart(ctx, actionRefObj, { input, timeoutMs, configOverrides, requestId });
+    return executeAsyncStart(ctx, actionRefObj, { input, timeoutMs, configOverrides, requestId, sessionId, sharedRequest });
   }
-  return executeSyncRun(ctx, actionRefObj, { input, configOverrides, timeoutMs, requestId });
+  return executeSyncRun(ctx, actionRefObj, { input, configOverrides, timeoutMs, requestId, sessionId, sharedRequest });
+}
+
+/**
+ * 经共享执行校验入口受理执行：校验目标、必要时定向刷新、固定代次与受理在同一次宿主调度中完成。
+ * 只把受理（取得票据）放入调度，同步等待终态在调度之外进行，避免阻塞换代。
+ */
+async function acceptThroughSharedGate<T>(
+  ctx: RouteContext,
+  sharedRequest: SharedExecutionRequest | undefined,
+  dispatch: () => Promise<T>
+): Promise<T> {
+  if (!sharedRequest) return dispatch();
+  const gate = ctx.options.sharedExecution!;
+  return gate.accept(sharedRequest, (_acceptance: SharedExecutionAcceptance) => dispatch());
 }
 
 /** 异步启动模式：返回执行票据与事件流地址。 */
@@ -375,17 +459,21 @@ async function executeAsyncStart(
     timeoutMs: number | undefined;
     configOverrides: Record<string, any> | undefined;
     requestId: string | undefined;
+    sessionId: string | undefined;
+    sharedRequest?: SharedExecutionRequest;
   }
 ): Promise<Response> {
   const { corsHeaders, service, activePolicy: policy } = ctx;
   try {
     const origin = createServerRunOrigin(policy, "http");
-    const ticket = await service.execution.start(actionRefObj, args.input, {
-      timeoutMs: args.timeoutMs,
-      config: args.configOverrides,
-      requestId: args.requestId,
-      origin,
-    });
+    const ticket = await acceptThroughSharedGate(ctx, args.sharedRequest, () =>
+      service.execution.start(actionRefObj, args.input, {
+        timeoutMs: args.timeoutMs,
+        config: args.configOverrides,
+        requestId: args.requestId,
+        sessionId: args.sessionId,
+        origin,
+      }));
 
     if (ticket.status === "failed") {
       const res = await ticket.result!;
@@ -416,20 +504,36 @@ async function executeSyncRun(
     configOverrides: Record<string, any> | undefined;
     timeoutMs: number | undefined;
     requestId: string | undefined;
+    sessionId: string | undefined;
+    sharedRequest?: SharedExecutionRequest;
   }
 ): Promise<Response> {
   const { req, corsHeaders, service, activePolicy: policy } = ctx;
   try {
     const origin = createServerRunOrigin(policy, "http");
-    const result = await service.execution.run(actionRefObj, args.input, {
+    const options = {
       signal: req.signal,
       timeoutMs: args.timeoutMs,
       config: args.configOverrides,
       requestId: args.requestId,
+      sessionId: args.sessionId,
       origin,
-    });
-
-    return jsonResponse(result, result.ok ? 200 : executionHttpStatus(result.error?.code), corsHeaders);
+    };
+    // 共享路径先经校验入口取得票据（固定代次），再在调度之外等待终态；普通路径保持原同步调用
+    if (!args.sharedRequest) {
+      const result = await service.execution.run(actionRefObj, args.input, options);
+      return jsonResponse(result, result.ok ? 200 : executionHttpStatus(result.error?.code), corsHeaders);
+    }
+    const ticket = await acceptThroughSharedGate(ctx, args.sharedRequest, () =>
+      service.execution.start(actionRefObj, args.input, options));
+    if (!ticket.result) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        ACTION_EXECUTION_ERROR,
+        `Execution ticket for run '${ticket.runId}' has no result Promise`
+      ), ACTION_EXECUTION_ERROR);
+    }
+    const sharedResult = await ticket.result;
+    return jsonResponse(sharedResult, sharedResult.ok ? 200 : executionHttpStatus(sharedResult.error?.code), corsHeaders);
   } catch (err) {
     return executionErrorResponse(ctx, err, ACTION_EXECUTION_ERROR);
   }

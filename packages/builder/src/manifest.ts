@@ -33,13 +33,15 @@ export function assertValidManifestActionIds(actions: Record<string, unknown>): 
 
 /**
  * 构造单个 Action 的清单声明项（字段顺序为产物契约的一部分）。
- * 仅写出动作自身的 execution 声明；沿用包声明的动作不写出，避免裁剪或改默认值后产生多余覆盖。
+ * 仅写出动作自身的 execution 与 session 声明；沿用包声明的动作不写出，
+ * 避免裁剪或改默认值后产生多余覆盖，会话角色随动作原样保留不被裁剪吞掉。
  */
 export function serializeManifestAction(action: ActionDependency): Record<string, unknown> {
   return {
     entry: action.entry,
     description: action.description,
     ...(action.declaredExecution !== undefined ? { execution: action.declaredExecution } : {}),
+    ...(action.declaredSession !== undefined ? { session: action.declaredSession } : {}),
     inputSchema: action.inputSchema,
     outputSchema: action.outputSchema,
     uses: action.uses,
