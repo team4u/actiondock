@@ -7,6 +7,7 @@ import type {
   RunOrigin,
 } from "@actiondock/sdk";
 import type { ProcessOwner } from "../process";
+import type { SessionCallAuthorizer } from "../execution/types";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 
@@ -132,6 +133,8 @@ export interface InvocationContext {
   readonly owner?: ProcessOwner;
   /** 运行来源追踪快照 */
   readonly origin?: RunOrigin;
+  /** 宿主已验明的会话调用授权工厂；仅主线程内部构造，不跨网络透传，子调用不继承 */
+  readonly session?: SessionCallAuthorizer;
 }
 
 /**
@@ -181,6 +184,7 @@ export function createInvocationContext(options: CreateInvocationContextOptions)
         packageInstanceId: pkg.instanceId,
         generationId: pkg.generation,
       }),
+    ...(options.session ? { session: options.session } : {}),
   };
 }
 
@@ -222,6 +226,8 @@ export interface CreateRootInvocationContextOptions {
   owner?: ProcessOwner;
   /** 运行来源追踪快照 */
   origin?: RunOrigin;
+  /** 宿主已验明的会话调用授权工厂（可选透传） */
+  session?: SessionCallAuthorizer;
 }
 
 /**
@@ -255,6 +261,7 @@ export function createRootInvocationContext(options: CreateRootInvocationContext
     tenantId: options.tenantId,
     principalId: options.principalId,
     origin: options.origin,
+    ...(options.session ? { session: options.session } : {}),
   });
   return {
     runId: base.runId,
@@ -276,6 +283,7 @@ export function createRootInvocationContext(options: CreateRootInvocationContext
     process: base.process,
     owner: base.owner,
     origin: base.origin,
+    ...(base.session ? { session: base.session } : {}),
   };
 }
 

@@ -9,6 +9,12 @@ import type {
   ActionInvoker,
   ActionRef,
   CallOptions,
+  LeaseAcquireInput,
+  LeaseReleaseInput,
+  LeaseRenewInput,
+  LeaseReleaseResult,
+  LeaseRenewResult,
+  LeaseView,
   Logger,
   ProcessAPI,
   ProcessControlInput,
@@ -19,6 +25,7 @@ import type {
   ProcessStopInput,
   ProcessWriteInput,
   ProgressReporter,
+  RuntimeAPI,
   StateStore,
 } from "@actiondock/sdk";
 import type { ProjectConfig } from "../project/types";
@@ -33,6 +40,16 @@ export interface WorkerConfigSnapshot {
   packageConfig: Record<string, unknown>;
   globalConfig?: Record<string, unknown>;
   projectConfig?: ProjectConfig;
+}
+
+/**
+ * 主线程下发的只读会话引用（可结构化克隆的 LeaseSession）。
+ * 仅 use 与 close 调用携带；open 与普通调用的 ctx.runtime 没有 session。
+ */
+export interface WorkerRuntimeSession {
+  leaseId: string;
+  processId: string;
+  expiresAt: string;
 }
 
 /** 跨线程结构化错误载荷。 */
@@ -69,6 +86,10 @@ export type MainToWorkerMessage =
         id: string;
         rootId: string;
         parentId?: string;
+      };
+      /** 仅主线程 ctx.runtime 存在时下发；缺省时 Worker 内 ctx.runtime 为 undefined */
+      runtime?: {
+        session?: WorkerRuntimeSession;
       };
       aborted: boolean;
       abortReason?: SerializedWorkerError;
@@ -134,7 +155,7 @@ export type WorkerToMainMessage =
       type: "rpc";
       callId: string;
       rpcId: string;
-      domain: "state" | "actions" | "process";
+      domain: "state" | "actions" | "process" | "runtime";
       method: string;
       namespacePath?: string[];
       args: unknown[];
@@ -385,7 +406,7 @@ if (bootstrapData && bootstrapData.port) {
 
   function sendRpc(
     callId: string,
-    domain: "state" | "actions" | "process",
+    domain: "state" | "actions" | "process" | "runtime",
     method: string,
     args: unknown[],
     options?: {
@@ -497,6 +518,25 @@ if (bootstrapData && bootstrapData.port) {
       stop(id: string, input: ProcessStopInput, call?: CallOptions) {
         return sendRpc(callId, "process", "stop", [id, input], { signal: call?.signal }) as ReturnType<ProcessAPI["stop"]>;
       },
+    };
+  }
+
+  /**
+   * 构造租约运行时 RPC 代理：只读 session 由主线程验明后下发，三个方法经 RPC 委派主线程，
+   * Worker 不持有也不传递任何身份或会话字段；取消跟随本次调用的信号。
+   */
+  function createWorkerRuntimeApi(
+    callId: string,
+    session: WorkerRuntimeSession | undefined,
+    signal: AbortSignal
+  ): RuntimeAPI {
+    const call = <T>(method: "acquireLease" | "renewLease" | "releaseLease", input: unknown): Promise<T> =>
+      sendRpc(callId, "runtime", method, [input], { signal }) as Promise<T>;
+    return {
+      ...(session ? { session: Object.freeze({ ...session }) } : {}),
+      acquireLease: (input: LeaseAcquireInput) => call<LeaseView>("acquireLease", input),
+      renewLease: (input: LeaseRenewInput) => call<LeaseRenewResult>("renewLease", input),
+      releaseLease: (input: LeaseReleaseInput) => call<LeaseReleaseResult>("releaseLease", input),
     };
   }
 
@@ -662,6 +702,10 @@ if (bootstrapData && bootstrapData.port) {
           progress: createWorkerProgress(msg.callId),
           signal: controller.signal,
           run: Object.freeze({ ...msg.runInfo }),
+          // 仅主线程显式下发时装配：未注入能力的宿主内 ctx.runtime 保持 undefined
+          ...(msg.runtime
+            ? { runtime: createWorkerRuntimeApi(msg.callId, msg.runtime.session, controller.signal) }
+            : {}),
         };
 
         const value = await action.run(msg.input, ctx);
