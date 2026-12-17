@@ -1379,39 +1379,35 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
 
     const lease = this.sessionLeases.get(sessionId);
+    const viewName = origin?.viewName ?? "default";
+    // close 允许关闭已退役代次上的会话：按租约自身的代次校验归属；use 必须属于当前活动代次
+    const callerOwner = {
+      tenantId: "default",
+      principalId,
+      packageInstanceId: targetRuntime.identity.instanceId,
+      generationId: role === "close" && lease ? lease.owner.generationId : targetRuntime.identity.generation,
+    };
+    try {
+      this.sessionLeases.validateUse(sessionId, { owner: callerOwner, viewName });
+    } catch (err: any) {
+      // 租约表的判定原码与原因保留，消息由宿主重写：不回显会话标识，只说明角色与修复方式
+      const reason = typeof err?.details?.reason === "string" ? err.details.reason : undefined;
+      const code = (err?.code ?? NOT_FOUND) as ErrorCode;
+      const hintByReason: Record<string, string> = {
+        "generation-retired":
+          "The session can only be closed now: run the action's close role with the same session reference, then open a new one on the current package version.",
+        closing: "The session is being released; wait for the close action to finish or open a new session.",
+      };
+      const unavailable = "Open a new session with the action's open role; do not replay side-effecting calls automatically.";
+      return reject(
+        code,
+        `Session for '${actionRef}' cannot be ${role === "use" ? "used" : "closed"} on this host (${reason ?? "not available"})`,
+        { reason: reason ?? "session-not-found", sessionRole: role },
+        hintByReason[reason ?? ""] ?? unavailable
+      );
+    }
     if (!lease) {
-      return reject(
-        NOT_FOUND,
-        `Session for '${actionRef}' is not available on this host; the resource cannot be recovered and must be recreated`,
-        { reason: "session-not-found", sessionRole: role },
-        "Open a new session with the action's open role; do not replay side-effecting calls automatically."
-      );
-    }
-    if (lease.state !== "active") {
-      return reject(
-        NOT_FOUND,
-        `Session for '${actionRef}' is ${lease.state} and can no longer be ${role === "use" ? "used" : "closed"} here`,
-        { reason: `session-${lease.state}`, sessionRole: role },
-        "Open a new session with the action's open role; do not replay side-effecting calls automatically."
-      );
-    }
-    if (lease.viewName !== (origin?.viewName ?? "default") ||
-        lease.owner.tenantId !== "default" ||
-        lease.owner.principalId !== principalId ||
-        lease.owner.packageInstanceId !== targetRuntime.identity.instanceId) {
-      return reject(
-        ACCESS_DENIED,
-        `Session for '${actionRef}' belongs to a different caller, view or package; refusing to ${role} it`,
-        { reason: "session-owner-mismatch", sessionRole: role }
-      );
-    }
-    if (role === "use" && lease.owner.generationId !== targetRuntime.identity.generation) {
-      return reject(
-        NOT_FOUND,
-        `Session for '${actionRef}' was created on a retired generation of the package and can only be closed`,
-        { reason: "generation-retired", sessionRole: role },
-        "The session can only be closed now: run the action's close role with the same session reference, then open a new one on the current package version."
-      );
+      return reject(NOT_FOUND, `Session for '${actionRef}' is not available on this host`, { reason: "session-not-found", sessionRole: role });
     }
     return { kind: role, principalId, lease };
   }

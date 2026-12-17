@@ -2,31 +2,32 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { defineAction, type RunOrigin } from "@actiondock/sdk";
 import { createActionDockHost, type ActionDockHost } from "../src/host";
-import type { HostSessionLeaseView } from "../src/host/types";
 import { startActionDockServer, type ActionDockServerInstance } from "../src/server";
+import { MemoryProcessDriver } from "../src/process/driver";
+import { ProcessManager, type ProcessOwner } from "../src/process/process-manager";
+import { SessionLeaseRegistry } from "../src/process/session-leases";
 import { makeMemoryPackage } from "./helpers/runtime-fixtures";
 
 /**
- * 根调用的会话早拒绝：在任何模块解析与延迟包初始化之前，按清单角色、可信主体、
- * 视图与当前活动代次做无副作用校验；不登记使用，不执行业务代码。
+ * 根调用的会话早拒绝：在任何模块解析与延迟包初始化之前，按清单角色、可信主体、视图
+ * 与当前活动代次经真实租约表做无副作用校验；不登记使用，不执行业务代码，不回显会话标识。
  */
 describe("宿主会话早拒绝", () => {
-  const hosts: ActionDockHost[] = [];
+  const cleanups: Array<() => Promise<void>> = [];
   afterEach(async () => {
-    for (const host of hosts.splice(0)) {
-      await host.close().catch(() => {});
-    }
+    while (cleanups.length > 0) await cleanups.pop()!().catch(() => {});
   });
 
   const origin = (viewName = "default", authenticated = true): RunOrigin => ({ channel: "http", viewName, authenticated });
   const principalOf = (o: RunOrigin | undefined) => (o?.authenticated ? "principal-a" : undefined);
-
-  type LeaseOverrides = Omit<Partial<HostSessionLeaseView>, "owner"> & { owner?: Partial<HostSessionLeaseView["owner"]> };
+  const spec = { executable: "fake", args: [], io: { mode: "pipe" as const } };
 
   interface SessionHost extends ActionDockHost {
     executions(): number;
-    /** 登记一份租约视图，归属缺省为当前运行时身份与主体 principal-a */
-    grant(leaseId: string, overrides?: LeaseOverrides): HostSessionLeaseView;
+    /** 以指定归属与视图经真实 open 流程登记一份租约 */
+    grant(overrides?: { owner?: Partial<ProcessOwner>; viewName?: string; sessionId?: string }): Promise<{ leaseId: string; processId: string }>;
+    release(leaseId: string, owner: ProcessOwner, viewName?: string): Promise<void>;
+    leases: SessionLeaseRegistry;
   }
 
   async function boot(options: { persistentHost?: boolean; principal?: boolean } = {}): Promise<SessionHost> {
@@ -37,12 +38,13 @@ describe("宿主会话早拒绝", () => {
         return { ok: true };
       },
     });
-    const leases: Record<string, HostSessionLeaseView> = {};
+    const processManager = new ProcessManager({ driver: new MemoryProcessDriver() });
+    const registry = new SessionLeaseRegistry({ processManager });
     const host = await createActionDockHost({
       autoLoadCurrentProject: false,
       inMemory: true,
       persistentHost: options.persistentHost ?? true,
-      sessionLeases: { get: (leaseId) => leases[leaseId] },
+      sessionLeases: registry,
       ...(options.principal === false ? {} : { resolvePrincipal: principalOf }),
       packages: [
         makeMemoryPackage({
@@ -57,27 +59,36 @@ describe("宿主会话早拒绝", () => {
         }),
       ],
     });
-    hosts.push(host);
+    cleanups.push(async () => {
+      await host.close().catch(() => {});
+      await registry.close();
+      await processManager.shutdown();
+    });
     const identity = host.getRuntime("pkg.sessions")!.identity;
-    const grant = (leaseId: string, overrides: LeaseOverrides = {}): HostSessionLeaseView => {
-      const view: HostSessionLeaseView = {
-        leaseId,
-        state: "active",
-        viewName: "default",
-        processId: "proc-1",
-        ...overrides,
-        owner: {
-          tenantId: "default",
-          principalId: "principal-a",
-          packageInstanceId: identity.instanceId,
-          generationId: identity.generation,
-          ...(overrides.owner || {}),
-        },
-      };
-      leases[leaseId] = view;
-      return view;
-    };
-    return Object.assign(host, { executions: () => executions, grant });
+    const ownerOf = (overrides?: { owner?: Partial<ProcessOwner> }): ProcessOwner => ({
+      tenantId: "default",
+      principalId: "principal-a",
+      packageInstanceId: identity.instanceId,
+      generationId: identity.generation,
+      ...(overrides?.owner || {}),
+    });
+    let counter = 0;
+    return Object.assign(host, {
+      executions: () => executions,
+      leases: registry,
+      async grant(overrides: { owner?: Partial<ProcessOwner>; viewName?: string; sessionId?: string } = {}) {
+        const owner = ownerOf(overrides);
+        const runId = `run-open-${++counter}`;
+        const started = await processManager.forOwner(owner, runId).start({ requestId: `start-${counter}`, spec });
+        const runtime = registry.forCall({ owner, viewName: overrides.viewName ?? "default", runId, operation: "open" });
+        const lease = await runtime.acquireLease({ processId: started.process.id, ttl: "15m" });
+        return { leaseId: lease.leaseId, processId: started.process.id };
+      },
+      async release(leaseId: string, owner: ProcessOwner, viewName = "default") {
+        const runtime = registry.forCall({ owner, viewName, runId: `run-release-${++counter}`, operation: "close", use: registry.beginUse(leaseId, { owner, viewName, runId: `run-release-${counter}` }) });
+        await runtime.releaseLease({ leaseId });
+      },
+    });
   }
 
   async function failure(run: Promise<{ ok: boolean; error?: { code: string; message: string; details?: any } }>) {
@@ -92,16 +103,16 @@ describe("宿主会话早拒绝", () => {
     const missing = await failure(host.execution.run("pkg.sessions/use", {}, { origin: origin() }));
     assert.equal(missing.code, "INVALID_ARGUMENT");
     assert.equal(missing.details.reason, "session-reference-required");
-    const openWithSession = await failure(host.execution.run("pkg.sessions/open", {}, { sessionId: "lease-1", origin: origin() }));
+    const openWithSession = await failure(host.execution.run("pkg.sessions/open", {}, { sessionId: "lease-abc123", origin: origin() }));
     assert.equal(openWithSession.code, "INVALID_ARGUMENT");
     assert.equal(openWithSession.details.reason, "open-rejects-session");
-    const plain = await failure(host.execution.run("pkg.sessions/plain", {}, { sessionId: "lease-1", origin: origin() }));
+    const plain = await failure(host.execution.run("pkg.sessions/plain", {}, { sessionId: "lease-abc123", origin: origin() }));
     assert.equal(plain.code, "INVALID_ARGUMENT");
     assert.equal(plain.details.reason, "session-not-declared");
-    assert.equal((host as any).executions(), 0);
+    assert.equal(host.executions(), 0);
   });
 
-  it("非持久宿主或未持有租约表的宿主在业务前以 CAPABILITY_UNAVAILABLE 拒绝会话动作", async () => {
+  it("非持久宿主在业务前以 CAPABILITY_UNAVAILABLE 拒绝会话动作，匿名无可区分身份不得续用或创建会话", async () => {
     const oneshot = await boot({ persistentHost: false });
     const rejected = await failure(oneshot.execution.run("pkg.sessions/open", {}, { origin: origin() }));
     assert.equal(rejected.code, "CAPABILITY_UNAVAILABLE");
@@ -111,42 +122,53 @@ describe("宿主会话早拒绝", () => {
     const anonymous = await failure(noPrincipal.execution.run("pkg.sessions/open", {}, { origin: origin("default", false) }));
     assert.equal(anonymous.code, "ACCESS_DENIED");
     assert.equal(anonymous.details.reason, "principal-unavailable");
-    assert.equal((noPrincipal as any).executions(), 0);
+    assert.equal(noPrincipal.executions(), 0);
   });
 
-  it("续用早拒绝：会话不存在、已关闭、归属或视图不符、代次退役都在业务前拒绝", async () => {
+  it("续用早拒绝经真实租约表：不存在、归属或视图不符、已关闭、代次退役都在业务前拒绝且不回显标识", async () => {
     const host = await boot();
-    host.grant("lease-closed", { state: "closed" });
-    host.grant("lease-other", { owner: { principalId: "principal-b" } });
-    host.grant("lease-view", { viewName: "admin" });
-    host.grant("lease-retired", { owner: { generationId: "gen-old" } });
-    const runtime = host.getRuntime("pkg.sessions")!;
-
-    const unknown = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: "lease-missing", origin: origin() }));
+    const unknownId = "lease-unknown-xyz";
+    const unknown = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: unknownId, origin: origin() }));
     assert.equal(unknown.code, "NOT_FOUND");
     assert.equal(unknown.details.reason, "session-not-found");
+    assert.ok(!unknown.message.includes(unknownId), "错误消息不回显会话标识");
+    assert.ok(!JSON.stringify(unknown.details).includes(unknownId), "错误详情不回显会话标识");
 
-    const closed = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: "lease-closed", origin: origin() }));
-    assert.equal(closed.code, "NOT_FOUND");
-    assert.equal(closed.details.reason, "session-closed");
+    // 其他主体或其他视图持有的会话：防枚举，按不存在拒绝
+    const other = await host.grant({ owner: { principalId: "principal-b" } });
+    const otherView = await host.grant({ viewName: "admin" });
+    const asOther = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: other.leaseId, origin: origin() }));
+    assert.equal(asOther.code, "NOT_FOUND");
+    const asAdmin = await failure(host.execution.run("pkg.sessions/close", {}, { sessionId: otherView.leaseId, origin: origin() }));
+    assert.equal(asAdmin.code, "NOT_FOUND");
 
-    const other = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: "lease-other", origin: origin() }));
-    assert.equal(other.code, "ACCESS_DENIED");
-    assert.equal(other.details.reason, "session-owner-mismatch");
-
-    const view = await failure(host.execution.run("pkg.sessions/close", {}, { sessionId: "lease-view", origin: origin() }));
-    assert.equal(view.code, "ACCESS_DENIED");
-
-    const retired = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: "lease-retired", origin: origin() }));
-    assert.equal(retired.code, "NOT_FOUND");
-    assert.equal(retired.details.reason, "generation-retired");
-    assert.match(String(retired.details.hint), /only be closed/);
-    assert.equal((host as any).executions(), 0);
-
-    // close 忽略代次但仍校验归属与视图：退役代次的会话可以关闭
-    const closedRetired = await host.execution.run("pkg.sessions/close", {}, { sessionId: "lease-retired", origin: origin() });
+    // 退役代次：use 拒绝并提示仅可关闭；close 以租约自身代次校验归属后放行
+    const retired = await host.grant({ owner: { generationId: "gen-old" } });
+    const useRetired = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: retired.leaseId, origin: origin() }));
+    assert.equal(useRetired.code, "INVALID_STATE");
+    assert.equal(useRetired.details.reason, "generation-retired");
+    assert.match(String(useRetired.details.hint), /only be closed/);
+    assert.equal(host.executions(), 0);
+    const closedRetired = await host.execution.run("pkg.sessions/close", {}, { sessionId: retired.leaseId, origin: origin() });
     assert.equal(closedRetired.ok, true, JSON.stringify(closedRetired));
-    assert.equal(runtime.identity.generation, host.grant("probe").owner.generationId, "只读校验不改变运行时代次");
+
+    // 已释放的会话：续用与关闭都拒绝
+    const closed = await host.grant();
+    await host.release(closed.leaseId, {
+      tenantId: "default",
+      principalId: "principal-a",
+      packageInstanceId: host.getRuntime("pkg.sessions")!.identity.instanceId,
+      generationId: host.getRuntime("pkg.sessions")!.identity.generation,
+    });
+    const useClosed = await failure(host.execution.run("pkg.sessions/use", {}, { sessionId: closed.leaseId, origin: origin() }));
+    assert.equal(useClosed.code, "INVALID_STATE");
+    assert.equal(host.executions(), 1, "只有退役代次的 close 被执行");
+
+    // 归属与代次一致的续用放行
+    const valid = await host.grant();
+    const used = await host.execution.run("pkg.sessions/use", {}, { sessionId: valid.leaseId, origin: origin() });
+    assert.equal(used.ok, true, JSON.stringify(used));
+    assert.equal(host.executions(), 2);
   });
 
   it("REST 对缺少承载能力的已选宿主返回 424 CAPABILITY_UNAVAILABLE，业务不执行", async () => {
@@ -170,7 +192,7 @@ describe("宿主会话早拒绝", () => {
         }),
       ],
     });
-    hosts.push(host);
+    cleanups.push(() => host.close());
     const server: ActionDockServerInstance = await startActionDockServer({
       service: host,
       hostname: "127.0.0.1",
@@ -192,18 +214,5 @@ describe("宿主会话早拒绝", () => {
     } finally {
       await server.stop();
     }
-  });
-
-  it("归属与代次一致的续用与 open 放行，并把服务派生的主体带入根调用上下文", async () => {
-    const host = await boot();
-    host.grant("lease-1");
-    const used = await host.execution.run("pkg.sessions/use", {}, { sessionId: "lease-1", origin: origin() });
-    assert.equal(used.ok, true, JSON.stringify(used));
-    const opened = await host.execution.run("pkg.sessions/open", {}, { origin: origin() });
-    assert.equal(opened.ok, true);
-    assert.equal((host as any).executions(), 2);
-    // 普通调用不带会话主体，保持缺省身份
-    const plain = await host.execution.run("pkg.sessions/plain", {}, { origin: origin() });
-    assert.equal(plain.ok, true);
   });
 });

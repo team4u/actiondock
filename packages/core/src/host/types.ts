@@ -37,6 +37,7 @@ import type { StateEntry } from "../storage/types";
 import type { ActionBindings } from "../invocation/bindings";
 import type { UpstreamMcpConnector } from "../upstream/types";
 import type { WorkerPackageExecutor } from "../execution/worker-executor";
+import type { ProcessOwner } from "../process/process-manager";
 
 /**
  * 宿主外部 MCP 上游热重载结果（同时兼容 PackagesReloader CatalogChangeFlags）。
@@ -147,12 +148,7 @@ export interface ActionDockHostOptions {
 }
 
 /** 租约归属四字段（与受管进程所有者同构）。 */
-export interface HostSessionLeaseOwner {
-  tenantId: string;
-  principalId: string;
-  packageInstanceId: string;
-  generationId: string;
-}
+export type HostSessionLeaseOwner = ProcessOwner;
 
 /** 租约只读视图（续用早拒绝用，不含进程句柄与凭据）。 */
 export interface HostSessionLeaseView {
@@ -164,12 +160,13 @@ export interface HostSessionLeaseView {
 }
 
 /**
- * 宿主依赖的会话租约能力。
- * 当前只暴露无副作用读取：续用在任何延迟包初始化之前按真实归属、视图与代次早拒绝，
- * 执行阶段的原子 beginUse 与运行时装配随租约表锚点接入时再扩展。
+ * 宿主依赖的会话租约能力（由装配代码注入真实租约表的结构子集）。
+ * `get` 只读；`validateUse` 是租约表的无副作用校验，按真实归属、视图、代次、状态与截止时间
+ * 判定会话可否续用，不登记在用、不触发清理。执行阶段的原子 beginUse 与运行时装配在执行服务内完成。
  */
 export interface HostSessionLeasePort {
   get(leaseId: string): HostSessionLeaseView | undefined;
+  validateUse(sessionId: string, caller: { owner: ProcessOwner; viewName: string }): unknown;
 }
 
 /**

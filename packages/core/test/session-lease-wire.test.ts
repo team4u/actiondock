@@ -5,7 +5,7 @@ import { after, describe, it } from "node:test";
 import { defineAction, type RunOrigin } from "@actiondock/sdk";
 import { createMemoryHost, startTestHttpServer } from "./helpers/runtime-fixtures";
 import { createExecutionPort } from "../src/host/ports";
-import type { ActionDockHost, HostSessionLeaseView } from "../src/host/types";
+import type { ActionDockHost, HostSessionLeasePort, HostSessionLeaseView } from "../src/host/types";
 import { executeRemoteAction } from "../src/client/actions";
 import { createRemoteExecution, type RemoteServiceCore } from "../src/service/remote-ports";
 import type { ActionDockService } from "../src/service/types";
@@ -280,8 +280,10 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
   let server: ActionDockServerInstance | undefined;
 
   /** 宿主在业务前按真实角色与归属早拒绝：为 use 角色动作登记一份与当前运行时身份一致的租约。 */
-  function sessionLeaseFor(target: ActionDockHost): { get(leaseId: string): HostSessionLeaseView | undefined } {
+  function sessionLeaseFor(target: ActionDockHost): HostSessionLeasePort {
     return {
+      // 只验证传输与透传：无副作用校验视为通过，执行阶段的归属校验由宿主另行覆盖
+      validateUse: () => undefined,
       get(leaseId) {
         if (leaseId !== "lease-abc123") return undefined;
         const identity = target.getRuntime("pkg.browser")!.identity;
@@ -299,7 +301,7 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
   async function boot(options: { sessionLeases?: boolean; sharedExecution?: SharedExecutionGate } = {}) {
     executions = 0;
     sessionIds = [];
-    const leasePort = { get: (_leaseId: string): HostSessionLeaseView | undefined => undefined };
+    const leasePort: HostSessionLeasePort = { get: () => undefined, validateUse: () => undefined };
     host = await createMemoryHost(
       [
         {
@@ -446,6 +448,7 @@ describe("宿主执行入口：会话引用校验与快照", () => {
       {
         persistentHost: true,
         sessionLeases: {
+          validateUse: () => undefined,
           get: (leaseId) => ({
             leaseId,
             state: "active",
