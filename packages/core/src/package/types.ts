@@ -14,7 +14,12 @@ import type {
   LocalActionResolver,
 } from "../execution/types";
 import type { InvocationContext, RunOptions } from "../invocation/types";
-import type { ConfigItemDefinition, ProjectConfig } from "../project/types";
+import type {
+  ActionExecutionPolicy,
+  ActionExecutionPolicySource,
+  ConfigItemDefinition,
+  ProjectConfig,
+} from "../project/types";
 import type { EventSink } from "../runtime/events";
 import type { RuntimePlatform, StorageFactory, StorageFactoryOptions } from "../platform/types";
 import type { RunsQueryFilterOptions, RuntimeStorage, StateEntry } from "../storage/types";
@@ -77,6 +82,13 @@ export interface ActionSummary {
   inputSchema?: Record<string, unknown> | boolean;
   /** 输出模式规范 */
   outputSchema?: Record<string, unknown> | boolean;
+  /**
+   * 有效执行策略（动作声明、包声明、direct 依次求值）。
+   * 本地包与外部虚拟包始终携带；旧远端未转发该字段时缺省，消费方按 direct 处理。
+   */
+  execution?: ActionExecutionPolicy;
+  /** 有效执行策略的来源 */
+  executionSource?: ActionExecutionPolicySource;
 }
 
 /**
@@ -103,6 +115,13 @@ export interface ActionSpec {
   entry?: string;
   /** 入口文件物理绝对路径 */
   filePath?: string;
+  /**
+   * 有效执行策略（动作声明、包声明、direct 依次求值）。
+   * 本地包与外部虚拟包始终携带；旧远端未转发该字段时缺省，消费方按 direct 处理。
+   */
+  execution?: ActionExecutionPolicy;
+  /** 有效执行策略的来源 */
+  executionSource?: ActionExecutionPolicySource;
 }
 
 /**
