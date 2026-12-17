@@ -342,6 +342,7 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
             localRoot: () => getLocalScope().targetPackageRoot,
             scanLinkedPackages: !options.package,
             sharedSignal: overallDeadline.signal,
+            sharedDeadline: overallDeadline.deadline,
           }
         );
       } finally {

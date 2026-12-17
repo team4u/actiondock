@@ -15,10 +15,9 @@ import {
 } from "@actiondock/core/profile";
 import type { ServerRegistryRecord } from "@actiondock/core/server";
 import {
-  ensureLocalSharedServer,
-  probeLocalSharedServer,
+  resolveSharedRunTarget,
   type SharedServerConnection,
-  type SharedTargetMode,
+  type SharedServerMode,
 } from "../services/shared-run";
 import {
   getUpstreamEntry,
@@ -117,8 +116,10 @@ export interface ResolvedSharedTarget extends ResolvedTarget {
     version: string;
     health: Record<string, unknown>;
     record: ServerRegistryRecord;
-    /** 是否由本次命令冷启动 */
+    /** 是否由本次命令冷启动（false 表示复用了已有实例） */
     started: boolean;
+    /** 是否经本次命令完成版本对齐并切换到替换实例 */
+    aligned: boolean;
   };
 }
 
@@ -187,30 +188,31 @@ function toResolvedSharedTarget(connection: SharedServerConnection): ResolvedSha
       version: typeof health.version === "string" ? health.version : "",
       health,
       record,
-      started: connection.started,
+      started: !connection.reused,
+      aligned: connection.aligned,
     },
   };
 }
 
 /**
  * 解析显式共享目标：`ensure` 模式允许版本对齐与冷启动（仅 `ad run --shared`），
- * `probe` 模式只连接已有实例（`ad runs * --shared`，不启动、不升级、不重发）。
+ * `connect` 模式只连接已有实例（`ad runs * --shared`，不启动、不升级、不重发）。
+ * 解析失败一律是控制阶段诊断，业务请求尚未派发。
  */
 export async function resolveSharedTargetFromOptions(
   options: TargetResolutionOptions,
   context: CliContext | undefined,
-  mode: SharedTargetMode,
-  args: { signal?: AbortSignal; timeoutMs?: number; onProgress?: (message: string) => void } = {}
+  mode: Exclude<SharedServerMode, "probe">,
+  args: { signal?: AbortSignal; deadline?: number; onNotice?: (message: string) => void } = {}
 ): Promise<ResolvedSharedTarget> {
   assertSharedTargetOptions(options, context);
-  const connection = mode === "ensure"
-    ? await ensureLocalSharedServer({
-        customHome: context?.customHome,
-        signal: args.signal,
-        timeoutMs: args.timeoutMs,
-        onProgress: args.onProgress,
-      })
-    : await probeLocalSharedServer({ customHome: context?.customHome, signal: args.signal });
+  const connection = await resolveSharedRunTarget({
+    mode,
+    customHome: context?.customHome,
+    signal: args.signal,
+    deadline: args.deadline,
+    onNotice: args.onNotice,
+  });
   return toResolvedSharedTarget(connection);
 }
 
@@ -266,14 +268,16 @@ export async function withService(
      * 传入后不再读取默认 Profile，保证执行位置与目标解析结果一致。
      */
     resolvedTarget?: ResolvedTarget;
-    /** 探测共享实例时附带的取消信号（如命令总预算）；仅 --shared 且未传 resolvedTarget 时使用 */
+    /** 连接共享实例时附带的取消信号与截止时间（如命令总预算）；仅 --shared 且未传 resolvedTarget 时使用 */
     sharedSignal?: AbortSignal;
+    sharedDeadline?: number;
   }
 ): Promise<void> {
   const resolved = localOptions?.resolvedTarget
     ?? (options.shared
-      ? await resolveSharedTargetFromOptions(options, context, "probe", {
+      ? await resolveSharedTargetFromOptions(options, context, "connect", {
           signal: localOptions?.sharedSignal ?? context?.control?.signal,
+          deadline: localOptions?.sharedDeadline,
         })
       : resolveTargetFromOptions(options, context));
 

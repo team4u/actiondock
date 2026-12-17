@@ -17,6 +17,7 @@ import {
   resolveSharedPackageIdentity,
   toSharedExecutionTarget,
 } from "../src/services/shared-run";
+import { CLI_VERSION } from "../src/commands/index";
 import { createCliWorkspace, writePackageFixture, type CliWorkspace } from "./helpers/temp-workspace";
 
 const SHARED_TOKEN = "shared-secret-token";
@@ -116,7 +117,7 @@ async function fixture(t: TestContext, options: { health?: Record<string, unknow
   });
   t.after(() => workspace.cleanup());
   if (options.link !== false) {
-    await linkPackage(workspace.dir, workspace.home);
+    await linkPackage(workspace.dir, homeOf(workspace));
   }
   const instance = await startFakeSharedInstance(t, options);
   await writeServerRecord(createServerRegistryRecord({
@@ -126,12 +127,19 @@ async function fixture(t: TestContext, options: { health?: Record<string, unknow
     pid: process.pid,
     token: SHARED_TOKEN,
     reusable: true,
-  }), { customHome: workspace.home });
+  }), { customHome: homeOf(workspace) });
   return { workspace, instance };
 }
 
 function postCount(instance: FakeSharedInstance): number {
   return instance.requests.filter((r) => r.method === "POST" && r.path.includes("/actions/")).length;
+}
+
+/** 独立用户环境目录（夹具总是创建 home）。 */
+function homeOf(workspace: CliWorkspace): string {
+  const home = workspace.home;
+  assert.ok(home);
+  return home;
 }
 
 function stdoutJson(proc: { stdout: Buffer }): any {
@@ -163,7 +171,7 @@ it("显式 --shared 与目标、传输及数据目录选项互斥，冲突在启
     assert.match(errorOf(proc).message, /--shared cannot be combined with/);
   }
   assert.deepEqual(instance.requests, []);
-  assert.ok(!existsSync(join(workspace.home, ".actiondock", "servers", "local-shared.lock")));
+  assert.ok(!existsSync(join(homeOf(workspace), ".actiondock", "servers", "local-shared.lock")));
 });
 
 it("--shared 优先于目标地址环境变量与默认 Profile，只使用注册凭据并提交一次带身份的请求", async (t) => {
@@ -173,10 +181,12 @@ it("--shared 优先于目标地址环境变量与默认 Profile，只使用注�
     res.end(JSON.stringify({ ok: true, runId: "run-sync-1", data: { rows: 3 } }));
   };
   const proc = await workspace.runInproc(["run", "csv.tools/convert", "--shared", "--json", "--", "source=report.csv"], {
-    cwd: workspace.home,
-    ACTIONDOCK_SERVER_URL: "http://127.0.0.1:9",
-    ACTIONDOCK_PROFILE: "local",
-    ACTIONDOCK_TOKEN: "env-token-must-be-ignored",
+    cwd: homeOf(workspace),
+    env: {
+      ACTIONDOCK_SERVER_URL: "http://127.0.0.1:9",
+      ACTIONDOCK_PROFILE: "local",
+      ACTIONDOCK_TOKEN: "env-token-must-be-ignored",
+    },
   });
   assert.equal(proc.exitCode, 0, proc.stderr.toString());
   assert.deepEqual(stdoutJson(proc), { ok: true, runId: "run-sync-1", data: { rows: 3 } });
@@ -186,7 +196,7 @@ it("--shared 优先于目标地址环境变量与默认 Profile，只使用注�
   assert.equal(posts[0].headers.authorization, `Bearer ${SHARED_TOKEN}`);
   const requestId = posts[0].body.execution.requestId;
   assert.match(requestId, /^[a-f0-9-]{36}$/);
-  assert.equal(posts[0].headers["idempotency-key"], requestId);
+  assert.equal(String(posts[0].headers["idempotency-key"]), requestId);
   assert.deepEqual(posts[0].body.input, { source: "report.csv" });
   assert.deepEqual(posts[0].body.config, {});
   assert.deepEqual(posts[0].body.sharedTarget, buildSharedExecutionTarget({
@@ -218,9 +228,9 @@ it("--shared --async 返回受理票据并补充非敏感目标信息，人类�
   assert.match(human.stderr.toString(), /\[running\] runId: run-async-7/);
   assert.equal(postCount(instance), 2);
   const submissions = instance.requests.filter((r) => r.path.includes("/actions/"));
-  assert.equal(submissions[0].headers["idempotency-key"], "job-42");
+  assert.equal(String(submissions[0].headers["idempotency-key"]), "job-42");
   assert.equal(submissions[0].body.execution.mode, "async");
-  assert.match(submissions[1].headers["idempotency-key"], /^[a-f0-9-]{36}$/);
+  assert.match(String(submissions[1].headers["idempotency-key"]), /^[a-f0-9-]{36}$/);
 });
 
 it("已发送后断链返回未知结果，引导用 --shared 反查且不含令牌与动态地址，不重发", async (t) => {
@@ -268,16 +278,30 @@ it("服务端明确拒绝时原样保留错误码与标识，不改投本地", a
   assert.equal(postCount(instance), 1);
 });
 
-it("共享实例缺少 sharedExecution 能力时在业务请求前以 PROTOCOL_UNSUPPORTED 拒绝", async (t) => {
+it("共享实例缺少或使用未知 sharedExecution 能力等级时在业务请求前以 PROTOCOL_UNSUPPORTED 拒绝", async (t) => {
+  for (const capabilities of [{ rest: true, mcp: true }, { rest: true, mcp: true, sharedExecution: 2 }]) {
+    const { workspace, instance } = await fixture(t, {
+      health: { ok: true, version: "2.21.0", instanceId: INSTANCE_ID, capabilities },
+    });
+    const proc = await workspace.runInproc(["run", "csv.tools/convert", "--shared", "--json", "--", "key=value"]);
+    assert.equal(proc.exitCode, 1);
+    assert.equal(errorOf(proc).code, "PROTOCOL_UNSUPPORTED");
+    assert.match(errorOf(proc).message, /shared execution/);
+    assert.equal(errorOf(proc).details.phase, "control");
+    assert.match(stdoutJson(proc).hint, /ad serve restart local-shared/);
+    assert.equal(postCount(instance), 0);
+  }
+});
+
+it("与当前安装同版本的实例缺少能力时提示升级安装而非重启", async (t) => {
   const { workspace, instance } = await fixture(t, {
-    health: { ok: true, version: "2.21.0", instanceId: INSTANCE_ID, capabilities: { rest: true, mcp: true } },
+    health: { ok: true, version: CLI_VERSION, instanceId: INSTANCE_ID, capabilities: { rest: true, mcp: true } },
   });
-  const proc = await workspace.runInproc(["run", "csv.tools/convert", "--shared", "--json", "--", "key=value"]);
+  const proc = await workspace.runInproc(["run", "csv.tools/convert", "--shared", "--json"]);
   assert.equal(proc.exitCode, 1);
-  const result = stdoutJson(proc);
   assert.equal(errorOf(proc).code, "PROTOCOL_UNSUPPORTED");
-  assert.match(errorOf(proc).message, /capabilities\.sharedExecution must be 1/);
-  assert.match(stdoutJson(proc).hint, /ad serve restart local-shared/);
+  assert.match(stdoutJson(proc).hint, /Upgrade ActionDock/);
+  assert.doesNotMatch(stdoutJson(proc).hint, /ad serve restart/);
   assert.equal(postCount(instance), 0);
 });
 
@@ -303,7 +327,7 @@ it("短名引用必须唯一命中已登记包，多个候选时要求完整包 
     const dir = join(workspace.dir, id.replace(".", "-"));
     mkdirSync(dir, { recursive: true });
     writePackageFixture(dir, { id, actions: { convert: { entry: "actions/convert.ts" } } });
-    await linkPackage(dir, workspace.home);
+    await linkPackage(dir, homeOf(workspace));
   }
   const proc = await workspace.runInproc(["run", "tools/convert", "--shared", "--json"]);
   assert.equal(proc.exitCode, 2);
@@ -328,7 +352,7 @@ it("当前工程与已登记包同 ID 不同源时拒绝共享调用", async (t)
 
 it("共享身份按已登记真实路径与清单经核心单一实现求值，不含明文路径", async (t) => {
   const { workspace } = await fixture(t);
-  const identity = await resolveSharedPackageIdentity({ ref: "csv.tools/convert", customHome: workspace.home });
+  const identity = await resolveSharedPackageIdentity({ ref: "csv.tools/convert", customHome: homeOf(workspace) });
   assert.deepEqual(identity, {
     packageId: "csv.tools",
     realPath: realpathSync(workspace.dir),
@@ -337,7 +361,8 @@ it("共享身份按已登记真实路径与清单经核心单一实现求值，�
   const connection = {
     record: createServerRegistryRecord({ name: "local-shared", url: "http://127.0.0.1:1", instanceId: INSTANCE_ID }),
     health: {},
-    started: false,
+    reused: true,
+    aligned: false,
   };
   const target = toSharedExecutionTarget(identity, connection);
   assert.deepEqual(target, buildSharedExecutionTarget({
@@ -380,7 +405,7 @@ it("runs show/list/watch/cancel --shared 只连接已有实例并沿用同一目
     }
   };
 
-  const show = await workspace.runInproc(["runs", "show", "run-async-7", "--shared", "--json"], { cwd: workspace.home });
+  const show = await workspace.runInproc(["runs", "show", "run-async-7", "--shared", "--json"], { cwd: homeOf(workspace) });
   assert.equal(show.exitCode, 0, show.stderr.toString());
   assert.equal(stdoutJson(show).id, "run-async-7");
 
@@ -390,16 +415,16 @@ it("runs show/list/watch/cancel --shared 只连接已有实例并沿用同一目
   assert.ok(!list.stdout.toString().includes(instance.url));
   const listRequest = instance.requests.find((r) => r.path.startsWith("/api/v2/runs?"));
   assert.equal(new URL(listRequest!.path, instance.url).searchParams.getAll("requestIds").join(","), "job-42");
-  assert.ok(listRequest?.headers.authorization === `Bearer ${SHARED_TOKEN}`);
+  assert.equal(String(listRequest?.headers.authorization), `Bearer ${SHARED_TOKEN}`);
 
-  const watch = await workspace.runInproc(["runs", "watch", "--shared", "--request-id", "job-42", "--json"], { cwd: workspace.home });
+  const watch = await workspace.runInproc(["runs", "watch", "--shared", "--request-id", "job-42", "--json"], { cwd: homeOf(workspace) });
   assert.equal(watch.exitCode, 0, watch.stderr.toString());
   const watched = stdoutJson(watch);
   assert.equal(watched.ok, true);
   assert.equal(watched.runs[0].runId, "run-async-7");
   assert.equal(watched.runs[0].status, "success");
 
-  const cancel = await workspace.runInproc(["runs", "cancel", "run-async-7", "--shared", "--json"], { cwd: workspace.home });
+  const cancel = await workspace.runInproc(["runs", "cancel", "run-async-7", "--shared", "--json"], { cwd: homeOf(workspace) });
   assert.equal(cancel.exitCode, 0, cancel.stderr.toString());
   assert.equal(stdoutJson(cancel).outcome, "requested");
   assert.ok(instance.requests.some((r) => r.path === "/api/v2/runs/run-async-7/cancel" && r.method === "POST"));
@@ -415,20 +440,23 @@ it("实例已退出时 runs --shared 报告不可用并指向本地持久化记�
     pid: 2147483646,
     token: SHARED_TOKEN,
     reusable: true,
-  }), { customHome: workspace.home });
-  const proc = await workspace.runInproc(["runs", "show", "run-async-7", "--shared", "--json"], { cwd: workspace.home });
+  }), { customHome: homeOf(workspace) });
+  const proc = await workspace.runInproc(["runs", "show", "run-async-7", "--shared", "--json"], { cwd: homeOf(workspace) });
   assert.equal(proc.exitCode, 1);
-  const result = stdoutJson(proc);
-  assert.equal(errorOf(proc).code, "SERVICE_CLOSED");
-  assert.match(errorOf(proc).message, /only connect to an existing instance/);
+  assert.equal(errorOf(proc).code, "UPSTREAM_UNAVAILABLE");
+  assert.equal(errorOf(proc).details.reason, "dead");
+  assert.equal(errorOf(proc).details.phase, "control");
+  assert.match(stdoutJson(proc).hint, /only connects to an existing instance/);
   assert.match(stdoutJson(proc).hint, /ad runs show <runId> --profile local -P <package-id>/);
-  assert.ok(existsSync(resolveServerRecordPath("local-shared", workspace.home)));
-  assert.ok(!existsSync(join(workspace.home, ".actiondock", "servers", "local-shared.lock")));
+  assert.ok(!proc.stdout.toString().includes(SHARED_TOKEN));
+  assert.ok(existsSync(resolveServerRecordPath("local-shared", homeOf(workspace))));
+  assert.ok(!existsSync(join(homeOf(workspace), ".actiondock", "servers", "local-shared.lock")));
   assert.deepEqual(instance.requests, []);
 
-  const cancel = await workspace.runInproc(["runs", "cancel", "run-async-7", "--shared"], { cwd: workspace.home });
+  const cancel = await workspace.runInproc(["runs", "cancel", "run-async-7", "--shared"], { cwd: homeOf(workspace) });
   assert.equal(cancel.exitCode, 1);
-  assert.match(cancel.stderr.toString(), /Shared instance 'local-shared' is not available/);
+  assert.match(cancel.stderr.toString(), /Shared server 'local-shared' is not running/);
+  assert.match(cancel.stderr.toString(), /cancellation must be sent to the online instance/);
   assert.deepEqual(instance.requests, []);
 });
 
@@ -450,8 +478,8 @@ it("runs --shared 与 --profile/--server/--data-dir 互斥", async (t) => {
 it("远端目标不读取本机注册表：注册表损坏时 --server 查询照常而 --shared 需要注册记录", async (t) => {
   const workspace: CliWorkspace = createCliWorkspace({ prefix: "ad-run-shared-remote-", withHome: true });
   t.after(() => workspace.cleanup());
-  mkdirSync(join(workspace.home, ".actiondock"), { recursive: true });
-  writeFileSync(join(workspace.home, ".actiondock", "registry.json"), "{ not json", "utf8");
+  mkdirSync(join(homeOf(workspace), ".actiondock"), { recursive: true });
+  writeFileSync(join(homeOf(workspace), ".actiondock", "registry.json"), "{ not json", "utf8");
   const instance = await startFakeSharedInstance(t);
   instance.reply = (req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -462,7 +490,8 @@ it("远端目标不读取本机注册表：注册表损坏时 --server 查询照
   assert.deepEqual(stdoutJson(remote), []);
   const shared = await workspace.runInproc(["runs", "list", "--shared", "--json"]);
   assert.equal(shared.exitCode, 1, shared.stderr.toString());
-  assert.equal(errorOf(shared).code, "SERVICE_CLOSED", shared.stdout.toString());
+  assert.equal(errorOf(shared).code, "UPSTREAM_UNAVAILABLE", shared.stdout.toString());
+  assert.equal(errorOf(shared).details.reason, "absent");
   // 只有远端查询到达假实例；--shared 未写入注册记录，既没有启动实例，也没有发送任何探测或请求
   assert.deepEqual(instance.requests.map((r) => `${r.method} ${r.path}`), [
     "GET /api/v2/runs?packageId=csv.tools&limit=20&offset=0",
@@ -470,8 +499,13 @@ it("远端目标不读取本机注册表：注册表损坏时 --server 查询照
 });
 
 it("注册记录指向非回环地址时拒绝发送凭据", async (t) => {
-  const workspace = createCliWorkspace({ prefix: "ad-run-shared-loopback-", withHome: true });
+  const workspace = createCliWorkspace({
+    prefix: "ad-run-shared-loopback-",
+    withHome: true,
+    fixture: { id: "demo.shared", actions: { echo: { entry: "actions/echo.ts" } } },
+  });
   t.after(() => workspace.cleanup());
+  await linkPackage(workspace.dir, homeOf(workspace));
   await writeServerRecord(createServerRegistryRecord({
     name: "local-shared",
     url: "http://203.0.113.10:5177",
@@ -479,10 +513,14 @@ it("注册记录指向非回环地址时拒绝发送凭据", async (t) => {
     pid: process.pid,
     token: SHARED_TOKEN,
     reusable: true,
-  }), { customHome: workspace.home });
+  }), { customHome: homeOf(workspace) });
   const proc = await workspace.runInproc(["runs", "list", "--shared", "--json"]);
   assert.equal(proc.exitCode, 1);
   assert.equal(errorOf(proc).code, "SERVER_ERROR");
-  assert.match(errorOf(proc).message, /non-loopback/);
+  assert.equal(errorOf(proc).details.reason, "not_loopback");
+  assert.match(errorOf(proc).message, /refusing to send credentials/);
   assert.ok(!proc.stdout.toString().includes(SHARED_TOKEN));
+  const run = await workspace.runInproc(["run", "demo.shared/x", "--shared", "--json"], { cwd: workspace.dir });
+  assert.equal(run.exitCode, 1);
+  assert.equal(errorOf(run).details.reason, "not_loopback");
 });

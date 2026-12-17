@@ -813,8 +813,8 @@ async function executeSharedAction(args: {
     });
     const shared: ResolvedSharedTarget = await resolveSharedTargetFromOptions(options, context, "ensure", {
       signal: deadline.signal,
-      timeoutMs: deadline.remainingMs(),
-      onProgress: (message) => {
+      deadline: deadline.deadline,
+      onNotice: (message) => {
         if (!options.json) {
           writeStderr(message, context);
         }
@@ -823,12 +823,14 @@ async function executeSharedAction(args: {
     assertSharedExecutionCapability({
       record: shared.shared.record,
       health: shared.shared.health,
-      started: shared.shared.started,
+      reused: !shared.shared.started,
+      aligned: shared.shared.aligned,
     });
     const sharedTarget = toSharedExecutionTarget(identity, {
       record: shared.shared.record,
       health: shared.shared.health,
-      started: shared.shared.started,
+      reused: !shared.shared.started,
+      aligned: shared.shared.aligned,
     });
     const remainingMs = deadline.remainingMs();
     if (remainingMs !== undefined && remainingMs <= 0) {

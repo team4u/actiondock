@@ -1,39 +1,38 @@
-import { spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   ActionDockError,
-  CAPABILITY_UNAVAILABLE,
   findProjectRoot,
   INVALID_ARGUMENT,
   loadProjectConfig,
   PACKAGE_ID_CONFLICT,
   PACKAGE_NOT_FOUND,
-  SERVER_ERROR,
-  toSnakeUpperCase,
-  UNAUTHORIZED,
+  PROTOCOL_UNSUPPORTED,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
 import type { ProjectConfig } from "@actiondock/core/project";
-import { listProfiles } from "@actiondock/core/profile";
 import { getPackageSlug, listLinkedPackages } from "@actiondock/core/registry";
-import { isUpstreamPackageId, SERVICE_CLOSED, type ErrorCode } from "@actiondock/core/upstream";
 import {
-  acquireServerStartupLock,
   buildSharedExecutionTarget,
-  discoverReusableServer,
-  isLoopbackHost,
-  LOCAL_SHARED_SERVER_NAME,
-  readServerRecord,
-  removeServerRecord,
-  resolveServerLogPath,
+  readSharedExecutionCapability,
   SHARED_EXECUTION_CAPABILITY,
-  type ServerLivenessResult,
-  type ServerRegistryRecord,
   type SharedExecutionTarget,
 } from "@actiondock/core/server";
+import { isUpstreamPackageId, type ErrorCode } from "@actiondock/core/upstream";
 import { CLI_VERSION } from "../commands/index";
-import { alignSharedServer, resolveCliEntrypoint } from "./server-restart";
+import {
+  resolveSharedServer,
+  type SharedServerConnection,
+  type SharedServerMode,
+} from "./shared-server";
+
+export type { SharedServerConnection, SharedServerMode };
+
+/**
+ * 共享运行辅助：把 CLI 的 `--shared` 目标解析收敛到统一共享服务入口
+ * （`services/shared-server.ts`），并在此之上补齐运行命令专属的来源身份与能力判定。
+ *
+ * 本模块不启动、不对齐、不验活实例：这些只由统一入口完成。
+ */
 
 /** 已登记包的来源身份：清单经 `loadProjectConfig` 读取，真实根路径按 `realpath` 规范化。 */
 export interface SharedPackageIdentity {
@@ -54,258 +53,75 @@ export function toSharedExecutionTarget(
   });
 }
 
-/** 一次共享服务连接结果：存活记录、健康体与是否由本次调用冷启动。 */
-export interface SharedServerConnection {
-  record: ServerRegistryRecord;
-  health: Record<string, unknown>;
-  started: boolean;
-}
-
-/** 共享目标解析模式：`ensure` 允许对齐与冷启动，`probe` 只连接已有实例。 */
-export type SharedTargetMode = "ensure" | "probe";
-
-const STARTUP_TIMEOUT_MS = 30_000;
-const STARTUP_POLL_MS = 100;
-
-/** 核心错误码 `PROTOCOL_UNSUPPORTED` 尚未从公共入口导出，按同一字面值引用。 */
-const PROTOCOL_UNSUPPORTED = "PROTOCOL_UNSUPPORTED" as ErrorCode;
-
-type DeadServer = Exclude<ServerLivenessResult, { alive: true }>;
-
 function controlDetails(extra: Record<string, unknown>): Record<string, unknown> {
   return { phase: "control", ...extra };
 }
 
-/**
- * 把验活失败翻译成可区分的诊断：只有业务请求派发前的控制阶段失败，
- * 因此一律不引导用户反查业务任务。
- */
-function sharedServerUnavailable(live: DeadServer, mode: SharedTargetMode): ActionDockError {
-  const name = live.record?.name ?? LOCAL_SHARED_SERVER_NAME;
-  const base = { name, ...(live.record ? { instanceId: live.record.instanceId } : {}) };
-  if (mode === "probe") {
-    const cause = live.reason === "pid_dead"
-      ? `process ${live.record!.pid} is not alive`
-      : live.reason === "not_found"
-        ? "no registry record"
-        : live.reason === "not_reusable"
-          ? "the registered instance is marked reusable=false"
-          : live.detail ?? live.reason;
-    return new ActionDockError(
-      SERVICE_CLOSED,
-      `Shared instance '${name}' is not available (${cause}). Commands with --shared only connect to an existing instance and never start or upgrade one.`,
-      controlDetails(base),
-      undefined,
-      "Check 'ad serve ps'. Persisted run records of a registered package on the default data directory can be read with 'ad runs show <runId> --profile local -P <package-id>'; cancel must be sent to the online instance holding the run."
-    );
-  }
-  const code = live.reason === "health_status" && live.statusCode === 401
-    ? UNAUTHORIZED
-    : live.reason === "not_reusable"
-      ? CAPABILITY_UNAVAILABLE
-      : SERVER_ERROR;
-  const cause = live.reason === "not_reusable"
-    ? "the registered instance is marked reusable=false and cannot be shared"
-    : live.reason === "instance_mismatch"
-      ? live.detail ?? "the health instanceId does not match the registry record"
-      : live.reason === "health_status"
-        ? `health endpoint returned HTTP ${live.statusCode}`
-        : live.detail ?? live.reason;
-  return new ActionDockError(
-    code,
-    `Cannot reuse shared instance '${name}': ${cause}. The registry record was left untouched and no second instance was started.`,
-    controlDetails({ ...base, reason: live.reason }),
-    undefined,
-    `Check 'ad serve ps' and 'ad serve logs ${name}', then stop or restart the instance with the installed CLI.`
-  );
-}
-
-/** 核对回环地址后才允许发送注册令牌；非回环记录一律拒绝且不覆盖。 */
-function assertLoopbackRecord(record: ServerRegistryRecord): void {
-  let hostname: string;
-  try {
-    hostname = new URL(record.url).hostname;
-  } catch {
-    hostname = "";
-  }
-  if (!isLoopbackHost(hostname)) {
-    throw new ActionDockError(
-      SERVER_ERROR,
-      `Shared instance '${record.name}' registered a non-loopback address. Refusing to send its credentials.`,
-      controlDetails({ name: record.name, instanceId: record.instanceId }),
-      undefined,
-      "Check 'ad serve ps' and restart the instance with the installed CLI."
-    );
-  }
-}
-
-/** 先核对记录地址再验活：任何请求（含携带令牌的 /health）都只发往回环实例。 */
-async function discoverSharedInstance(name: string, customHome?: string): Promise<ServerLivenessResult> {
-  const record = await readServerRecord(name, { customHome });
-  if (record) {
-    assertLoopbackRecord(record);
-  }
-  return discoverReusableServer(name, { customHome });
-}
-
-/** 仅探测并验活已有共享实例；缺失、失效或不可复用均抛出诊断。 */
-export async function probeLocalSharedServer(args: { customHome?: string; signal?: AbortSignal } = {}): Promise<SharedServerConnection> {
-  args.signal?.throwIfAborted();
-  const live = await discoverSharedInstance(LOCAL_SHARED_SERVER_NAME, args.customHome);
-  if (live.alive) {
-    return { record: live.record, health: live.health, started: false };
-  }
-  throw sharedServerUnavailable(live, "probe");
-}
+/** 仅连接模式的缺实例提示：持久化历史仍可按本地 Profile 读取，取消只能发给在线实例。 */
+const OFFLINE_INSTANCE_HINT =
+  "Persisted run records of a registered package on the default data directory can still be read with " +
+  "'ad runs show <runId> --profile local -P <package-id>'; cancellation must be sent to the online instance holding the run.";
 
 /**
- * 后台启动仅携带宿主运行所需环境：剔除首个调用者的远端目标、Profile 令牌与重启交接信息，
- * 避免把一次性凭据与临时目标带给共享实例中的其他技能。
- */
-function buildLaunchEnv(customHome?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ACTIONDOCK_SHARED_AUTO_STARTED: "1" };
-  delete env.ACTIONDOCK_SERVER_URL;
-  delete env.ACTIONDOCK_PROFILE;
-  delete env.ACTIONDOCK_TOKEN;
-  delete env.ACTIONDOCK_RESTART_HANDOFF;
-  for (const profile of listProfiles(customHome)) {
-    if (profile.name === "local") continue;
-    const snake = toSnakeUpperCase(profile.name);
-    delete env[`ACTIONDOCK_${snake}_TOKEN`];
-    delete env[`${snake}_TOKEN`];
-  }
-  if (customHome) {
-    env.ACTIONDOCK_HOME = customHome;
-  }
-  return env;
-}
-
-interface LaunchWaitArgs {
-  customHome?: string;
-  signal?: AbortSignal;
-  deadline: number;
-}
-
-/** 派生 `ad serve --shared --auto-idle` 并等待子进程自行登记且验活通过；父进程从不写记录。 */
-async function launchAndWait(args: LaunchWaitArgs): Promise<SharedServerConnection> {
-  const name = LOCAL_SHARED_SERVER_NAME;
-  const entry = resolveCliEntrypoint();
-  const logPath = resolveServerLogPath(name, args.customHome);
-  let spawnError: Error | undefined;
-  let exitCode: number | null | undefined;
-  const child = spawn(
-    process.execPath,
-    [entry, "serve", "--shared", "--auto-idle", "--log-file", logPath],
-    { detached: true, stdio: "ignore", env: buildLaunchEnv(args.customHome) }
-  );
-  child.once("error", (err) => { spawnError = err; });
-  child.once("exit", (code) => { exitCode = code; });
-  child.unref();
-
-  const checkBudget = () => {
-    args.signal?.throwIfAborted();
-    if (Date.now() >= args.deadline) {
-      throw new ActionDockError(
-        SERVER_ERROR,
-        `Timed out waiting for shared instance '${name}' to become healthy. No action was submitted.`,
-        controlDetails({ name }),
-        undefined,
-        `Check 'ad serve ps' and 'ad serve logs ${name}'.`
-      );
-    }
-  };
-
-  while (true) {
-    checkBudget();
-    if (spawnError) {
-      throw new ActionDockError(
-        SERVER_ERROR,
-        `Failed to start shared instance '${name}': ${spawnError.message}. No action was submitted.`,
-        controlDetails({ name })
-      );
-    }
-    const live = await discoverSharedInstance(name, args.customHome);
-    if (live.alive) {
-      return { record: live.record, health: live.health, started: true };
-    }
-    if (exitCode !== undefined && exitCode !== null && exitCode !== 0) {
-      throw new ActionDockError(
-        SERVER_ERROR,
-        `Shared instance '${name}' exited before becoming ready (code ${exitCode}). No action was submitted.`,
-        controlDetails({ name }),
-        undefined,
-        `Check 'ad serve logs ${name}'.`
-      );
-    }
-    try {
-      await delay(STARTUP_POLL_MS, undefined, { signal: args.signal });
-    } catch (err) {
-      args.signal?.throwIfAborted();
-      throw err;
-    }
-  }
-}
-
-/**
- * 探测、对齐并按需冷启动本机共享实例。
+ * 解析显式共享目标：`ensure` 允许版本对齐与冷启动（仅 `ad run --shared`），
+ * `connect` 只连接已有实例（`ad runs * --shared`，不启动、不升级、不重发）。
  *
- * 只有「记录不存在」或「确认原 PID 已失效」才允许进入启动锁；确认已死的旧记录只按原
- * `instanceId` 清理。记录损坏、进程存活但验活失败、实例不符或禁止复用一律拒绝覆盖记录
- * 或启动第二个实例。持锁后重新验活，由子进程登记，父进程不写过时快照。
+ * 统一入口保证：记录损坏、进程存活但无法确认、实例不符或禁止复用一律拒绝并保留诊断；
+ * 排空时在剩余预算内等待替换实例；冷启动由子进程登记且只携带宿主运行所需环境。
  */
-export async function ensureLocalSharedServer(args: {
+export async function resolveSharedRunTarget(args: {
+  mode: Exclude<SharedServerMode, "probe">;
   customHome?: string;
   signal?: AbortSignal;
-  timeoutMs?: number;
-  onProgress?: (message: string) => void;
+  /** 所有等待共用的截止时间（epoch 毫秒） */
+  deadline?: number;
+  onNotice?: (message: string) => void;
 }): Promise<SharedServerConnection> {
-  const { customHome, signal } = args;
-  const name = LOCAL_SHARED_SERVER_NAME;
-  // 未指定 --timeout 时仍给冷启动一个有界等待，避免无限挂起
-  const deadline = Date.now() + Math.min(args.timeoutMs ?? Infinity, STARTUP_TIMEOUT_MS);
-  signal?.throwIfAborted();
-
-  let live = await discoverSharedInstance(name, customHome);
-  if (live.alive) {
-    // 仅对自动拉起的同主版本旧稳定版申请对齐；手动实例与跨主版本保持人工管理
-    await alignSharedServer({ customHome, ...(signal ? { control: { signal } } : {}) });
-    live = await discoverSharedInstance(name, customHome);
-    if (live.alive) {
-      return { record: live.record, health: live.health, started: false };
-    }
-    // 对齐期间旧实例已退出：与冷启动共用同一判定，替换实例由启动锁串行化
-  }
-  if (live.reason !== "not_found" && live.reason !== "pid_dead") {
-    throw sharedServerUnavailable(live, "ensure");
-  }
-  if (live.reason === "pid_dead" && live.record) {
-    await removeServerRecord(name, { customHome, expectedInstanceId: live.record.instanceId });
-  }
-
-  const lock = await acquireServerStartupLock(name, {
-    customHome,
-    acquireTimeoutMs: Math.max(1, deadline - Date.now()),
-  });
   try {
-    signal?.throwIfAborted();
-    live = await discoverSharedInstance(name, customHome);
-    if (live.alive) {
-      return { record: live.record, health: live.health, started: false };
+    return await resolveSharedServer({
+      mode: args.mode,
+      customHome: args.customHome,
+      signal: args.signal,
+      deadline: args.deadline,
+      // 共享业务请求只放行具备完整目标校验能力的实例，缺失时在发送前拒绝
+      requireSharedExecution: true,
+      onNotice: args.onNotice,
+    });
+  } catch (err) {
+    const failure = err as { code?: string; details?: { reason?: string; version?: unknown }; hint?: string };
+    const reason = failure?.details?.reason;
+    // 实例已是当前安装版本仍缺能力：重启无济于事，只能升级安装；旧版本实例才引导切换
+    if (failure?.code === PROTOCOL_UNSUPPORTED && reason === "capability_missing" && failure.details?.version === CLI_VERSION) {
+      throw new ActionDockError(
+        PROTOCOL_UNSUPPORTED,
+        (err as ActionDockError).message,
+        (err as ActionDockError).details,
+        undefined,
+        "The installed CLI does not publish shared execution for its shared service. Upgrade ActionDock."
+      );
     }
-    args.onProgress?.(`Starting shared instance '${name}'...`);
-    return await launchAndWait({ customHome, signal, deadline });
-  } finally {
-    await lock.release();
+    if (args.mode === "connect" && (reason === "absent" || reason === "dead")) {
+      const original = err as ActionDockError;
+      throw new ActionDockError(
+        original.code,
+        original.message,
+        original.details,
+        undefined,
+        `${original.hint || "This command only connects to an existing instance."} ${OFFLINE_INSTANCE_HINT}`
+      );
+    }
+    throw err;
   }
 }
 
-/** 共享调用能力标记缺失时在业务请求派发前拒绝，不以版本大小推断协议支持。 */
+/**
+ * 协议首版只支持确切的能力等级 1；缺失由统一入口在业务请求前拒绝，
+ * 未知等级在无兼容声明时同样拒绝，不以版本大小推断协议支持。
+ */
 export function assertSharedExecutionCapability(connection: SharedServerConnection): void {
   const { record, health } = connection;
-  const capabilities = health.capabilities;
-  const supported = typeof capabilities === "object" && capabilities !== null &&
-    (capabilities as Record<string, unknown>).sharedExecution === SHARED_EXECUTION_CAPABILITY;
-  if (supported) {
+  const level = readSharedExecutionCapability(health);
+  if (level === SHARED_EXECUTION_CAPABILITY) {
     return;
   }
   const version = typeof health.version === "string" ? health.version : "unknown version";
@@ -315,8 +131,8 @@ export function assertSharedExecutionCapability(connection: SharedServerConnecti
     : `Upgrade ActionDock and switch the instance with 'ad serve restart ${record.name}', or stop it and start it again with the installed CLI.`;
   throw new ActionDockError(
     PROTOCOL_UNSUPPORTED,
-    `Shared instance '${record.name}' (${version}) does not support verified shared execution (capabilities.sharedExecution must be 1). No action was submitted.`,
-    controlDetails({ name: record.name, instanceId: record.instanceId }),
+    `Shared instance '${record.name}' (${version}) does not support verified shared execution (capabilities.sharedExecution must be ${SHARED_EXECUTION_CAPABILITY}, received ${level ?? "none"}). No action was submitted.`,
+    controlDetails({ name: record.name, instanceId: record.instanceId, reason: "capability_missing" }),
     undefined,
     hint
   );
@@ -336,7 +152,7 @@ export async function resolveSharedPackageIdentity(args: {
   try {
     packageId = parseActionRef(args.ref).packageId;
   } catch (err) {
-    throw err instanceof ActionDockError ? err : new ActionDockError(INVALID_ARGUMENT, String(err), undefined);
+    throw err instanceof ActionDockError ? err : new ActionDockError(INVALID_ARGUMENT, String(err));
   }
   if (!packageId) {
     throw new ActionDockError(
@@ -386,10 +202,11 @@ export async function resolveSharedPackageIdentity(args: {
       "Run 'ad doctor' to inspect the registry, then 'ad unlink' and 'ad link' the package again."
     );
   }
+
   // 当前工程与已登记包同 ID 不同源时拒绝：共享调用只认已登记的唯一来源
   const currentRoot = findProjectRoot();
   if (currentRoot) {
-    let current: ReturnType<typeof loadProjectConfig> | undefined;
+    let current: ProjectConfig | undefined;
     try {
       current = loadProjectConfig(currentRoot);
     } catch {

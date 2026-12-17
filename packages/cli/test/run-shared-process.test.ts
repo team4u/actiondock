@@ -187,7 +187,7 @@ test("ad run --shared 冷启动单一实例并在同一目标上查询、等待�
   try {
     const cancelled = await runCli(["runs", "cancel", first.runId, "--shared"], { cwd: dir, home });
     assert.notEqual(cancelled.code, 0);
-    assert.match(cancelled.stderr, /only connect to an existing instance/);
+    assert.match(cancelled.stderr, /only connects to an existing instance/);
     assert.ok(!cancelled.stderr.includes(record.token));
   } finally {
     await writeServerRecord(record, { customHome: home });
