@@ -32,21 +32,9 @@ export const DEFAULT_SERVER_LOCK_TIMEOUT_MS = 60_000;
 /** `/health` 短超时验活默认时限（毫秒）。 */
 export const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 1_500;
 
-/** `/health` 响应 `capabilities` 中标记本机共享执行能力的键名；能力等级值由服务端 shared-target 契约定义（首版 1）。 */
-export const SHARED_EXECUTION_CAPABILITY_KEY = "sharedExecution" as const;
-
-/**
- * 读取 `/health` 响应中的共享执行能力等级；缺失或低于首版返回 undefined。
- * 能力标记是 CLI 放行共享业务请求的唯一依据，不得以版本大小推断协议支持。
- */
-export function readSharedExecutionCapability(health: unknown): number | undefined {
-  const capabilities = (health as { capabilities?: unknown } | null | undefined)?.capabilities;
-  if (!capabilities || typeof capabilities !== "object") {
-    return undefined;
-  }
-  const level = (capabilities as Record<string, unknown>)[SHARED_EXECUTION_CAPABILITY_KEY];
-  return typeof level === "number" && Number.isInteger(level) && level >= 1 ? level : undefined;
-}
+// 共享执行能力键名与读取函数由 service/shared-target 统一定义，health 路由按同一常量发布；
+// 此处只转导出，探测、连接与服务端共用同一事实源。
+export { SHARED_EXECUTION_CAPABILITY_KEY, readSharedExecutionCapability } from "../service/shared-target";
 
 /** 有界双文件轮转日志单文件体积上限（5 MiB）。 */
 export const DEFAULT_ROTATING_LOG_MAX_BYTES = 5 * 1024 * 1024;
