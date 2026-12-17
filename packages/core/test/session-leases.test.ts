@@ -723,33 +723,51 @@ describe("SessionLeaseRegistry 挂起、撤销与关闭", () => {
     const h = createLeaseTestHarness();
     try {
       const { started, lease, runtime } = await openSession(h, alice, { ttl: "1m" });
-      const errors: ActionDockError[] = [];
+      const closing = await openSession(h, otherPackage, { runId: "run-closing", ttl: "1m" });
+      const collected: Array<{ code: string; reason: string; error: ActionDockError }> = [];
       const collect = async (fn: () => unknown) => {
         try {
           await fn();
         } catch (err) {
-          errors.push(err as ActionDockError);
+          const error = err as ActionDockError;
+          collected.push({
+            code: error.code,
+            reason: String((error.details as Record<string, unknown> | undefined)?.reason ?? ""),
+            error,
+          });
         }
       };
+      // 不存在与归属不符：同一错误
+      await collect(() =>
+        h.registry.beginUse("lease-unknown", { owner: alice, viewName: "default", runId: "run-x" })
+      );
       await collect(() =>
         h.registry.beginUse(lease.leaseId, { owner: bob, viewName: "default", runId: "run-bob" })
       );
       await collect(() =>
+        h.registry.beginUse(lease.leaseId, { owner: alice, viewName: "other", runId: "run-view" })
+      );
+      await collect(() =>
+        h.registry.validateUse(lease.leaseId, { owner: bob, viewName: "default" })
+      );
+      // 代次退役
+      await collect(() =>
         h.registry.beginUse(lease.leaseId, { owner: retiredGeneration, viewName: "default", runId: "run-g" })
       );
+      // 越权取得：他人进程与已持有租约的进程
       await collect(() =>
         h.registry
           .forCall(h.identity(bob, "run-bob-open", "open"))
           .acquireLease({ processId: started.process.id, ttl: "1m" })
       );
+      // 本运行重复取得已持有租约的进程
+      await collect(() => runtime.acquireLease({ processId: started.process.id, ttl: "1m" }));
       await collect(() =>
         h.registry
           .forCall(h.identity(alice, "run-other", "open"))
-          .acquireLease({ processId: started.process.id, ttl: "1m" })
+          .acquireLease({ processId: started.process.id, ttl: "abc" })
       );
-      await collect(() =>
-        h.registry.forCall(h.identity(alice, "run-other", "open")).releaseLease({ leaseId: lease.leaseId })
-      );
+      // 未绑定续期与释放、非本运行创建的租约释放、非法时长
       const use = h.registry.beginUse(lease.leaseId, { owner: alice, viewName: "default", runId: "run-use" });
       await collect(() =>
         h.registry.forCall(h.identity(alice, "run-use", "use", use)).renewLease({ leaseId: "lease-other", ttl: "1m" })
@@ -757,7 +775,28 @@ describe("SessionLeaseRegistry 挂起、撤销与关闭", () => {
       await collect(() =>
         h.registry.forCall(h.identity(alice, "run-use", "use", use)).renewLease({ ttl: "0" })
       );
+      await collect(() =>
+        h.registry.forCall(h.identity(alice, "run-other", "open")).releaseLease({ leaseId: lease.leaseId })
+      );
+      await collect(() =>
+        h.registry.forCall(h.identity(alice, "run-other", "open")).releaseLease({ leaseId: "lease-unknown" })
+      );
+      // 清理中
+      // 清理中：另一包的租约被撤销且仍在等待，续用被拒
+      const stuckUse = h.registry.beginUse(closing.lease.leaseId, {
+        owner: otherPackage,
+        viewName: "default",
+        runId: "run-stuck",
+      });
+      void h.registry.revoke({ packageInstanceId: "db" }, "revoked").then(() => undefined);
+      await collect(() =>
+        Promise.resolve().then(() =>
+          h.registry.beginUse(closing.lease.leaseId, { owner: otherPackage, viewName: "default", runId: "run-late" })
+        )
+      );
+      stuckUse.end();
       use.end();
+      // 过期后：续期、续用与校验
       await h.clock.advance(60_000);
       await eventually(() => h.registry.get(lease.leaseId)?.state === "closed", "lease expired");
       await collect(() => runtime.renewLease({ leaseId: lease.leaseId, ttl: "1m" }));
@@ -766,17 +805,53 @@ describe("SessionLeaseRegistry 挂起、撤销与关闭", () => {
           h.registry.beginUse(lease.leaseId, { owner: alice, viewName: "default", runId: "run-late" })
         )
       );
+      await collect(() => h.registry.validateUse(lease.leaseId, { owner: alice, viewName: "default" }));
+      // 已释放：续用报已释放
+      await eventually(() => h.registry.get(closing.lease.leaseId)?.state === "closed", "lease revoked");
       await collect(() =>
-        h.registry.validateUse(lease.leaseId, { owner: alice, viewName: "default" })
+        Promise.resolve().then(() =>
+          h.registry.beginUse(closing.lease.leaseId, { owner: otherPackage, viewName: "default", runId: "run-late" })
+        )
       );
-      assert.ok(errors.length >= 8);
-      for (const error of errors) {
-        assert.ok(!error.message.includes(lease.leaseId), `消息不得回显会话标识: ${error.message}`);
-        assert.ok(
-          !JSON.stringify(error.details ?? {}).includes(lease.leaseId),
-          `详情不得回显会话标识: ${JSON.stringify(error.details)}`
-        );
+      await collect(() =>
+        h.registry.forCall(h.identity(otherPackage, "run-closing", "open")).renewLease({ leaseId: closing.lease.leaseId, ttl: "1m" })
+      );
+
+      const reasons = new Set(collected.map((item) => `${item.code}:${item.reason}`));
+      for (const expected of [
+        `${NOT_FOUND}:session-not-found`,
+        `${NOT_FOUND}:lease-not-found`,
+        `${INVALID_STATE}:generation-retired`,
+        `${ACCESS_DENIED}:`,
+        `${INVALID_STATE}:process-already-leased`,
+        `${INVALID_ARGUMENT}:`,
+        `${ACCESS_DENIED}:lease-not-bound`,
+        `${INVALID_STATE}:closing`,
+        `${INVALID_STATE}:expired`,
+        `${INVALID_STATE}:revoked`,
+      ]) {
+        assert.ok(reasons.has(expected), `缺少错误形态 ${expected}，实际 ${[...reasons].join(", ")}`);
       }
+      const notFoundMessages = new Set(
+        collected.filter((item) => item.reason === "session-not-found").map((item) => item.error.message)
+      );
+      assert.equal(notFoundMessages.size, 1, "不存在、归属不符与视图不符的消息必须一致");
+      const notFoundDetails = new Set(
+        collected
+          .filter((item) => item.reason === "session-not-found")
+          .map((item) => JSON.stringify(item.error.details))
+      );
+      assert.equal(notFoundDetails.size, 1, "不存在、归属不符与视图不符的详情必须一致");
+      for (const item of collected) {
+        for (const id of [lease.leaseId, closing.lease.leaseId, "lease-unknown", "lease-other"]) {
+          assert.ok(!item.error.message.includes(id), `消息不得回显会话标识: ${item.error.message}`);
+          assert.ok(
+            !JSON.stringify(item.error.details ?? {}).includes(id),
+            `详情不得回显会话标识: ${JSON.stringify(item.error.details)}`
+          );
+        }
+      }
+      assert.ok(!h.registry.summary().lastCleanupFailure);
     } finally {
       await h.close();
     }
