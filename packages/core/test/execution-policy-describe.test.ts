@@ -11,7 +11,7 @@ import type { ModuleLoader } from "../src/platform/module-loader";
 import { createNodePlatform } from "../src/platform/node";
 import type { RuntimePlatform } from "../src/platform/types";
 import { DefaultPackageRuntime } from "../src/package/runtime";
-import { buildStaticActionMap, readRemoteExecutionPolicy } from "../src/package/static-index";
+import { buildStaticActionMap, readRemoteActionMetadata } from "../src/package/static-index";
 import type { ActionSpec } from "../src/package/types";
 import type { ProjectConfig } from "../src/project/types";
 import {
@@ -22,15 +22,19 @@ import {
 } from "../src/upstream";
 
 /**
- * 第二阶段执行策略元数据的发现与描述：
- * - 包目录中的 ActionSpec 与 ActionSummary 携带按清单求值的有效 execution 与 executionSource；
- * - 旧清单、内存注入动作与外部虚拟包回落 direct / default，非法声明显式报 MANIFEST_INVALID；
+ * 第二阶段执行策略与会话角色元数据的发现与描述：
+ * - 包目录中的 ActionSpec 与 ActionSummary 携带按清单求值的有效 execution 与 executionSource，以及动作项声明的 session；
+ * - 旧清单、内存注入动作与外部虚拟包回落 direct / default 且不带 session，非法声明显式报 MANIFEST_INVALID；
  * - 静态发现不导入动作模块、不创建存储与模块加载器；
- * - describe 载荷与人类输出展示有效策略与来源。
+ * - describe 载荷与人类输出展示有效策略、来源与会话角色。
  */
 
-function pick(spec: ActionSpec) {
-  return { execution: spec.execution, executionSource: spec.executionSource };
+function pick(spec: Pick<ActionSpec, "execution" | "executionSource" | "session">) {
+  return Object.fromEntries(
+    Object.entries({ execution: spec.execution, executionSource: spec.executionSource, session: spec.session }).filter(
+      (([, value]) => value !== undefined) as (entry: [string, unknown]) => boolean
+    )
+  );
 }
 
 describe("执行策略元数据的静态发现", () => {
@@ -53,8 +57,9 @@ describe("执行策略元数据的静态发现", () => {
     version: "1.1.0",
     execution: "required",
     actions: {
-      open: { entry: "actions/open.ts" },
-      click: { entry: "actions/click.ts", execution: "required" },
+      open: { entry: "actions/open.ts", session: "open" },
+      click: { entry: "actions/click.ts", execution: "required", session: "use" },
+      close: { entry: "actions/close.ts", session: "close" },
       "parse-html": { entry: "actions/parse-html.ts", execution: "direct" },
       fetch: { entry: "actions/fetch.ts", execution: "prefer" },
     },
@@ -72,8 +77,9 @@ describe("执行策略元数据的静态发现", () => {
     assert.deepStrictEqual(
       Object.fromEntries([...byId].map(([id, s]) => [id, pick(s as ActionSpec)])),
       {
-        open: { execution: "required", executionSource: "package" },
-        click: { execution: "required", executionSource: "action" },
+        open: { execution: "required", executionSource: "package", session: "open" },
+        click: { execution: "required", executionSource: "action", session: "use" },
+        close: { execution: "required", executionSource: "package", session: "close" },
         "parse-html": { execution: "direct", executionSource: "action" },
         fetch: { execution: "prefer", executionSource: "action" },
       }
@@ -82,11 +88,14 @@ describe("执行策略元数据的静态发现", () => {
     assert.deepStrictEqual(pick(await runtime.describeAction("open")), {
       execution: "required",
       executionSource: "package",
+      session: "open",
     });
     assert.deepStrictEqual(pick(await runtime.describeAction("test.browser/click")), {
       execution: "required",
       executionSource: "action",
+      session: "use",
     });
+    assert.strictEqual((await runtime.describeAction("close")).session, "close");
     assert.deepStrictEqual(pick(await runtime.describeAction("parse-html")), {
       execution: "direct",
       executionSource: "action",
@@ -156,6 +165,29 @@ describe("执行策略元数据的静态发现", () => {
       executionSource: "package",
     });
     await preferPackage.close();
+
+    // 会话角色只来自动作项声明：内存实现覆盖已声明动作时保留原值，未声明的动作不带该字段
+    const sessionPackage = new DefaultPackageRuntime({
+      projectConfig: {
+        schemaVersion: 3,
+        id: "test.session-package",
+        name: "Session",
+        version: "1.0.0",
+        actions: { open: { entry: "actions/open.ts", session: "open" } },
+      },
+      actions: { open: defineAction({ run: () => "ok" }), extra: defineAction({ run: () => "ok" }) },
+      recoverOrphans: false,
+    });
+    assert.deepStrictEqual(pick(await sessionPackage.describeAction("open")), {
+      execution: "direct",
+      executionSource: "default",
+      session: "open",
+    });
+    assert.deepStrictEqual(pick(await sessionPackage.describeAction("extra")), {
+      execution: "direct",
+      executionSource: "default",
+    });
+    await sessionPackage.close();
   });
 
   it("已声明的动作被内存实现覆盖时仍保留清单求值的策略", async () => {
@@ -224,17 +256,22 @@ describe("执行策略元数据的静态发现", () => {
     );
   });
 
-  it("远端投影的策略字段：缺省放行、成对合法放行、残缺或非法拒绝", () => {
-    assert.deepStrictEqual(readRemoteExecutionPolicy({}, "tool/write"), {});
-    assert.deepStrictEqual(readRemoteExecutionPolicy({ id: "write" } as { execution?: unknown }, "tool/write"), {});
+  it("远端投影的策略与会话字段：缺省放行、成对合法放行、残缺或非法拒绝", () => {
+    assert.deepStrictEqual(readRemoteActionMetadata({}, "tool/write"), {});
+    assert.deepStrictEqual(readRemoteActionMetadata({ id: "write" } as { execution?: unknown }, "tool/write"), {});
     assert.deepStrictEqual(
-      readRemoteExecutionPolicy({ execution: "prefer", executionSource: "action" }, "tool/write"),
+      readRemoteActionMetadata({ execution: "prefer", executionSource: "action" }, "tool/write"),
       { execution: "prefer", executionSource: "action" }
+    );
+    assert.deepStrictEqual(readRemoteActionMetadata({ session: "open" }, "browser/open"), { session: "open" });
+    assert.deepStrictEqual(
+      readRemoteActionMetadata({ execution: "required", executionSource: "package", session: "close" }, "browser/close"),
+      { execution: "required", executionSource: "package", session: "close" }
     );
 
     const reject = (raw: unknown, field: string) =>
       assert.throws(
-        () => readRemoteExecutionPolicy(raw as { execution?: unknown }, "tool/write"),
+        () => readRemoteActionMetadata(raw as { execution?: unknown }, "tool/write"),
         (err: unknown) => {
           assert.ok(err instanceof ActionDockError);
           assert.strictEqual(err.code, PROTOCOL_UNSUPPORTED);
@@ -246,7 +283,12 @@ describe("执行策略元数据的静态发现", () => {
     reject({ executionSource: "package" }, "execution");
     reject({ execution: "sometimes", executionSource: "package" }, "execution");
     reject({ execution: "required", executionSource: "manifest" }, "executionSource");
+    // 任一字段存在即进入校验：显式 null 不视为缺省
+    reject({ execution: null }, "execution");
     reject({ execution: null, executionSource: null }, "execution");
+    reject({ session: "resume" }, "session");
+    reject({ session: null }, "session");
+    reject({ execution: "required", executionSource: "package", session: "sometimes" }, "session");
   });
 
   it("外部 MCP 虚拟包的静态发现固定为 direct / default", async () => {
@@ -280,6 +322,7 @@ describe("执行策略元数据的静态发现", () => {
       execution: "direct",
       executionSource: "default",
     });
+    assert.ok(!("session" in (await runtime.describeAction("create_pr"))));
     await runtime.close();
   });
 
@@ -312,7 +355,7 @@ describe("执行策略元数据的静态发现", () => {
 
     mkdirSync(join(tempDir, "actions"));
     const marker = join(tempDir, "actions", "imported.txt");
-    for (const name of ["open", "click", "parse-html"]) {
+    for (const name of ["open", "click", "close", "parse-html", "fetch"]) {
       writeFileSync(
         join(tempDir, "actions", `${name}.ts`),
         `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "imported");\nexport default { run: () => "ok" };\n`
@@ -328,9 +371,9 @@ describe("执行策略元数据的静态发现", () => {
     assert.strictEqual(runtime.projectConfig.schemaVersion, 3);
 
     const summaries = await runtime.listActions();
-    assert.strictEqual(summaries.length, 4);
+    assert.strictEqual(summaries.length, 5);
     const spec = await runtime.describeAction("click");
-    assert.deepStrictEqual(pick(spec), { execution: "required", executionSource: "action" });
+    assert.deepStrictEqual(pick(spec), { execution: "required", executionSource: "action", session: "use" });
     assert.strictEqual(spec.filePath, join(tempDir, "actions", "click.ts"));
 
     assert.strictEqual(existsSync(marker), false);
@@ -358,7 +401,7 @@ describe("执行策略元数据的静态发现", () => {
     const summaries = await host.listActions();
     const open = summaries.find((s) => s.id === "open" || s.id === "test.browser/open");
     assert.ok(open);
-    assert.deepStrictEqual(pick(open as ActionSpec), { execution: "required", executionSource: "package" });
+    assert.deepStrictEqual(pick(open as ActionSpec), { execution: "required", executionSource: "package", session: "open" });
     assert.deepStrictEqual(pick(await host.describeAction("test.browser/parse-html")), {
       execution: "direct",
       executionSource: "action",
@@ -386,9 +429,30 @@ describe("执行策略的描述载荷与人类输出", () => {
     assert.ok(!("execution" in legacy));
     assert.ok(!("executionSource" in legacy));
     assert.deepStrictEqual(
-      Object.keys(payload).filter((k) => !(k in legacy)),
-      ["execution", "executionSource"]
+      Object.keys(buildActionDescribePayload({ ...base, session: "open" })).filter((k) => !(k in legacy)),
+      ["session"]
     );
+    assert.deepStrictEqual(Object.keys(payload).filter((k) => !(k in legacy)), ["execution", "executionSource"]);
+  });
+
+  it("载荷与人类输出展示清单声明的会话角色，缺省时不出字段", () => {
+    const payload = buildActionDescribePayload({ ...base, execution: "required", executionSource: "package", session: "open" });
+    assert.strictEqual(payload.session, "open");
+    const text = formatActionDetail(payload);
+    assert.match(text, /^Execution: required \(declared on package\)$/m);
+    assert.match(text, /^Session: open \(creates a session\)$/m);
+    assert.ok(text.indexOf("Execution: required") < text.indexOf("Session: open"));
+
+    assert.match(
+      formatActionDetail({ ...base, execution: "required", executionSource: "action", session: "use" }),
+      /^Session: use \(continues an existing session\)$/m
+    );
+    assert.match(
+      formatActionDetail({ ...base, execution: "required", executionSource: "action", session: "close" }),
+      /^Session: close \(releases an existing session\)$/m
+    );
+    assert.ok(!("session" in buildActionDescribePayload({ ...base })));
+    assert.ok(!formatActionDetail({ ...base }).includes("Session:"));
   });
 
   it("人类输出在入口之后展示有效策略与来源", () => {

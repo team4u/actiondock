@@ -7,10 +7,10 @@ import { it, type TestContext } from "node:test";
 import { createCliWorkspace } from "./helpers/temp-workspace";
 
 /**
- * 第二阶段执行策略元数据的命令行描述：
- * - 第三版清单的有效 execution 与 executionSource 经 ad describe 的 JSON 与人类输出展示；
+ * 第二阶段执行策略与会话角色元数据的命令行描述：
+ * - 第三版清单的有效 execution、executionSource 与动作项声明的 session 经 ad describe 的 JSON 与人类输出展示；
  * - 前台 describe 与 list 不启动共享服务、不导入动作实现；
- * - 旧清单保持 direct / default，非法声明在读取阶段报 MANIFEST_INVALID；
+ * - 旧清单保持 direct / default 且不带 session，非法声明在读取阶段报 MANIFEST_INVALID；
  * - 旧远端未携带策略字段时载荷缺省、不报错。
  */
 
@@ -25,7 +25,7 @@ const MARKER_MODULE = (marker: string) =>
 function writeBrowserPackage(dir: string, withMarker: boolean) {
   mkdirSync(join(dir, "actions"), { recursive: true });
   const marker = join(dir, "actions", "imported.txt");
-  for (const name of ["open", "click", "parse-html"]) {
+  for (const name of ["open", "click", "close", "parse-html"]) {
     writeFileSync(
       join(dir, "actions", `${name}.ts`),
       withMarker ? MARKER_MODULE(marker) : 'export default { run: () => "ok" };\n'
@@ -41,8 +41,9 @@ function writeBrowserPackage(dir: string, withMarker: boolean) {
         version: "1.1.0",
         execution: "required",
         actions: {
-          open: { entry: "actions/open.ts", description: "创建浏览器会话" },
-          click: { entry: "actions/click.ts", execution: "required" },
+          open: { entry: "actions/open.ts", description: "创建浏览器会话", session: "open" },
+          click: { entry: "actions/click.ts", execution: "required", session: "use" },
+          close: { entry: "actions/close.ts", session: "close" },
           "parse-html": { entry: "actions/parse-html.ts", execution: "direct" },
         },
       },
@@ -68,20 +69,30 @@ it("ad describe 展示第三版清单的有效策略与来源，且不启动共�
   const openPayload = JSON.parse(open.stdout.toString());
   assert.equal(openPayload.execution, "required");
   assert.equal(openPayload.executionSource, "package");
+  assert.equal(openPayload.session, "open");
 
   const click = JSON.parse((await ws.runInproc(["describe", "test.browser/click", "--json"])).stdout.toString());
   assert.equal(click.execution, "required");
   assert.equal(click.executionSource, "action");
+  assert.equal(click.session, "use");
 
   const parse = JSON.parse((await ws.runInproc(["describe", "parse-html", "--json"])).stdout.toString());
   assert.equal(parse.execution, "direct");
   assert.equal(parse.executionSource, "action");
+  assert.ok(!("session" in parse));
 
   const human = await ws.runInproc(["describe", "open"]);
   assert.equal(human.exitCode, 0, human.stderr.toString());
   const text = human.stdout.toString();
   assert.match(text, /^Execution: required \(declared on package\)$/m);
+  assert.match(text, /^Session: open \(creates a session\)$/m);
   assert.ok(text.indexOf("Entry: actions/open.ts") < text.indexOf("Execution: required"));
+  assert.ok(text.indexOf("Execution: required") < text.indexOf("Session: open"));
+  assert.match(
+    (await ws.runInproc(["describe", "close"])).stdout.toString(),
+    /^Session: close \(releases an existing session\)$/m
+  );
+  assert.ok(!(await ws.runInproc(["describe", "parse-html"])).stdout.toString().includes("Session:"));
   assert.match(
     (await ws.runInproc(["describe", "parse-html"])).stdout.toString(),
     /^Execution: direct \(declared on action\)$/m
@@ -102,7 +113,7 @@ it("ad list 在第三版清单包上保持原有输出且不启动共享服务",
   const payload = JSON.parse(machine.stdout.toString());
   assert.deepStrictEqual(
     payload.items.map((item: any) => item.id).sort(),
-    ["click", "open", "parse-html"]
+    ["click", "close", "open", "parse-html"]
   );
   assert.ok(payload.items.every((item: any) => Object.keys(item).sort().join(",") === "description,id"));
 
@@ -134,6 +145,27 @@ it("旧版清单与缺省版本清单的 describe 回落 direct / default", asyn
   const undeclared = JSON.parse((await ws.runInproc(["describe", "convert", "--json"])).stdout.toString());
   assert.equal(undeclared.execution, "direct");
   assert.equal(undeclared.executionSource, "default");
+});
+
+it("会话角色声明在不满足条件时 describe 在读取阶段报 MANIFEST_INVALID", async (t) => {
+  const ws = createCliWorkspace({ prefix: "ad-describe-session-invalid-", withHome: true, fixture: { id: "test.session-invalid" } });
+  t.after(() => ws.cleanup());
+  writeFileSync(
+    join(ws.dir, "actiondock.json"),
+    JSON.stringify({
+      schemaVersion: 3,
+      id: "test.session-invalid",
+      name: "Invalid",
+      version: "1.0.0",
+      actions: { click: { entry: "actions/click.ts", execution: "direct", session: "use" } },
+    })
+  );
+
+  const result = await ws.runInproc(["describe", "click", "--json"]);
+  assert.notEqual(result.exitCode, 0);
+  const output = `${result.stdout.toString()}${result.stderr.toString()}`;
+  assert.match(output, /MANIFEST_INVALID/);
+  assert.match(output, /actions\.click\.session' requires execution 'required'/);
 });
 
 it("旧版清单携带 execution 字段时 describe 在读取阶段报 MANIFEST_INVALID", async (t) => {

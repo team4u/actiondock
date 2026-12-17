@@ -17,6 +17,7 @@ import type { InvocationContext, RunOptions } from "../invocation/types";
 import type {
   ActionExecutionPolicy,
   ActionExecutionPolicySource,
+  ActionSessionRole,
   ConfigItemDefinition,
   ProjectConfig,
 } from "../project/types";
@@ -89,6 +90,11 @@ export interface ActionSummary {
   execution?: ActionExecutionPolicy;
   /** 有效执行策略的来源 */
   executionSource?: ActionExecutionPolicySource;
+  /**
+   * 清单动作项声明的会话入口角色（仅第三版清单，有效 execution 为 required）。
+   * 只描述配置，不承诺当前宿主具备会话能力；旧清单、外部虚拟包与旧远端不带该字段。
+   */
+  session?: ActionSessionRole;
 }
 
 /**
@@ -122,6 +128,11 @@ export interface ActionSpec {
   execution?: ActionExecutionPolicy;
   /** 有效执行策略的来源 */
   executionSource?: ActionExecutionPolicySource;
+  /**
+   * 清单动作项声明的会话入口角色（仅第三版清单，有效 execution 为 required）。
+   * 只描述配置，不承诺当前宿主具备会话能力；旧清单、外部虚拟包与旧远端不带该字段。
+   */
+  session?: ActionSessionRole;
 }
 
 /**
