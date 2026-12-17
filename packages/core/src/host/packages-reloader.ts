@@ -27,6 +27,7 @@ import type {
 import { type Clock, SystemClock } from "../storage/clock";
 import {
   ActionDockError,
+  ACTION_CANCELLED,
   ACTION_PACKAGE_VERSION_CONFLICT,
   INVALID_ARGUMENT,
   MANIFEST_NOT_FOUND,
@@ -1478,7 +1479,9 @@ export class PackagesReloader {
     if (this.closed) {
       throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed", { packageId, phase: "load" });
     }
-    signal?.throwIfAborted();
+    if (signal?.aborted) {
+      throw new ActionDockError(ACTION_CANCELLED, "Package load was cancelled before execution", { packageId, phase: "load" });
+    }
 
     try {
       await this.checkPackageReadiness(state.packageRoot, { signal });
