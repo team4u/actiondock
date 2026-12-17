@@ -1,4 +1,5 @@
 import type { ActionSpec } from "../package/types";
+import type { ActionExecutionPolicy, ActionExecutionPolicySource } from "../project/types";
 import { buildCliInputAdviceV1 } from "./advice";
 import { isForbiddenActionInputPropertyName } from "./flat-predicates";
 import { analyzeActionOutputContract } from "./output-contract";
@@ -53,6 +54,10 @@ export interface ActionDescribePayload {
   uses?: string[];
   /** 入口相对路径 */
   entry?: string;
+  /** 有效执行策略（来源见 executionSource；旧远端未转发时缺省，按 direct 处理） */
+  execution?: ActionExecutionPolicy;
+  /** 有效执行策略的来源：动作声明、包声明或缺省值 */
+  executionSource?: ActionExecutionPolicySource;
 
   /** 统一输入模式建议 */
   inputAdvice: ActionDescribeAdvice;
@@ -175,6 +180,8 @@ export function buildActionDescribePayload(
     annotations?: Record<string, unknown>;
     uses?: string[];
     entry?: string;
+    execution?: ActionExecutionPolicy;
+    executionSource?: ActionExecutionPolicySource;
     [key: string]: any;
   },
   options?: BuildActionDescribePayloadOptions
@@ -193,6 +200,8 @@ export function buildActionDescribePayload(
       : {}),
     ...(spec.uses && spec.uses.length > 0 ? { uses: spec.uses } : {}),
     ...(spec.entry !== undefined ? { entry: spec.entry } : {}),
+    ...(spec.execution !== undefined ? { execution: spec.execution } : {}),
+    ...(spec.executionSource !== undefined ? { executionSource: spec.executionSource } : {}),
     inputAdvice: computeActionDescribeAdvice(spec.inputSchema),
   };
 
@@ -233,6 +242,25 @@ export interface FormatActionDetailOptions {
 }
 
 /**
+ * 执行策略的人类可读表述：有效值与来源并列，来源缺省时只展示有效值。
+ */
+function formatExecutionPolicyOrigin(
+  execution: ActionExecutionPolicy,
+  source: ActionExecutionPolicySource | undefined
+): string {
+  switch (source) {
+    case "action":
+      return `${execution} (declared on action)`;
+    case "package":
+      return `${execution} (declared on package)`;
+    case "default":
+      return `${execution} (default)`;
+    default:
+      return execution;
+  }
+}
+
+/**
  * 格式化渲染 Action 详情人类可读文本。
  * 普通 CLI 与 Standalone 统一复用该函数，避免长期排版漂移。
  *
@@ -255,6 +283,8 @@ export function formatActionDetail(
         annotations?: Record<string, unknown>;
         uses?: string[];
         entry?: string;
+        execution?: ActionExecutionPolicy;
+        executionSource?: ActionExecutionPolicySource;
         [key: string]: any;
       },
   options?: FormatActionDetailOptions
@@ -280,6 +310,9 @@ export function formatActionDetail(
   }
   if (payload.entry) {
     lines.push(`Entry: ${payload.entry}`);
+  }
+  if (payload.execution) {
+    lines.push(`Execution: ${formatExecutionPolicyOrigin(payload.execution, payload.executionSource)}`);
   }
 
   if (payload.inputSchema !== undefined) {

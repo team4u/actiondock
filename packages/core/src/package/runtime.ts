@@ -16,6 +16,7 @@ import type {
 } from "../execution/types";
 import { createNodePlatform, type RuntimePlatform } from "../platform";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
+import { resolveExecutionPolicy } from "../project/manifest";
 import type { ProjectConfig } from "../project/types";
 import { RuntimeConfig } from "../runtime/context";
 import { normalizeActionCollection } from "../runtime/action-collection";
@@ -596,6 +597,8 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       uses: spec.uses,
       inputSchema: spec.inputSchema,
       outputSchema: spec.outputSchema,
+      execution: spec.execution,
+      executionSource: spec.executionSource,
     }));
     return applyActionSummaryFilters(summaries, options);
   }
@@ -619,8 +622,10 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         : undefined);
 
     if (liveAction) {
-      // 第三方 Action 实例或内存注册 Action 可能存在规范外的运行时元数据扩展字段
+      // 第三方 Action 实例或内存注册 Action 可能存在规范外的运行时元数据扩展字段；
+      // 执行策略只来自清单声明，动态解析且未声明的动作沿用包级缺省求值
       const actObj = liveAction as any;
+      const { execution, source } = resolveExecutionPolicy(this.projectConfig, spec?.id ?? id);
       return {
         id: actObj.id || spec?.id || id,
         packageId: this.packageId,
@@ -632,6 +637,8 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         uses: actObj.uses ? [...actObj.uses] : spec?.uses,
         entry: spec?.entry,
         filePath: spec?.filePath,
+        execution,
+        executionSource: source,
       };
     }
 

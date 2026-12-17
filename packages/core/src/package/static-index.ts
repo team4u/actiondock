@@ -1,5 +1,6 @@
 import type { ActionDefinition } from "@actiondock/sdk";
 import { resolve } from "node:path";
+import { resolveExecutionPolicy } from "../project/manifest";
 import { aggregatePackagePlaybooks } from "../project/playbook-aggregate";
 import type { ProjectConfig } from "../project/types";
 import type { ActionSpec, PlaybookSpec } from "./types";
@@ -24,18 +25,34 @@ export interface StaticActionIndexInput extends StaticIndexInput {
 }
 
 /**
+ * 清单对指定动作的有效执行策略投影。
+ * 求值委托 project/manifest 的唯一 resolveExecutionPolicy（动作声明、包声明、direct），
+ * 非法声明在此显式抛出 MANIFEST_INVALID，严禁静默回落为 direct。
+ */
+function projectExecutionPolicy(
+  projectConfig: ProjectConfig,
+  actionId: string
+): Pick<ActionSpec, "execution" | "executionSource"> {
+  const { execution, source } = resolveExecutionPolicy(projectConfig, actionId);
+  return { execution, executionSource: source };
+}
+
+/**
  * 静态读取并聚合指定包的 Action 规范索引。
  * 不产生全量模块导入与执行副作用。
  *
  * 聚合优先级（后者覆盖前者同名字段，缺省字段回退前者）：
- * - 项目清单配置快照中声明的 actions（Manifest v2 格式，单一事实源）；
+ * - 项目清单配置快照中声明的 actions（单一事实源）；
  * - 内存显式注入的 Action 定义（保留清单层解析出的 entry 与 filePath）。
+ *
+ * 每个条目都附带按清单求值的有效 execution 与 executionSource，
+ * 旧版或缺省版本清单、内存注入动作与外部虚拟包均得到 direct / default。
  */
 export function buildStaticActionMap(input: StaticActionIndexInput): Map<string, ActionSpec> {
   const { packageRoot, packageId, projectConfig, actionsMap } = input;
   const map = new Map<string, ActionSpec>();
 
-  // 读取规范化清单配置快照中声明的 actions (Manifest v2 格式)
+  // 读取规范化清单配置快照中声明的 actions
   const rawActions = projectConfig?.actions;
   if (typeof rawActions === "object" && rawActions !== null) {
     for (const [id, item] of Object.entries(rawActions as Record<string, any>)) {
@@ -50,6 +67,7 @@ export function buildStaticActionMap(input: StaticActionIndexInput): Map<string,
         uses: item.uses ? [...item.uses] : [],
         entry: item.entry,
         filePath: item.entry && packageRoot ? resolve(packageRoot, item.entry) : undefined,
+        ...projectExecutionPolicy(projectConfig, id),
       });
     }
   }
@@ -76,6 +94,7 @@ export function buildStaticActionMap(input: StaticActionIndexInput): Map<string,
       uses: actObj.uses ? [...actObj.uses] : base?.uses,
       entry: base?.entry,
       filePath: base?.filePath,
+      ...projectExecutionPolicy(projectConfig, id),
     });
   }
 
