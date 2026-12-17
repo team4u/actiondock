@@ -68,6 +68,9 @@ export interface SessionCallScope {
  * 宿主会话授权工厂：输入校验通过且幂等回放未命中后恰好调用一次。
  * 工厂内部完成 use 与 close 的 beginUse 验明并经租约表装配 ctx.runtime；
  * 普通调用与子调用不携带该工厂。
+ *
+ * 工厂抛出的错误不经过执行错误分类：其 code、message 与 details 原样写入运行记录并返回失败票据，
+ * 宿主应在此处抛出结构化的会话拒绝错误（如 NOT_FOUND、ACCESS_DENIED），而非超时或通用执行错误。
  */
 export interface SessionCallAuthorizer {
   /**

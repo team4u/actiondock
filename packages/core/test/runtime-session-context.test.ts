@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defineAction, type ProcessAPI, type RuntimeAPI } from "@actiondock/sdk";
 import { DefaultExecutionService } from "../src/execution/service";
+import { WorkerGenerationRunner } from "../src/execution/worker-executor";
 import type {
   SessionCallAuthorizer,
   SessionCallBinding,
@@ -17,7 +21,7 @@ import { createPackageIdentity } from "../src/runtime/identity";
  * 第三阶段编排上下文：ExecutionService 对宿主会话授权工厂的装配与收尾。
  * - 工厂在 owner、runId 与 signal 确定后恰好调用一次，早于此的快速失败不登记在用标记；
  * - 动作收到宿主装配的 ctx.runtime，未提供工厂的旧宿主 ctx.runtime 保持 undefined；
- * - 成功、失败、取消分别结算，settle 先于进程归属释放，真实交付结果传给 dispose；
+ * - 成功、失败、取消与 Worker 崩溃分别结算，settle 先于进程归属释放，真实交付结果传给 dispose；
  * - 子调用不继承会话授权。
  */
 
@@ -83,6 +87,7 @@ function createTrackedProcess(events: string[]): ProcessAPI {
 describe("ExecutionService 会话调用上下文", () => {
   const storages: SqliteRuntimeStorage[] = [];
   const services: DefaultExecutionService[] = [];
+  const tempDirs: string[] = [];
 
   afterEach(async () => {
     for (const service of services.splice(0)) {
@@ -90,6 +95,12 @@ describe("ExecutionService 会话调用上下文", () => {
     }
     for (const storage of storages.splice(0)) {
       storage.close();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
     }
   });
 
@@ -437,5 +448,81 @@ describe("ExecutionService 会话调用上下文", () => {
       (err: unknown) => err instanceof ActionDockError && err.code === INVALID_ARGUMENT && /fingerprint/.test(err.message)
     );
     assert.strictEqual(authorizerCalls, 1);
+  });
+
+  it("Worker 取得租约后异常退出：结算为 crashed、进程归属按失败释放，失败创建的会话不按成功交付保留", { timeout: 30000 }, async () => {
+    const pkgRoot = mkdtempSync(join(tmpdir(), "ad-session-crash-"));
+    tempDirs.push(pkgRoot);
+    mkdirSync(join(pkgRoot, "actions"), { recursive: true });
+    // 可控退出信号：动作在 Worker 线程内取得租约后 process.exit，不执行外部命令
+    writeFileSync(
+      join(pkgRoot, "actions", "crash-open.ts"),
+      `export default {
+  async run(_input, ctx) {
+    await ctx.runtime.acquireLease({ processId: "proc-1", ttl: "15m" });
+    process.exit(42);
+  },
+};
+`,
+      "utf-8"
+    );
+    writeFileSync(
+      join(pkgRoot, "actiondock.json"),
+      JSON.stringify({
+        id: "test.session-ctx",
+        name: "test.session-ctx",
+        version: "1.0.0",
+        actions: { "crash-open": { entry: "actions/crash-open.ts" } },
+      }),
+      "utf-8"
+    );
+
+    const storage = new SqliteRuntimeStorage({ packageId: "test.session-ctx", dbPath: ":memory:" });
+    storages.push(storage);
+    const runner = new WorkerGenerationRunner({ packageId: "test.session-ctx", packageRoot: pkgRoot });
+    const service = new DefaultExecutionService({
+      identity: createPackageIdentity({ id: "test.session-ctx", instanceId: "inst-1", generation: "gen-1" }),
+      storage,
+      actionResolver: runner.createActionResolver(),
+    });
+    services.push(service);
+
+    // 宿主结算视角：非 succeeded 一律按失败交付补偿，不得把崩溃运行的租约当作已交付
+    const timeline: string[] = [];
+    const outcomes: SessionRunOutcome[] = [];
+    const delivered: boolean[] = [];
+    const fake = createFakeRuntime();
+    try {
+      const result = await service.execute(
+        "crash-open",
+        {},
+        createContext(
+          authorizer("fp-crash", () => ({
+            operation: "open",
+            runtime: fake.runtime,
+            settle: (outcome) => {
+              outcomes.push(outcome);
+              timeline.push(`settle:${outcome}`);
+              delivered.push(outcome === "succeeded");
+            },
+          })),
+          createTrackedProcess(timeline)
+        )
+      );
+
+      assert.strictEqual(result.ok, false);
+      assert.strictEqual(result.error?.code, "EXECUTION_FAILED");
+      assert.strictEqual((result.error?.details as any)?.workerCrash, true);
+      assert.strictEqual((result.error?.details as any)?.exitCode, 42);
+      assert.deepStrictEqual(fake.calls, [{ method: "acquireLease", input: { processId: "proc-1", ttl: "15m" } }]);
+
+      await waitFor(() => outcomes.length === 1 && timeline.length === 2);
+      assert.deepStrictEqual(outcomes, ["crashed"]);
+      assert.deepStrictEqual(delivered, [false]);
+      assert.deepStrictEqual(timeline, ["settle:crashed", "dispose:failed"]);
+      assert.strictEqual(runner.crashCount, 1);
+    } finally {
+      await runner.terminateNow();
+    }
   });
 });
