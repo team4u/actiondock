@@ -228,7 +228,7 @@ export const GENERATED_TYPES_OUTDATED = "GENERATED_TYPES_OUTDATED";
 /** 通信协议版本或格式不受支持 */
 export const PROTOCOL_UNSUPPORTED = "PROTOCOL_UNSUPPORTED";
 
-/** 调用可能已执行，调用方尚未取得可信结果。 */
+/** 执行或控制请求可能已生效，调用方尚未取得可信结果。 */
 export const SERVICE_RESULT_UNKNOWN = "SERVICE_RESULT_UNKNOWN";
 
 /** MCP 工具命名发生冲突 */

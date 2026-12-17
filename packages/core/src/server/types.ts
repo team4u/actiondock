@@ -72,9 +72,19 @@ export interface EffectiveServerPolicy {
   enableManagement?: boolean;
 }
 
-/**
- * 启动 ActionDock HTTP Runner 服务端的配置选项。
- */
+export interface ServerRestartRequest {
+  instanceId: string;
+  expectedVersion: string;
+  automatic: boolean;
+}
+
+export interface ServerRestartPlan {
+  instanceId: string;
+  deferred: boolean;
+  activate(): void;
+}
+
+/** 启动 ActionDock HTTP Runner 服务端的配置选项。 */
 export interface ServerOptions {
   /** 监听端口号（默认 5177） */
   port?: number;
@@ -160,6 +170,12 @@ export interface ServerOptions {
   ) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
   /** 控制路由 POST /_control/stop 触发的优雅停机回调 */
   onStop?: () => Promise<void> | void;
+  /** 服务的命令行版本。嵌入式服务缺省报告核心版本。 */
+  serverVersion?: string;
+  /** 是否允许由新版的本机共享桥接触发自动切换。 */
+  autoRestart?: boolean;
+  /** 准备本机重启。确认接受请求后激活切换。 */
+  onRestart?: (request: ServerRestartRequest) => Promise<ServerRestartPlan>;
   /**
    * 虚拟投影视图配置。
    * 支持对象字典形式 Record<string, ServerViewOptions> 或数组形式 ServerViewOptions[]。

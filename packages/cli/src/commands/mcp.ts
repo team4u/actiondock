@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { ActionDockError } from "@actiondock/core";
 import {
@@ -13,6 +12,7 @@ import { UPSTREAM_UNAVAILABLE } from "@actiondock/core/upstream";
 import type { McpConnectBridgeOptions } from "@actiondock/mcp";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, wrapAsExecutionError } from "../errors";
+import { alignSharedServer, resolveCliEntrypoint } from "../services/server-restart";
 import type { CliContext } from "../types";
 import {
   applyTargetOptions,
@@ -38,28 +38,6 @@ function parseOptionalExposureMode(raw: unknown): McpExposureMode | undefined {
   throw new ArgumentError(
     `Invalid --exposure mode '${String(raw)}': expected 'flat' or 'gateway'`
   );
-}
-
-/**
- * 解析当前 ActionDock CLI 入口脚本物理绝对路径（禁止经 PATH 查找或 shell 字符串拼接）。
- */
-function resolveCliEntrypoint(): string {
-  const binEntry = resolve(import.meta.dirname, "../../bin/ad.js");
-  if (existsSync(binEntry)) {
-    return binEntry;
-  }
-  const distEntry = resolve(import.meta.dirname, "../index.js");
-  if (existsSync(distEntry)) {
-    return distEntry;
-  }
-  const srcEntry = resolve(import.meta.dirname, "../index.ts");
-  if (existsSync(srcEntry)) {
-    return srcEntry;
-  }
-  if (process.argv[1]) {
-    return resolve(process.argv[1]);
-  }
-  throw new ExecutionError("Unable to resolve ActionDock CLI entrypoint for background shared server");
 }
 
 function waitMs(ms: number): Promise<void> {
@@ -392,6 +370,7 @@ export function registerMcpCommands(program: Command, context?: CliContext): voi
 
       const effectiveDataDir = options.dataDir || context?.dataDir;
       try {
+        await alignSharedServer(context);
         await runMcpConnectBridge(
           {
             serverName: LOCAL_SHARED_SERVER_NAME,

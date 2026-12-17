@@ -24,6 +24,24 @@ export interface NodeHttpServerOptions {
 }
 
 const peerAddresses = new WeakMap<Request, string>();
+const outgoingResponses = new WeakMap<Request, ServerResponse>();
+
+/** Start a lifecycle operation once the response has been handed to the transport. */
+export function afterHttpResponse(request: Request, callback: () => void): void {
+  const response = outgoingResponses.get(request);
+  if (!response || response.destroyed || response.writableFinished) {
+    queueMicrotask(callback);
+    return;
+  }
+  const done = () => {
+    response.off("finish", done);
+    response.off("close", done);
+    callback();
+  };
+  response.once("finish", done);
+  response.once("close", done);
+}
+
 
 export function getRequestPeerAddress(request: Request): string | undefined {
   return peerAddresses.get(request);
@@ -98,6 +116,7 @@ export function createWebRequest(
 
   const request = new Request(url, init);
   if (req.socket.remoteAddress) peerAddresses.set(request, req.socket.remoteAddress);
+  if (res) outgoingResponses.set(request, res);
   return request;
 }
 

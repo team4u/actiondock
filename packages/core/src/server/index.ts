@@ -12,6 +12,7 @@ export * from "../execution/worker-executor";
 export { serveParentIpc } from "../ipc/host";
 export { IpcActionDockService } from "../ipc/service";
 export type { IpcServiceOptions } from "../ipc/types";
+export { parseSemVer } from "../utils/semver";
 export { parseDuration } from "../utils";
 export { applyTransportOptions } from "../client/transport";
 export { getInsecureDispatcher } from "../client/dispatcher";

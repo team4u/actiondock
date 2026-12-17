@@ -46,7 +46,8 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
   const healthData: Record<string, unknown> = {
     ok: true,
     status: "healthy",
-    version: ACTIONDOCK_VERSION,
+    version: options.serverVersion ?? ACTIONDOCK_VERSION,
+    ...(options.onRestart && { restart: { automatic: options.autoRestart === true } }),
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     capabilities: { rest: !options.mcpOnly, mcp: ctx.mcpAvailable === true },

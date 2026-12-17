@@ -10,7 +10,7 @@ import {
   readServerRecord,
   writeServerRecord,
 } from "@actiondock/core/server";
-import { main } from "../src/index";
+import { CLI_VERSION, main } from "../src/index";
 
 function sendJson(response: ServerResponse, payload: object, status = 200): void {
   response.writeHead(status, { "Content-Type": "application/json" });
@@ -60,6 +60,7 @@ test("serve status reads and renders the control snapshot during draining", asyn
     ok: true,
     instanceId: "",
     state: "draining",
+    version: "2.0.0",
     uptime: 45.5,
     packages: 3,
     actions: 8,
@@ -82,7 +83,7 @@ test("serve status reads and renders the control snapshot during draining", asyn
   status.instanceId = fixture.record.instanceId;
   const json = await fixture.run("status", "--json");
   assert.equal(json.exitCode, 0, json.stderr);
-  assert.deepEqual(JSON.parse(json.stdout), status);
+  assert.deepEqual(JSON.parse(json.stdout), { ...status, cliVersion: CLI_VERSION, versionMismatch: status.version !== CLI_VERSION });
   assert.deepEqual(requests, [["GET", "/_control/status", `Bearer ${fixture.record.token}`]]);
 
   const human = await fixture.run("status", "local-shared");

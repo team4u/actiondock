@@ -3,14 +3,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   ActionDockError,
   CAPABILITY_UNAVAILABLE,
-  NETWORK_ERROR,
   NOT_FOUND,
   SERVER_ERROR,
 } from "@actiondock/core";
 import {
   assertValidServerName,
   checkServerLiveness,
-  DEFAULT_HEALTH_CHECK_TIMEOUT_MS,
   listServerRecords,
   LOCAL_SHARED_SERVER_NAME,
   readRotatingServerLogs,
@@ -25,6 +23,10 @@ import type { Command } from "commander";
 import { ArgumentError, ExecutionError } from "../errors";
 import { renderResult } from "../renderer";
 import type { CliContext } from "../types";
+import { CLI_VERSION } from "./index";
+import { requestRestart, waitForReplacement } from "../services/server-restart";
+import { parsePositiveDuration } from "./runs/shared";
+import { isObject, requestServerControl } from "../services/server-control";
 import { getEffectiveOptions } from "../utils";
 
 type ReloadFailure = { packageId?: string; message: string };
@@ -35,6 +37,7 @@ interface ServerStatus {
   instanceId: string;
   state: "running" | "draining";
   uptime: number;
+  version?: string;
   packages: number;
   actions: number;
   activeRuns: number;
@@ -46,12 +49,6 @@ interface ServerStatus {
   reloadFailures: ReloadFailure[];
   idleGraceMs?: number;
   idleSince?: number | null;
-}
-
-const CONTROL_MUTATION_TIMEOUT_MS = 30_000;
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function isNonNegativeNumber(value: unknown): value is number {
@@ -68,6 +65,7 @@ function isServerStatus(value: Record<string, unknown>): value is Record<string,
     (value.name === undefined || typeof value.name === "string") &&
     (value.state === "running" || value.state === "draining") &&
     isNonNegativeNumber(value.uptime) &&
+    (value.version === undefined || typeof value.version === "string") &&
     [value.packages, value.actions, value.activeRuns, value.activeRequests, value.activeStreams, value.mcpSessions]
       .every((count) => isNonNegativeNumber(count) && Number.isInteger(count)) &&
     typeof value.reloadMode === "string" &&
@@ -80,6 +78,7 @@ function isServerStatus(value: Record<string, unknown>): value is Record<string,
 function formatServerStatus(status: ServerStatus, name: string): string {
   const lines = [
     `Server '${status.name ?? name}' [${status.state}] (${status.instanceId})`,
+    `  Server version: ${status.version ?? "unknown"}, local CLI: ${CLI_VERSION}${status.version && status.version !== CLI_VERSION ? " (versions differ)" : ""}`,
     `  Uptime: ${status.uptime}s`,
     `  Packages: ${status.packages}, actions: ${status.actions}`,
     `  Active runs: ${status.activeRuns}, requests: ${status.activeRequests}, streams: ${status.activeStreams}, MCP sessions: ${status.mcpSessions}`,
@@ -124,65 +123,6 @@ function healthCheckError(record: ServerRegistryRecord, live: Extract<ServerLive
     SERVER_ERROR,
     `Run 'ad serve status ${record.name}' or check the server logs.`
   );
-}
-
-async function requestControl(
-  record: ServerRegistryRecord,
-  operation: "status" | "reload" | "stop",
-  body?: { packageId?: string },
-  signal?: AbortSignal
-): Promise<Record<string, unknown>> {
-  signal?.throwIfAborted();
-  const readOnly = operation === "status";
-  const timeout = AbortSignal.timeout(readOnly ? DEFAULT_HEALTH_CHECK_TIMEOUT_MS : CONTROL_MUTATION_TIMEOUT_MS);
-  const headers = new Headers({ Accept: "application/json" });
-  if (record.token) {
-    headers.set("Authorization", `Bearer ${record.token}`);
-  }
-  if (body) {
-    headers.set("Content-Type", "application/json");
-  }
-
-  const baseUrl = record.url.replace(/\/+$/, "");
-  const description = `${operation} for server '${record.name}'`;
-  let response: Response;
-  let result: unknown;
-  try {
-    response = await fetch(`${baseUrl}/_control/${operation}`, {
-      method: readOnly ? "GET" : "POST",
-      headers,
-      ...(body ? { body: JSON.stringify(body) } : {}),
-      redirect: "manual",
-      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
-    });
-    try {
-      result = await response.json();
-    } catch (err) {
-      if (!(err instanceof SyntaxError)) {
-        throw err;
-      }
-    }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new ExecutionError(
-      readOnly ? `Failed to read ${description}: ${message}` : `Could not confirm ${description}: ${message}`,
-      undefined,
-      readOnly ? NETWORK_ERROR : SERVICE_RESULT_UNKNOWN,
-      readOnly ? undefined : `Check 'ad serve status ${record.name}' before issuing another control request.`
-    );
-  }
-
-  if (!response.ok || (isObject(result) && result.ok === false)) {
-    const error = isObject(result) && isObject(result.error) ? result.error : undefined;
-    const message = typeof error?.message === "string" ? error.message : `HTTP ${response.status}`;
-    const code = typeof error?.code === "string" ? error.code : SERVER_ERROR;
-    throw new ExecutionError(`Failed to complete ${description}: ${message}`, result, code);
-  }
-  if (!isObject(result) || result.ok !== true) {
-    throw new ExecutionError(`Invalid control response to ${description}`, undefined,
-      readOnly ? SERVER_ERROR : SERVICE_RESULT_UNKNOWN);
-  }
-  return result;
 }
 
 interface ReloadChanges extends Record<string, unknown> {
@@ -247,6 +187,7 @@ export function registerServeManagementCommands(serveCommand: Command, context?:
             instanceId: record.instanceId,
             reusable: record.reusable,
             startedAt: record.startedAt,
+            ...(live.alive && typeof live.health.version === "string" ? { version: live.health.version } : {}),
             ...(live.alive && typeof live.health?.uptime === "number"
               ? { uptimeSeconds: Math.round(live.health.uptime) }
               : {}),
@@ -269,7 +210,7 @@ export function registerServeManagementCommands(serveCommand: Command, context?:
                 ? `reusable=${item.reusable}`
                 : `reusable=${item.reusable}, reason=${item.reason}`;
               lines.push(
-                `  - ${item.name} [${item.status}] pid=${item.pid} ${item.url} (${extra})`
+                `  - ${item.name} [${item.status}] pid=${item.pid} ${item.url}${item.version ? ` version=${item.version}` : ""} (${extra})`
               );
             }
             return lines.join("\n");
@@ -286,7 +227,7 @@ export function registerServeManagementCommands(serveCommand: Command, context?:
     .action(async (name: string | undefined, rawOptions: { json?: boolean }, cmd: Command) => {
       const options = getEffectiveOptions(rawOptions, cmd);
       const record = await requireServerRecord(name, context);
-      const status = await requestControl(record, "status", undefined, context?.control?.signal);
+      const status = await requestServerControl(record, "status", undefined, context?.control?.signal);
       if (!isServerStatus(status)) {
         throw new ExecutionError(`Invalid status response from server '${record.name}'`, undefined, SERVER_ERROR);
       }
@@ -294,9 +235,12 @@ export function registerServeManagementCommands(serveCommand: Command, context?:
         throw new ExecutionError(`Status response for '${record.name}' belongs to a different server instance`,
           { expectedInstanceId: record.instanceId, observedInstanceId: status.instanceId }, SERVER_ERROR);
       }
-      renderResult(status, {
+      const live = status.version === undefined ? await checkServerLiveness(record) : undefined;
+      const version = status.version ?? (live?.alive && typeof live.health.version === "string" ? live.health.version : undefined);
+      const result = { ...status, version, cliVersion: CLI_VERSION, versionMismatch: version === undefined ? null : version !== CLI_VERSION };
+      renderResult(result, {
         json: options.json,
-        humanFormatter: () => formatServerStatus(status, record.name),
+        humanFormatter: () => formatServerStatus(result, record.name),
         context,
       });
     });
@@ -315,7 +259,7 @@ export function registerServeManagementCommands(serveCommand: Command, context?:
       }
 
       const packageId = options.package ? String(options.package) : undefined;
-      const response = await requestControl(record, "reload", packageId ? { packageId } : {}, context?.control?.signal);
+      const response = await requestServerControl(record, "reload", packageId ? { packageId } : {}, context?.control?.signal);
       const packages = response.packages;
       const upstreams = response.upstreams;
       if (packages === undefined) {
@@ -378,7 +322,7 @@ export function registerServeManagementCommands(serveCommand: Command, context?:
       }
 
       const signal = context?.control?.signal;
-      await requestControl(record, "stop", undefined, signal);
+      await requestServerControl(record, "stop", undefined, signal);
       const exited = await waitForServerExit(record, signal);
       if (exited) {
         await clearStoppedRecord(record, context);
@@ -388,6 +332,41 @@ export function registerServeManagementCommands(serveCommand: Command, context?:
         humanFormatter: () => exited
           ? `[OK] Stopped server '${record.name}' (pid=${record.pid}).`
           : `[OK] Stop signal acknowledged by server '${record.name}' (pid=${record.pid}, draining).`,
+        context,
+      });
+    });
+
+  serveCommand
+    .command("restart [name]")
+    .description("Drain and restart a named local server with the installed CLI")
+    .option("--timeout <duration>", "Maximum time to wait for the replacement to become ready", "60s")
+    .option("--json", "Output as JSON")
+    .action(async (name: string | undefined, rawOptions: { json?: boolean; timeout?: string }, cmd: Command) => {
+      const options = getEffectiveOptions(rawOptions, cmd);
+      const waitMs = parsePositiveDuration(options.timeout, "--timeout");
+      if (waitMs > 2_147_483_647) throw new ArgumentError("Restart timeout exceeds the maximum supported duration");
+      const record = await requireServerRecord(name, context);
+      const live = await checkServerLiveness(record);
+      if (!live.alive) throw healthCheckError(record, live);
+      if (!isObject(live.health.restart)) {
+        throw new ExecutionError("Server does not support restart. Stop it and start it with the installed CLI.", undefined, CAPABILITY_UNAVAILABLE);
+      }
+      const signal = context?.control?.signal;
+      const plan = await requestRestart(record, false, signal);
+      const deadline = AbortSignal.timeout(waitMs);
+      let replacement: ServerRegistryRecord;
+      try {
+        replacement = await waitForReplacement(record.name, plan.instanceId, context?.customHome,
+          signal ? AbortSignal.any([signal, deadline]) : deadline);
+      } catch {
+        signal?.throwIfAborted();
+        throw new ExecutionError(`Could not confirm restart of server '${record.name}'`, { instanceId: plan.instanceId },
+          SERVICE_RESULT_UNKNOWN, `Check 'ad serve ps' and 'ad serve logs ${record.name}' for the startup result.`);
+      }
+      renderResult({ ok: true, name: replacement.name, url: replacement.url, pid: replacement.pid,
+        instanceId: replacement.instanceId, version: CLI_VERSION }, {
+        json: options.json,
+        humanFormatter: () => `Restarted '${replacement.name}' with ActionDock ${CLI_VERSION} at ${replacement.url}`,
         context,
       });
     });

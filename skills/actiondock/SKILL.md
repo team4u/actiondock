@@ -312,6 +312,7 @@ Action 业务继续使用 `ctx.process`。
   - CLI 的 `-P` 与 `-A` 参数与视图配置遵循同一并集语义。
   - `ad serve -P '*'` 表示显式全量开放。
   - 首次启动使用 `ad serve -A <packageId/actionId>` 授权需要的动作。启动横幅展示各视图实际授权数量。使用 `ad serve status` 查询本机实例负载和重载诊断。
+  - npm 安装新版后，使用 `ad serve ps` 或 `ad serve status` 查看运行版本，使用 `ad serve restart [name]` 平滑切换命名服务。新版 `ad mcp` 可以在在途任务归零后切换按需创建的共享实例。
   - `ad serve stop` 进入排空状态，拒绝新根调用，等待已有任务在 `--shutdown-grace` 宽限内完成。空闲回收也等待已接收的异步任务结束。
   - 例如在 `server.views.agent` 中配置白名单：
     - `"packageAllowlist": ["pkg-a"]` 与 `"actionAllowlist": ["pkg-b/read"]`。

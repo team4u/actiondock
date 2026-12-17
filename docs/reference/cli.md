@@ -521,14 +521,19 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
     - `-d, --dir <path>`：指定单包目录或包含多个子包的工作区目录，可多次传入（同时支持源码型 Skill 与普通 Action 包）。显式路径不存在或未发现任何包时立即报错退出。
     - `--data-dir <path>`：指定运行时 SQLite 数据库存储目录。
 
-- 管理本机常驻服务 (`ad serve ps` / `status` / `reload` / `stop` / `logs`)：
+- 管理本机常驻服务 (`ad serve ps` / `status` / `reload` / `restart` / `stop` / `logs`)：
   ```bash
   ad serve ps [--json]
   ad serve status [name] [--json]
   ad serve reload [name]
+  ad serve restart [name] [--timeout <duration>] [--json]
   ad serve stop [name]
   ad serve logs [name] [-n, --lines <count>]
   ```
+  - `ps` 显示已验活实例的服务版本。`status` 同时显示本机 CLI 版本，JSON 输出包含 `versionMismatch`。
+  - 安装新版 CLI 后，使用 `restart` 切换命名服务。旧实例验证自己安装目录中的 CLI 版本，再按启动时配置的停机宽限排空任务。替换进程沿用端口、启动参数、环境和数据目录，在后台运行。显式 `--log-file` 继续生效，未指定时使用服务的默认轮转日志。
+  - `--timeout` 默认 60 秒，只控制命令等待新版就绪的时间。若返回 `SERVICE_RESULT_UNKNOWN`，先检查 `ad serve ps` 和服务日志，再决定后续操作。
+  - 新版 `ad mcp` 连接按需拉起的 `local-shared` 时，发现同主版本的旧稳定版即可申请切换。在途任务归零后启动新版。手动启动的常驻服务由用户执行 `restart`。当前服务缺少重启能力时，先停止旧服务，再由新版启动。
   `[name]` 默认为 `local-shared`。普通服务启动时传入 `--name <name>` 即可通过此名称管理。前台 `ad serve` 日志输出至 stdout 与 stderr；后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
 
 ---

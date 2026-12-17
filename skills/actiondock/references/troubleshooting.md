@@ -164,6 +164,7 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 - 本机共享服务、远端桥接与双向 MCP 端点排查：
   - 适用现象：默认 `ad mcp` 桥接异常、`ad mcp -p`/`-s` 远端桥接报错、参数冲突、本地 Skill 修改后未生效、单包热换代熔断，或 HTTP `/mcp*` 端点返回 403 或 404。
   - 排查流程：本机共享服务执行 `ad serve ps` 确认 `local-shared` 存活与端口状态，执行 `ad serve logs` 查看有界轮转日志；需要手工刷新时执行 `ad serve reload`，异常卡死时执行 `ad serve stop` 后由默认 `ad mcp` 自动重建。
+  - 更新 npm 后仍连到旧实例时，用 `ad serve status` 与 `ad --version` 对照版本。若服务报告重启能力不可用，先停止旧实例再以原配置启动。若重启结果未知，检查 `ad serve ps` 和 `ad serve logs <name>` 确认替换实例的状态。
   - 常见拦截原因：
     - 若某包 `actiondock.json` 损坏或入口语法错误，单包故障隔离会保留旧健康代次并在日志中报告诊断；若连续 3 次 Worker 崩溃进入熔断态，修复代码后执行 `ad serve reload` 恢复。
     - HTTP `/mcp*` 返回 403 时，核验请求 `Host`/`Origin` 是否符合回环防 DNS Rebinding 规则，以及 2025 有状态会话 `Mcp-Session-Id` 是否跨 `viewName` 或跨暴露模式（`/mcp/flat` 与 `/mcp/gateway`）复用。

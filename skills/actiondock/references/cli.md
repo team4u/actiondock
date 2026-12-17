@@ -451,19 +451,24 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
     - `-A, --action <action-ref>`：动作授权白名单，仅接受 `packageId/actionId` 全限定精确引用。拒绝短名与通配符，可多次指定或使用逗号分隔。只想暴露 `pkg-a/read` 时只写 `-A pkg-a/read`，不要再授权整包。未声明 `-P/-A` 时默认视图没有任何授权，服务无动作可用。
     - `--views-file <path>`：指定包含虚拟投影视图配置的外部 JSON 配置文件路径。支持在单个服务监听端口上划分多个虚拟视图。各视图具备独立权限策略。合并优先级高于 `actiondock.json` 中的 `server.views`。
 
-- 管理本机常驻服务 (`ad serve ps` / `status` / `reload` / `stop` / `logs`)：
+- 管理本机常驻服务 (`ad serve ps` / `status` / `reload` / `restart` / `stop` / `logs`)：
   ```bash
   # 列出本机活跃服务实例及可复用状态
   ad serve ps [--json]
   ad serve status [name] [--json]
   # 手工触发指定实例的热换代与上游刷新（默认 local-shared）
   ad serve reload [name]
+  ad serve restart [name] [--timeout <duration>] [--json]
   # 优雅排空并停止指定实例（默认 local-shared）
   ad serve stop [name]
   # 查看后台共享实例的有界轮转日志（默认 local-shared）
   ad serve logs [name] [-n, --lines <count>]
   ```
-  `status`、`reload` 与 `stop` 经由回环保护且 Bearer 鉴权的控制端点触发，仅接受管理令牌，拒绝查询令牌与受限视图令牌。
+  - `ps` 显示已验活实例的服务版本。`status` 同时显示本机 CLI 版本，JSON 输出包含 `versionMismatch`。
+  - 安装新版 CLI 后，使用 `restart` 切换命名服务。旧实例验证自己安装目录中的 CLI 版本，再按启动时配置的停机宽限排空任务。替换进程沿用端口、启动参数、环境和数据目录，在后台运行。显式 `--log-file` 继续生效，未指定时使用服务的默认轮转日志。
+  - `--timeout` 默认 60 秒，只控制命令等待新版就绪的时间。若返回 `SERVICE_RESULT_UNKNOWN`，先检查 `ad serve ps` 和服务日志，再决定后续操作。
+  - 新版 `ad mcp` 连接按需拉起的 `local-shared` 时，发现同主版本的旧稳定版即可申请切换。在途任务归零后启动新版。手动启动的常驻服务由用户执行 `restart`。当前服务缺少重启能力时，先停止旧服务，再由新版启动。
+  `status`、`reload`、`restart` 与 `stop` 经由回环保护且 Bearer 鉴权的控制端点触发，仅接受管理令牌，拒绝查询令牌与受限视图令牌。
   - 单端口多权限与虚拟投影视图：
     - 声明方式：支持在 `actiondock.json` 的 `server.views` 声明多视图配置，或通过 `--views-file <path>` 传入外部配置文件。命令行指定的文件优先级高于清单配置。同名视图按字段覆盖合并。显式提供的字段整项替换基础侧取值。仅覆盖 `token` 等其他字段时，不移除基础视图已有的授权字段。安全字段不会丢失。
     - 视图可用 `tokenEnv` 引用环境变量。令牌变量未设置或为空时启动失败。同一来源的同一视图只能声明 `token` 或 `tokenEnv`。更高优先级的来源可覆盖凭据来源。

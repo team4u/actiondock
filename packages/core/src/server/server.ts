@@ -1,7 +1,8 @@
 import { posix, resolve } from "node:path";
-import { getRequestPeerAddress, NodeHttpServer } from "./http-server";
+import { afterHttpResponse, getRequestPeerAddress, NodeHttpServer } from "./http-server";
+import { ACTIONDOCK_VERSION } from "../version";
 import { createActionDock } from "../service/factory";
-import { ActionDockError, ACCESS_DENIED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, NOT_FOUND, SERVICE_CLOSED, SERVICE_ERROR, UNAUTHORIZED } from "../errors";
+import { ActionDockError, ACCESS_DENIED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, NOT_FOUND, SERVICE_CLOSED, SERVICE_ERROR, STORAGE_BUSY, UNAUTHORIZED } from "../errors";
 import { readOptionalJsonBody, RequestTooLargeError } from "./body";
 import { parseActionRef } from "../catalog/resolve-action";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
@@ -430,7 +431,8 @@ async function handleControlRoutes(args: {
 }): Promise<Response | null> {
   const { req, rawPathname, host, corsHeaders, options, defaultView, views, lifecycle } = args;
   const isStatus = rawPathname === "/_control/status";
-  if (!isStatus && rawPathname !== "/_control/reload" && rawPathname !== "/_control/stop") {
+  const isRestart = rawPathname === "/_control/restart";
+  if (!isStatus && !isRestart && rawPathname !== "/_control/reload" && rawPathname !== "/_control/stop") {
     return null;
   }
 
@@ -516,11 +518,47 @@ async function handleControlRoutes(args: {
         instanceId: options.instanceId,
         state: lifecycle.draining ? "draining" : "running",
         uptime: process.uptime(),
+        version: options.serverVersion ?? ACTIONDOCK_VERSION,
       }, 200, corsHeaders);
     } catch (err) {
       return jsonResponse({ ok: false, error: {
         code: SERVICE_ERROR, message: err instanceof Error ? err.message : String(err),
       } }, 500, corsHeaders);
+    }
+  }
+
+  if (isRestart) {
+    if (!options.onRestart) {
+      return jsonResponse({ ok: false, error: {
+        code: CAPABILITY_UNAVAILABLE, message: "Restart is unavailable. Stop the service and start it with the installed CLI.",
+      } }, 501, corsHeaders);
+    }
+    if (lifecycle.draining || lifecycle.stopScheduled) {
+      return jsonResponse({ ok: false, error: { code: SERVICE_CLOSED, message: "Server is stopping" } }, 503, corsHeaders);
+    }
+    const parsed = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+    if (!parsed.ok) {
+      const status = parsed.error instanceof RequestTooLargeError ? 413 : 400;
+      return jsonResponse({ ok: false, error: { code: parsed.error.code, message: parsed.error.message } }, status, corsHeaders);
+    }
+    const { instanceId, expectedVersion, automatic = false } = parsed.body ?? {};
+    if (instanceId !== options.instanceId || typeof instanceId !== "string" ||
+        typeof expectedVersion !== "string" || !expectedVersion.trim() || typeof automatic !== "boolean") {
+      return jsonResponse({ ok: false, error: {
+        code: INVALID_ARGUMENT, message: "Restart requires the current instance ID, target CLI version and a valid mode",
+      } }, 400, corsHeaders);
+    }
+    try {
+      const plan = await options.onRestart({ instanceId, expectedVersion, automatic });
+      afterHttpResponse(req, plan.activate);
+      return jsonResponse({ ok: true, instanceId: plan.instanceId, deferred: plan.deferred }, 202, corsHeaders);
+    } catch (err) {
+      const code = err instanceof ActionDockError ? err.code : SERVICE_ERROR;
+      const status = code === CAPABILITY_UNAVAILABLE ? 501 : code === STORAGE_BUSY ? 409
+        : code === SERVICE_CLOSED ? 503 : 500;
+      return jsonResponse({ ok: false, error: {
+        code, message: err instanceof Error ? err.message : String(err),
+      } }, status, corsHeaders);
     }
   }
 
@@ -603,14 +641,13 @@ async function handleControlRoutes(args: {
 
   if (!lifecycle.stopScheduled) {
     lifecycle.stopScheduled = true;
-    const stopTimer = setTimeout(() => {
+    afterHttpResponse(req, () => {
       void Promise.resolve(options.onStop!()).catch((err) => {
         console.warn(
           `[ActionDockServer] Control stop callback failed: ${err instanceof Error ? err.message : String(err)}`
         );
       });
-    }, 15);
-    stopTimer.unref?.();
+    });
   }
 
   return jsonResponse({ ok: true, stopping: true }, 200, corsHeaders);

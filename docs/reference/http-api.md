@@ -93,9 +93,11 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 ### 本机运维控制端点
 
-本机控制面供 `ad serve status`、`ad serve reload`、`ad serve stop` 与 `ad upstream sync` 使用。
+本机控制面供 `ad serve status`、`ad serve reload`、`ad serve restart`、`ad serve stop` 与 `ad upstream sync` 使用。
 
-- 状态查询使用 `GET /_control/status`，返回实例、运行状态、任务与连接数及重载诊断。
+- 状态查询使用 `GET /_control/status`，返回实例、服务版本、运行状态、任务与连接数及重载诊断。
+- 支持重启的服务在健康响应中提供 `restart.automatic`。该值为 `true` 时允许新版共享桥接申请自动切换。
+- 重启使用 `POST /_control/restart`。请求体包含当前 `instanceId`、目标 `expectedVersion` 和可选的 `automatic`。返回 202、替换实例的 `instanceId` 和 `deferred`，表示重启已受理。控制客户端通过注册表及新版实例的 `/health` 和 `/ready` 确认重启完成。
 - 请求方式：`POST /_control/reload`（触发热换代与外部上游刷新）与 `POST /_control/stop`（触发优雅排空停机）。
 - 安全边界：仅允许回环来源访问，强制校验管理级 Bearer 令牌，拒绝查询参数令牌、受限视图令牌以及 `/views/:viewName/_control/*` 路径。
 

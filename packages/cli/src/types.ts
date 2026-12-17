@@ -82,6 +82,8 @@ export interface CliContext {
   promptInput?: (promptText: string, options?: { secret?: boolean; mask?: string }) => Promise<string>;
   /** 可选的中断与取消控制契约 */
   control?: InvocationControl;
+  /** 进程入口的命令参数，供常驻服务在内存中准备重启。 */
+  processArgs?: readonly string[];
   /** 退出码收集器（避免污染全局 process.exitCode） */
   exitCode?: number;
 }

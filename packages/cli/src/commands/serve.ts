@@ -53,6 +53,8 @@ import { Command } from "commander";
 import { ArgumentError, ExecutionError, packageNotFoundError } from "../errors";
 import { writeStderr, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
+import { createServerRestarter, takeRestartHandoff } from "../services/server-restart";
+import { CLI_VERSION } from "./index";
 import {
   ensureSelfSignedCertificate,
   getEffectiveOptions,
@@ -716,12 +718,12 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         throw new ArgumentError("--allow-query-token is disallowed in --shared mode");
       }
 
-      const port =
-        options.port !== undefined
-          ? resolveServerPort(String(options.port), isShared ? 0 : 5177)
-          : isShared
-            ? 0
-            : 5177;
+      const handoff = context?.processArgs ? takeRestartHandoff() : undefined;
+      const instanceId = handoff?.instanceId ?? randomUUID();
+      const defaultPort = isShared ? 0 : 5177;
+      const port = handoff?.port ?? (options.port !== undefined
+        ? resolveServerPort(String(options.port), defaultPort)
+        : defaultPort);
 
       const resolvedToken = resolveServerToken(options.token);
       const token = isShared && !resolvedToken
@@ -755,7 +757,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       const logFilePath =
         typeof options.logFile === "string" && options.logFile.trim()
           ? resolve(options.logFile.trim())
-          : isShared && isDetachedAutoStart
+          : (isShared && isDetachedAutoStart) || handoff
             ? resolveServerLogPath(serverName || LOCAL_SHARED_SERVER_NAME, context?.customHome)
             : undefined;
 
@@ -842,11 +844,10 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         if (errors.length) throw new AggregateError(errors, "Failed to close package reloader or MCP handler");
       };
 
-      const instanceId = randomUUID();
       let registryWritten = false;
-      let shutdownPromise: Promise<void> | undefined;
+      let shutdownPromise: Promise<boolean> | undefined;
 
-      const shutdown = async (reason: string, exitProcess = false): Promise<void> => {
+      const shutdown = async (reason: string, exitProcess = false): Promise<boolean> => {
         if (shutdownPromise) {
           return shutdownPromise;
         }
@@ -899,27 +900,61 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             logErr(`[ERROR] Failed to close upstream connector: ${err?.message || String(err)}`);
           }
 
-          if (rotatingLogWriter) {
-            await rotatingLogWriter.close().catch(() => {});
-          }
+          if (reason !== "restart") await rotatingLogWriter?.close().catch(() => {});
 
           if (exitProcess) {
             process.exit(hadError ? 1 : 0);
           }
+          return !hadError;
         })();
         return shutdownPromise;
       };
 
+      const autoRestart = isShared && isDetachedAutoStart;
+      const restarter = serverName && context?.processArgs ? createServerRestarter({
+        name: serverName,
+        customHome: context.customHome,
+        auto: autoRestart,
+        activeRuns: () => hostInstance?.activeRunsCount ?? 0,
+        isStopping: () => Boolean(shutdownPromise),
+        shutdown: () => shutdown("restart"),
+        launchArgs: () => [...context.processArgs!],
+        port: () => serverInstance!.port,
+        launchEnv: {
+          ...process.env,
+          ...(context.customHome && { ACTIONDOCK_HOME: context.customHome }),
+          ...(isShared && !resolvedToken && { ACTIONDOCK_TOKEN: token }),
+        },
+        async log(message) {
+          logErr(message);
+          if (!rotatingLogWriter) {
+            const writer = RotatingFileLogWriter.forServer(serverName, { customHome: context.customHome });
+            try {
+              await writer.writeLine(message);
+            } finally {
+              await writer.close();
+            }
+          }
+        },
+        async complete(ok) {
+          await rotatingLogWriter?.close().catch(() => {});
+          process.exit(ok ? 0 : 1);
+        },
+      }) : undefined;
+
       const idleTracker = new ServerIdleTracker({
         enabled: autoIdle.enabled,
         graceMs: autoIdle.graceMs,
-        onIdleTimeout: () => shutdown("idle", true),
+        onIdleTimeout: async () => { await shutdown("idle", true); },
       });
       const executionLimits = {
         maxExecutionTimeMs,
         maxConcurrentRuns,
         maxActiveRunsPerPackage,
-        onActiveRunsChange: (active: number) => idleTracker.setActiveRuns(active),
+        onActiveRunsChange: (active: number) => {
+          idleTracker.setActiveRuns(active);
+          if (active === 0) restarter?.onRunsSettled();
+        },
       };
 
       try {
@@ -1102,6 +1137,9 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           customHome: context?.customHome,
           service: hostInstance,
           instanceId,
+          serverVersion: CLI_VERSION,
+          onRestart: restarter?.prepare,
+          autoRestart,
           idleTracker,
           beforeDispatch,
           onClose: closeAdapters,

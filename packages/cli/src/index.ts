@@ -101,7 +101,8 @@ export async function runCliProcess(argv: string[] = process.argv): Promise<void
   };
   process.on("SIGINT", sigintHandler);
   try {
-    const exitCode = await main(argv, control);
+    const processArgs = isNodeArgv(argv) ? argv.slice(2) : argv.slice();
+    const exitCode = await main(argv, control, { processArgs });
     process.exitCode = exitCode;
   } finally {
     process.removeListener("SIGINT", sigintHandler);

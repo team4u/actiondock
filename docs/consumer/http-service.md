@@ -45,6 +45,8 @@ ad serve status [name] [--json]
 ad serve reload [name]
 # 优雅排空并停止实例（默认 local-shared）
 ad serve stop [name]
+# 用已安装的版本替换当前命名服务
+ad serve restart [name]
 # 查看后台共享实例的有界轮转日志（默认 local-shared）
 ad serve logs [name] [-n, --lines <count>]
 ```
@@ -54,6 +56,14 @@ ad serve logs [name] [-n, --lines <count>]
 停止服务时，服务先拒绝新的根调用，并允许已接受的任务继续执行。默认等待 5 秒。超过宽限期后，服务关闭连接并向未完成的任务发出协作式取消。使用 `--shutdown-grace <duration>` 调整宽限期。
 
 按需使用 `--max-execution-time <duration>` 限制根调用的执行时长。未声明时长的请求使用服务上限，显式超过上限的请求会被拒绝。使用 `--max-concurrent-runs <count>` 限制宿主的根调用总数，使用 `--max-concurrent-runs-per-package <count>` 调整单包执行上限。并发满载时，HTTP 返回 429 与 `EXECUTION_CONCURRENCY_LIMIT`。
+
+### 更新服务版本
+
+在原安装位置安装新版 `@actiondock/cli` 后，用 `ad serve ps` 查看服务版本。通过 `ad serve status <name>` 对照当前 CLI 和服务版本。命名服务支持 `ad serve restart <name>`，该命令验证替换版本并等待新实例就绪。切换期间客户端会短暂断开，持久化运行记录仍可用，MCP 客户端需要重新握手。
+
+重启复用原启动参数、工作目录、环境和已绑定端口。原参数引用的配置文件会重新读取。替换进程在后台运行，使用原 `--log-file` 或默认的服务轮转日志。重启等待超时后，使用 `ad serve ps` 与 `ad serve logs <name>` 核实切换结果。旧服务缺少重启能力或由外部进程管理器托管时，通过原启动方式完成停止和重启。
+
+新版 `ad mcp` 连接按需创建的 `local-shared` 时，可以将它切换到同主版本的新版稳定 CLI。有任务时，共享实例先保持服务，待在途任务归零后切换。npm 仍负责版本安装，已有 MCP 桥接器通过正常重连流程恢复会话。
 
 ### 包与动作访问白名单
 
@@ -414,7 +424,7 @@ ActionDock HTTP 微服务提供了一整套标准端点：
 | **统一 MCP 端点** | `POST / GET / DELETE /mcp`、`/mcp/flat`、`/mcp/gateway` | 内嵌双代次双向 MCP 端点（共享同一 `InMemoryServerEventBus`、2026 `subscriptions/listen` 与自动 SSE 升级、2025 `GET /mcp*` SSE 与 `(viewName, exposure)` 强绑定会话、实时 `ctx.progress`/`ctx.log`），受生效策略白名单约束 |
 | **虚拟视图 API** | `ALL /views/:viewName/api/v2/*` | 访问指定虚拟视图下的 HTTP API（`--mcp-only` 下返回 404），实施该视图专属的白名单与管理权限 |
 | **虚拟视图 MCP 端点** | `POST / GET / DELETE /views/:viewName/mcp`、`/mcp/flat`、`/mcp/gateway` | 访问指定虚拟视图专属的双代次 MCP 端点，工具列表、调用与 `Mcp-Session-Id` 会话严格隔离在该视图与暴露模式范围内 |
-| **本机控制端点** | `GET /_control/status`、`POST /_control/reload`、`POST /_control/stop` | 回环保护且 Bearer 鉴权的管理控制端点，供 `ad serve reload`/`stop` 与 `ad upstream sync` 触发实时热换代与优雅停机 |
+| **本机控制端点** | `GET /_control/status`、`POST /_control/reload`、`POST /_control/restart`、`POST /_control/stop` | 回环保护且 Bearer 鉴权的管理控制端点，供 `ad serve reload`/`stop` 与 `ad upstream sync` 触发实时热换代与优雅停机 |
 
 ---
 
