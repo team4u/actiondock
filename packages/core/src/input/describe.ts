@@ -1,5 +1,9 @@
 import type { ActionSpec } from "../package/types";
-import type { ActionExecutionPolicy, ActionExecutionPolicySource } from "../project/types";
+import type {
+  ActionExecutionPolicy,
+  ActionExecutionPolicySource,
+  ActionSessionRole,
+} from "../project/types";
 import { buildCliInputAdviceV1 } from "./advice";
 import { isForbiddenActionInputPropertyName } from "./flat-predicates";
 import { analyzeActionOutputContract } from "./output-contract";
@@ -58,6 +62,8 @@ export interface ActionDescribePayload {
   execution?: ActionExecutionPolicy;
   /** 有效执行策略的来源：动作声明、包声明或缺省值 */
   executionSource?: ActionExecutionPolicySource;
+  /** 清单声明的会话入口角色；缺省表示动作不参与会话 */
+  session?: ActionSessionRole;
 
   /** 统一输入模式建议 */
   inputAdvice: ActionDescribeAdvice;
@@ -182,6 +188,7 @@ export function buildActionDescribePayload(
     entry?: string;
     execution?: ActionExecutionPolicy;
     executionSource?: ActionExecutionPolicySource;
+    session?: ActionSessionRole;
     [key: string]: any;
   },
   options?: BuildActionDescribePayloadOptions
@@ -202,6 +209,7 @@ export function buildActionDescribePayload(
     ...(spec.entry !== undefined ? { entry: spec.entry } : {}),
     ...(spec.execution !== undefined ? { execution: spec.execution } : {}),
     ...(spec.executionSource !== undefined ? { executionSource: spec.executionSource } : {}),
+    ...(spec.session !== undefined ? { session: spec.session } : {}),
     inputAdvice: computeActionDescribeAdvice(spec.inputSchema),
   };
 
@@ -261,6 +269,21 @@ function formatExecutionPolicyOrigin(
 }
 
 /**
+ * 会话入口角色的人类可读表述：只描述清单声明的角色语义，
+ * 不承诺当前宿主具备会话能力，也不预告尚未交付的调用参数。
+ */
+function formatSessionRole(role: ActionSessionRole): string {
+  switch (role) {
+    case "open":
+      return "open (creates a session)";
+    case "use":
+      return "use (continues an existing session)";
+    case "close":
+      return "close (releases an existing session)";
+  }
+}
+
+/**
  * 格式化渲染 Action 详情人类可读文本。
  * 普通 CLI 与 Standalone 统一复用该函数，避免长期排版漂移。
  *
@@ -285,6 +308,7 @@ export function formatActionDetail(
         entry?: string;
         execution?: ActionExecutionPolicy;
         executionSource?: ActionExecutionPolicySource;
+        session?: ActionSessionRole;
         [key: string]: any;
       },
   options?: FormatActionDetailOptions
@@ -313,6 +337,9 @@ export function formatActionDetail(
   }
   if (payload.execution) {
     lines.push(`Execution: ${formatExecutionPolicyOrigin(payload.execution, payload.executionSource)}`);
+  }
+  if (payload.session) {
+    lines.push(`Session: ${formatSessionRole(payload.session)}`);
   }
 
   if (payload.inputSchema !== undefined) {
