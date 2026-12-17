@@ -596,6 +596,7 @@ class McpStdioHttpConnectBridge {
     const started = await ensureServerStartedWithLock({
       name: this.serverName,
       customHome: this.customHome,
+      shared: true,
       liveness: this.liveness,
       signal: this.startSignal,
       ...this.lockOptions,
