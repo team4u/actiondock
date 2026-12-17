@@ -387,17 +387,11 @@ export class SessionLeaseRegistry {
   /**
    * 宿主 use/close 入口：同步校验会话归属、状态与截止时间并登记在用。
    * 校验与登记在同一临界区完成，返回句柄的 end 由宿主在运行结束时调用。
-   * 过期或资源已终止的会话在此顺带触发一次清理。
+   * 过期与资源已终止会话的清理由到期扫描与进程终态通知承担，此处只做拒绝。
    */
   beginUse(sessionId: string, caller: LeaseCaller & { runId: string }): LeaseUseHandle {
     this.assertClosed();
     const lease = this.resolveUsableLease(sessionId, caller);
-    const proc = this.processManager.getActiveProcess(lease.processId);
-    if (lease.expiresAtMono <= this.clock.monotonic()) {
-      void this.beginCleanup(lease, "expired", { skipUseWait: true });
-    } else if (!proc || proc.info.state !== "running") {
-      void this.beginCleanup(lease, this.processEndReason(proc?.info.state), { skipUseWait: true });
-    }
     const useId = randomUUID();
     lease.uses.set(useId, { runId: caller.runId });
     const registry = this;
@@ -428,7 +422,7 @@ export class SessionLeaseRegistry {
 
   /**
    * 查找并校验可续用的租约：纯校验无副作用，过期或资源已终止时如实报错。
-   * 过期与已终止会话的清理由 beginUse 负责，不在此触发。
+   * 错误消息与详情不回显会话标识原值，只给出机器可读原因。
    */
   private resolveUsableLease(sessionId: string, caller: LeaseCaller): LeaseRecord {
     checkOwnerAuthorized(caller.owner, caller.owner);
@@ -437,31 +431,23 @@ export class SessionLeaseRegistry {
     }
     const lease = this.resolveLease(sessionId);
     if (!lease) {
-      throw notFoundSession(sessionId);
+      throw notFoundSession();
     }
-    assertUseAuthorized(lease, caller, sessionId);
+    assertUseAuthorized(lease, caller);
     if (lease.state === "closing") {
-      throw leaseError(INVALID_STATE, `Session '${sessionId}' is being released`, {
-        sessionId,
-        reason: "closing",
-      });
+      throw leaseError(INVALID_STATE, "Session is being released", { reason: "closing" });
     }
     if (lease.state === "closed") {
-      throw leaseError(INVALID_STATE, `Session '${sessionId}' is no longer available`, {
-        sessionId,
+      throw leaseError(INVALID_STATE, "Session is no longer available", {
         reason: lease.endReason ?? "closed",
       });
     }
     if (lease.expiresAtMono <= this.clock.monotonic()) {
-      throw leaseError(INVALID_STATE, `Session '${sessionId}' expired`, {
-        sessionId,
-        reason: "expired",
-      });
+      throw leaseError(INVALID_STATE, "Session expired", { reason: "expired" });
     }
     const proc = this.processManager.getActiveProcess(lease.processId);
     if (!proc || proc.info.state !== "running") {
-      throw leaseError(INVALID_STATE, `Session '${sessionId}' is no longer available`, {
-        sessionId,
+      throw leaseError(INVALID_STATE, "Session is no longer available", {
         reason: this.processEndReason(proc?.info.state),
       });
     }
@@ -664,11 +650,11 @@ export class SessionLeaseRegistry {
     if (existingId) {
       const existing = this.leases.get(existingId);
       if (existing && existing.state !== "closed") {
-        throw leaseError(
-          INVALID_STATE,
-          `Process '${input.processId}' already has lease '${existingId}'`,
-          { processId: input.processId, leaseId: existingId, reason: "process-already-leased" }
-        );
+        // 不回显已有租约标识：同一进程的会话标识不得经错误输出泄露
+        throw leaseError(INVALID_STATE, `Process '${input.processId}' already has an active lease`, {
+          processId: input.processId,
+          reason: "process-already-leased",
+        });
       }
     }
     const scope = formatProcessScope(identity.owner);
@@ -749,44 +735,35 @@ export class SessionLeaseRegistry {
     }
     const lease = this.resolveLease(input.leaseId);
     if (!lease) {
-      throw notFound(input.leaseId);
+      throw notFound();
     }
     if (identity.operation === "open" && lease.createdRunId !== identity.runId) {
       // open 执行只能续期自己创建的租约，不能延长他人会话
-      throw notFound(lease.leaseId);
+      throw notFound();
     }
     assertOwnerOrNotFound(lease, identity);
     if (lease.state === "closed") {
-      throw leaseError(INVALID_STATE, `Lease '${lease.leaseId}' is closed and cannot be renewed`, {
-        leaseId: lease.leaseId,
+      throw leaseError(INVALID_STATE, "Lease is closed and cannot be renewed", {
         reason: lease.endReason ?? "closed",
       });
     }
     if (lease.state === "closing") {
-      throw leaseError(INVALID_STATE, `Lease '${lease.leaseId}' is being released`, {
-        leaseId: lease.leaseId,
-        reason: "closing",
-      });
+      throw leaseError(INVALID_STATE, "Lease is being released", { reason: "closing" });
     }
     const now = this.clock.monotonic();
     if (lease.expiresAtMono <= now) {
       void this.beginCleanup(lease, "expired");
-      throw leaseError(INVALID_STATE, `Lease '${lease.leaseId}' expired and cannot be renewed`, {
-        leaseId: lease.leaseId,
-        reason: "expired",
-      });
+      throw leaseError(INVALID_STATE, "Lease expired and cannot be renewed", { reason: "expired" });
     }
     const proc = this.processManager.getActiveProcess(lease.processId);
     if (!proc || proc.info.state !== "running") {
       void this.beginCleanup(lease, this.processEndReason(proc?.info.state), { skipUseWait: true });
-      throw leaseError(INVALID_STATE, `Lease '${lease.leaseId}' is no longer available`, {
-        leaseId: lease.leaseId,
+      throw leaseError(INVALID_STATE, "Lease is no longer available", {
         reason: lease.endReason ?? "process-exited",
       });
     }
     if (lease.lifetimeDeadlineMono <= now) {
-      throw leaseError(INVALID_STATE, `Lease '${lease.leaseId}' reached the process lifetime limit`, {
-        leaseId: lease.leaseId,
+      throw leaseError(INVALID_STATE, "Lease reached the process lifetime limit", {
         reason: "process-at-lifetime-end",
       });
     }
@@ -819,11 +796,11 @@ export class SessionLeaseRegistry {
     }
     const lease = this.resolveLease(input.leaseId);
     if (!lease) {
-      throw notFound(input.leaseId);
+      throw notFound();
     }
     if (identity.operation === "open" && lease.createdRunId !== identity.runId) {
       // open 执行只能释放自己创建的租约（失败补偿），不能接管其他会话
-      throw notFound(lease.leaseId);
+      throw notFound();
     }
     // 释放只校验租户、主体、包实例与视图：代次退役后仍允许安全关闭；归属不符按不存在处理
     assertOwnerOrNotFound(lease, identity, { ignoreGeneration: true });
@@ -1183,16 +1160,13 @@ export class SessionLeaseRegistry {
     }
     const ms = parseDuration(ttl);
     if (ms === undefined || !Number.isFinite(ms) || ms <= 0) {
-      throw leaseError(INVALID_ARGUMENT, `Lease 'ttl' must be a positive finite duration, got '${ttl}'`, {
-        ttl,
-      });
+      // 不回显调用方传入的时长原值
+      throw leaseError(INVALID_ARGUMENT, "Lease 'ttl' must be a positive finite duration");
     }
     if (ms > this.maxTtlMs) {
-      throw leaseError(
-        INVALID_ARGUMENT,
-        `Lease 'ttl' exceeds the maximum of ${this.maxTtlMs}ms`,
-        { ttl, maxTtlMs: this.maxTtlMs }
-      );
+      throw leaseError(INVALID_ARGUMENT, `Lease 'ttl' exceeds the maximum of ${this.maxTtlMs}ms`, {
+        maxTtlMs: this.maxTtlMs,
+      });
     }
     return ms;
   }
@@ -1259,15 +1233,14 @@ export class SessionLeaseRegistry {
 // 纯函数辅助
 // ---------------------------------------------------------------------------
 
-function notFound(leaseId: string): ActionDockError {
-  return leaseError(NOT_FOUND, `Lease '${leaseId}' not found`, { leaseId, reason: "lease-not-found" });
+/** 租约不存在或归属不符的统一错误：不回显标识原值，调用方自持该标识。 */
+function notFound(): ActionDockError {
+  return leaseError(NOT_FOUND, "Lease not found", { reason: "lease-not-found" });
 }
 
-function notFoundSession(sessionId: string): ActionDockError {
-  return leaseError(NOT_FOUND, `Session '${sessionId}' not found`, {
-    sessionId,
-    reason: "session-not-found",
-  });
+/** 会话不存在或归属不符的统一错误：与随机标识不可区分，不回显原值。 */
+function notFoundSession(): ActionDockError {
+  return leaseError(NOT_FOUND, "Session not found", { reason: "session-not-found" });
 }
 
 function isDetailedRevocation(reason: LeaseRevocationReason): boolean {
@@ -1306,20 +1279,17 @@ function sameOwner(lease: LeaseRecord, owner: ProcessOwner, ignoreGeneration: bo
  * 续用鉴权：归属或视图不符与不存在返回同一错误，杜绝通过错误差异枚举会话标识；
  * 仅代次不同时向已验明的所有者明确报告代次退役、只允许关闭。
  */
-function assertUseAuthorized(lease: LeaseRecord, caller: LeaseCaller, sessionId: string): void {
+function assertUseAuthorized(lease: LeaseRecord, caller: LeaseCaller): void {
   checkOwnerAuthorized(caller.owner, caller.owner);
   if (!sameOwner(lease, caller.owner, true) || caller.viewName !== lease.viewName) {
-    throw leaseError(NOT_FOUND, `Session '${sessionId}' not found`, {
-      sessionId,
-      reason: "session-not-found",
-    });
+    throw notFoundSession();
   }
   if (caller.owner.generationId !== lease.owner.generationId) {
-    throw leaseError(
-      INVALID_STATE,
-      `Session '${sessionId}' belongs to a retired generation; only close is allowed`,
-      { sessionId, generationId: lease.owner.generationId, reason: "generation-retired" }
-    );
+    // 仅对已验明的所有者报告代次退役，不回显会话标识
+    throw leaseError(INVALID_STATE, "Session belongs to a retired generation; only close is allowed", {
+      generationId: lease.owner.generationId,
+      reason: "generation-retired",
+    });
   }
 }
 
@@ -1332,7 +1302,7 @@ function assertOwnerOrNotFound(
     !sameOwner(lease, identity.owner, Boolean(options.ignoreGeneration)) ||
     identity.viewName !== lease.viewName
   ) {
-    throw notFound(lease.leaseId);
+    throw notFound();
   }
 }
 
