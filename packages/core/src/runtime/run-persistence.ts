@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "../utils/deadline-timer";
 import type { JsonValue, RuntimeError, RunOrigin, RunRecord } from "@actiondock/sdk";
 import { ActionDockError, ACTION_TIMEOUT, RUN_PERSISTENCE_FAILED, RUN_REPOSITORY_UNAVAILABLE } from "../errors";
 import type { RuntimeStorage, TerminalRunStatus } from "../storage/types";
@@ -47,7 +48,7 @@ export interface InitialRunRecordInput {
 }
 
 /**
- * 运行终态收敛器（收敛原 finalized、persistError、isTimeout、timeoutTimer 闭包状态）。
+ * 运行终态收敛器（收敛原 finalized、persistError、isTimeout、cancelTimeout 闭包状态）。
  */
 export interface RunFinalizer {
   /** 是否已写入终态 */
@@ -57,7 +58,7 @@ export interface RunFinalizer {
   /** 落库异常错误信息 */
   persistError: RuntimeError | undefined;
   /** 超时定时器句柄 */
-  timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  cancelTimeout: (() => void) | undefined;
   /** 超时守卫绑定的取消控制器 */
   controller: AbortController | undefined;
   /** 外部中止信号对象 */
@@ -196,7 +197,7 @@ export function createRunFinalizer(
     finalized: false,
     isTimeout: false,
     persistError: undefined,
-    timeoutTimer: undefined,
+    cancelTimeout: undefined,
     controller: undefined,
     signal: undefined,
     onAbort: undefined,
@@ -204,17 +205,17 @@ export function createRunFinalizer(
     startTimeout: (controller: AbortController, timeoutMs: number, displayTimeoutMs?: number) => {
       finalizer.controller = controller;
       const display = displayTimeoutMs ?? timeoutMs;
-      finalizer.timeoutTimer = setTimeout(() => {
+      finalizer.cancelTimeout = scheduleDeadline(Date.now() + timeoutMs, () => {
         finalizer.isTimeout = true;
         finalizer.controller?.abort(
           new ActionDockError(ACTION_TIMEOUT, `Action exceeded timeout of ${display}ms`, { timeoutMs: display })
         );
-      }, timeoutMs);
+      });
     },
     finalize: (status: TerminalRunStatus, output?: unknown, error?: RuntimeError) => {
-      if (finalizer.timeoutTimer) {
-        clearTimeout(finalizer.timeoutTimer);
-        finalizer.timeoutTimer = undefined;
+      if (finalizer.cancelTimeout) {
+        finalizer.cancelTimeout();
+        finalizer.cancelTimeout = undefined;
       }
       if (finalizer.signal && finalizer.onAbort) {
         finalizer.signal.removeEventListener("abort", finalizer.onAbort);
