@@ -12,6 +12,7 @@ import {
   computeSourceDigest,
   discoverReusableServer,
   LOCAL_SHARED_SERVER_NAME,
+  readSessionLeaseCapability,
   readSharedExecutionCapability,
   SHARED_EXECUTION_CAPABILITY,
 } from "@actiondock/core/server";
@@ -211,16 +212,17 @@ describe("ad serve --shared 共享执行：能力标记、按包加载与目标�
       );
       assert.deepEqual(statusAfter.pendingPackages, []);
       assert.deepEqual(statusAfter.pendingUpdates, []);
-      // 租约表已装配但执行阶段运行时尚未接线：状态输出按包计数，能力不发布，会话请求在业务前被拒绝
+      // 租约表与执行阶段运行时已装配：状态输出按包计数，发布会话租约能力；无角色动作携带会话引用在业务前被宿主拒绝
       assert.deepEqual(statusAfter.leases, { active: 0, closing: 0, packages: [] });
       const healthAfter = await (await fetch(`${record.url}/health`, { headers: { Authorization: `Bearer ${record.token}` } })).json();
-      assert.equal("sessionLeases" in healthAfter.capabilities, false);
+      assert.equal(readSessionLeaseCapability(healthAfter), 1);
       const sessionRes = await fetch(`${record.url}/api/v2/actions/share.a/run/run`, {
         method: "POST",
         headers: { Authorization: `Bearer ${record.token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ input: {}, sessionId: "lease-abc123" }),
       });
-      assert.equal(sessionRes.status, 501);
+      assert.equal(sessionRes.status, 400);
+      assert.equal((await sessionRes.json()).error.details.reason, "session-not-declared");
 
       // 普通调用不附带 sharedTarget 仍可执行（已加载包）
       const plain = await service.execution.run("share.a/run", {});

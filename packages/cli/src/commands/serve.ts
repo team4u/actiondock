@@ -1057,6 +1057,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             ...executionLimits,
             // 常驻服务在当前调用结束后继续承载后续请求，按真实生命周期声明持久宿主能力
             persistentHost: true,
+            sessionLeases: leaseRegistry,
             resolvePrincipal,
             autoLoadCurrentProject: false,
             scanLinkedPackages: false,
@@ -1073,6 +1074,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           hostInstance = await createActionDockHost({
             ...executionLimits,
             persistentHost: true,
+            sessionLeases: leaseRegistry,
             resolvePrincipal,
             projectRoot: hasExplicitDirs ? undefined : projectRoot || undefined,
             projectDirs: hasExplicitDirs ? explicitDirs : undefined,
@@ -1196,7 +1198,10 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         const sharedExecutionEnabled = Boolean(isShared && reloader && !effectiveDataDir);
         let sharedExecution: SharedExecutionGate | undefined;
         if (sharedExecutionEnabled && reloader) {
-          const gate = reloader.createSharedExecutionGate(instanceId);
+          // 待换代期间的续用例外由宿主按真实主体与角色做前置校验，gate 不因 sessionId 自述放行
+          const gate = reloader.createSharedExecutionGate(instanceId, {
+            validateSessionContinuation: (args) => hostInstance!.validateSessionContinuation(args),
+          });
           sharedExecution = {
             async accept<T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>): Promise<T> {
               sharedPreparations += 1;
@@ -1251,6 +1256,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           idleTracker,
           beforeDispatch,
           sharedExecution,
+          // 租约表与持久宿主已装配：发布会话租约能力，REST 受理顶层 sessionId
+          sessionLeases: true,
           onClose: closeAdapters,
           onRequestComplete: options.accessLog ? (entry) => logInfo(JSON.stringify({
             ...entry, durationMs: Math.round(entry.durationMs),
