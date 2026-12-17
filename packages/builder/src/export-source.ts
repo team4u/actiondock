@@ -5,6 +5,7 @@ import { generateSourceSkillMd } from "./skill";
 import {
   RUNTIME_REFERENCE_REL_PATH,
   renderRuntimeReferenceContent,
+  summarizeExecutionPolicies,
 } from "./skill/templates";
 import { BuilderError } from "./errors";
 import { getInternalDependencyVersion } from "./fs-utils";
@@ -108,6 +109,8 @@ export async function stageSourceSkill(
       dependencyStepLabel: "安装技能源码依赖",
       relinkStepLabel: "完成安装后重新链接本技能",
       invocationStyle: "global-ad",
+      // 执行策略按最终选中的自有动作汇总，裁剪后不保留被裁掉动作的排查指引
+      executionPolicies: summarizeExecutionPolicies(plan.actions.filter((a) => isOwnAction(a))),
     });
   }
 

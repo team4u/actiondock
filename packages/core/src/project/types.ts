@@ -79,6 +79,15 @@ export interface EffectiveExecutionPolicy {
 }
 
 /**
+ * 会话入口角色（第三版清单动作项可选声明，仅允许有效 execution 为 required 的动作）：
+ *
+ * - open：创建会话资源，业务数据返回 sessionId；
+ * - use：续用既有会话，经 --session 或 MCP 独立参数接收 sessionId；
+ * - close：关闭会话并释放资源，经 --session 或 MCP 独立参数接收 sessionId。
+ */
+export type ActionSessionRole = "open" | "use" | "close";
+
+/**
  * 单个 Action 在 actiondock.json 清单中的声明项。
  */
 export interface ActionManifestEntry {
@@ -88,6 +97,8 @@ export interface ActionManifestEntry {
   description?: string;
   /** 动作级执行策略声明，覆盖包级 execution（仅 schemaVersion 3 可用） */
   execution?: ActionExecutionPolicy;
+  /** 会话入口角色声明（仅 schemaVersion 3 可用，且有效 execution 必须为 required） */
+  session?: ActionSessionRole;
   /** 输入参数模式规范 */
   inputSchema?: Record<string, unknown> | boolean;
   /** 输出结果模式规范 */

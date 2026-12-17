@@ -1,5 +1,9 @@
 import type { ProjectConfig } from "@actiondock/core";
-import type { ActionDockManifest } from "@actiondock/core/project";
+import type {
+  ActionDockManifest,
+  ActionExecutionPolicy,
+  ActionExecutionPolicySource,
+} from "@actiondock/core/project";
 
 /**
  * 规划输入侧的项目配置扩展字段。
@@ -39,6 +43,12 @@ export interface ActionDependency {
   tags?: string[];
   /** 扩展注解 */
   annotations?: Record<string, unknown>;
+  /** 有效执行策略（动作声明、包声明、direct 依次求值） */
+  execution: ActionExecutionPolicy;
+  /** 有效执行策略的来源 */
+  executionSource: ActionExecutionPolicySource;
+  /** 动作自身声明的执行策略；未声明（沿用包声明或缺省）时省略 */
+  declaredExecution?: ActionExecutionPolicy;
 }
 
 /**
@@ -146,6 +156,10 @@ export interface BuildPlan {
   remoteActionRefs?: string[];
   /** 检测到的锁文件信息 */
   lockfile?: LockfileInfo;
+  /** 源清单的规范版本，导出清单保持该版本（第三版或第二版），不升降级 */
+  manifestSchemaVersion?: number;
+  /** 源清单的包级 execution 声明，导出清单原样保留 */
+  execution?: ActionExecutionPolicy;
   /** 规划元数据 */
   metadata: {
     plannedAt: string;
