@@ -13,6 +13,7 @@ import {
   discoverReusableServer,
   LOCAL_SHARED_SERVER_NAME,
   type InvocationControl,
+  type SharedExecutionTarget,
 } from "@actiondock/core/server";
 import { parseActionRef } from "@actiondock/core/graph";
 import {
@@ -43,6 +44,12 @@ import {
 import type { ExecutionResult, JsonValue } from "@actiondock/sdk";
 import { Command } from "commander";
 import { ArgumentError, ExecutionError, SigintError, packageNotFoundError } from "../errors";
+import { createDeadline } from "./runs/shared";
+import {
+  assertSharedExecutionCapability,
+  resolveSharedPackageIdentity,
+  toSharedExecutionTarget,
+} from "../services/shared-run";
 import {
   extractTextFieldPayload,
   resolveActionDefaultTextField,
@@ -52,51 +59,75 @@ import {
 import type { CliContext } from "../types";
 import {
   applyTargetOptions,
+  assertSharedTargetOptions,
   getEffectiveOptions,
   resolveInput,
   resolveLocalPackageRoot,
+  resolveSharedTargetFromOptions,
   resolveTargetFromOptions,
   resolveTimeoutMs,
   resolveUpstreamPackageEntry,
   parseConfigOverrideAssignment,
   withService,
+  type ResolvedSharedTarget,
 } from "../utils";
 
 type ExecutionFailure = Extract<ExecutionResult, { ok: false }>;
 type RemoteRunTarget = Omit<ResolvedTarget, "type">;
 
+/**
+ * 运行追踪目标：远端目标沿用 Profile 或地址拼装反查命令；
+ * 共享实例只用 `--shared` 与请求标识，不把动态地址或令牌写进可复制命令。
+ */
+type RunTracking =
+  | { kind: "remote"; target: RemoteRunTarget }
+  | { kind: "shared"; name: string; instanceId: string; packageId: string };
+
 function quoteShellArgument(value: string): string {
   return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\"'\"'")}'`;
 }
 
-function withRemoteRunTracking(
+function withRunTracking(
   result: ExecutionFailure,
   requestId: string,
-  target: RemoteRunTarget
+  tracking: RunTracking
 ): ExecutionFailure {
   const { error } = result;
   const rawDetails = error.details;
+  const targetDetails = tracking.kind === "shared"
+    ? { target: { name: tracking.name, instanceId: tracking.instanceId, packageId: tracking.packageId } }
+    : {};
   const details = rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
-    ? { ...rawDetails, requestId }
-    : { ...(rawDetails === undefined ? {} : { remoteDetails: rawDetails }), requestId };
+    ? { ...rawDetails, ...targetDetails, requestId }
+    : { ...(rawDetails === undefined ? {} : { remoteDetails: rawDetails }), ...targetDetails, requestId };
   if (error.code !== SERVICE_RESULT_UNKNOWN) {
     return { ...result, error: { ...error, details } };
   }
 
-  let targetArgs: string;
-  if (target.profileName) {
-    targetArgs = `--profile ${quoteShellArgument(target.profileName)}`;
+  let watch: string;
+  let auth = "";
+  let where: string;
+  if (tracking.kind === "shared") {
+    watch = `ad runs watch --shared --request-id ${quoteShellArgument(requestId)}`;
+    where = "shared instance";
   } else {
-    const url = new URL(target.serverUrl!);
-    url.search = url.hash = url.username = url.password = "";
-    targetArgs = `--server ${quoteShellArgument(url.href)}`;
+    const target = tracking.target;
+    let targetArgs: string;
+    if (target.profileName) {
+      targetArgs = `--profile ${quoteShellArgument(target.profileName)}`;
+    } else {
+      const url = new URL(target.serverUrl!);
+      url.search = url.hash = url.username = url.password = "";
+      targetArgs = `--server ${quoteShellArgument(url.href)}`;
+    }
+    const transportArgs = [target.insecure && "--insecure", target.allowInsecureHttp && "--allow-insecure-http"]
+      .filter(Boolean).join(" ");
+    watch = ["ad runs watch", targetArgs, transportArgs, `--request-id ${quoteShellArgument(requestId)}`]
+      .filter(Boolean).join(" ");
+    auth = target.token ? " Use the same authentication settings." : "";
+    where = "target";
   }
-  const transportArgs = [target.insecure && "--insecure", target.allowInsecureHttp && "--allow-insecure-http"]
-    .filter(Boolean).join(" ");
-  const watch = ["ad runs watch", targetArgs, transportArgs, `--request-id ${quoteShellArgument(requestId)}`]
-    .filter(Boolean).join(" ");
-  const auth = target.token ? " Use the same authentication settings." : "";
-  const hint = `Tip: Check the run on the same target with \`${watch}\`.${auth} Do not retry while the result is unknown.`;
+  const hint = `Tip: Check the run on the same ${where} with \`${watch}\`.${auth} Do not retry while the result is unknown.`;
   return { ...result, error: { code: error.code, message: error.message, details: { ...details, hint } } };
 }
 
@@ -148,7 +179,7 @@ function createSmartRunUpstreamConnector(options: {
               }
             );
             if (!res.ok) {
-              const { error } = withRemoteRunTracking(res, requestId, target);
+              const { error } = withRunTracking(res, requestId, { kind: "remote", target });
               throw new ActionDockError(error.code as ErrorCode, error.message, error.details);
             }
             if (isUpstreamMcpPassthroughPayload(res.data)) {
@@ -413,10 +444,13 @@ async function resolveLocalExecutionScope(args: {
  * 单一职责：--text-field / --stdin-field 选项校验，不涉及输入解析、
  * 目标拓扑与环境准备。
  */
-function validateRunOptions(id: string, options: any): void {
+function validateRunOptions(id: string, options: any, context?: CliContext): void {
   if (!id) {
     throw new ArgumentError("Action ID is required for run");
   }
+
+  // 显式 --shared 与其他目标、传输与数据目录选项互斥，失败时尚未占用任何资源
+  assertSharedTargetOptions(options, context);
 
   if (options.textField !== undefined) {
     if (typeof options.textField !== "string" || options.textField.trim() === "") {
@@ -443,16 +477,19 @@ function validateRunOptions(id: string, options: any): void {
  * 阶段函数：目标拓扑解析与目标引用拼装。
  *
  * 单一职责：解析目标拓扑（本地模式拒绝 --async）并按 --package
- * 拼装目标引用，不涉及输入与环境准备。
+ * 拼装目标引用，不涉及输入与环境准备。显式 --shared 不读取默认 Profile
+ * 与目标地址环境变量，共享实例的解析在业务副作用之前单独完成。
  */
 function resolveExecutionTargetRef(
   id: string,
   options: any,
   context?: CliContext
-): { resolvedTopologyType: "local" | "remote"; targetRef: string } {
-  // 异步执行仅支持远端目标，本地模式直接拒绝
-  const resolvedTopology = resolveTargetFromOptions(options, context);
-  if (resolvedTopology.type === "local" && options.async) {
+): { resolvedTopologyType: "local" | "remote" | "shared"; targetRef: string } {
+  // 异步执行仅支持远端目标或显式共享实例，本地模式直接拒绝
+  const resolvedTopology = options.shared
+    ? ({ type: "local" } as ResolvedTarget)
+    : resolveTargetFromOptions(options, context);
+  if (resolvedTopology.type === "local" && options.async && !options.shared) {
     throw new ExecutionError(
       "Async execution requires a long-running ActionDock server.\nUse --profile, --server, or start 'ad serve'."
     );
@@ -463,7 +500,7 @@ function resolveExecutionTargetRef(
     targetRef = `${options.package}/${id}`;
   }
 
-  return { resolvedTopologyType: resolvedTopology.type, targetRef };
+  return { resolvedTopologyType: options.shared ? "shared" : resolvedTopology.type, targetRef };
 }
 
 /**
@@ -482,7 +519,10 @@ async function renderExecutionOutcome(args: {
   executionSignal: AbortSignal | undefined;
   timeoutMs: number | undefined;
   configOverrides: Record<string, JsonValue>;
-  remoteTarget?: RemoteRunTarget;
+  /** 追踪目标：远端 Profile 或显式共享实例；存在时在派发前固定 requestId */
+  tracking?: RunTracking;
+  /** 共享执行身份：随业务请求一并提交，由服务端核对来源与目标代次 */
+  sharedTarget?: SharedExecutionTarget;
   isSigintCancellation: boolean;
 }): Promise<void> {
   const {
@@ -494,23 +534,36 @@ async function renderExecutionOutcome(args: {
     executionSignal,
     timeoutMs,
     configOverrides,
-    remoteTarget,
+    tracking,
+    sharedTarget,
     isSigintCancellation,
   } = args;
   const isMachine = Boolean(options.json);
 
-  const requestId = options.requestId ?? (remoteTarget ? randomUUID() : undefined);
-  if (remoteTarget && !requestId?.trim()) {
+  const requestId = options.requestId ?? (tracking ? randomUUID() : undefined);
+  if (tracking && !requestId?.trim()) {
     throw new ArgumentError("The --request-id option requires a non-empty ID.");
   }
-  const runOptions = { signal: executionSignal, timeoutMs, config: configOverrides, requestId };
+  const runOptions: Parameters<ActionDockService["execution"]["run"]>[2] = {
+    signal: executionSignal,
+    timeoutMs,
+    config: configOverrides,
+    requestId,
+    ...(sharedTarget ? { sharedTarget } : {}),
+  };
   let effectiveTextField: string | undefined = options.textField;
   let result: ExecutionResult;
   if (options.async) {
     const ticket = await service.execution.start(targetRef, input, runOptions);
     if (ticket.status !== "failed" && ticket.runId) {
       if (isMachine) {
-        writeStdout(JSON.stringify({ ok: true, runId: ticket.runId, status: ticket.status }, null, 2), context);
+        const target = tracking?.kind === "shared"
+          ? { name: tracking.name, instanceId: tracking.instanceId, packageId: tracking.packageId }
+          : undefined;
+        writeStdout(
+          JSON.stringify({ ok: true, runId: ticket.runId, status: ticket.status, ...(target ? { target } : {}) }, null, 2),
+          context
+        );
       } else {
         writeStderr(`[${ticket.status}] runId: ${ticket.runId}`, context);
         writeStdout(ticket.runId, context);
@@ -546,8 +599,8 @@ async function renderExecutionOutcome(args: {
         result.error.code !== SERVICE_RESULT_UNKNOWN) {
       throw new SigintError();
     }
-    if (remoteTarget && requestId) {
-      result = withRemoteRunTracking(result, requestId, remoteTarget);
+    if (tracking && requestId) {
+      result = withRunTracking(result, requestId, tracking);
     }
     if (context) {
       context.exitCode = 1;
@@ -580,7 +633,7 @@ export async function executeAction(
   control?: InvocationControl
 ): Promise<void> {
   // 阶段一：选项互斥校验（失败时未占用任何资源）
-  validateRunOptions(id, options);
+  validateRunOptions(id, options, context);
 
   const effectiveControl = control ?? context?.control;
   const effectiveSignal = effectiveControl?.signal;
@@ -598,6 +651,21 @@ export async function executeAction(
   try {
     // 阶段二：目标拓扑解析（本地模式拒绝 --async）与目标引用拼装
     const { resolvedTopologyType, targetRef } = resolveExecutionTargetRef(id, options, context);
+
+    // 显式共享：目标解析、健康检查与来源核对全部先于业务副作用，且只提交一次业务请求
+    if (resolvedTopologyType === "shared") {
+      await executeSharedAction({
+        options,
+        context,
+        targetRef,
+        input: input as JsonValue,
+        timeoutMs,
+        configOverrides,
+        effectiveSignal,
+        isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
+      });
+      return;
+    }
 
     const allowInstall = isAutoInstallAllowed(options);
 
@@ -648,7 +716,7 @@ export async function executeAction(
             executionSignal,
             timeoutMs,
             configOverrides,
-            remoteTarget,
+            tracking: { kind: "remote", target: remoteTarget },
             isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
           });
         } finally {
@@ -681,7 +749,7 @@ export async function executeAction(
             executionSignal,
             timeoutMs,
             configOverrides,
-            remoteTarget: resolved.type === "remote" ? resolved : undefined,
+            tracking: resolved.type === "remote" ? { kind: "remote", target: resolved } : undefined,
             isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
           });
         },
@@ -718,6 +786,89 @@ export async function executeAction(
   }
 }
 
+/**
+ * 显式共享执行：复用或冷启动当前用户环境的 `local-shared`，核对来源身份后提交一次业务请求。
+ *
+ * - 从进入本函数起建立截止时间，等待启动、确认版本、来源核对、请求发送与同步等待共用剩余预算；
+ * - 包身份只读取注册表与清单元数据，不执行当前工程的依赖恢复与安装；
+ * - 执行、提示与追踪示例共用同一份已解析目标；鉴权失败、版本不符、断链均不改投本地或重发。
+ */
+async function executeSharedAction(args: {
+  options: any;
+  context: CliContext | undefined;
+  targetRef: string;
+  input: JsonValue;
+  timeoutMs: number | undefined;
+  configOverrides: Record<string, JsonValue>;
+  effectiveSignal: AbortSignal | undefined;
+  isSigintCancellation: boolean;
+}): Promise<void> {
+  const { options, context, targetRef } = args;
+  const deadline = createDeadline(args.timeoutMs, args.effectiveSignal);
+  try {
+    // 已登记来源先于实例解析：未注册或同 ID 异源时不冷启动服务
+    const identity = await resolveSharedPackageIdentity({
+      ref: targetRef,
+      customHome: context?.customHome,
+    });
+    const shared: ResolvedSharedTarget = await resolveSharedTargetFromOptions(options, context, "ensure", {
+      signal: deadline.signal,
+      timeoutMs: deadline.remainingMs(),
+      onProgress: (message) => {
+        if (!options.json) {
+          writeStderr(message, context);
+        }
+      },
+    });
+    assertSharedExecutionCapability({
+      record: shared.shared.record,
+      health: shared.shared.health,
+      started: shared.shared.started,
+    });
+    const sharedTarget = toSharedExecutionTarget(identity, {
+      record: shared.shared.record,
+      health: shared.shared.health,
+      started: shared.shared.started,
+    });
+    const remainingMs = deadline.remainingMs();
+    if (remainingMs !== undefined && remainingMs <= 0) {
+      throw new ActionDockError(
+        ACTION_TIMEOUT,
+        `Shared execution timed out after ${args.timeoutMs}ms before the action was submitted.`,
+        { phase: "control", packageId: identity.packageId, instanceId: shared.shared.instanceId }
+      );
+    }
+
+    await withService(
+      options,
+      context,
+      async (service) => {
+        await renderExecutionOutcome({
+          service,
+          targetRef,
+          input: args.input,
+          options,
+          context,
+          executionSignal: deadline.signal,
+          timeoutMs: remainingMs,
+          configOverrides: args.configOverrides,
+          tracking: {
+            kind: "shared",
+            name: shared.shared.name,
+            instanceId: shared.shared.instanceId,
+            packageId: identity.packageId,
+          },
+          sharedTarget,
+          isSigintCancellation: args.isSigintCancellation,
+        });
+      },
+      { resolvedTarget: shared }
+    );
+  } finally {
+    deadline.dispose();
+  }
+}
+
 const RUN_HELP_AFTER_TEXT = `
 Introspection & Guidance:
   If uncertain about an action's inputs or schemas:
@@ -748,6 +899,14 @@ Flat Input Syntax & Examples:
   Text Field Output:
     # Extract specific text field to stdout (remaining fields as JSON to stderr)
     ad run <id> --text-field content -- path="README.md"
+
+  Shared Instance (registered source packages only):
+    # Execute on the local shared instance of the current user environment; starts it when absent
+    ad run <package-id>/<action> --shared -- key=value
+    # Submit in the background, then track or cancel by run ID or request ID on the same instance
+    ad run <package-id>/<action> --shared --async --request-id job-1 -- url=https://example.org
+    ad runs watch --shared --request-id job-1
+    ad runs cancel <runId> --shared
 
   Raw Text Input from stdin:
     # Bind entire stdin content as a string to the given input field
@@ -785,7 +944,8 @@ export function registerRunCommand(program: Command, context?: CliContext): void
   applyTargetOptions(cmd)
     .option("--timeout <duration>", "Execution timeout (e.g. 30s, 5m, 500ms)")
     .option("--request-id <id>", "Idempotency request ID for deduplication (generated by default for remote runs)")
-    .option("--async", "Execute asynchronously in background (requires remote server or profile)")
+    .option("--async", "Execute asynchronously in background (requires remote server, profile, or --shared)")
+    .option("--shared", "Execute on the local shared instance 'local-shared' of the current user environment (starts it when absent)")
     .option("--data-dir <path>", "Custom database directory")
     .option("--json", "Output as JSON")
     .option("--text-field <field>", "Extract and output a specific top-level string field as raw text")

@@ -17,86 +17,17 @@ import type { CliContext } from "../../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
-  remoteTargetSuffix,
+  resolvedTargetSuffix,
   withService,
 } from "../../utils";
 import {
   collectRepeatableOption,
+  createDeadline,
   normalizeRequestIds,
   parsePositiveDuration,
   resolveLocalRunScope,
+  type CommandDeadline,
 } from "./shared";
-
-/**
- * watch 阶段信号预算管理结果：统一承载截止时间、超时取消控制器
- * 与合并外部取消后的读取信号。
- */
-interface WatchDeadline {
-  /** 绝对截止时间戳（毫秒）；未设置超时时为 undefined */
-  readonly deadline: number | undefined;
-  /** 截止到达时触发的取消控制器；未设置超时时为 undefined */
-  readonly timeoutController: AbortController | undefined;
-  /** 合并外部取消与超时取消后的读取信号 */
-  readonly readSignal: AbortSignal | undefined;
-  /** 截止时间剩余毫秒（已钳位到 0）；未设置超时时为 undefined */
-  remainingMs(): number | undefined;
-  /** 释放内部计时器（幂等） */
-  dispose(): void;
-}
-
-/**
- * 创建 watch 总超时预算：在 timeoutMs 到期时触发超时取消信号，
- * 并与外部取消信号合并为读取信号。
- *
- * 信号合并规则与原内联实现一致：
- * - 外部信号与超时信号同时存在时合并为 AbortSignal.any；
- * - 仅存在其一时直接透传该信号；
- * - 均不存在时为 undefined。
- *
- * @param timeoutMs 总超时预算（毫秒）；undefined 表示不设总超时
- * @param externalSignal 外部取消信号（如交互控制器的取消信号）
- * @returns 统一的截止时间与信号预算管理句柄
- */
-function createWatchDeadline(
-  timeoutMs: number | undefined,
-  externalSignal: AbortSignal | undefined
-): WatchDeadline {
-  if (timeoutMs === undefined) {
-    return {
-      deadline: undefined,
-      timeoutController: undefined,
-      readSignal: externalSignal,
-      remainingMs: () => undefined,
-      dispose: () => {},
-    };
-  }
-
-  const startedAt = Date.now();
-  const deadline = startedAt + timeoutMs;
-  const timeoutController = new AbortController();
-  const timer = setTimeout(() => {
-    timeoutController.abort();
-  }, Math.max(0, deadline - startedAt));
-  if (timer.unref) timer.unref();
-
-  const readSignal =
-    externalSignal && timeoutController
-      ? AbortSignal.any([externalSignal, timeoutController.signal])
-      : externalSignal ?? timeoutController.signal;
-
-  let disposed = false;
-  return {
-    deadline,
-    timeoutController,
-    readSignal,
-    remainingMs: () => Math.max(0, deadline - Date.now()),
-    dispose: () => {
-      if (disposed) return;
-      disposed = true;
-      clearTimeout(timer);
-    },
-  };
-}
 
 /**
  * 解析 --request-id 至 runId 映射。
@@ -112,7 +43,7 @@ async function resolveWatchRequestIds(
     resolveTimeoutMs: number;
     resolveTimeoutRaw: string;
     commandStartedAt: number;
-    deadline: WatchDeadline;
+    deadline: CommandDeadline;
     normalizedPackageId: string | undefined;
     whereDescription: string;
   }
@@ -133,7 +64,7 @@ async function resolveWatchRequestIds(
     intervalMs: args.intervalMs,
     resolveTimeoutMs: remainingResolveBudgetMs,
     deadline: resolveDeadline,
-    signal: args.deadline.readSignal,
+    signal: args.deadline.signal,
   });
 
   // 查询返回后再次校验截止时间
@@ -301,6 +232,7 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
     .option("--timeout <duration>", "Overall wait limit (e.g. 30s, 5m, 500ms); exits with current statuses on expiry")
     .option("--interval <duration>", "Polling interval (e.g. 500ms, 30s)", "2s")
     .option("--follow", "Stream logs and progress to stderr for runs on a remote server")
+    .option("--shared", "Wait for runs on the existing local shared instance (never starts or upgrades it)")
     .option("-q, --quiet", "Suppress periodic waiting progress lines")
     .option("--data-dir <path>", "Custom database storage directory")
     .option("--json", "Output as JSON")
@@ -330,7 +262,7 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
       const externalSignal = effectiveControl?.signal;
 
       // 绑定统一超时与外部取消信号至读取取消控制器
-      const overallDeadline = createWatchDeadline(timeoutMs, externalSignal);
+      const overallDeadline = createDeadline(timeoutMs, externalSignal);
 
       let localScope: ReturnType<typeof resolveLocalRunScope> | undefined;
       const getLocalScope = () => {
@@ -380,7 +312,7 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
               service,
               sources,
               normalizedPackageId,
-              overallDeadline.readSignal,
+              overallDeadline.signal,
               whereDescription,
               options.follow === true
             );
@@ -403,12 +335,13 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
               aggregation,
               options,
               context,
-              resolved.type === "remote" ? remoteTargetSuffix(resolved) : undefined
+              resolved.type === "remote" ? resolvedTargetSuffix(resolved) : undefined
             );
           },
           {
             localRoot: () => getLocalScope().targetPackageRoot,
             scanLinkedPackages: !options.package,
+            sharedSignal: overallDeadline.signal,
           }
         );
       } finally {

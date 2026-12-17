@@ -13,12 +13,15 @@ import type { CliContext } from "../../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
-  remoteTargetSuffix,
+  resolvedTargetSuffix,
   resolveFallbackStrategy,
   resolveIntent,
   withService,
 } from "../../utils";
 import { collectRepeatableOption, normalizeRequestIds, resolveLocalRunScope } from "./shared";
+
+/** 远端与共享目标不解析本机包作用域。 */
+const NO_LOCAL_SCOPE = { targetPackageRoot: undefined as string | undefined, projConfig: null };
 
 /**
  * 注册 runs list 子命令：按多维过滤条件列出执行历史记录。
@@ -35,6 +38,7 @@ export function registerRunsListCommand(runsCmd: Command, context?: CliContext):
       .command("list [patterns...]")
       .description("List recent execution records")
       .option("-P, --package <id>", "Target package ID or path")
+      .option("--shared", "List runs on the existing local shared instance (never starts or upgrades it)")
       .option("-i, --intent <pattern>", "Regex or fuzzy intent filter; falls back to full list when no match")
       .option("-a, --action <actionId>", "Filter by action ID")
       .option("--channel <channel>", "Filter by run origin channel (e.g. http, mcp)")
@@ -60,13 +64,14 @@ export function registerRunsListCommand(runsCmd: Command, context?: CliContext):
       const limit = Number.parseInt(options.limit, 10) || 20;
       const offset = Number.parseInt(options.offset, 10) || 0;
       const requestIds = normalizeRequestIds(options.requestId);
-      const scope = resolveLocalRunScope(options.package);
 
       // 通过 Service 门面统一访问
       await withService(
         options,
         context,
         async (service, resolved) => {
+          // 远端与显式共享目标不查本机包；-P 仅作为远端查询的包过滤条件
+          const scope = resolved.type === "local" ? resolveLocalRunScope(options.package) : NO_LOCAL_SCOPE;
           const filterQuery = {
             packageId: options.package,
             actionId: options.action,
@@ -125,7 +130,7 @@ export function registerRunsListCommand(runsCmd: Command, context?: CliContext):
             humanFormatter: () => {
               let title = "Execution Runs";
               if (resolved.type === "remote") {
-                title = `Execution Runs ${remoteTargetSuffix(resolved)}`;
+                title = `Execution Runs ${resolvedTargetSuffix(resolved)}`;
               } else if (scope.projConfig) {
                 title = `Execution Runs in ${scope.projConfig.name} (${scope.projConfig.id})`;
               } else {
@@ -147,7 +152,8 @@ export function registerRunsListCommand(runsCmd: Command, context?: CliContext):
             context,
           });
         },
-        { localRoot: scope.targetPackageRoot, scanLinkedPackages: true }
+        // localRoot 仅在 local 分支求值，远端与共享目标不触发本机包寻址
+        { localRoot: () => resolveLocalRunScope(options.package).targetPackageRoot, scanLinkedPackages: true }
       );
     });
 }
