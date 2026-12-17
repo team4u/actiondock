@@ -55,6 +55,30 @@ export interface ConfigItemDefinition {
 }
 
 /**
+ * Action 执行策略枚举（第三版清单起可用）。
+ *
+ * - direct：本地命令默认前台执行；
+ * - prefer：优先复用已在线的兼容共享实例，确认缺席才前台执行；
+ * - required：必须由具备共享执行能力的宿主承载，任何入口都不得改投本地。
+ */
+export type ActionExecutionPolicy = "direct" | "prefer" | "required";
+
+/**
+ * 有效执行策略的来源：动作声明、包声明或缺省值。
+ */
+export type ActionExecutionPolicySource = "action" | "package" | "default";
+
+/**
+ * 求值后的有效执行策略及其来源。
+ */
+export interface EffectiveExecutionPolicy {
+  /** 有效执行策略 */
+  execution: ActionExecutionPolicy;
+  /** 有效策略的来源 */
+  source: ActionExecutionPolicySource;
+}
+
+/**
  * 单个 Action 在 actiondock.json 清单中的声明项。
  */
 export interface ActionManifestEntry {
@@ -62,6 +86,8 @@ export interface ActionManifestEntry {
   entry: string;
   /** Action 功能描述 */
   description?: string;
+  /** 动作级执行策略声明，覆盖包级 execution（仅 schemaVersion 3 可用） */
+  execution?: ActionExecutionPolicy;
   /** 输入参数模式规范 */
   inputSchema?: Record<string, unknown> | boolean;
   /** 输出结果模式规范 */
@@ -94,7 +120,7 @@ export interface PlaybookManifestEntry {
 export interface ActionDockManifest {
   /** JSON Schema 声明 URL */
   $schema?: string;
-  /** 清单规范版本号（默认 2） */
+  /** 清单规范版本号（默认 2；第三版起支持 execution 声明） */
   schemaVersion?: number;
   /** 项目全局唯一逻辑 ID（例如 "team4u.github-tools"） */
   id: string;
@@ -104,6 +130,8 @@ export interface ActionDockManifest {
   version?: string;
   /** 项目描述信息 */
   description?: string;
+  /** 包级默认执行策略，作为包内动作的缺省值（仅 schemaVersion 3 可用） */
+  execution?: ActionExecutionPolicy;
   /** 声明的项目依赖配置项清单 */
   config?: Record<string, ConfigItemDefinition>;
   /** 声明的 Actions 集合（唯一事实源） */

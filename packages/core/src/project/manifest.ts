@@ -1,7 +1,10 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import type { ActionDockManifest } from "./types";
+import type {
+  ActionDockManifest,
+  EffectiveExecutionPolicy,
+} from "./types";
 import { writeJsonAtomicSync } from "../storage/atomic-json";
 import { assertValidConfigDeclarations, validateConfigDeclarations } from "./config-declarations";
 import { isPathOutsideBoundary, PACKAGE_ID_REGEX } from "../utils";
@@ -18,6 +21,123 @@ export const MANIFEST_FILE_NAME = "actiondock.json";
 
 export const ACTION_ID_REGEX = /^[a-z0-9][a-z0-9._-]*$/;
 export const PLAYBOOK_ID_REGEX = /^[a-z0-9][a-z0-9._-]*$/;
+
+/** 执行策略声明自第三版清单起可用 */
+export const EXECUTION_SCHEMA_VERSION = 3;
+
+/** 当前运行时支持的最高清单规范版本 */
+export const MAX_MANIFEST_SCHEMA_VERSION = 3;
+
+/** 执行策略枚举的合法取值（顺序即展示顺序） */
+export const ACTION_EXECUTION_POLICIES = ["direct", "prefer", "required"] as const;
+
+/**
+ * 清单规范版本合法性检查（读取与 validate 共用）。
+ * 返回首个错误消息，合法或未声明时返回 undefined。
+ */
+function checkSchemaVersion(schemaVersion: unknown): string | undefined {
+  if (schemaVersion === undefined) {
+    return undefined;
+  }
+  if (
+    typeof schemaVersion !== "number" ||
+    schemaVersion < 1 ||
+    schemaVersion > MAX_MANIFEST_SCHEMA_VERSION
+  ) {
+    return `Unsupported manifest schemaVersion: received '${String(
+      schemaVersion
+    )}', supported versions are 1 to ${MAX_MANIFEST_SCHEMA_VERSION}`;
+  }
+  return undefined;
+}
+
+/**
+ * 单个执行策略声明的合法性检查：类型、枚举取值与所属清单版本。
+ * 返回带字段路径的错误消息，合法或未声明时返回 undefined。
+ */
+function checkExecutionDeclaration(
+  value: unknown,
+  schemaVersion: unknown,
+  fieldPath: string
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string" || !(ACTION_EXECUTION_POLICIES as readonly string[]).includes(value)) {
+    const expected = ACTION_EXECUTION_POLICIES.map((p) => `'${p}'`).join(", ");
+    return `Manifest '${fieldPath}' must be one of ${expected} (received '${String(value)}')`;
+  }
+  if (schemaVersion !== EXECUTION_SCHEMA_VERSION) {
+    return `Manifest '${fieldPath}' requires schemaVersion ${EXECUTION_SCHEMA_VERSION} (received '${String(
+      schemaVersion
+    )}')`;
+  }
+  return undefined;
+}
+
+/**
+ * 校验包级与动作级 execution 声明（读取与 validate 共用的单一检查）。
+ * 旧版清单（含未声明版本）携带新字段、非法枚举、空值或错误类型均报错并定位到字段路径。
+ */
+export function validateExecutionDeclarations(manifest: unknown): string[] {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return [];
+  }
+  const m = manifest as Record<string, unknown>;
+  const errors: string[] = [];
+  const rootError = checkExecutionDeclaration(m.execution, m.schemaVersion, "execution");
+  if (rootError) {
+    errors.push(rootError);
+  }
+  const actions = m.actions;
+  if (actions && typeof actions === "object" && !Array.isArray(actions)) {
+    for (const [actionId, entry] of Object.entries(actions as Record<string, unknown>)) {
+      if (!entry || typeof entry !== "object") {
+        continue;
+      }
+      const actionError = checkExecutionDeclaration(
+        (entry as Record<string, unknown>).execution,
+        m.schemaVersion,
+        `actions.${actionId}.execution`
+      );
+      if (actionError) {
+        errors.push(actionError);
+      }
+    }
+  }
+  return errors;
+}
+
+/**
+ * 有效执行策略的单一求值函数：依次取动作声明、包声明、direct。
+ *
+ * 读取、验证、目录快照、describe、执行与导出全部共用本函数。
+ * 遇到非法声明抛出 MANIFEST_INVALID 并定位到字段路径，严禁静默回落为 direct；
+ * 调用方应先用 loadManifest 或 validateManifest 完成整单校验。
+ */
+export function resolveExecutionPolicy(
+  manifest: Pick<ActionDockManifest, "schemaVersion" | "execution" | "actions"> | null | undefined,
+  actionId: string
+): EffectiveExecutionPolicy {
+  const schemaVersion = manifest?.schemaVersion;
+  const rootError = checkExecutionDeclaration(manifest?.execution, schemaVersion, "execution");
+  if (rootError) {
+    throw new ActionDockError(MANIFEST_INVALID, rootError);
+  }
+  const entry = manifest?.actions?.[actionId];
+  const declared = entry && typeof entry === "object" ? entry.execution : undefined;
+  const actionError = checkExecutionDeclaration(declared, schemaVersion, `actions.${actionId}.execution`);
+  if (actionError) {
+    throw new ActionDockError(MANIFEST_INVALID, actionError);
+  }
+  if (declared !== undefined) {
+    return { execution: declared, source: "action" };
+  }
+  if (manifest?.execution !== undefined) {
+    return { execution: manifest.execution, source: "package" };
+  }
+  return { execution: "direct", source: "default" };
+}
 
 /**
  * 读取并解析项目的声明式清单文件（actiondock.json 为唯一事实源）。
@@ -82,13 +202,19 @@ function parseManifestContent(raw: string, filePath: string, projectRoot: string
     );
   }
 
-  if (
-    parsed.schemaVersion !== undefined &&
-    (typeof parsed.schemaVersion !== "number" || parsed.schemaVersion < 1 || parsed.schemaVersion > 2)
-  ) {
+  const schemaVersionError = checkSchemaVersion(parsed.schemaVersion);
+  if (schemaVersionError) {
     throw new ActionDockError(
       UNSUPPORTED_MANIFEST_SCHEMA,
-      `Unsupported manifest schemaVersion in ${filePath}: received '${parsed.schemaVersion}', expected 2`
+      `${schemaVersionError} in manifest at ${filePath}`
+    );
+  }
+
+  const executionErrors = validateExecutionDeclarations(parsed);
+  if (executionErrors.length > 0) {
+    throw new ActionDockError(
+      MANIFEST_INVALID,
+      `Invalid manifest in ${filePath}: ${executionErrors.join("; ")}`
     );
   }
 
@@ -240,12 +366,12 @@ export function validateManifest(
   const m = manifest as ActionDockManifest;
   const errors: string[] = [];
 
-  if (
-    m.schemaVersion !== undefined &&
-    (typeof m.schemaVersion !== "number" || m.schemaVersion < 1 || m.schemaVersion > 2)
-  ) {
-    errors.push(`Manifest 'schemaVersion' must be 1 or 2 (received '${m.schemaVersion}')`);
+  const schemaVersionError = checkSchemaVersion(m.schemaVersion);
+  if (schemaVersionError) {
+    errors.push(schemaVersionError);
   }
+
+  errors.push(...validateExecutionDeclarations(m));
 
   if (m.id !== undefined) {
     if (typeof m.id !== "string" || !PACKAGE_ID_REGEX.test(m.id)) {
