@@ -86,6 +86,7 @@ ActionDock 文档中心采用紧凑的六大模块设计：
 
 - [消费与接入总览](consumer/overview.md)：四大选型入口（Agent Skill、MCP 服务、独立 Node/HTTP 微服务、工程依赖）与接入指南。
 - [Agent Skill 使用指南](consumer/use-as-skill.md)：通过技能管理器一键安装、智能体装载路径与规程调用规范。
+- [共享执行与任务追踪](consumer/shared-execution.md)：显式 `ad run --shared`、`ad runs --shared` 追踪、执行策略声明、按包加载与升级。
 - [开发工具 MCP 接入](consumer/use-as-mcp.md)：作为 MCP STDIO 服务直连 Cursor、Windsurf 与 Claude Code 等集成开发环境。
 - [Node 交付产物运行](consumer/standalone-run.md)：自包含 Node.js 目录交付产物运行与离线依赖支持。
 - [HTTP 微服务与 API 调度](consumer/http-service.md)：启动持久微服务、令牌鉴权与 RESTful 同步/异步任务调度。

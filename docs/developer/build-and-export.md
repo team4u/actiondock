@@ -187,6 +187,16 @@ Node 目录型 Skill 将启动胶水层 `entry.mjs` 与裁剪后的源码输出�
   ad export skill -P team4u.github-tools --playbook review-pr --out ~/.claude/skills/review-pr
   ```
 
+### 执行策略在导出链路的保留与拒绝
+
+源码包在 `actiondock.json` 声明 `execution` 执行策略（仅 `schemaVersion: 3`）后，规划、裁剪、导出与打包共享同一求值：有效值依次取动作声明、包声明、`direct`。字段规范见 [actiondock.json 清单规范](../reference/schema.md#执行策略声明-execution)。
+
+- 源码型导出、复合套件导出与 `ad pack` 保留原声明：第三版清单与包级、动作级 `execution` 原样写入产物，重新读取产物后逐动作求值与源一致。裁剪只保留最终选中动作的声明；旧版清单维持原版本，不升级到第三版，第三版也不降级。npm 打包产物不为第三版清单写 `$schema` 地址，第二版保持原地址。
+- 复合套件逐包核对：各子包按自身清单求值，外部链接包的动作按其所属包的清单版本与包级声明求值，不继承主包默认值。
+- 单次执行交付拒绝承载 `required` 动作：`ad build`、`ad export skill --mode node` 与 `--standalone` 在创建任何产物前抛出 `CAPABILITY_UNAVAILABLE`，`details.phase` 为 `build`，`delivery` 标明交付形态，`actions` 列出动作、声明位置与调用链（如 `click -> open`），`hint` 指引改用源码型技能或 `ad run <action> --shared`。显式绑定到远端的 `required` 依赖不在本地闭包内，不受影响。`prefer` 动作允许单次交付，产物清单与宿主入口原样携带第三版声明，在该入口进程内直接执行，业务结果一致。
+- 说明书按最终选中动作生成：仅当选中动作包含 `prefer` 或 `required` 时，主说明输出「执行要求」，动作目录逐项标注非缺省策略，运行参考追加「共享执行排查」（`ad serve ps`、`ad serve status`、`ad serve logs`、`ad doctor` 与旧版不支持、能力缺失、包冲突的处理）。被裁掉的动作不保留指引，单次执行模板只说明 `prefer` 在进程内执行。说明书不要求每次调用前运行 `ps`、`doctor` 或 `restart`，也不引导停止共享实例或自动重放。
+- 清单声明非法时，规划器原样透出 `MANIFEST_INVALID` 或 `UNSUPPORTED_MANIFEST_SCHEMA`，不包装成其他错误码。
+
 ### 自定义技能说明书（SKILL.custom.md）
 
 单包导出与复合套件导出默认依据清单与规程生成 `SKILL.md`。

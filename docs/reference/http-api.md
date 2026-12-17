@@ -68,7 +68,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 ### 系统健康探针 (`GET /api/v2/health`)
 
-用于检查服务存活。`GET /health` 在纯 MCP 模式下也可用。健康响应的 `capabilities.rest` 和 `capabilities.mcp` 表示当前视图的协议入口是否开放。
+用于检查服务存活。`GET /health` 在纯 MCP 模式下也可用。健康响应的 `capabilities.rest` 和 `capabilities.mcp` 表示当前视图的协议入口是否开放。`capabilities.sharedExecution` 表示服务具备共享执行目标的完整校验入口，首版取值为数字 `1`，仅在以 `--shared` 启动、使用默认数据目录且热换代未关闭的回环共享服务上发布。`ad run --shared` 只以该字段的精确等级 `1` 放行业务请求，缺失或未知等级在发送前以 `PROTOCOL_UNSUPPORTED` 拒绝，不按版本大小推断。
 
 - 请求方式：`GET`
 - 鉴权说明：服务端配置令牌时需要通过鉴权校验。未配置令牌时可公开访问。
@@ -82,7 +82,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     "instanceId": "8f2a9c10-...",
     "timestamp": "2026-09-12T10:00:00.000Z",
     "uptime": 3600.5,
-    "capabilities": { "rest": true, "mcp": true }
+    "capabilities": { "rest": true, "mcp": true, "sharedExecution": 1 }
   }
   ```
   配置实例标识时返回 `instanceId`，供本机共享服务发现流程结合 `PID` 做防复用验活（若服务端启动时开启了 `--expose-debug-info`，响应中额外包含 `projectRoot` 字段）。
@@ -95,7 +95,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 本机控制面供 `ad serve status`、`ad serve reload`、`ad serve restart`、`ad serve stop` 与 `ad upstream sync` 使用。
 
-- 状态查询使用 `GET /_control/status`，返回实例、服务版本、运行状态、任务与连接数及重载诊断。
+- 状态查询使用 `GET /_control/status`，返回实例、服务版本、运行状态、任务与连接数及重载诊断。共享服务另含 `pendingPackages`（已登记但尚未首次加载的按需加载包）、`sharedExecution`（发布时的共享执行能力等级）与 `reloadFailures`（按包的换代诊断）。
 - 支持重启的服务在健康响应中提供 `restart.automatic`。该值为 `true` 时允许新版共享桥接申请自动切换。
 - 重启使用 `POST /_control/restart`。请求体包含当前 `instanceId`、目标 `expectedVersion` 和可选的 `automatic`。返回 202、替换实例的 `instanceId` 和 `deferred`，表示重启已受理。控制客户端通过注册表及新版实例的 `/health` 和 `/ready` 确认重启完成。
 - 请求方式：`POST /_control/reload`（触发热换代与外部上游刷新）与 `POST /_control/stop`（触发优雅排空停机）。
@@ -278,9 +278,24 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     },
     "execution": {
       "timeoutMs": 10000
+    },
+    "sharedTarget": {
+      "instanceId": "8f2a9c10-...",
+      "packageId": "sample",
+      "version": "1.0.0",
+      "manifestDigest": "sha256-...",
+      "sourceDigest": "sha256-..."
     }
   }
   ```
+- 共享执行目标（`sharedTarget`，可选）：由 `ad run --shared` 经 `connectActionDock().execution.run` 原样放入请求体顶层，字段由核心包统一定义。`instanceId` 为目标实例，`packageId` 必须与请求的包标识一致，`version` 为清单版本（缺省按 `0.1.0`），`manifestDigest` 为清单摘要，`sourceDigest` 对规范化真实包根路径计算，仅用于同机来源比对。请求不传明文路径，不把摘要当作授权凭据。服务端先按令牌、视图及动作白名单鉴权，再校验目标与字段，并在同一次宿主调度中完成定向刷新、代次固定与受理。请求对象不能改变包来源、执行策略或授权。普通调用不附带该字段。
+- 共享路径拒绝（均在业务执行前，`details.phase` 为 `control` 或 `load`，含 `packageId` 与 `hint`）：
+  - `501 PROTOCOL_UNSUPPORTED`：服务未装配共享校验入口、请求来自非回环连接。
+  - `400 INVALID_ARGUMENT`：`sharedTarget` 字段非法或含附加字段，或 `packageId` 与动作引用不符。
+  - `404 PACKAGE_NOT_FOUND`：包未登记。
+  - `409 PACKAGE_ID_CONFLICT`：登记来源摘要不同；`409 ACTION_PACKAGE_VERSION_CONFLICT`：刷新后版本或摘要仍不符，`details` 含 `requested` 与 `loaded`。
+  - `409 DEPENDENCIES_NOT_READY` 与 `PROJECT_RECOVERY_REQUIRED`：依赖或事务未就绪，不安装；`500 ACTION_LOAD_FAILED`：首次加载预检失败。
+  - `503 SERVICE_CLOSED`：实例已替换、排空或关停。
 - 响应状态码与响应体：
   - 执行成功（200 OK）：
     ```json
@@ -316,7 +331,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 - 请求端点：
   - 简短模式：`POST /api/v2/actions/:actionId/start`
   - 多包模式：`POST /api/v2/packages/:packageId/actions/:actionId/start`
-- 请求体与请求头参数与同步模式完全一致。
+- 请求体与请求头参数与同步模式完全一致，`sharedTarget` 的语义与拒绝码也相同；受理后由服务独立管理任务，客户端退出不取消任务。
 - 白名单约束：与同步模式一致。服务端拦截未列入白名单的请求，分别返回 403 与 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`。
 - 响应状态码：202 Accepted
 - 响应数据结构：

@@ -473,7 +473,7 @@ describe("清单执行策略规划与导出契约", () => {
     assert.ok(skillMd.includes("本目录为单次执行入口：`prefer` 动作在当前进程内直接执行，不复用共享服务"));
     assert.strictEqual(skillMd.includes("`required` 动作必须由具备共享执行能力的宿主执行"), false);
     const reference = readFileSync(join(exportRes.skillDir, RUNTIME_REFERENCE_REL_PATH), "utf-8");
-    assert.ok(reference.includes("`prefer` 动作经 `ad run` 调用时"));
+    assert.ok(reference.includes("`prefer` 动作显式追加 `--shared` 调用时"));
     assert.strictEqual(reference.includes("`required` 动作首次启动失败"), false);
   });
 
@@ -722,7 +722,9 @@ describe("技能模板按最终选中动作生成执行指引", () => {
     );
     assert.ok(md.includes("本目录为单次执行入口：`prefer` 动作在当前进程内直接执行"));
     assert.strictEqual(md.includes("ad runs watch --shared"), false);
-    assert.strictEqual(md.includes("--shared"), false);
+    assert.strictEqual(md.includes("ad serve"), false);
+    // 单次入口不承载 required；指引复用时须显式 --shared，不暗示隐式路由
+    assert.ok(md.includes("通过 `ad run <action-id> --shared` 调用"));
     assert.ok(md.includes("执行策略: 优先复用兼容的共享实例，确认缺席才前台执行（prefer）"));
   });
 
@@ -737,15 +739,18 @@ describe("技能模板按最终选中动作生成执行指引", () => {
 
     const preferOnly = renderRuntimeReferenceContent({ ...base, executionPolicies: { prefer: true, required: false } });
     assert.ok(preferOnly.includes("## 共享执行排查"));
-    assert.ok(preferOnly.includes("`prefer` 动作经 `ad run` 调用时"));
+    assert.ok(preferOnly.includes("`prefer` 动作显式追加 `--shared` 调用时"));
     assert.strictEqual(preferOnly.includes("`required` 动作首次启动失败"), false);
     assert.ok(preferOnly.includes("禁止为清理本次任务而停止共享实例"));
 
     const requiredOnly = renderRuntimeReferenceContent({ ...base, executionPolicies: { prefer: false, required: true } });
     assert.ok(requiredOnly.includes("`required` 动作首次启动失败"));
+    assert.ok(requiredOnly.includes("PACKAGE_NOT_FOUND"));
+    assert.ok(requiredOnly.includes("DEPENDENCIES_NOT_READY"));
     assert.ok(requiredOnly.includes("UNSUPPORTED_MANIFEST_SCHEMA"));
     assert.ok(requiredOnly.includes("PACKAGE_ID_CONFLICT"));
-    assert.strictEqual(requiredOnly.includes("`prefer` 动作经"), false);
+    assert.ok(requiredOnly.includes("ACTION_PACKAGE_VERSION_CONFLICT"));
+    assert.strictEqual(requiredOnly.includes("`prefer` 动作"), false);
   });
 
   it("复合模板按子包动作标注执行策略", () => {

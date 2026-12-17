@@ -24,6 +24,7 @@
 - **消费接入指南**
   - [消费与接入总览](/consumer/overview.md)
   - [Agent Skill 使用指南](/consumer/use-as-skill.md)
+  - [共享执行与任务追踪](/consumer/shared-execution.md)
   - [开发工具 MCP 接入](/consumer/use-as-mcp.md)
   - [Node 交付产物运行](/consumer/standalone-run.md)
   - [HTTP 微服务与 API 调度](/consumer/http-service.md)

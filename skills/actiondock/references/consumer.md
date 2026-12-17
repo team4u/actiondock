@@ -91,6 +91,22 @@ npx skills remove <skill-name>
 
 ---
 
+## 技能包含共享执行动作时
+
+导出的 `SKILL.md` 只在最终选中动作包含 `prefer` 或 `required` 时输出「执行要求」，动作目录对非缺省策略逐项标注。智能体按下列规则调度，不自行维护端口、令牌或启停脚本：
+
+- 契约查验先行：`ad describe <pkg>/<action>` 的 `Execution` 行给出有效策略与来源（动作声明、包声明或默认）。`direct` 前台执行即可。
+- `prefer` 动作正常调用即可：存在兼容的共享实例时复用，确认没有实例时在前台执行，业务结果一致；需要异步提交时显式追加 `--shared`。服务状态不明或拒绝访问时明确报错，不改投本地，按 [shared-execution.md](shared-execution.md) 排查。
+- `required` 动作通过 `ad run <pkg>/<action> --shared` 由共享服务执行。初次接入时完成注册链接与依赖准备：`ad link "<skill_root>"`，再在技能目录内按项目锁文件安装生产依赖（如 `npm install --omit=dev`）。未登记时按提示登记，不要把当前目录自动登记。
+- 异步提交：`ad run <pkg>/<action> --shared --async --request-id <id>` 返回票据后，用 `ad runs watch --shared --request-id <id>` 跟踪，`ad runs cancel <runId> --shared` 取消。查询与取消只连接已有实例，不启动、不升级、不重发。
+- 结果未知：返回 `SERVICE_RESULT_UNKNOWN` 时先用原请求标识查询并核实业务状态，禁止重发或本地补跑。实例已退出时，持久化历史可用 `ad runs show <runId> --profile local -P <package-id>` 读取。
+- 缺依赖：共享路径不安装依赖、不修改源码目录，报 `DEPENDENCIES_NOT_READY` 时在技能目录内修复后重试。技能升级不触发全局 npm 安装。
+- 登记范围：优先登记单个技能目录；只在工作区全部可信时执行 `ad link <dir> --workspace`。登记不等于可见，共享视图未授权时返回 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`，修正授权属于服务配置。
+- 实例由宿主管理：`SKILL.md` 不要求每次调用前运行 `ad serve ps`、`ad doctor` 或 `ad serve restart`。单个技能只释放自己创建的资源，禁止为清理本次任务而停止共享实例。
+- 单次执行交付（Node 目录型）不承载 `required` 动作：`ad build` 与 `ad export skill --mode node` 在创建产物前拒绝并指引改用源码型技能或共享服务；`prefer` 动作在该交付内直接于进程内执行，业务结果一致。
+
+---
+
 ## 外部 MCP 统一接管与前台调用边界
 
 当本机或团队需要统一管理多个外部 Streamable HTTP 或 STDIO MCP 服务时，可通过 `ad upstream` 将其接管为 `mcp.<name>` 虚拟包，集中完成凭据加密、工具裁剪与审计：
@@ -98,7 +114,7 @@ npx skills remove <skill-name>
 - **配置与快照分离**：用户维护的声明式配置位于 `~/.actiondock/upstreams.json`（兼容标准 `mcpServers` 结构，不存同步状态与明文密钥）；机器同步的工具元数据缓存位于 `~/.actiondock/upstream-snapshots/<name>.json`。
 - **一键导入与凭据加密**：可通过 `ad upstream import ./mcp.json --dry-run` 预览主流客户端配置导入计划，正式导入时自动剥离明文密钥并迁入 `mcp.<name>` 加密数据库；日常也可通过 `ad upstream add` 登记并配合 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 录入密钥。凭据更新后，连接池按凭据摘要自动退役旧连接并重连，无需重启服务。
 - **离线自省与安全默认**：`ad list`、`ad describe mcp.<name>/<tool>` 与 `ad config list -P mcp.<name>` 基于静态快照离线运行，不会拉起子进程或发起网络请求。HTTP 上游默认阻断非回环明文传输（`INSECURE_TRANSPORT`），STDIO 上游仅传递最小基础环境变量与显式声明环境，`allowBridge` 默认仅放行 `["progress"]`。
-- **前台零守护进程承诺**：执行 `ad run` 时，本地源码包始终在当前进程原地直跑，绝不隐式拉起后台守护进程；若直接调用 `mcp.<name>/<tool>` 或本地 Skill 内部 `ctx.actions.invoke("mcp.*")`，命令行会优先探测已在线的 `local-shared` 并顺路复用其热连接池，未在线则在当前进程内直连外部上游并在退出时干净关闭。
+- **前台零守护进程承诺**：执行 `ad run` 时，本地源码包始终在当前进程原地直跑，绝不隐式拉起后台守护进程；若直接调用 `mcp.<name>/<tool>` 或本地 Skill 内部 `ctx.actions.invoke("mcp.*")`，命令行会优先探测已在线的 `local-shared` 并顺路复用其热连接池，未在线则在当前进程内直连外部上游并在退出时干净关闭。该承诺的唯一显式例外是 `--shared`：调用方明确选择共享实例后，实例缺席时允许按需拉起，详见 [shared-execution.md](shared-execution.md)。
 
 ---
 
@@ -189,4 +205,5 @@ npx skills remove <skill-name>
 - **第六阶段：跨生命周期状态与执行追踪**：
   - 异步任务执行 `ad runs show <runId>` 追踪执行进度与事件流。需要中止时执行 `ad runs cancel <runId>` 取消。
   - 多条后台任务用 `ad runs watch [ids...]` 阻塞等待全部终态聚合退出。后台派工无 runId 时以 `--request-id` 反查等待。
+  - 共享实例上的任务为上述命令追加 `--shared`，只连接已有实例，不启动、不升级、不重发。`SERVICE_RESULT_UNKNOWN` 时先用 `ad runs watch --shared --request-id <id>` 查询原目标，核实后再决定是否人工重试。
   - Action 持久化状态自动跨多次执行保持，支持通过 `ad state get` 查验上下文延续。`ad state set <key> [value] [options] [-- <assignments...>]` 与配置写入共用上述输入规则。状态仍为整键替换，保留 `-a`、`-n`、`ns:key` 与 `--ttl` 规则。例如 `ad state set article -n drafts --stdin-field content -- title=草稿 tags.0=笔记 < article.md`。字段绑定只改变输入渠道，不自动加密或脱敏状态。状态读取可能显示原文，不具有配置安全视图的保护。

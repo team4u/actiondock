@@ -31,6 +31,7 @@ ActionDock 区分「默认隔离的公网或临时服务」与「本机共享聚
 - 默认隔离语义：凡未显式传入 `--shared` 的 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用；公网固定服务仅配置精确 `actionAllowlist` 并关闭默认视图与管理接口。
 - 纯 MCP 模式（`--mcp-only`）：仅保留 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 端点（根路径及 `/views/<view>/mcp*`），所有 `/api/v2/*` 路由统一返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托）。
 - 本机共享模式（`--shared`）：显式执行 `ad serve --shared`（或由默认 `ad mcp` 按需拉起）时，未指定 `--port` 则强制绑定 `127.0.0.1:0`（内核分配空闲端口），自动生成高熵随机令牌并强制关闭查询参数令牌，将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。
+- 共享执行能力与按包懒加载：未指定 `--data-dir` 且热换代未关闭时，`/health` 发布 `capabilities.sharedExecution: 1`，`ad run --shared` 以该精确等级放行业务请求，缺失时在发送前以 `PROTOCOL_UNSUPPORTED` 拒绝。共享服务先读清单、规程与授权范围构建可查询目录，启动、`ad list`、`ad describe` 与 MCP 工具发现不导入业务模块；首次获准执行时只加载目标包，并发首次调用同一目标包只初始化一个代次，首次加载失败只影响该包并保留诊断。共享路径要求依赖已就绪，缺依赖或有未恢复事务时在业务代码运行前返回 `DEPENDENCIES_NOT_READY` 或 `PROJECT_RECOVERY_REQUIRED`，不安装依赖、不修改源码目录。默认视图未缩窄授权时允许全部已加载包，缩窄后未授权的包或动作返回 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`。登记范围、共享调用命令契约与任务追踪见 [共享执行与任务追踪](shared-execution.md)。
 - 空闲自退（`--auto-idle <duration>`）：开启后，通知长流连接与在途请求、运行任务全部归零即开始计时，期间再来活动则重新计时，持续归零满宽限期后优雅退出。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时为默认 60 秒。手动执行 `ad serve --shared` 默认不开启；由默认 `ad mcp` 按需拉起的实例固定使用默认 60 秒，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例。
 - 单宿主 Worker 线程热换代（`--reload dev|version|off`）：开启 `dev`（默认 300 毫秒防抖监听源码目录）或 `version`（`--shared` 默认，REST 目录与执行入口以及 MCP 请求节流巡检版本摘要与目录增删，并监听 `upstreams.json` 与 `upstream-snapshots/`）时，主线程保持唯一 `ActionDockHost` 与 SQLite 持有者，仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads`。换代不中断监听端口、MCP 会话与外部 MCP 长连接，旧代次排空在途调用后立即终止回收内存。
 - 多目录展开与多暴露模式：`-d, --dir <path>` 支持重复传入单包或工作区目录（同时加载源码型 Skill 与普通 Action 包），路径不存在或未发现任何包时立即报错退出；`--exposure gateway|flat` 配置 `/mcp` 根路径的默认暴露模式，服务端同时开放 `/mcp/flat` 与 `/mcp/gateway`（及 `/views/<view>/mcp*`）并共享同一 `InMemoryServerEventBus`，允许不同客户端并发混用两种模式。
@@ -41,8 +42,8 @@ ActionDock 区分「默认隔离的公网或临时服务」与「本机共享聚
 ad serve ps [--json]
 # 查看服务的当前负载与重载诊断
 ad serve status [name] [--json]
-# 触发热换代与外部上游刷新（默认 local-shared）
-ad serve reload [name]
+# 触发热换代与外部上游刷新（默认 local-shared；-P 只重载目标包）
+ad serve reload [name] [-P, --package <package-id>]
 # 优雅排空并停止实例（默认 local-shared）
 ad serve stop [name]
 # 用已安装的版本替换当前命名服务
@@ -63,7 +64,7 @@ ad serve logs [name] [-n, --lines <count>]
 
 重启复用原启动参数、工作目录、环境和已绑定端口。原参数引用的配置文件会重新读取。替换进程在后台运行，使用原 `--log-file` 或默认的服务轮转日志。重启等待超时后，使用 `ad serve ps` 与 `ad serve logs <name>` 核实切换结果。旧服务缺少重启能力或由外部进程管理器托管时，通过原启动方式完成停止和重启。
 
-新版 `ad mcp` 连接按需创建的 `local-shared` 时，可以将它切换到同主版本的新版稳定 CLI。有任务时，共享实例先保持服务，待在途任务归零后切换。npm 仍负责版本安装，已有 MCP 桥接器通过正常重连流程恢复会话。
+新版 `ad mcp` 连接按需创建的 `local-shared` 时，可以将它切换到同主版本的新版稳定 CLI。有任务时，共享实例先保持服务，待在途任务归零后切换。npm 仍负责版本安装，已有 MCP 桥接器通过正常重连流程恢复会话。显式 `ad run --shared` 同样可以申请版本对齐。手动实例、跨主版本及预发布版保持人工管理；版本不同但能力齐全时允许复用，需要的新能力缺失时在发送业务请求前报错，不按版本大小推断协议支持。
 
 ### 包与动作访问白名单
 
