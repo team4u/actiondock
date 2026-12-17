@@ -14,7 +14,7 @@ import {
 import { buildProject } from "../src/build";
 import { PlannerError } from "../src/errors";
 import { exportCompositeSkill, exportSkill } from "../src/exporter";
-import { collectPersistentHostRequirements } from "../src/execution-policy";
+import { collectPersistentHostRequirements, listPersistentHostRequirements } from "../src/execution-policy";
 import { serializePlanManifest } from "../src/manifest";
 import { SelectionPlanner } from "../src/planner";
 import {
@@ -432,6 +432,129 @@ describe("清单执行策略规划与导出契约", () => {
     assert.deepStrictEqual(Object.keys(exported.actions!).sort(), ["caller", "local"]);
     assert.deepStrictEqual(exported.actions!.caller.uses, ["linked-pkg/helper"]);
     assert.strictEqual("execution" in exported.actions!.caller, false);
+  });
+
+  it("本包动作以完全限定引用出现在 uses 时按同包目标解析，不登记为外部动作", async () => {
+    writeFixturePackage(projectRoot, {
+      id: "pkg.report",
+      schemaVersion: 3,
+      actions: {
+        export: { description: "以完全限定与短引用调用本包 required 动作", uses: ["pkg.report/open", "open"] },
+        open: { description: "打开浏览器", execution: "required" },
+      },
+    });
+
+    const plan = SelectionPlanner.plan({ projectRoot });
+    assertPlanPolicies(plan, [
+      { id: "export", expected: { execution: "direct", source: "default" } },
+      { id: "open", expected: { execution: "required", source: "action" }, declared: "required" },
+    ]);
+    assert.strictEqual(plan.actions.every((a) => a.isExternal !== true), true);
+    assert.deepStrictEqual(
+      collectPersistentHostRequirements(plan).map((r) => ({ actionId: r.actionId, chains: r.chains })),
+      [{ actionId: "open", chains: ["export -> open"] }]
+    );
+    await assert.rejects(() => buildProject({ projectRoot, outDir }), (err: any) => {
+      assert.ok(err instanceof ActionDockError);
+      assert.strictEqual(err.code, CAPABILITY_UNAVAILABLE);
+      assert.deepStrictEqual(err.details.actions, [
+        { actionId: "open", executionSource: "action", chains: ["export -> open"] },
+      ]);
+      return true;
+    });
+  });
+
+  it("外部包动作的短引用按调用方所属包解析：本包同名动作不被误配，外部链路完整", () => {
+    writeFixturePackage(join(projectRoot, "node_modules", "linked-pkg"), {
+      id: "linked-pkg",
+      name: "Linked Package",
+      schemaVersion: 3,
+      packageJson: { name: "linked-pkg", version: "1.0.0" },
+      actions: {
+        helper: { description: "以短引用调用同包 required 动作", uses: ["open"], execution: "direct" },
+        open: { description: "外部 required 动作", execution: "required" },
+      },
+    });
+    writeFixturePackage(projectRoot, {
+      id: "pkg.caller",
+      schemaVersion: 3,
+      dependencies: { "linked-pkg": "^1.0.0" },
+      actions: {
+        caller: { description: "调用外部 helper", uses: ["linked-pkg/helper"] },
+        open: { description: "本包同名 required 动作", execution: "required" },
+      },
+    });
+
+    const plan = SelectionPlanner.plan({ projectRoot });
+    assertPlanPolicies(plan, [
+      { id: "caller", expected: { execution: "direct", source: "default" } },
+      { id: "open", expected: { execution: "required", source: "action" }, declared: "required" },
+      { id: "linked-pkg/helper", expected: { execution: "direct", source: "action" }, declared: "direct" },
+      { id: "linked-pkg/open", expected: { execution: "required", source: "action" }, declared: "required" },
+    ]);
+    // 本包 open 是顶层动作（链只含自身），不被 linked-pkg/helper 的短引用误配；外部链路经 helper 到达 linked-pkg/open
+    assert.deepStrictEqual(
+      collectPersistentHostRequirements(plan).map((r) => ({ actionId: r.actionId, chains: r.chains })),
+      [
+        { actionId: "open", chains: ["open"] },
+        { actionId: "linked-pkg/open", chains: ["caller -> linked-pkg/helper -> linked-pkg/open"] },
+      ]
+    );
+  });
+
+  it("环路依赖的调用链在不重复节点处截断", () => {
+    writeFixturePackage(projectRoot, {
+      id: "pkg.cycle",
+      schemaVersion: 3,
+      actions: {
+        a: { description: "经环到达 required", uses: ["b"] },
+        b: { description: "环中间", uses: ["c"] },
+        c: { description: "回到 a 并调用 required", uses: ["a", "r"] },
+        r: { description: "required", uses: ["a"], execution: "required" },
+      },
+    });
+    const requirements = collectPersistentHostRequirements(SelectionPlanner.plan({ projectRoot }));
+    assert.deepStrictEqual(
+      requirements.map((r) => ({ actionId: r.actionId, chains: r.chains })),
+      [{ actionId: "r", chains: ["a -> b -> c -> r"] }]
+    );
+    assert.strictEqual(requirements[0].chainsTruncated, undefined);
+  });
+
+  it("调用链按上限截断但 required 动作清单完整，可达 required 必拒绝不丢", async () => {
+    const actions: Record<string, { description: string; uses?: string[]; execution?: string }> = {
+      r: { description: "多路到达的 required", execution: "required" },
+      r2: { description: "经长链到达的 required", execution: "required" },
+    };
+    for (let i = 1; i <= 5; i++) actions[`m${i}`] = { description: `中间 ${i}`, uses: ["r"] };
+    for (let i = 1; i <= 3; i++) {
+      actions[`x${i}`] = { description: `顶层 ${i}`, uses: ["m1", "m2", "m3", "m4", "m5"] };
+    }
+    actions.chain = { description: "经两跳到达 r2", uses: ["hop"] };
+    actions.hop = { description: "一跳", uses: ["r2"] };
+    writeFixturePackage(projectRoot, { id: "pkg.dense", schemaVersion: 3, actions });
+
+    const plan = SelectionPlanner.plan({ projectRoot });
+    assert.deepStrictEqual(listPersistentHostRequirements(plan), [
+      { actionId: "r", executionSource: "action" },
+      { actionId: "r2", executionSource: "action" },
+    ]);
+    const requirements = collectPersistentHostRequirements(plan);
+    assert.strictEqual(requirements.length, 2);
+    assert.strictEqual(requirements[0].chains.length, 10);
+    assert.ok(requirements[0].chains.every((chain) => /^x\d -> m\d -> r$/.test(chain)));
+    assert.strictEqual(requirements[0].chainsTruncated, true);
+    assert.deepStrictEqual(requirements[1].chains, ["chain -> hop -> r2"]);
+    assert.strictEqual(requirements[1].chainsTruncated, undefined);
+
+    await assert.rejects(() => buildProject({ projectRoot, outDir }), (err: any) => {
+      assert.ok(err instanceof ActionDockError);
+      assert.strictEqual(err.code, CAPABILITY_UNAVAILABLE);
+      assert.deepStrictEqual(err.details.actions.map((a: any) => a.actionId), ["r", "r2"]);
+      assert.strictEqual(err.details.actions[0].chainsTruncated, true);
+      assert.match(err.message, /call chains: .*\(more chains omitted\)/);
+      return true;
+    });
   });
 
   it("prefer 动作允许单次交付：内嵌清单保留策略并在进程内执行", { timeout: 30000 }, async () => {
