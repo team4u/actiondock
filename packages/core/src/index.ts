@@ -84,7 +84,9 @@ export type {
 // 5. 原生平台装配与服务启动
 export {
   createNodePlatform,
+  createNodeProcessManager,
 } from "./platform/node";
+export type { NodeProcessManagerOptions } from "./platform/node";
 export {
   startActionDockServer,
 } from "./server/server";
@@ -206,6 +208,35 @@ export type {
   ExecuteCommandOptions,
   CommandExecutionResult,
 } from "./process/command-executor";
+
+// 跨调用受管进程租约表：宿主按已验明身份创建、续期、释放租约并接入空闲与换代保护
+export { SessionLeaseRegistry, createSystemLeaseScheduler } from "./process/session-leases";
+export type {
+  LeaseCallIdentity,
+  LeaseCallOptions,
+  LeaseCaller,
+  LeaseCleanupFailure,
+  LeaseFilter,
+  LeaseGenerationKey,
+  LeaseOperation,
+  LeasePackageSummary,
+  LeaseRevocationReason,
+  LeaseRunSettlement,
+  LeaseScheduler,
+  LeaseSnapshot,
+  LeaseState,
+  LeaseSummary,
+  LeaseSuspension,
+  LeaseUseHandle,
+  SessionLeaseRegistryOptions,
+} from "./process/session-leases";
+export type {
+  ProcessEndedEvent,
+  ProcessManagerListeners,
+  ProcessStopOptions,
+  ProcessTerminationReason,
+  RunDisposeOutcome,
+} from "./process/process-manager";
 
 // 敏感配置静态加密：公开密钥注入能力（提供器与密钥材料类型）；
 // 加解密原语为内部实现，验证明文请通过真实存储读取

@@ -65,6 +65,43 @@ export type {
 } from "./managed-record";
 export { formatProcessScope } from "./converters";
 
+/** 进程终止原因（与 SDK ProcessInfo.endReason 同源）。 */
+export type ProcessTerminationReason = NonNullable<ProcessInfo["endReason"]>;
+
+/** 运行收尾结果：成功交付或失败（含取消与超时）。 */
+export type RunDisposeOutcome = "succeeded" | "failed";
+
+/** 进程到达终态的通知事件。 */
+export interface ProcessEndedEvent {
+  /** 进程标识 */
+  processId: string;
+  /** 进程归属所有者（内存量快照） */
+  owner: ProcessOwner;
+  /** 到达的终态 */
+  state: "exited" | "failed" | "lost";
+  /** 终止原因分类 */
+  endReason?: ProcessTerminationReason;
+  /** 退出状态详情 */
+  exit?: { code: number | null; signal: string | null };
+}
+
+/**
+ * 进程管理器生命周期监听器。
+ * 仅提供机制通知，不承载租约或收尾策略。
+ */
+export interface ProcessManagerListeners {
+  /** 进程到达终态（自然退出、故障或宿主丢失）时同步触发 */
+  onProcessEnded?(event: ProcessEndedEvent): void;
+  /** 运行级上下文释放时触发，outcome 缺省表示交付结果未知 */
+  onRunDisposed?(runId: string, outcome?: RunDisposeOutcome): void | Promise<void>;
+}
+
+/** 停止进程的宿主内部选项。 */
+export interface ProcessStopOptions {
+  /** 终止原因分类，缺省沿用 requested */
+  endReason?: ProcessTerminationReason;
+}
+
 /**
  * 宿主资源配额配置。
  */
@@ -95,6 +132,10 @@ export interface ProcessManagerOptions {
   terminalLogRetentionMs?: number;
   /** 可选结构化日志接口，用于透出持久化失败与驱动终止失败等诊断信息 */
   logger?: Logger;
+}
+
+function isTerminalState(state: ProcessInfo["state"]): boolean {
+  return state === "exited" || state === "failed" || state === "lost";
 }
 
 
@@ -137,6 +178,7 @@ export class ProcessManager {
   private readonly inputDispatcher: InputDispatcher;
   private readonly quotaTracker: ProcessQuotaTracker;
   private readonly controlManager: ProcessControlManager;
+  private readonly listeners: ProcessManagerListeners[] = [];
   private initPromise: Promise<number> | undefined;
   private isShutdown = false;
 
@@ -391,11 +433,13 @@ export class ProcessManager {
 
   /**
    * 启动新的受管进程资源。
+   * runId 由运行级上下文派生时传入，记录为进程的创建运行，供收尾只清理本次创建的未交付进程。
    */
   async start(
     owner: ProcessOwner,
     input: ProcessStartInput,
-    call?: CallOptions
+    call?: CallOptions,
+    runId?: string
   ): Promise<ProcessStartResult> {
     checkOwnerAuthorized(owner, owner);
     await this.ensureInitialized();
@@ -413,7 +457,7 @@ export class ProcessManager {
       key,
       payloadHash,
       operation: "start",
-      body: () => this.spawnManagedProcess(owner, input, call, key, payloadHash, scope),
+      body: () => this.spawnManagedProcess(owner, input, call, key, payloadHash, scope, runId),
     });
   }
 
@@ -428,7 +472,8 @@ export class ProcessManager {
     call: CallOptions | undefined,
     key: ProcessRequestKey,
     payloadHash: string,
-    scope: string
+    scope: string,
+    runId?: string
   ): Promise<ProcessStartResult> {
     // 宿主与作用域配额检查
     this.quotaTracker.checkSpawnQuotas(scope, input.limits?.outputBufferBytes);
@@ -466,6 +511,7 @@ export class ProcessManager {
       info,
       owner: { ...owner },
       scope,
+      createdRunId: runId,
       outputLog,
       cancelEpoch: 0,
       inputQueue: [],
@@ -566,6 +612,7 @@ export class ProcessManager {
             control: "closed",
             controlState: "closed",
           });
+          this.notifyProcessEnded(procRecord, "exited");
         }
         throw err instanceof ProcessError
           ? err
@@ -582,6 +629,7 @@ export class ProcessManager {
           control: "closed",
           controlState: "closed",
         });
+        this.notifyProcessEnded(procRecord, "failed");
       }
       throw new ProcessError(PROCESS_SPAWN_ERROR, `Failed to spawn process: ${err?.message || String(err)}`);
     }
@@ -810,17 +858,14 @@ export class ProcessManager {
     owner: ProcessOwner,
     id: string,
     input: ProcessStopInput,
-    call?: CallOptions
+    call?: CallOptions,
+    options?: ProcessStopOptions
   ): Promise<ProcessInfo> {
     await this.ensureInitialized();
     const proc = await this.getOrLoadProcess(owner, id);
 
     // 幂等返回已终止状态
-    if (
-      proc.info.state === "exited" ||
-      proc.info.state === "failed" ||
-      proc.info.state === "lost"
-    ) {
+    if (isTerminalState(proc.info.state)) {
       return { ...proc.info };
     }
 
@@ -840,7 +885,7 @@ export class ProcessManager {
     // 调度器同步原子接管输入队列：纪元递增、标记失败、登记落盘、清空与字节归零
     this.inputDispatcher.takeoverQueue(proc, PROCESS_CANCELLED);
 
-    proc.info.endReason = proc.info.endReason ?? "requested";
+    proc.info.endReason = proc.info.endReason ?? options?.endReason ?? "requested";
     proc.info.state = "stopping";
     proc.info.control = "closed";
 
@@ -857,10 +902,152 @@ export class ProcessManager {
         await this.driver.terminate(proc.handle, input.graceMs);
       }
     } catch (err) {
+      proc.lastTerminateError = err instanceof Error ? err.message : String(err);
       this.recordDiagnostic(`Failed to terminate process '${id}' during stop`, err);
     }
 
     return { ...proc.info };
+  }
+
+  /**
+   * 由租约持有进程：暂停空闲计时，寿命硬上限不受影响。
+   * 返回 false 表示内存中不存在该进程。
+   */
+  holdProcess(processId: string): boolean {
+    const proc = this.processes.get(processId);
+    if (!proc) {
+      return false;
+    }
+    proc.leaseHeld = true;
+    if (proc.idleTimer) {
+      clearTimeout(proc.idleTimer);
+      proc.idleTimer = undefined;
+    }
+    return true;
+  }
+
+  /**
+   * 解除租约持有：进程仍在运行时恢复空闲计时。幂等。
+   */
+  releaseProcessHold(processId: string): void {
+    const proc = this.processes.get(processId);
+    if (!proc || !proc.leaseHeld) {
+      return;
+    }
+    proc.leaseHeld = false;
+    if (proc.info.state === "running") {
+      this.startIdleTimer(proc);
+    }
+  }
+
+  /**
+   * 同步读取本宿主纪元内存中的进程记录快照；不存在时返回 undefined。
+   * 供租约在同一临界区完成校验与占用，禁止跨 await 使用快照做授权判定。
+   */
+  getActiveProcess(processId: string): Readonly<ManagedProcessRecord> | undefined {
+    return this.processes.get(processId);
+  }
+
+  /**
+   * 计算进程寿命硬上限的剩余毫秒数；无寿命上限或无法判定时返回 undefined。
+   */
+  getLifetimeRemainingMs(processId: string): number | undefined {
+    const proc = this.processes.get(processId);
+    if (!proc) {
+      return undefined;
+    }
+    const lifetimeMs = proc.effectiveLimits.lifetimeMs;
+    const createdAt = Date.parse(proc.info.createdAt);
+    if (!(lifetimeMs > 0) || !Number.isFinite(createdAt)) {
+      return undefined;
+    }
+    return createdAt + lifetimeMs - Date.now();
+  }
+
+  /**
+   * 运行收尾补偿：停止由指定运行创建、仍非终态且 retain 判定无需保留的进程。
+   * 不触碰其他运行或未记录创建运行的进程。
+   */
+  async stopRunProcesses(
+    runId: string,
+    retain: (processId: string) => boolean
+  ): Promise<ProcessInfo[]> {
+    const targets = Array.from(this.processes.values()).filter(
+      (proc) =>
+        proc.createdRunId === runId &&
+        !isTerminalState(proc.info.state) &&
+        !retain(proc.info.id)
+    );
+    const results: ProcessInfo[] = [];
+    for (const proc of targets) {
+      try {
+        results.push(
+          await this.stop(proc.owner, proc.info.id, {
+            requestId: `run-dispose-${runId}-${proc.info.id}`,
+            graceMs: 1000,
+          })
+        );
+      } catch (err) {
+        this.recordDiagnostic(`Failed to stop process '${proc.info.id}' created by run '${runId}'`, err);
+      }
+    }
+    return results;
+  }
+
+  /**
+   * 运行级上下文释放通知：转发给生命周期监听器，监听器异常只记录诊断。
+   * outcome 缺省表示交付结果未知。
+   */
+  async notifyRunDisposed(runId: string, outcome?: RunDisposeOutcome): Promise<void> {
+    for (const listener of [...this.listeners]) {
+      if (!listener.onRunDisposed) {
+        continue;
+      }
+      try {
+        await listener.onRunDisposed(runId, outcome);
+      } catch (err) {
+        this.recordDiagnostic(`Run disposed listener failed for run '${runId}'`, err);
+      }
+    }
+  }
+
+  /**
+   * 注册生命周期监听器，返回取消注册函数。
+   */
+  addListener(listener: ProcessManagerListeners): () => void {
+    this.listeners.push(listener);
+    return () => {
+      const index = this.listeners.indexOf(listener);
+      if (index >= 0) {
+        this.listeners.splice(index, 1);
+      }
+    };
+  }
+
+  /**
+   * 进程到达终态时同步通知生命周期监听器，监听器异常只记录诊断。
+   */
+  private notifyProcessEnded(
+    proc: ManagedProcessRecord,
+    state: ProcessEndedEvent["state"]
+  ): void {
+    if (this.listeners.length === 0) {
+      return;
+    }
+    const event: ProcessEndedEvent = {
+      processId: proc.info.id,
+      owner: { ...proc.owner },
+      state,
+      endReason: proc.info.endReason,
+      ...(proc.info.exit ? { exit: { ...proc.info.exit } } : {}),
+    };
+    for (const listener of [...this.listeners]) {
+      try {
+        listener.onProcessEnded?.(event);
+      } catch (err) {
+        this.recordDiagnostic(`Process ended listener failed for process '${proc.info.id}'`, err);
+      }
+    }
   }
 
   /**
@@ -895,10 +1082,10 @@ export class ProcessManager {
   }
 
   /**
-   * 启动空闲超时定时器。
+   * 启动空闲超时定时器。租约持有期间暂停，由释放持有时恢复。
    */
   private startIdleTimer(proc: ManagedProcessRecord): void {
-    if (proc.effectiveLimits.idleMs <= 0) {
+    if (proc.effectiveLimits.idleMs <= 0 || proc.leaseHeld) {
       return;
     }
     if (proc.idleTimer) {
@@ -1015,6 +1202,8 @@ export class ProcessManager {
       exitSignal: exit.signal,
     });
 
+    this.notifyProcessEnded(proc, "exited");
+
     // 启动 drain 宽限期
     proc.drainTimer = setTimeout(() => {
       if (!proc.outputLog.outputClosed) {
@@ -1086,6 +1275,8 @@ export class ProcessManager {
       outputClosed: true,
       outputEndReason: "natural",
     });
+
+    this.notifyProcessEnded(proc, "failed");
 
     this.maybeEvictProcess(proc);
   }
