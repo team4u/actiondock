@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkerPackageExecutor } from "../src/execution/worker-executor";
@@ -386,6 +386,64 @@ describe("PackagesReloader 租约生命周期", () => {
       // 非当前 Worker 代次或未加载包不撤销
       await reloader.revokeLeasesForWorkerCrash({ packageId: "pkg.crash", generationId: "gen-stale" });
       assert.equal(leases.revocations.length, 1);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("续用必须已有活动代次：未首次加载的包不为会话引用触发加载", async () => {
+    const root = makeTempDir("ad-lease-resume-");
+    const home = makeTempDir("ad-lease-resume-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.resume", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+    });
+    const instanceId = "inst-resume";
+    try {
+      await reloader.start();
+      const target = buildSharedExecutionTarget({ instanceId, manifest: loadProjectConfig(pkg.dir), realPath: pkg.dir });
+      const gate = reloader.createSharedExecutionGate(instanceId);
+      let dispatched = 0;
+      const rejected = await expectRejection(
+        gate.accept(
+          { target, packageId: "pkg.resume", actionId: "run", sessionId: "lease-stale" },
+          async () => {
+            dispatched += 1;
+            return "done";
+          }
+        )
+      );
+      assert.equal(rejected.code, "NOT_FOUND");
+      assert.equal(rejected.details.reason, "generation-not-active");
+      assert.equal(rejected.details.phase, "control");
+      assert.equal(dispatched, 0);
+      assert.deepEqual(workerExecutor.listActivePackageIds(), [], "续用不触发按包加载");
+      assert.deepEqual(reloader.listPendingPackageIds(), ["pkg.resume"]);
+      assert.equal(existsSync(pkg.marker), false);
+
+      // 已加载的包按当前清单受理续用路径，会话归属交由宿主校验
+      await registry.getRuntime("pkg.resume")!.runAction("run", {});
+      const accepted = await gate.accept(
+        { target, packageId: "pkg.resume", actionId: "run", sessionId: "lease-stale" },
+        async () => {
+          dispatched += 1;
+          return "done";
+        }
+      );
+      assert.equal(accepted, "done");
+      assert.equal(dispatched, 1);
     } finally {
       await reloader.close();
       await workerExecutor.close();

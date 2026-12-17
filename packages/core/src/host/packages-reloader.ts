@@ -33,6 +33,7 @@ import {
   ACTION_PACKAGE_VERSION_CONFLICT,
   INVALID_ARGUMENT,
   MANIFEST_NOT_FOUND,
+  NOT_FOUND,
   PACKAGE_ID_CONFLICT,
   PACKAGE_NOT_FOUND,
   PROJECT_ROOT_NOT_FOUND,
@@ -1831,6 +1832,17 @@ export class PackagesReloader {
         { phase: "control", packageId, actionId },
         undefined,
         `Run 'ad describe ${packageId}' to inspect the actions declared by the registered package.`
+      );
+    }
+
+    // 续用必须已有活动代次：尚未首次加载的包不可能持有有效会话，绝不为过期标识激活未知包
+    if (request.sessionId !== undefined && state.pendingLoad) {
+      throw new ActionDockError(
+        NOT_FOUND,
+        `Session reference for '${packageId}/${actionId}' does not match an active generation on this shared service`,
+        { phase: "control", packageId, actionId, reason: "generation-not-active" },
+        undefined,
+        "Open a new session with the action's open role; do not replay side-effecting calls automatically."
       );
     }
 
