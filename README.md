@@ -30,7 +30,7 @@ ad run greet -- name=World
 
 # Multi-target instant delivery
 ad mcp          # Unified MCP STDIO bridge (local-shared, remote -p/-s, or isolated -d .)
-ad serve        # Unified HTTP & bidirectional MCP server (--mcp-only / --shared / --reload)
+ad serve -A hello/greet # Unified HTTP & bidirectional MCP server (--mcp-only / --shared / --reload)
 ad export skill # Agent skill bundle (for Claude Code, Codex, Antigravity)
 ```
 
@@ -100,7 +100,7 @@ ad export skill # Agent skill bundle (for Claude Code, Codex, Antigravity)
   ad mcp
 
   # Unified HTTP & bidirectional MCP server (supports --mcp-only, --shared, --reload)
-  ad serve
+  ad serve -A hello/greet
 
   # Self-contained Agent Skill bundle
   ad export skill

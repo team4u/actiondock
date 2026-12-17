@@ -1,7 +1,7 @@
 import { posix, resolve } from "node:path";
-import { NodeHttpServer } from "./http-server";
+import { getRequestPeerAddress, NodeHttpServer } from "./http-server";
 import { createActionDock } from "../service/factory";
-import { ActionDockError, ACCESS_DENIED, NOT_FOUND, SERVICE_ERROR, UNAUTHORIZED } from "../errors";
+import { ActionDockError, ACCESS_DENIED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, NOT_FOUND, SERVICE_CLOSED, SERVICE_ERROR, UNAUTHORIZED } from "../errors";
 import { readOptionalJsonBody, RequestTooLargeError } from "./body";
 import { parseActionRef } from "../catalog/resolve-action";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
@@ -71,8 +71,8 @@ export async function launchHttpServer(
   await server.listen(port, host);
   const instance: CoreHttpServerInstance = {
     port: server.port,
-    stop: async () => {
-      await server.close();
+    stop: async (_closeActiveConnections, graceMs) => {
+      await server.close(graceMs);
     },
     ready: Promise.resolve(),
   };
@@ -220,13 +220,17 @@ export async function startActionDockServer(
   const enforceLoopbackProtection =
     options.enforceLoopbackProtection ?? isLoopbackHost(host);
 
+  const lifecycle = { draining: false, stopScheduled: false, drained: undefined as Promise<void> | undefined };
   // 3. 为每个启用 MCP 的视图独立装配 MCP 处理器（统一启用 merge CORS 与视图/单次解析上下文）
   if (options.enableMcp !== false) {
     for (const v of views.values()) {
       if (v.enableMcp !== false) {
         const delegate = resolveViewMcpDelegate(options, v);
         if (delegate) {
-          v.mcpEndpointHandler = createMcpEndpointHandler(delegate, {
+          v.mcpEndpointHandler = createMcpEndpointHandler(async (req, context) => {
+            if (!lifecycle.draining) await options.beforeDispatch?.();
+            return delegate(req, context);
+          }, {
             token: v.policy.token,
             allowQueryToken: options.allowQueryToken === true,
             corsOrigins: options.corsOrigins,
@@ -240,6 +244,11 @@ export async function startActionDockServer(
     }
   }
 
+  const drainableService = serviceInstance as ActionDockService & { beginDrain?: () => Promise<void> };
+  const beginDrain = (): Promise<void> => {
+    lifecycle.draining = true;
+    return lifecycle.drained ??= drainableService.beginDrain?.() ?? Promise.resolve();
+  };
   const fetchHandler = createServerFetchHandler({
     options,
     host,
@@ -249,6 +258,7 @@ export async function startActionDockServer(
     customHome,
     service: serviceInstance,
     enforceLoopbackProtection,
+    lifecycle,
   });
 
   return assembleServerInstance({
@@ -256,6 +266,7 @@ export async function startActionDockServer(
     host,
     port,
     service: serviceInstance,
+    beginDrain,
     httpServer: await launchHttpServer(port, host, fetchHandler, options.tls),
   });
 }
@@ -415,14 +426,16 @@ async function handleControlRoutes(args: {
   options: ServerOptions;
   defaultView: NormalizedServerView;
   views: Map<string, NormalizedServerView>;
-  stopState: { scheduled: boolean };
+  lifecycle: { draining: boolean; stopScheduled: boolean };
 }): Promise<Response | null> {
-  const { req, rawPathname, host, corsHeaders, options, defaultView, views, stopState } = args;
-  if (rawPathname !== "/_control/reload" && rawPathname !== "/_control/stop") {
+  const { req, rawPathname, host, corsHeaders, options, defaultView, views, lifecycle } = args;
+  const isStatus = rawPathname === "/_control/status";
+  if (!isStatus && rawPathname !== "/_control/reload" && rawPathname !== "/_control/stop") {
     return null;
   }
 
-  if (req.method !== "POST") {
+  const allowedMethod = isStatus ? "GET" : "POST";
+  if (req.method !== allowedMethod) {
     return jsonResponse(
       {
         ok: false,
@@ -432,11 +445,19 @@ async function handleControlRoutes(args: {
         },
       },
       405,
-      { ...corsHeaders, Allow: "POST" }
+      { ...corsHeaders, Allow: allowedMethod }
     );
   }
 
-  // 控制路由始终要求回环 Host / Origin，防范非回环远程接管常驻服务控制面
+  // Host 校验约束浏览器请求，连接地址约束实际到达控制面的对端。
+  const peer = getRequestPeerAddress(req);
+  if (!peer || !isLoopbackHost(peer.replace(/^::ffff:/i, ""))) {
+    return jsonResponse(
+      { ok: false, error: { code: ACCESS_DENIED, message: "Control endpoints require a loopback connection" } },
+      403,
+      corsHeaders
+    );
+  }
   const loopbackCheck = validateLoopbackRequest(req, {
     corsOrigins: options.corsOrigins,
   });
@@ -454,7 +475,7 @@ async function handleControlRoutes(args: {
     );
   }
 
-  const controlToken = options.token || defaultView.policy.token;
+  const controlToken = defaultView.policy.token || options.token;
   if (controlToken) {
     if (!verifyBearerToken(req, controlToken, { allowQueryToken: false })) {
       return jsonResponse(
@@ -486,7 +507,29 @@ async function handleControlRoutes(args: {
     }
   }
 
+  if (isStatus) {
+    try {
+      const status = await options.onStatus?.();
+      return jsonResponse({
+        ...status,
+        ok: true,
+        instanceId: options.instanceId,
+        state: lifecycle.draining ? "draining" : "running",
+        uptime: process.uptime(),
+      }, 200, corsHeaders);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: {
+        code: SERVICE_ERROR, message: err instanceof Error ? err.message : String(err),
+      } }, 500, corsHeaders);
+    }
+  }
+
   if (rawPathname === "/_control/reload") {
+    if (lifecycle.draining) {
+      return jsonResponse(
+        { ok: false, error: { code: SERVICE_CLOSED, message: "Server is draining" } }, 503, corsHeaders
+      );
+    }
     if (!options.onReload) {
       return jsonResponse(
         {
@@ -537,7 +580,7 @@ async function handleControlRoutes(args: {
             ...(err?.details !== undefined ? { details: err.details } : {}),
           },
         },
-        500,
+        err?.code === CAPABILITY_UNAVAILABLE ? 501 : err?.code === INVALID_ARGUMENT ? 400 : 500,
         corsHeaders
       );
     }
@@ -558,8 +601,8 @@ async function handleControlRoutes(args: {
     );
   }
 
-  if (!stopState.scheduled) {
-    stopState.scheduled = true;
+  if (!lifecycle.stopScheduled) {
+    lifecycle.stopScheduled = true;
     const stopTimer = setTimeout(() => {
       void Promise.resolve(options.onStop!()).catch((err) => {
         console.warn(
@@ -585,6 +628,7 @@ function createServerFetchHandler(deps: {
   customHome?: string;
   service: ActionDockService;
   enforceLoopbackProtection: boolean;
+  lifecycle: { draining: boolean; stopScheduled: boolean };
 }): (req: Request) => Promise<Response> {
   const {
     options,
@@ -595,8 +639,8 @@ function createServerFetchHandler(deps: {
     customHome,
     service: serviceInstance,
     enforceLoopbackProtection,
+    lifecycle,
   } = deps;
-  const stopState = { scheduled: false };
 
   const handleInnerRequest = async (req: Request): Promise<Response> => {
     const origin = req.headers.get("origin");
@@ -641,7 +685,7 @@ function createServerFetchHandler(deps: {
       options,
       defaultView,
       views,
-      stopState,
+      lifecycle,
     });
     if (controlResponse) {
       return controlResponse;
@@ -743,6 +787,9 @@ function createServerFetchHandler(deps: {
       service: serviceInstance!,
       options,
       activePolicy: effectivePolicy,
+      viewPrefix: viewMatch ? `/views/${encodeURIComponent(activeView.name)}` : undefined,
+      draining: () => lifecycle.draining,
+      mcpAvailable: Boolean(activeView.mcpEndpointHandler),
     };
 
     // 2. 健康检查路由（内部处理独立鉴权逻辑，使用 activePolicy.token）
@@ -796,6 +843,7 @@ function createServerFetchHandler(deps: {
 
     // 5. 业务领域路由分发（mcpOnly 模式下关闭全部 /api/v2/* REST 路由，直接落入 404）
     if (!options.mcpOnly) {
+      if (!lifecycle.draining && isCatalogRequest(effectivePathname)) await options.beforeDispatch?.();
       const routeResponse =
         (await handleInfoRoute(ctx)) ||
         (await handleDoctorRoute(ctx)) ||
@@ -825,27 +873,40 @@ function createServerFetchHandler(deps: {
   };
 
   return async (req: Request): Promise<Response> => {
-    const idleTracker = options.idleTracker;
-    if (!idleTracker) {
-      return handleInnerRequest(req);
-    }
-    const releaseRequest = idleTracker.acquireRequest();
+    const pathname = new URL(req.url).pathname.replace(/^\/views\/[^/]+(?=\/)/, "");
+    const isProbe = req.method === "GET" &&
+      ["/health", "/api/v2/health", "/ready", "/_control/status"].includes(pathname);
+    const idleTracker = isProbe ? undefined : options.idleTracker;
+    const releaseRequest = idleTracker?.acquireRequest();
+    const startedAt = performance.now();
+    let status = 500;
     let handedOffToStream = false;
     try {
       const response = await handleInnerRequest(req);
-      if (isStreamingResponse(response)) {
+      status = response.status;
+      if (idleTracker && isStreamingResponse(response)) {
         const releaseStream = idleTracker.acquireStream();
         handedOffToStream = true;
-        releaseRequest();
+        releaseRequest?.();
         return trackStreamingResponse(response, req, releaseStream);
       }
       return response;
     } finally {
-      if (!handedOffToStream) {
-        releaseRequest();
+      if (!handedOffToStream) releaseRequest?.();
+      if (options.onRequestComplete) {
+        try {
+          options.onRequestComplete({ method: req.method, status, durationMs: performance.now() - startedAt });
+        } catch (err) {
+          console.warn(`[ActionDockServer] Request logging failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
   };
+}
+
+function isCatalogRequest(pathname: string): boolean {
+  const subpath = pathname.replace(/^\/api\/v2(?=\/)/, "");
+  return /^\/(?:actions|info|packages|playbooks)(?:\/|$)/.test(subpath);
 }
 
 /**
@@ -857,6 +918,7 @@ async function assembleServerInstance(deps: {
   port: number;
   service: ActionDockService;
   httpServer: CoreHttpServerInstance;
+  beginDrain: () => Promise<void>;
 }): Promise<ActionDockServerInstance> {
   const { options, host, port, service: serviceInstance } = deps;
   const server = deps.httpServer;
@@ -881,6 +943,7 @@ async function assembleServerInstance(deps: {
     runsCleanupTimer.unref();
   }
 
+  let stopPromise: Promise<void> | undefined;
   const instance: ActionDockServerInstance = {
     get port() {
       return server.port ?? port;
@@ -894,22 +957,47 @@ async function assembleServerInstance(deps: {
     },
     ready: Promise.resolve(),
     stop: async (stopOptions?: { graceMs?: number }) => {
-      if (runsCleanupTimer) {
+      if (stopPromise) return stopPromise;
+      const graceMs = stopOptions?.graceMs ?? 5_000;
+      if (!Number.isSafeInteger(graceMs) || graceMs < 0 || graceMs > 2_147_483_647) {
+        throw new ActionDockError(INVALID_ARGUMENT, "Shutdown grace must be an integer from 0 through 2147483647 ms");
+      }
+      stopPromise = (async () => {
         clearInterval(runsCleanupTimer);
-        runsCleanupTimer = undefined;
-      }
-      options.idleTracker?.dispose();
-      await server.stop(true);
-      if (serviceInstance) {
+        options.idleTracker?.dispose();
+        const deadline = performance.now() + graceMs;
+        const errors: unknown[] = [];
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          await serviceInstance.close(stopOptions);
+          const drained = deps.beginDrain();
+          if (graceMs > 0) {
+            await Promise.race([
+              drained,
+              new Promise<void>((resolve) => { timer = setTimeout(resolve, graceMs); timer.unref(); }),
+            ]);
+          } else {
+            void drained.catch((err) => console.warn("[ActionDockServer] Drain failed", err));
+          }
         } catch (err) {
-          // 服务关闭失败不阻断停机流程，但保留可观测诊断
-          console.warn(
-            `[ActionDockServer] Service close failed during stop: ${err instanceof Error ? err.message : String(err)}`
-          );
+          errors.push(err);
+        } finally {
+          clearTimeout(timer);
         }
-      }
+        const remaining = Math.max(0, Math.ceil(deadline - performance.now()));
+        for (const close of [
+          () => server.stop(true, remaining),
+          () => options.onClose?.(),
+          () => serviceInstance.close(stopOptions),
+        ]) {
+          try {
+            await close();
+          } catch (err) {
+            errors.push(err);
+          }
+        }
+        if (errors.length) throw new AggregateError(errors, "Failed to close ActionDock server");
+      })();
+      return stopPromise;
     },
   };
 

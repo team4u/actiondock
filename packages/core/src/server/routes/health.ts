@@ -1,5 +1,5 @@
 import { ACTIONDOCK_VERSION } from "../../version";
-import { UNAUTHORIZED } from "../../errors";
+import { SERVICE_CLOSED, SERVICE_ERROR, UNAUTHORIZED } from "../../errors";
 import { verifyBearerToken } from "../security";
 import { type RouteContext, jsonResponse } from "./common";
 
@@ -11,7 +11,8 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
 
   if (
     pathname !== "/api/v2/health" &&
-    pathname !== "/health"
+    pathname !== "/health" &&
+    pathname !== "/ready"
   ) {
     return null;
   }
@@ -30,12 +31,25 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
     );
   }
 
+  if (pathname === "/ready") {
+    if (ctx.draining?.()) {
+      return jsonResponse({ ok: false, error: { code: SERVICE_CLOSED, message: "Server is draining" } }, 503, corsHeaders);
+    }
+    try {
+      await ctx.service.discovery.listPackages();
+      return jsonResponse({ ok: true, status: "ready" }, 200, corsHeaders);
+    } catch {
+      return jsonResponse({ ok: false, error: { code: SERVICE_ERROR, message: "Package catalog is unavailable" } }, 503, corsHeaders);
+    }
+  }
+
   const healthData: Record<string, unknown> = {
     ok: true,
     status: "healthy",
     version: ACTIONDOCK_VERSION,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
+    capabilities: { rest: !options.mcpOnly, mcp: ctx.mcpAvailable === true },
   };
 
   if (options.instanceId) {

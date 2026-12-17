@@ -3,19 +3,23 @@ import type { ActionRef } from "@actiondock/sdk";
 import { parseActionRef } from "../../catalog/resolve-action";
 import { filterByIntent } from "../../utils/intent";
 import {
+  ActionDockError,
   ACTION_EXECUTION_ERROR,
   ACTION_NOT_FOUND,
   ACTION_START_FAILED,
   ACTION_TIMEOUT,
   ACTIONS_LIST_ERROR,
+  EXECUTION_CONCURRENCY_LIMIT,
   IDEMPOTENCY_CONFLICT,
+  INVALID_ARGUMENT,
   INPUT_VALIDATION_FAILED,
   INVALID_JSON,
   PACKAGE_FORBIDDEN,
   PACKAGE_NOT_FOUND,
   REQUEST_TOO_LARGE,
+  SERVICE_CLOSED,
 } from "../../errors";
-import { InvalidJsonError, readJsonBody, RequestTooLargeError } from "../body";
+import { readOptionalJsonBody } from "../body";
 import { createServerRunOrigin } from "../policy";
 import {
   actionForbiddenResponse,
@@ -204,13 +208,38 @@ async function handleShortActionShow(ctx: RouteContext, actionId: string): Promi
   }
 }
 
-/** 执行结果错误码到 HTTP 状态码的映射表（单一事实源）。 */
+function isObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 执行结果错误码到 HTTP 状态码的映射表。 */
 const EXECUTION_ERROR_HTTP_STATUS: Record<string, number> = {
   [INPUT_VALIDATION_FAILED]: 400,
   [IDEMPOTENCY_CONFLICT]: 409,
   [ACTION_NOT_FOUND]: 404,
   [PACKAGE_NOT_FOUND]: 404,
+  [INVALID_ARGUMENT]: 400,
+  [INVALID_JSON]: 400,
+  [REQUEST_TOO_LARGE]: 413,
+  [EXECUTION_CONCURRENCY_LIMIT]: 429,
+  [SERVICE_CLOSED]: 503,
+  [ACTION_TIMEOUT]: 504,
 };
+
+function executionHttpStatus(code?: string): number {
+  return code && Object.hasOwn(EXECUTION_ERROR_HTTP_STATUS, code) ? EXECUTION_ERROR_HTTP_STATUS[code] : 500;
+}
+
+function executionErrorResponse(ctx: RouteContext, err: unknown, fallbackCode: string): Response {
+  const code = err instanceof ActionDockError ? err.code : fallbackCode;
+  const message = err instanceof Error ? err.message : String(err);
+  return jsonResponse({
+    ok: false, runId: "", error: { code, message, ...(err instanceof ActionDockError && {
+      details: err.details,
+      hint: err.hint,
+    }) },
+  }, executionHttpStatus(code), ctx.corsHeaders);
+}
 
 /**
  * 解析执行目标的实际包与动作身份。
@@ -262,6 +291,9 @@ async function handleActionExecution(
   endpointMode: "run" | "start"
 ): Promise<Response> {
   const { req, corsHeaders, options, service, activePolicy: policy } = ctx;
+  if (ctx.draining?.()) {
+    return executionErrorResponse(ctx, new ActionDockError(SERVICE_CLOSED, "Server is draining"), ACTION_START_FAILED);
+  }
   const identity = await resolveActionIdentity(service, actionRef);
   const { pkgId, actId } = identity;
 
@@ -290,64 +322,33 @@ async function handleActionExecution(
     return actionForbiddenResponse({ actionId: actionRef }, corsHeaders, { runId: "" });
   }
 
-  let body: any = {};
-  try {
-    body = await readJsonBody(req, { maxBytes: options.maxBodyBytes });
-  } catch (err: any) {
-    if (err instanceof RequestTooLargeError) {
-      return jsonResponse(
-        {
-          ok: false,
-          runId: "",
-          error: { code: REQUEST_TOO_LARGE, message: err.message },
-        },
-        413,
-        corsHeaders
-      );
-    }
-    if (err instanceof InvalidJsonError) {
-      return jsonResponse(
-        {
-          ok: false,
-          runId: "",
-          error: { code: INVALID_JSON, message: err.message },
-        },
-        400,
-        corsHeaders
-      );
-    }
-    return jsonResponse(
-      {
-        ok: false,
-        runId: "",
-        error: { code: INVALID_JSON, message: `Failed to parse request body: ${err.message}` },
-      },
-      400,
-      corsHeaders
-    );
+  const parsed = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+  if (!parsed.ok) return executionErrorResponse(ctx, parsed.error, INVALID_JSON);
+  const body = parsed.body;
+  const invalid = (message: string) => executionErrorResponse(
+    ctx, new ActionDockError(INVALID_ARGUMENT, message), ACTION_START_FAILED
+  );
+  if (!isObject(body)) return invalid("Expected a JSON object for action execution");
+  if (body.execution !== undefined && !isObject(body.execution)) return invalid("execution must be an object");
+  if (body.config !== undefined && !isObject(body.config)) return invalid("config must be an object");
+  if (body.async !== undefined && typeof body.async !== "boolean") return invalid("async must be a boolean");
+
+  const execution = body.execution as Record<string, unknown> | undefined;
+  const mode = execution?.mode;
+  if (mode !== undefined && mode !== "sync" && mode !== "async") return invalid("execution.mode must be sync or async");
+  const isAsync = endpointMode === "start" || mode === "async" || body.async === true;
+  const timeoutMs = execution?.timeoutMs;
+  if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) {
+    return invalid("execution.timeoutMs must be a positive safe integer");
   }
 
-  const isAsync =
-    endpointMode === "start" ||
-    body?.execution?.mode === "async" ||
-    body?.async === true;
-
-  const timeoutMs =
-    typeof body?.execution?.timeoutMs === "number" && body.execution.timeoutMs > 0
-      ? body.execution.timeoutMs
-      : undefined;
-
-  const input = body && "input" in body ? body.input : {};
-  const configOverrides = body?.config;
-
-  const requestId =
-    req.headers.get("Idempotency-Key") ||
-    req.headers.get("idempotency-key") ||
-    req.headers.get("X-Request-Id") ||
-    req.headers.get("x-request-id") ||
-    body?.requestId ||
-    body?.execution?.requestId ||
-    undefined;
+  const input = "input" in body ? body.input : {};
+  const configOverrides = body.config as Record<string, unknown> | undefined;
+  const requestId = req.headers.get("Idempotency-Key") || req.headers.get("X-Request-Id") ||
+    (body.requestId ?? execution?.requestId);
+  if (requestId !== undefined && (typeof requestId !== "string" || requestId.trim() === "")) {
+    return invalid("requestId must be a non-empty string");
+  }
 
   let actionRefObj: ActionRef;
   try {
@@ -356,6 +357,9 @@ async function handleActionExecution(
     actionRefObj = { actionId: actionRef };
   }
 
+  if (ctx.draining?.()) {
+    return executionErrorResponse(ctx, new ActionDockError(SERVICE_CLOSED, "Server is draining"), ACTION_START_FAILED);
+  }
   if (isAsync) {
     return executeAsyncStart(ctx, actionRefObj, { input, timeoutMs, configOverrides, requestId });
   }
@@ -385,7 +389,7 @@ async function executeAsyncStart(
 
     if (ticket.status === "failed") {
       const res = await ticket.result!;
-      return jsonResponse(res, 400, corsHeaders);
+      return jsonResponse(res, res.ok ? 200 : executionHttpStatus(res.error?.code), corsHeaders);
     }
 
     return jsonResponse(
@@ -393,38 +397,13 @@ async function executeAsyncStart(
         ok: true,
         runId: ticket.runId,
         status: ticket.status || "running",
-        streamUrl: `/api/v2/runs/${ticket.runId}/events`,
+        streamUrl: `${ctx.viewPrefix ?? ""}/api/v2/runs/${encodeURIComponent(ticket.runId)}/events`,
       },
       202,
       corsHeaders
     );
-  } catch (err: any) {
-    if (err?.code === IDEMPOTENCY_CONFLICT) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: IDEMPOTENCY_CONFLICT,
-            message: err.message,
-            details: err.details,
-          },
-        },
-        409,
-        corsHeaders
-      );
-    }
-    return jsonResponse(
-      {
-        ok: false,
-        runId: "",
-        error: {
-          code: ACTION_START_FAILED,
-          message: err.message || String(err),
-        },
-      },
-      500,
-      corsHeaders
-    );
+  } catch (err) {
+    return executionErrorResponse(ctx, err, ACTION_START_FAILED);
   }
 }
 
@@ -450,45 +429,8 @@ async function executeSyncRun(
       origin,
     });
 
-    let status = 200;
-    if (!result.ok) {
-      const code = result.error?.code as string | undefined;
-      if (code && Object.hasOwn(EXECUTION_ERROR_HTTP_STATUS, code)) {
-        status = EXECUTION_ERROR_HTTP_STATUS[code];
-      } else if (code === ACTION_TIMEOUT) {
-        status = 504;
-      } else {
-        status = 500;
-      }
-    }
-
-    return jsonResponse(result, status, corsHeaders);
-  } catch (err: any) {
-    if (err?.code === IDEMPOTENCY_CONFLICT) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: IDEMPOTENCY_CONFLICT,
-            message: err.message,
-            details: err.details,
-          },
-        },
-        409,
-        corsHeaders
-      );
-    }
-    return jsonResponse(
-      {
-        ok: false,
-        runId: "",
-        error: {
-          code: ACTION_EXECUTION_ERROR,
-          message: err.message || String(err),
-        },
-      },
-      500,
-      corsHeaders
-    );
+    return jsonResponse(result, result.ok ? 200 : executionHttpStatus(result.error?.code), corsHeaders);
+  } catch (err) {
+    return executionErrorResponse(ctx, err, ACTION_EXECUTION_ERROR);
   }
 }

@@ -691,6 +691,7 @@ export interface ServerIdleTrackerOptions {
 export interface ServerIdleTrackerSnapshot {
   activeStreams: number;
   activeRequests: number;
+  activeRuns: number;
   totalActive: number;
   idleSince: number | null;
   graceTimerActive: boolean;
@@ -714,6 +715,7 @@ export class ServerIdleTracker {
 
   private activeStreams = 0;
   private activeRequests = 0;
+  private activeRuns = 0;
   private idleSince: number | null = null;
   private timer?: NodeJS.Timeout;
   private triggered = false;
@@ -739,7 +741,7 @@ export class ServerIdleTracker {
     };
   }
 
-  /** 登记一个在途 HTTP 请求或运行任务，返回幂等释放函数（重复调用不发生下溢）。 */
+  /** 登记一个在途 HTTP 请求，返回幂等释放函数（重复调用不发生下溢）。 */
   acquireRequest(): () => void {
     this.activeRequests += 1;
     this.cancelGraceTimer();
@@ -752,6 +754,16 @@ export class ServerIdleTracker {
     };
   }
 
+  /** 从宿主接收活跃根任务数，异步票据响应后仍保留任务的活跃状态。 */
+  setActiveRuns(active: number): void {
+    this.activeRuns = active;
+    this.maybeScheduleIdleTimeout();
+  }
+
+  private get totalActive(): number {
+    return this.activeStreams + this.activeRequests + this.activeRuns;
+  }
+
   /** 若当前活跃数为 0 且已启用空闲自退，立即启动宽限期计时。 */
   arm(): void {
     this.maybeScheduleIdleTimeout();
@@ -762,7 +774,8 @@ export class ServerIdleTracker {
     return {
       activeStreams: this.activeStreams,
       activeRequests: this.activeRequests,
-      totalActive: this.activeStreams + this.activeRequests,
+      activeRuns: this.activeRuns,
+      totalActive: this.totalActive,
       idleSince: this.idleSince,
       graceTimerActive: this.timer !== undefined,
       triggered: this.triggered,
@@ -787,7 +800,7 @@ export class ServerIdleTracker {
     if (!this.enabled || this.disposed || this.triggered) {
       return;
     }
-    if (this.activeStreams + this.activeRequests > 0) {
+    if (this.totalActive > 0) {
       this.cancelGraceTimer();
       return;
     }
@@ -798,7 +811,7 @@ export class ServerIdleTracker {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       if (this.disposed || this.triggered) return;
-      if (this.activeStreams + this.activeRequests > 0) {
+      if (this.totalActive > 0) {
         this.idleSince = null;
         return;
       }

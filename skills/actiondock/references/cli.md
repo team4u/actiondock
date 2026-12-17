@@ -426,7 +426,7 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
 
 - 启动 HTTP/HTTPS 微服务 (`ad serve`)：
   ```bash
-  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--mcp-only] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--mcp-only] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [--shutdown-grace <duration>] [--max-execution-time <duration>] [--max-concurrent-runs <count>] [--max-concurrent-runs-per-package <count>] [--access-log] [-d, --dir <path>] [--data-dir <path>]
   ```
   `ad serve` 是 ActionDock 唯一的 HTTP 与 MCP 服务端命令（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`）。服务支持 REST、SSE 与双代次双向 MCP 接口，并在根路径与各命名视图下同时暴露 `/mcp`（沿用服务端默认暴露模式）、`/mcp/flat` 与 `/mcp/gateway`。支持通过 `-P, --package` 指定包授权白名单。支持通过 `-A, --action` 指定动作授权白名单。两份白名单取并集授权。越权访问返回 403 `ACTION_FORBIDDEN`。服务原生支持 HTTPS 协议。仅传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产机构证书。
   - 参数说明：
@@ -436,19 +436,24 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
       - `version`：不监听零碎源码，仅在请求节流巡检（默认不小于 2 秒）发现包版本或清单摘要变动、挂载目录增删，或执行 `ad serve reload` 时触发换代；同时监听 `upstreams.json` 与 `upstream-snapshots/` 热更新 `mcp.*`。
       - `off`：关闭热换代，保持主线程静态装载。
     - `--shared`：以本机共享聚合模式启动 `local-shared`。未指定 `--port` 时强制绑定 `127.0.0.1:0`（内核分配空闲端口），未指定令牌时自动生成高熵随机令牌，强制关闭查询参数令牌（`allowQueryToken: false`），并将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。凡未显式传入 `--shared` 的普通 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用。
-    - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 路由（根路径及 `/views/<view>/mcp*`），对所有 `/api/v2/*` REST 路由返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托），混用时立即报参数错误退出。
+    - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 路由（根路径及 `/views/<view>/mcp*`），对所有 `/api/v2/*` REST 路由返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托），混用时立即报参数错误退出。
     - `--exposure <mode>`：配置内嵌 `/mcp` 根端点与 `/views/<view>/mcp` 的默认暴露模式，可选 `flat`（默认，平铺全部授权工具）或 `gateway`（四元工具检索网关模式，恒定仅注册 `search_actions`、`describe_action`、`run_action`、`read_playbook`，均受视图 `EffectiveServerPolicy` 约束）。无论默认值如何，服务端均同时开放显式子路径 `/mcp/flat` 与 `/mcp/gateway`（及视图对应子路径），共享同一 `InMemoryServerEventBus` 供不同客户端并行接入。
-    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，期间再来任何连接或请求即取消计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
+    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
+    - `--shutdown-grace <duration>` 配置停机时允许在途调用自然完成的时长，默认 5 秒。排空期间拒绝新的根调用。
+    - `--max-execution-time <duration>` 配置根调用执行时间上限。省略执行时限时采用该上限，显式请求超出上限时返回 `INVALID_ARGUMENT`。
+    - `--max-concurrent-runs <count>` 与 `--max-concurrent-runs-per-package <count>` 分别配置宿主根调用及单包运行上限。单包默认上限为 32。
+    - `--access-log` 输出 HTTP 方法、状态码与处理耗时。业务日志和进度通过运行事件读取。
     - 日志边界：前台运行的 `ad serve` 严格仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（`~/.actiondock/servers/local-shared.log` 与 `.log.1`，单文件上限 5 MiB）。
     - 回环安全与双代次双向 MCP：服务监听回环地址时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验；CORS 自动放行 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`。MCP 端点同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp*` SSE、`DELETE /mcp*`、与 `(viewName, exposure)` 严格绑定的有状态 `Mcp-Session-Id` 会话池及工具/资源/提示词全量句柄对账，跨视图或跨暴露模式复用会话返回 403，未知或过期返回 404），并将 `ctx.progress` 实时转发为 `notifications/progress`、将 `ctx.log` 经 `ctx.mcpReq.log` 按客户端 `logging/setLevel` 推送。
     - `-P, --package <package-id>`：包授权白名单，授予所列整包当前与未来全部动作。可多次指定或使用逗号分隔。`-P '*'` 是显式全量访问标记（不支持其他通配模式），仍不自动开启管理端点。
     - `-A, --action <action-ref>`：动作授权白名单，仅接受 `packageId/actionId` 全限定精确引用。拒绝短名与通配符，可多次指定或使用逗号分隔。只想暴露 `pkg-a/read` 时只写 `-A pkg-a/read`，不要再授权整包。未声明 `-P/-A` 时默认视图没有任何授权，服务无动作可用。
     - `--views-file <path>`：指定包含虚拟投影视图配置的外部 JSON 配置文件路径。支持在单个服务监听端口上划分多个虚拟视图。各视图具备独立权限策略。合并优先级高于 `actiondock.json` 中的 `server.views`。
 
-- 管理本机常驻服务 (`ad serve ps` / `reload` / `stop` / `logs`)：
+- 管理本机常驻服务 (`ad serve ps` / `status` / `reload` / `stop` / `logs`)：
   ```bash
   # 列出本机活跃服务实例及可复用状态
   ad serve ps [--json]
+  ad serve status [name] [--json]
   # 手工触发指定实例的热换代与上游刷新（默认 local-shared）
   ad serve reload [name]
   # 优雅排空并停止指定实例（默认 local-shared）

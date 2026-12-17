@@ -25,7 +25,7 @@ $ ad run greet -- name=World
 }
 
 $ ad mcp          --> [READY] Model Context Protocol (STDIO/SSE)
-$ ad serve        --> [READY] RESTful HTTP Microservice (:8080)
+$ ad serve -A hello/greet --> [READY] HTTP (:5177)
 $ ad export skill --> [EXPORT] Self-contained Agent Skill bundle
 ```
 

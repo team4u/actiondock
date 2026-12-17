@@ -4,7 +4,7 @@ import type { ServerIdleTracker } from "./registry";
 
 export interface CoreHttpServerInstance {
   port: number;
-  stop: (closeActiveConnections?: boolean) => void | Promise<void>;
+  stop: (closeActiveConnections?: boolean, graceMs?: number) => void | Promise<void>;
   ready?: Promise<void>;
 }
 
@@ -144,6 +144,14 @@ export interface ServerOptions {
   instanceId?: string;
   /** 活跃 HTTP 请求与 SSE 长流空闲追踪器（按需拉起共享实例空闲自退） */
   idleTracker?: ServerIdleTracker;
+  /** 在已鉴权的业务请求进入 REST 或 MCP 前执行，例如检查包版本。 */
+  beforeDispatch?: () => Promise<void>;
+  /** HTTP 处理结果元数据，不包含 URL、请求头或请求体。 */
+  onRequestComplete?: (entry: { method: string; status: number; durationMs: number }) => void;
+  /** 额外的本机服务状态，经 GET /_control/status 返回。 */
+  onStatus?: () => Promise<Record<string, unknown>>;
+  /** 连接关闭后、宿主释放前收尾协议适配器和监听器。 */
+  onClose?: () => Promise<void>;
   /** 控制路由 POST /_control/reload 触发的热重载回调 */
   onReload?: (
     payload?: Record<string, unknown>
@@ -171,6 +179,9 @@ export interface RouteContext {
   service: ActionDockService;
   options: ServerOptions;
   activePolicy: EffectiveServerPolicy;
+  viewPrefix?: string;
+  draining?: () => boolean;
+  mcpAvailable?: boolean;
 }
 
 /**

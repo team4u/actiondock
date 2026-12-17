@@ -31,7 +31,7 @@ ad run greet -- name=World
 
 # 交付多种目标形态
 ad mcp          # MCP 协议通信服务（供 Cursor、Windsurf、Claude Desktop 挂载）
-ad serve        # RESTful HTTP 微服务（默认端口 8080）
+ad serve -A hello/greet # RESTful HTTP 微服务（默认端口 5177）
 ad export skill # Agent 技能包（供 Claude Code、Codex、Antigravity 消费）
 ```
 
@@ -100,7 +100,7 @@ ad export skill # Agent 技能包（供 Claude Code、Codex、Antigravity 消费
   ad mcp
 
   # 启动 RESTful HTTP 微服务
-  ad serve
+  ad serve -A hello/greet
 
   # 导出自包含 Agent 技能包
   ad export skill

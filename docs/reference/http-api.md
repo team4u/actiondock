@@ -8,7 +8,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 ### 路由前缀
 
-- 标准 API 根路由：统一采用 `/api/v2` 前缀。例如 `GET /api/v2/actions`。启动 `ad serve --mcp-only` 时，仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*` 路由，所有 `/api/v2/*` 路由（含 `/api/v2/health` 与 `/views/:viewName/api/v2/*`）统一返回 404。
+- 标准 API 根路由：统一采用 `/api/v2` 前缀。例如 `GET /api/v2/actions`。启动 `ad serve --mcp-only` 时，仅保留 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*` 路由，所有 `/api/v2/*` 路由（含 `/api/v2/health` 与 `/views/:viewName/api/v2/*`）统一返回 404。
 - 虚拟投影视图命名空间路由：统一采用 `/views/:viewName/api/v2/*` 前缀。
   - 视图端点隔离：带有前缀的端点激活指定视图的安全策略。策略包含独立令牌、白名单与管理权限。
   - 视图专属 MCP 协议端点：挂载在 `/views/:viewName/mcp`、`/views/:viewName/mcp/flat` 与 `/views/:viewName/mcp/gateway` 路径下。工具集合限定在视图权限内。
@@ -57,6 +57,8 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 | `409 Conflict` | 携带相同幂等标识发起了冲突请求，或取消已处终态的任务 | `IDEMPOTENCY_CONFLICT`, `RUN_ALREADY_FINISHED` |
 | `410 Gone` | SSE 事件流断点续传游标在服务端已过期清理 | `EVENT_CURSOR_EXPIRED` |
 | `413 Payload Too Large` | 请求体体积超过服务端配置的安全上限（默认 1MB） | `REQUEST_TOO_LARGE` |
+| `429 Too Many Requests` | 目标包或宿主并发已满 | `EXECUTION_CONCURRENCY_LIMIT` |
+| `503 Service Unavailable` | 服务正在排空或目录不可用 | `SERVICE_CLOSED`, `SERVICE_ERROR` |
 | `504 Gateway Timeout` | Action 执行超时，超过了配置或请求指定的时限 | `ACTION_TIMEOUT` |
 | `500 Internal Server Error` | Action 内部抛出未捕获错误或服务端底层错误 | `ACTION_EXECUTION_ERROR`, `ACTION_START_FAILED` |
 
@@ -66,7 +68,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 ### 系统健康探针 (`GET /api/v2/health`)
 
-用于容器健康检测、Kubernetes 就绪探针与负载均衡存活探查：
+用于检查服务存活。`GET /health` 在纯 MCP 模式下也可用。健康响应的 `capabilities.rest` 和 `capabilities.mcp` 表示当前视图的协议入口是否开放。
 
 - 请求方式：`GET`
 - 鉴权说明：服务端配置令牌时需要通过鉴权校验。未配置令牌时可公开访问。
@@ -84,10 +86,15 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
   ```
   配置实例标识时返回 `instanceId`，供本机共享服务发现流程结合 `PID` 做防复用验活（若服务端启动时开启了 `--expose-debug-info`，响应中额外包含 `projectRoot` 字段）。
 
-### 本机运维控制端点 (`POST /_control/reload` 与 `POST /_control/stop`)
+### 就绪探针
 
-面向 `ad serve reload`、`ad serve stop` 与 `ad upstream sync` 的受保护控制接口：
+`GET /ready` 校验当前视图的令牌。服务可读取包目录且处于运行状态时返回 200。服务开始排空或包目录不可读时返回 503。探针不调用 Action 或连接外部上游。
 
+### 本机运维控制端点
+
+本机控制面供 `ad serve status`、`ad serve reload`、`ad serve stop` 与 `ad upstream sync` 使用。
+
+- 状态查询使用 `GET /_control/status`，返回实例、运行状态、任务与连接数及重载诊断。
 - 请求方式：`POST /_control/reload`（触发热换代与外部上游刷新）与 `POST /_control/stop`（触发优雅排空停机）。
 - 安全边界：仅允许回环来源访问，强制校验管理级 Bearer 令牌，拒绝查询参数令牌、受限视图令牌以及 `/views/:viewName/_control/*` 路径。
 
@@ -252,7 +259,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 - 请求端点：
   - 简短模式：`POST /api/v2/actions/:actionId/run`
   - 多包模式：`POST /api/v2/packages/:packageId/actions/:actionId/run`
-- 白名单约束：服务端拦截未列入白名单的请求。服务端分别返回 403 与 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`。同时配置时需满足两项约束。
+- 白名单约束：服务端拦截未列入白名单的请求。服务端分别返回 403 与 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`。两份白名单取并集。
 - 请求头支持：
   - `Authorization: Bearer <token>`
   - `Content-Type: application/json`
@@ -607,7 +614,7 @@ ActionDock 核心客户端对远端配置响应执行统一归一化处理：
 
 ## 模型上下文协议网关端点
 
-`ad serve` 是 ActionDock 唯一的 HTTP 与 MCP 服务端（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`），内嵌支持双代次双向 MCP 协议端点，同时兼容 2026 协议与 2025 存量客户端。传入 `--mcp-only` 时仅开放 `/health`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*`（所有 `/api/v2/*` 返回 404，与 `--shared` 严格互斥）：
+`ad serve` 是 ActionDock 唯一的 HTTP 与 MCP 服务端（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`），内嵌支持双代次双向 MCP 协议端点，同时兼容 2026 协议与 2025 存量客户端。传入 `--mcp-only` 时仅开放 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*`（所有 `/api/v2/*` 返回 404，与 `--shared` 严格互斥）：
 
 - **双代次自动分流与共享事件总线**：
   - 2026 协议：支持 `subscriptions/listen` 订阅目录变更与 `responseMode: "auto"` 自动 SSE 升级。

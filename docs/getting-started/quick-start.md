@@ -25,7 +25,7 @@ $ ad run greet --json -- name=World
 }
 
 $ ad mcp          --> [READY] Model Context Protocol (STDIO/SSE)
-$ ad serve        --> [READY] RESTful HTTP Microservice (:8080)
+$ ad serve -A hello/greet --> [READY] HTTP (:5177)
 $ ad export skill --> [EXPORT] Self-contained Agent Skill bundle
 ```
 
@@ -125,7 +125,7 @@ $ ad export skill --> [EXPORT] Self-contained Agent Skill bundle
   ad mcp
 
   # 启动生产级 RESTful HTTP 微服务
-  ad serve
+  ad serve -A hello/greet
 
   # 导出自包含 Agent 技能包，供智能体客户端索引规程与调用
   ad export skill

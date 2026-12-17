@@ -228,7 +228,7 @@ export const GENERATED_TYPES_OUTDATED = "GENERATED_TYPES_OUTDATED";
 /** 通信协议版本或格式不受支持 */
 export const PROTOCOL_UNSUPPORTED = "PROTOCOL_UNSUPPORTED";
 
-/** 服务调用结果未知 */
+/** 调用可能已执行，调用方尚未取得可信结果。 */
 export const SERVICE_RESULT_UNKNOWN = "SERVICE_RESULT_UNKNOWN";
 
 /** MCP 工具命名发生冲突 */
@@ -409,7 +409,7 @@ export const PROCESS_NOT_FOUND = "PROCESS_NOT_FOUND";
 /** 模块标识符解析失败 */
 export const MODULE_RESOLVE_FAILED = "MODULE_RESOLVE_FAILED";
 
-/** 执行并发达到上限 */
+/** 请求未取得宿主或包的执行名额。 */
 export const EXECUTION_CONCURRENCY_LIMIT = "EXECUTION_CONCURRENCY_LIMIT";
 
 /** 项目配置文件 actiondock.json 未找到 */

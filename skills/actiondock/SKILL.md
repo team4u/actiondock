@@ -311,6 +311,8 @@ Action 业务继续使用 `ctx.process`。
   - 系统不支持其他通配模式，且不自动开启 `enableManagement`。
   - CLI 的 `-P` 与 `-A` 参数与视图配置遵循同一并集语义。
   - `ad serve -P '*'` 表示显式全量开放。
+  - 首次启动使用 `ad serve -A <packageId/actionId>` 授权需要的动作。启动横幅展示各视图实际授权数量。使用 `ad serve status` 查询本机实例负载和重载诊断。
+  - `ad serve stop` 进入排空状态，拒绝新根调用，等待已有任务在 `--shutdown-grace` 宽限内完成。空闲回收也等待已接收的异步任务结束。
   - 例如在 `server.views.agent` 中配置白名单：
     - `"packageAllowlist": ["pkg-a"]` 与 `"actionAllowlist": ["pkg-b/read"]`。
     - 这表示 pkg-a 整包可用，且 pkg-b 仅 `read` 动作可见可用。
@@ -325,7 +327,7 @@ Action 业务继续使用 `ctx.process`。
   - 声明式配置 `~/.actiondock/upstreams.json` 严禁保存明文密钥或同步缓存状态；HTTP 上游对非回环明文地址默认拒绝并抛出 `INSECURE_TRANSPORT`（仅显式 `allowInsecureHttp: true` 豁免）；STDIO 上游仅传递最小基础系统路径与显式 `env` 或解密后的 `secretEnv`，不透传宿主全量环境变量。
   - 反向请求桥接白名单 `allowBridge` 默认仅放行 `["progress"]`，严禁默认放行 `elicitation`、`sampling`、`roots`；启用高危反向能力时，STDIO 上游强制单并发互斥，HTTP 上游在归属不明确时立即拒绝，杜绝跨会话串路由。
   - `ad serve` 是唯一 HTTP 与 MCP 服务端（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`），同时暴露 `/mcp`、`/mcp/flat`、`/mcp/gateway` 及 `/views/<view>/mcp*` 并共享同一 `InMemoryServerEventBus`；回环监听时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验，并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`；2025 有状态会话严格绑定 `(viewName, exposure)`，跨视图或跨暴露模式复用 `Mcp-Session-Id` 直接返回 403。
-  - 普通 `ad serve` 默认标记 `reusable: false`（公网与临时服务天然隔离）；`--mcp-only` 仅保留 `/health`、回环 `/_control/*` 与 `/mcp*` 而令 `/api/v2/*` 返回 404，且与 `--shared` 严格互斥（因 `local-shared` 须同时承接 `ad run mcp.*` REST 委托）；仅 `ad serve --shared` 与默认 `ad mcp` 注册 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 以 `0600` 权限写入，强制关闭查询参数令牌）。
+  - 普通 `ad serve` 默认标记 `reusable: false`（公网与临时服务天然隔离）；`--mcp-only` 仅保留 `/health`、`/ready`、回环 `/_control/*` 与 `/mcp*` 而令 `/api/v2/*` 返回 404，且与 `--shared` 严格互斥（因 `local-shared` 须同时承接 `ad run mcp.*` REST 委托）；仅 `ad serve --shared` 与默认 `ad mcp` 注册 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 以 `0600` 权限写入，强制关闭查询参数令牌）。
   - `ad mcp -p <profile>` 与 `ad mcp -s <url>` 远端桥接对非回环明文 HTTP 强制拦截并抛出 `INSECURE_TRANSPORT`，目标不支持 `/mcp/gateway` 返回 404 时显式报错不降级，且对在途 `tools/call` 断链严守 `SERVICE_RESULT_UNKNOWN` 零重放红线。
   - 前台 `ad serve` 仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
   - 启用热换代时（`--reload dev` 或 `--reload version`），单宿主仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads` 沙箱，新调用切至新代次线程，旧代次排空在途任务后终止回收内存，端口、MCP 会话与外部长连接不中断。

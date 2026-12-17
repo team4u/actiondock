@@ -4,7 +4,7 @@
 外部智能体、流水线、MCP 客户端或前端系统可通过网络调度服务。
 
 服务端基于 Node.js 模块构建。
-服务提供自省、同步调用、异步任务管理、实时事件流推送以及双代次双向 MCP 协议端点（传入 `--mcp-only` 可仅开放 `/health`、回环 `/_control/*` 与 `/mcp*` 而禁用 `/api/v2/*`）。
+服务提供自省、同步调用、异步任务管理、实时事件流推送以及双代次双向 MCP 协议端点（传入 `--mcp-only` 可仅开放 `/health`、`/ready`、回环 `/_control/*` 与 `/mcp*` 而禁用 `/api/v2/*`）。
 部署后可通过 RESTful API 远程调用、通过本地 Profile 统一管控，或经 `ad mcp -p <profile>` / `ad mcp -s <url>` 桥接为本地 STDIO。
 
 ---
@@ -29,16 +29,18 @@ ad serve --port 5177 --token "sk-actiondock-secret" -P '*'
 ActionDock 区分「默认隔离的公网或临时服务」与「本机共享聚合服务 `local-shared`」：
 
 - 默认隔离语义：凡未显式传入 `--shared` 的 `ad serve` 默认标记 `reusable: false`，绝不被本机共享发现机制复用；公网固定服务仅配置精确 `actionAllowlist` 并关闭默认视图与管理接口。
-- 纯 MCP 模式（`--mcp-only`）：仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 端点（根路径及 `/views/<view>/mcp*`），所有 `/api/v2/*` 路由统一返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托）。
+- 纯 MCP 模式（`--mcp-only`）：仅保留 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与全部 `/mcp*` 端点（根路径及 `/views/<view>/mcp*`），所有 `/api/v2/*` 路由统一返回 404。`--mcp-only` 与 `--shared` 严格互斥（因 `local-shared` 同时承接 `ad run mcp.*` REST 复用委托）。
 - 本机共享模式（`--shared`）：显式执行 `ad serve --shared`（或由默认 `ad mcp` 按需拉起）时，未指定 `--port` 则强制绑定 `127.0.0.1:0`（内核分配空闲端口），自动生成高熵随机令牌并强制关闭查询参数令牌，将 `reusable: true` 原子写入 `~/.actiondock/servers/local-shared.json`（Unix 权限 `0600`）。
 - 空闲自退（`--auto-idle <duration>`）：开启后，通知长流连接与在途请求、运行任务全部归零即开始计时，期间再来活动则重新计时，持续归零满宽限期后优雅退出。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时为默认 60 秒。手动执行 `ad serve --shared` 默认不开启；由默认 `ad mcp` 按需拉起的实例固定使用默认 60 秒，需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动，桥接会复用已在线实例。
-- 单宿主 Worker 线程热换代（`--reload dev|version|off`）：开启 `dev`（默认 300 毫秒防抖监听源码目录）或 `version`（`--shared` 默认，请求节流巡检版本摘要与目录增删，并监听 `upstreams.json` 与 `upstream-snapshots/`）时，主线程保持唯一 `ActionDockHost` 与 SQLite 持有者，仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads`。换代不中断监听端口、MCP 会话与外部 MCP 长连接，旧代次排空在途调用后立即终止回收内存。
+- 单宿主 Worker 线程热换代（`--reload dev|version|off`）：开启 `dev`（默认 300 毫秒防抖监听源码目录）或 `version`（`--shared` 默认，REST 目录与执行入口以及 MCP 请求节流巡检版本摘要与目录增删，并监听 `upstreams.json` 与 `upstream-snapshots/`）时，主线程保持唯一 `ActionDockHost` 与 SQLite 持有者，仅将本地源码包执行下沉至按包代次隔离的 `node:worker_threads`。换代不中断监听端口、MCP 会话与外部 MCP 长连接，旧代次排空在途调用后立即终止回收内存。
 - 多目录展开与多暴露模式：`-d, --dir <path>` 支持重复传入单包或工作区目录（同时加载源码型 Skill 与普通 Action 包），路径不存在或未发现任何包时立即报错退出；`--exposure gateway|flat` 配置 `/mcp` 根路径的默认暴露模式，服务端同时开放 `/mcp/flat` 与 `/mcp/gateway`（及 `/views/<view>/mcp*`）并共享同一 `InMemoryServerEventBus`，允许不同客户端并发混用两种模式。
 - 日志与控制子命令：前台 `ad serve` 仅向 stdout 与 stderr 输出日志；仅后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。日常运维可通过以下子命令控制：
 
 ```bash
 # 查看活跃服务实例
 ad serve ps [--json]
+# 查看服务的当前负载与重载诊断
+ad serve status [name] [--json]
 # 触发热换代与外部上游刷新（默认 local-shared）
 ad serve reload [name]
 # 优雅排空并停止实例（默认 local-shared）
@@ -46,6 +48,10 @@ ad serve stop [name]
 # 查看后台共享实例的有界轮转日志（默认 local-shared）
 ad serve logs [name] [-n, --lines <count>]
 ```
+
+停止服务时，服务先拒绝新的根调用，并允许已接受的任务继续执行。默认等待 5 秒。超过宽限期后，服务关闭连接并向未完成的任务发出协作式取消。使用 `--shutdown-grace <duration>` 调整宽限期。
+
+按需使用 `--max-execution-time <duration>` 限制根调用的执行时长。未声明时长的请求使用服务上限，显式超过上限的请求会被拒绝。使用 `--max-concurrent-runs <count>` 限制宿主的根调用总数，使用 `--max-concurrent-runs-per-package <count>` 调整单包执行上限。并发满载时，HTTP 返回 429 与 `EXECUTION_CONCURRENCY_LIMIT`。
 
 ### 包与动作访问白名单
 
@@ -74,7 +80,7 @@ ad serve -P '*' --port 5177 --token "sk-actiondock-secret"
 
 #### 白名单保护与隔离机制
 
-- 启动状态与横幅显示：服务成功启动时，控制台横幅输出激活的包与动作清单。
+- 启动横幅展示已加载包与动作的数量，以及各视图实际授权的动作数。默认视图没有授权动作时，横幅提示如何指定授权。
 - 能力发现与自省过滤：`GET /api/v2/info` 与 `GET /api/v2/actions` 仅返回授权范围内的元数据。单动作授权的包仅返回最小身份元数据与已授权动作。未授权内容在列表中彻底过滤。
 - 显式路径与执行阻断：服务端严格阻断未授权包或动作的查询与执行请求。服务端返回 HTTP 403 状态码及错误码 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`。动作按实际全限定引用判定，未知包不放行。
 - 历史记录与任务治理隔离：`GET /api/v2/runs` 执行记录列表自动过滤未授权内容。未授权包或动作的详情查询、任务取消与事件推送均返回 403 状态码。
@@ -384,6 +390,7 @@ ActionDock HTTP 微服务提供了一整套标准端点：
 | 能力分类 | 主要端点 | 核心用途 |
 | :--- | :--- | :--- |
 | **根健康探针** | `GET /health` | 实例存活探查与 `instanceId` 校验（`--mcp-only` 下同样可用） |
+| **就绪探针** | `GET /ready` | 排空期间或目录不可读取时返回 503。复用当前视图鉴权 |
 | **系统探针** | `GET /api/v2/health` | 容器健康探查与存活检测（`--mcp-only` 下返回 404；未配置 Token 时免鉴权，配置 Token 后需鉴权） |
 | **环境诊断** | `GET /api/v2/doctor` | 查看宿主运行时状态与存储驱动健康度 |
 | **全局自省** | `GET /api/v2/info` | 调阅已加载包大纲、Action 列表与意图检索 |
@@ -399,7 +406,7 @@ ActionDock HTTP 微服务提供了一整套标准端点：
 | **统一 MCP 端点** | `POST / GET / DELETE /mcp`、`/mcp/flat`、`/mcp/gateway` | 内嵌双代次双向 MCP 端点（共享同一 `InMemoryServerEventBus`、2026 `subscriptions/listen` 与自动 SSE 升级、2025 `GET /mcp*` SSE 与 `(viewName, exposure)` 强绑定会话、实时 `ctx.progress`/`ctx.log`），受生效策略白名单约束 |
 | **虚拟视图 API** | `ALL /views/:viewName/api/v2/*` | 访问指定虚拟视图下的 HTTP API（`--mcp-only` 下返回 404），实施该视图专属的白名单与管理权限 |
 | **虚拟视图 MCP 端点** | `POST / GET / DELETE /views/:viewName/mcp`、`/mcp/flat`、`/mcp/gateway` | 访问指定虚拟视图专属的双代次 MCP 端点，工具列表、调用与 `Mcp-Session-Id` 会话严格隔离在该视图与暴露模式范围内 |
-| **本机控制端点** | `POST /_control/reload`、`POST /_control/stop` | 回环保护且 Bearer 鉴权的管理控制端点，供 `ad serve reload`/`stop` 与 `ad upstream sync` 触发实时热换代与优雅停机 |
+| **本机控制端点** | `GET /_control/status`、`POST /_control/reload`、`POST /_control/stop` | 回环保护且 Bearer 鉴权的管理控制端点，供 `ad serve reload`/`stop` 与 `ad upstream sync` 触发实时热换代与优雅停机 |
 
 ---
 

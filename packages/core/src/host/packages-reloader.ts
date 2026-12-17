@@ -478,6 +478,7 @@ export class PackagesReloader {
   private upstreamDebounceTimer?: NodeJS.Timeout;
 
   private lastVersionCheckMonotonic = -Infinity;
+  private versionCheckInFlight?: Promise<ReloadSummary>;
   private opQueue: Promise<void> = Promise.resolve();
   private started = false;
   private closed = false;
@@ -594,6 +595,8 @@ export class PackagesReloader {
         skippedByThrottle: true,
       };
     }
+    if (this.versionCheckInFlight) return this.versionCheckInFlight;
+
     const now = this.clock.monotonic();
     if (now - this.lastVersionCheckMonotonic < this.versionCheckThrottleMs) {
       return {
@@ -607,14 +610,17 @@ export class PackagesReloader {
     }
     this.lastVersionCheckMonotonic = now;
 
-    return this.enqueueOp(() =>
+    this.versionCheckInFlight = this.enqueueOp(() =>
       this.syncAllPackages({
         forceReload: false,
         conflictPolicy: "isolate",
         onlyIfManifestChanged: true,
         strictExplicitDirs: false,
       })
-    );
+    ).finally(() => {
+      this.versionCheckInFlight = undefined;
+    });
+    return this.versionCheckInFlight;
   }
 
   /**

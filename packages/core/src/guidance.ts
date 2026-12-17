@@ -14,7 +14,9 @@ import {
   ACTION_TIMEOUT,
   DEPENDENCIES_NOT_READY,
   DEPENDENCY_INSTALL_FAILED,
+  EXECUTION_CONCURRENCY_LIMIT,
   INPUT_VALIDATION_FAILED,
+  SERVICE_CLOSED,
   SERVICE_RESULT_UNKNOWN,
   UPSTREAM_NOT_FOUND,
   UPSTREAM_SNAPSHOT_MISSING,
@@ -89,6 +91,12 @@ export function resolveExecutionHint(
   }
   if (error.code === ACTION_NOT_FOUND) {
     return "Tip: Run 'ad list' to discover available actions, or 'ad info' to inspect packages.";
+  }
+  if (error.code === EXECUTION_CONCURRENCY_LIMIT) {
+    return "Tip: Check active runs with 'ad runs list' and submit when a slot becomes available.";
+  }
+  if (error.code === SERVICE_CLOSED) {
+    return "Tip: Check the local instance with 'ad serve status' or the remote target with 'ad profile test'.";
   }
   if (error.code === ACTION_TIMEOUT) {
     return "Tip: Increase timeout via '--timeout <duration>', or run in background via '--async' and track with 'ad runs show <runId>'.";

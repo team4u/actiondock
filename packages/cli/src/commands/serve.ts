@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   ActionDockError,
+  CAPABILITY_UNAVAILABLE,
   createNodePlatform,
   findProjectRoot,
   loadProjectConfig,
@@ -22,10 +23,12 @@ import {
   createServerRunOrigin,
   DEFAULT_SERVER_IDLE_GRACE_MS,
   DefaultActionDockHost,
+  filterActionsByPolicy,
   formatHostForUrl,
   isLoopbackHost,
   listServerRecords,
   LOCAL_SHARED_SERVER_NAME,
+  normalizeServerViews,
   PackagesReloader,
   readRotatingServerLogs,
   readServerRecord,
@@ -38,9 +41,11 @@ import {
   writeServerRecord,
   type ActionDockHost,
   type ActionDockServerInstance,
+  type CatalogChangeFlags,
   type EffectiveServerPolicy,
   type McpDelegateContext,
   type ReloadMode,
+  type ServerOptions,
   type ServerTlsOptions,
   type ServerViewOptions,
 } from "@actiondock/core/server";
@@ -69,6 +74,22 @@ import {
 import { collectRepeatableOption } from "./runs/shared";
 
 type McpExposureMode = "flat" | "gateway";
+
+function parseServeLimit(option: string, raw: string | undefined, duration = false): number | undefined {
+  if (raw === undefined) return undefined;
+  let value: number | undefined;
+  try {
+    value = duration ? parseDuration(raw) : /^\d+$/.test(raw) ? Number(raw) : undefined;
+  } catch (err) {
+    throw new ArgumentError(`Invalid ${option}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const minimum = option === "--shutdown-grace" ? 0 : 1;
+  const maximum = duration ? 2_147_483_647 : Number.MAX_SAFE_INTEGER;
+  if (value === undefined || !Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new ArgumentError(`Invalid ${option}: expected an integer from ${minimum} through ${maximum}${duration ? " ms" : ""}`);
+  }
+  return value;
+}
 
 function parseReloadMode(raw: unknown, isShared: boolean): ReloadMode {
   if (raw === undefined || raw === null || raw === "") {
@@ -505,6 +526,7 @@ function printServeReadyBanner(args: {
   resolvedPackageIds: string[];
   actionAllowlist?: string[];
   viewsConfig?: Record<string, ServerViewOptions> | ServerViewOptions[];
+  catalog: { packages: number; actions: number; allowed: [name: string, count: number][] };
   maxBodyOption?: string;
   reloadMode: ReloadMode;
   exposure: McpExposureMode;
@@ -528,6 +550,7 @@ function printServeReadyBanner(args: {
     resolvedPackageIds,
     actionAllowlist,
     viewsConfig,
+    catalog,
     maxBodyOption,
     reloadMode,
     exposure,
@@ -568,6 +591,18 @@ function printServeReadyBanner(args: {
   if (projectRoot && exposeDebugInfo) {
     writeStdout(`  * Root Path:       ${projectRoot}`, context);
   }
+  writeStdout(`  * Loaded:          ${catalog.packages} package(s), ${catalog.actions} action(s)`, context);
+  for (const [name, count] of catalog.allowed) {
+    writeStdout(`  * Allowed Actions: ${name} (${count})`, context);
+  }
+  if (catalog.allowed[0]?.[1] === 0) {
+    writeStderr("The default view allows zero actions. Select an authorized named view, or set --action <packageId/actionId> or --package <packageId> for the default view.", context);
+  } else if (!mcpOnly) {
+    const connectionHint = token || tls
+      ? "Set up a remote profile, then run 'ad list -p <profile>'."
+      : `Try: ad list --server ${scheme}://${actualEndpointHost}:${server.port}`;
+    writeStdout(`  * Discovery:       ${connectionHint}`, context);
+  }
   writeStdout(`  * Reload Mode:     ${reloadMode}`, context);
   if (enableMcp) {
     writeStdout(`  * MCP Exposure:    ${exposure} (default for /mcp)`, context);
@@ -582,7 +617,7 @@ function printServeReadyBanner(args: {
       : "Bearer Token Enabled (Query Token Disabled)"
     : "Disabled (Public/Local)";
   writeStdout(`  * Authentication:  ${authDesc}`, context);
-  writeStdout(`  * Management APIs: ${enableManagement ? "Enabled" : "Disabled (Default)"}`, context);
+  writeStdout(`  * Default View Management APIs: ${enableManagement ? "Enabled" : "Disabled (Default)"}`, context);
   writeStdout(`  * CORS Origins:    ${corsOrigins ? corsOrigins.join(", ") : "Disabled (Default)"}`, context);
   writeStdout(`  * Max Body Size:   ${maxBodyOption || "1mb"}`, context);
   writeStdout(
@@ -653,7 +688,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     .option("--no-mcp", "Disable unified MCP protocol endpoint at /mcp")
     .option(
       "--mcp-only",
-      "Serve only /health, loopback /_control/*, and MCP endpoints (/mcp, /mcp/flat, /mcp/gateway); return 404 on /api/v2/*"
+      "Serve only /health, /ready, loopback /_control/*, and MCP endpoints (/mcp, /mcp/flat, /mcp/gateway); return 404 on /api/v2/*"
     )
     .option("--allow-query-token", "Allow passing authentication token via URL query parameter (?token=xxx)")
     .option("--management", "Enable config and state management API endpoints (disabled by default for security)")
@@ -689,6 +724,11 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     .option("--auto-idle [ms]", "Gracefully exit after idle grace period when zero clients are connected (default 60000ms)")
     .option("--log-file <path>", "Write bounded rotating logs (5 MiB dual-file cap) to the specified path")
     .option("--data-dir <path>", "Custom database storage directory")
+    .option("--shutdown-grace <duration>", "Time to let accepted tasks finish on shutdown (default: 5s)")
+    .option("--max-execution-time <duration>", "Maximum execution time for a root call")
+    .option("--max-concurrent-runs <count>", "Maximum concurrent root calls on this server")
+    .option("--max-concurrent-runs-per-package <count>", "Maximum concurrent runs per package (default: 32)")
+    .option("--access-log", "Log HTTP method, status, and duration without URLs or payloads")
     .action(async (rawOptions: any, cmd: any) => {
       const options = getEffectiveOptions(rawOptions, cmd);
       const isShared = Boolean(options.shared);
@@ -739,6 +779,10 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       const reloadMode = parseReloadMode(options.reload, isShared);
       const exposure = parseExposureMode(options.exposure);
       const autoIdle = parseAutoIdleGraceMs(options.autoIdle);
+      const shutdownGraceMs = parseServeLimit("--shutdown-grace", options.shutdownGrace, true);
+      const maxExecutionTimeMs = parseServeLimit("--max-execution-time", options.maxExecutionTime, true);
+      const maxConcurrentRuns = parseServeLimit("--max-concurrent-runs", options.maxConcurrentRuns);
+      const maxActiveRunsPerPackage = parseServeLimit("--max-concurrent-runs-per-package", options.maxConcurrentRunsPerPackage);
 
       const isDetachedAutoStart = process.env.ACTIONDOCK_SHARED_AUTO_STARTED === "1";
       const logFilePath =
@@ -815,7 +859,21 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       let reloader: PackagesReloader | undefined;
       let dualEra: ReturnType<typeof createDualEraMcpHttpHandler> | undefined;
       let serverInstance: ActionDockServerInstance | undefined;
-      let idleTracker: ServerIdleTracker | undefined;
+      let lastReloadAt: string | undefined;
+      let versionCheckError: string | undefined;
+
+      const notifyCatalogChange = (event: CatalogChangeFlags): void => {
+        if (event.tools || event.resources || event.prompts) lastReloadAt = new Date().toISOString();
+        if (event.tools) dualEra?.notify.toolsChanged();
+        if (event.resources) dualEra?.notify.resourcesChanged();
+        if (event.prompts) dualEra?.notify.promptsChanged();
+      };
+
+      const closeAdapters = async (): Promise<void> => {
+        const results = await Promise.allSettled([reloader?.close(), dualEra?.close()]);
+        const errors = results.flatMap((res) => res.status === "rejected" ? [res.reason] : []);
+        if (errors.length) throw new AggregateError(errors, "Failed to close package reloader or MCP handler");
+      };
 
       const instanceId = randomUUID();
       let registryWritten = false;
@@ -829,7 +887,22 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           logInfo(`Stopping ActionDock server (${reason})...`);
           let hadError = false;
 
-          // 优雅停机前先移除运行态文件，避免残留失效地址供客户端误连
+          try {
+            if (serverInstance) {
+              await serverInstance.stop({ graceMs: shutdownGraceMs });
+            } else {
+              try {
+                await closeAdapters();
+              } finally {
+                await hostInstance?.close();
+              }
+            }
+          } catch (err) {
+            hadError = true;
+            const messages = err instanceof AggregateError ? err.errors.map((error) => String(error)).join(", ") : String(err);
+            logErr(`[ERROR] Failed to stop ActionDock server: ${messages}`);
+          }
+
           if (registryWritten && serverName) {
             registryWritten = false;
             try {
@@ -837,43 +910,9 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
                 customHome: context?.customHome,
                 expectedInstanceId: instanceId,
               });
-            } catch (err: any) {
+            } catch (err) {
               hadError = true;
-              logErr(`[ERROR] Failed to remove server registry record: ${err?.message || String(err)}`);
-            }
-          }
-
-          if (reloader) {
-            try {
-              await reloader.close();
-            } catch (err: any) {
-              hadError = true;
-              logErr(`[ERROR] Failed to close packages reloader: ${err?.message || String(err)}`);
-            }
-          }
-
-          if (dualEra) {
-            try {
-              await dualEra.close();
-            } catch (err: any) {
-              hadError = true;
-              logErr(`[ERROR] Failed to close MCP HTTP handler: ${err?.message || String(err)}`);
-            }
-          }
-
-          if (serverInstance) {
-            try {
-              await serverInstance.stop();
-            } catch (err: any) {
-              hadError = true;
-              logErr(`[ERROR] Failed to stop HTTP server: ${err?.message || String(err)}`);
-            }
-          } else if (hostInstance) {
-            try {
-              await hostInstance.close();
-            } catch (err: any) {
-              hadError = true;
-              logErr(`[ERROR] Failed to close ActionDockHost: ${err?.message || String(err)}`);
+              logErr(`[ERROR] Failed to remove server registry record: ${String(err)}`);
             }
           }
 
@@ -904,6 +943,18 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         return shutdownPromise;
       };
 
+      const idleTracker = new ServerIdleTracker({
+        enabled: autoIdle.enabled,
+        graceMs: autoIdle.graceMs,
+        onIdleTimeout: () => shutdown("idle", true),
+      });
+      const executionLimits = {
+        maxExecutionTimeMs,
+        maxConcurrentRuns,
+        maxActiveRunsPerPackage,
+        onActiveRunsChange: (active: number) => idleTracker.setActiveRuns(active),
+      };
+
       try {
         if (reloadMode !== "off") {
           const reloaderDirs = hasExplicitDirs
@@ -920,6 +971,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             : allowlists.explicitPackages.filter((p) => !extraDirSet.has(resolve(p.packageRoot)));
 
           hostInstance = await createActionDockHost({
+            ...executionLimits,
             autoLoadCurrentProject: false,
             scanLinkedPackages: false,
             packages: extraExplicitPackages.length > 0 ? extraExplicitPackages : undefined,
@@ -933,6 +985,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           });
         } else {
           hostInstance = await createActionDockHost({
+            ...executionLimits,
             projectRoot: hasExplicitDirs ? undefined : projectRoot || undefined,
             projectDirs: hasExplicitDirs ? explicitDirs : undefined,
             autoLoadCurrentProject: !isShared && !hasExplicitDirs,
@@ -1000,18 +1053,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
                 packageIds: res.packageIds,
               };
             },
-            onCatalogChange: (event) => {
-              if (!dualEra) return;
-              if (event.tools) {
-                dualEra.notify.toolsChanged();
-              }
-              if (event.resources) {
-                dualEra.notify.resourcesChanged();
-              }
-              if (event.prompts) {
-                dualEra.notify.promptsChanged();
-              }
-            },
+            onCatalogChange: notifyCatalogChange,
             onError: (err, ctxInfo) => {
               const scope = ctxInfo?.packageId || ctxInfo?.path || "reloader";
               logErr(`[Reloader:${scope}] ${err.message}`);
@@ -1028,6 +1070,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
                 dataDir: effectiveDataDir,
                 eventSink: sharedEventSink,
                 recoverOrphans: true,
+                maxActiveRuns: maxActiveRunsPerPackage,
               } as any),
           });
 
@@ -1039,78 +1082,101 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             ? (view: EffectiveServerPolicy) => {
                 const viewName = view.viewName ?? "default";
                 viewPolicies.set(viewName, view);
-                return async (req: Request, delegateCtx?: McpDelegateContext) => {
-                  if (reloader && reloadMode === "version") {
-                    await reloader.checkForUpdates().catch((err) => {
-                      logErr(
-                        `[Reloader] Version check failed: ${err instanceof Error ? err.message : String(err)}`
-                      );
-                    });
-                  }
-                  return dualEra!.fetch(req, {
-                    ...delegateCtx,
-                    viewName: delegateCtx?.viewName ?? viewName,
-                  });
-                };
+                return (req: Request, delegateCtx?: McpDelegateContext) => dualEra!.fetch(req, {
+                  ...delegateCtx,
+                  viewName: delegateCtx?.viewName ?? viewName,
+                });
               }
             : undefined;
 
-        if (autoIdle.enabled) {
-          idleTracker = new ServerIdleTracker({
-            enabled: true,
-            graceMs: autoIdle.graceMs,
-            onIdleTimeout: async () => {
-              logInfo(
-                `Idle timeout (${autoIdle.graceMs}ms) reached with zero active clients; shutting down gracefully.`
-              );
-              await shutdown("idle", true);
-            },
-          });
-        }
+        const beforeDispatch = reloader && reloadMode === "version" ? async () => {
+          try {
+            const summary = await reloader!.checkForUpdates();
+            if (!summary.skippedByThrottle) versionCheckError = undefined;
+          } catch (err) {
+            versionCheckError = err instanceof Error ? err.message : String(err);
+            logErr(`[Reloader] Version check failed: ${versionCheckError}`);
+          }
+        } : undefined;
 
-        serverInstance = await startActionDockServer({
+        const policyOptions = {
+          token, enableManagement, enableMcp, views: viewsConfig,
+          packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
+        };
+        const effectiveViews = normalizeServerViews(policyOptions);
+        const defaultPolicy = effectiveViews.defaultView.policy;
+        const countCatalog = async () => {
+          const [packages, actions] = await Promise.all([
+            hostInstance!.discovery.listPackages(), hostInstance!.discovery.listActions(),
+          ]);
+          return { packages: packages.length, actions };
+        };
+        const bootCatalog = await countCatalog();
+        const catalog = {
+          packages: bootCatalog.packages,
+          actions: bootCatalog.actions.length,
+          allowed: Array.from(effectiveViews.views, ([name, view]): [string, number] =>
+            [name, filterActionsByPolicy(bootCatalog.actions, view.policy).length]),
+        };
+
+        const serverOptions: ServerOptions = {
+          ...policyOptions,
           port,
           host,
-          token,
           allowInsecureNoAuth,
           allowQueryToken,
           corsOrigins,
           maxBodyBytes,
           exposeDebugInfo,
-          enableMcp,
           mcpOnly,
-          enableManagement,
           mcpHandlerFactory,
           tls,
           projectRoot: projectRoot || undefined,
           customHome: context?.customHome,
           service: hostInstance,
-          packageAllowlist: allowlists.packageAllowlist,
-          actionAllowlist: allowlists.actionAllowlist,
-          views: viewsConfig,
           instanceId,
           idleTracker,
+          beforeDispatch,
+          onClose: closeAdapters,
+          onRequestComplete: options.accessLog ? (entry) => logInfo(JSON.stringify({
+            ...entry, durationMs: Math.round(entry.durationMs),
+          })) : undefined,
+          onStatus: async () => {
+            const { packages, actions } = await countCatalog();
+            const { activeRuns, activeRequests, activeStreams, idleSince } = idleTracker.getSnapshot();
+            const diagnostics = reloader?.getDiagnostics() ?? [];
+            return {
+              name: serverName, packages, actions: actions.length, activeRuns, activeRequests, activeStreams,
+              mcpSessions: dualEra?.sessionPool.size ?? 0, reloadMode, lastReloadAt,
+              reloadFailures: [
+                ...diagnostics.map(({ packageId, message }) => ({ packageId, message })),
+                ...(versionCheckError ? [{ message: versionCheckError }] : []),
+              ],
+              ...(autoIdle.enabled ? { idleGraceMs: autoIdle.graceMs, idleSince } : {}),
+            };
+          },
           onReload: async (payload) => {
             const source = typeof payload?.source === "string" ? payload.source : undefined;
             const packageId = typeof payload?.packageId === "string" ? payload.packageId : undefined;
             if (source === "upstream") {
               const upstreamResult = await hostInstance!.reloadUpstreamsAsync();
-              if (upstreamResult.tools && dualEra) {
-                dualEra.notify.toolsChanged();
-              }
+              notifyCatalogChange(upstreamResult);
+              lastReloadAt = new Date().toISOString();
               logInfo(
                 `Reloaded upstreams: +${upstreamResult.added.length} ~${upstreamResult.reloaded.length} -${upstreamResult.removed.length}`
               );
               return { upstreams: upstreamResult };
             }
 
+            if (packageId && !reloader) {
+              throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Package reload is unavailable with --reload off. Restart this server to update local packages.");
+            }
             const pkgSummary = reloader ? await reloader.reload(packageId) : undefined;
             const upstreamResult = await hostInstance!.reloadUpstreamsAsync();
-            if (upstreamResult.tools && dualEra) {
-              dualEra.notify.toolsChanged();
-            }
+            notifyCatalogChange(upstreamResult);
+            lastReloadAt = new Date().toISOString();
             logInfo(
-              `Reload completed (packages: ${pkgSummary ? `+${pkgSummary.added.length} ~${pkgSummary.reloaded.length} -${pkgSummary.removed.length}` : "static"}, upstreams: +${upstreamResult.added.length} ~${upstreamResult.reloaded.length} -${upstreamResult.removed.length})`
+              `Reload finished (packages: ${pkgSummary ? `+${pkgSummary.added.length} ~${pkgSummary.reloaded.length} -${pkgSummary.removed.length}; ${pkgSummary.failed.length} failed` : "static"}, upstreams: +${upstreamResult.added.length} ~${upstreamResult.reloaded.length} -${upstreamResult.removed.length})`
             );
             return {
               ...(pkgSummary ? { packages: pkgSummary } : {}),
@@ -1121,7 +1187,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             logInfo(`Received /_control/stop request; initiating graceful shutdown.`);
             await shutdown("control-stop", true);
           },
-        });
+        };
+        serverInstance = await startActionDockServer(serverOptions);
 
         if (serverName) {
           const record = createServerRegistryRecord({
@@ -1129,16 +1196,14 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             instanceId,
             pid: process.pid,
             url: serverInstance.url,
-            token: token ?? "",
+            token: defaultPolicy.token ?? "",
             reusable: isShared,
           });
           await writeServerRecord(record, { customHome: context?.customHome });
           registryWritten = true;
         }
 
-        if (idleTracker) {
-          idleTracker.arm();
-        }
+        idleTracker.arm();
 
         if (rotatingLogWriter) {
           logInfo(
@@ -1149,9 +1214,9 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             server: serverInstance,
             host,
             tls,
-            token,
+            token: defaultPolicy.token,
             allowQueryToken,
-            enableManagement,
+            enableManagement: defaultPolicy.enableManagement === true,
             enableMcp,
             mcpOnly,
             corsOrigins,
@@ -1161,6 +1226,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             resolvedPackageIds: allowlists.resolvedPackageIds,
             actionAllowlist: allowlists.actionAllowlist,
             viewsConfig,
+            catalog,
             maxBodyOption: options.maxBody,
             reloadMode,
             exposure,

@@ -488,7 +488,7 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
 
 - 启动远程调度 HTTP/HTTPS 与 MCP 微服务 (`ad serve`)：
   ```bash
-  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--mcp-only] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [-d, --dir <path>] [--data-dir <path>]
+  ad serve [-H, --host <host>] [-p, --port <port>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--views <json>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-query-token] [--management] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--mcp-only] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [--shutdown-grace <duration>] [--max-execution-time <duration>] [--max-concurrent-runs <count>] [--max-concurrent-runs-per-package <count>] [--access-log] [-d, --dir <path>] [--data-dir <path>]
   ```
   `ad serve` 是全仓唯一的 HTTP 与 MCP 服务端（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`）。服务支持 HTTPS 模式、双代次双向 MCP（2026 与 2025）、根路径与视图路径多暴露端点（`/mcp`、`/mcp/flat`、`/mcp/gateway` 及 `/views/<view>/mcp*`，共享同一 `InMemoryServerEventBus` 且 2025 会话严格绑定 `(viewName, exposure)`）、回环 `Host`/`Origin` 防 DNS Rebinding 保护与单宿主 Worker 线程热换代。传入 `--https` 时自动在本地签发并复用自签名证书。传入 `--tls-cert` 与 `--tls-key` 时加载生产证书。
   - 参数说明：
@@ -507,17 +507,22 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
     - `--allow-query-token`：允许通过 URL 查询参数 `?token=...` 传递令牌。
     - `--allow-insecure-no-auth`：允许在非回环地址下不启用令牌鉴权启动。
     - `--no-mcp`：禁用服务内嵌的 `/mcp*` 协议端点。
-    - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*` 路由，所有 `/api/v2/*` 路由返回 404。与 `--shared` 严格互斥（混用报参数错误）。
+    - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*` 路由，所有 `/api/v2/*` 路由返回 404。与 `--shared` 严格互斥（混用报参数错误）。
     - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代（`dev` | `version` | `off`；`--shared` 默认 `version`，普通服务默认 `off`）。
     - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。与 `--mcp-only` 严格互斥。
     - `--exposure <mode>`：配置 `/mcp` 与 `/views/<view>/mcp` 的默认暴露模式（`flat` | `gateway`，默认 `flat`）；显式路径 `/mcp/flat` 与 `/mcp/gateway`（及视图对应子路径）始终同时可用。
-    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，期间再来任何连接或请求即取消计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
+    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时，下次归零时重新计算；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
+    - `--shutdown-grace <duration>` 配置停机时允许在途调用自然完成的时长，默认 5 秒。排空期间拒绝新的根调用。
+    - `--max-execution-time <duration>` 配置根调用执行时间上限。省略执行时限时采用该上限，显式请求超出上限时返回 `INVALID_ARGUMENT`。
+    - `--max-concurrent-runs <count>` 与 `--max-concurrent-runs-per-package <count>` 分别配置宿主根调用及单包运行上限。单包默认上限为 32。
+    - `--access-log` 输出 HTTP 方法、状态码与处理耗时。业务日志和进度通过运行事件读取。
     - `-d, --dir <path>`：指定单包目录或包含多个子包的工作区目录，可多次传入（同时支持源码型 Skill 与普通 Action 包）。显式路径不存在或未发现任何包时立即报错退出。
     - `--data-dir <path>`：指定运行时 SQLite 数据库存储目录。
 
-- 管理本机常驻服务 (`ad serve ps` / `reload` / `stop` / `logs`)：
+- 管理本机常驻服务 (`ad serve ps` / `status` / `reload` / `stop` / `logs`)：
   ```bash
   ad serve ps [--json]
+  ad serve status [name] [--json]
   ad serve reload [name]
   ad serve stop [name]
   ad serve logs [name] [-n, --lines <count>]

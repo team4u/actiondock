@@ -23,6 +23,12 @@ export interface NodeHttpServerOptions {
   tls?: ServerTlsOptions;
 }
 
+const peerAddresses = new WeakMap<Request, string>();
+
+export function getRequestPeerAddress(request: Request): string | undefined {
+  return peerAddresses.get(request);
+}
+
 /**
  * 将 Node.js IncomingMessage 请求转化为标准的 Web Request 对象。
  */
@@ -90,7 +96,9 @@ export function createWebRequest(
     (init as any).duplex = "half";
   }
 
-  return new Request(url, init);
+  const request = new Request(url, init);
+  if (req.socket.remoteAddress) peerAddresses.set(request, req.socket.remoteAddress);
+  return request;
 }
 
 /**
@@ -196,6 +204,7 @@ export class NodeHttpServer {
   private hostAddress = "127.0.0.1";
   private tlsOptions?: ServerTlsOptions;
   private persistentErrorHandler?: (err: Error) => void;
+  private closePromise?: Promise<void>;
 
   constructor(optionsOrHandler: WebRequestHandler | NodeHttpServerOptions) {
     const handler =
@@ -320,7 +329,8 @@ export class NodeHttpServer {
   /**
    * 优雅关闭服务端并释放端口与活动连接。
    */
-  async close(): Promise<void> {
+  async close(graceMs = 0): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     if (!this.listening) {
       return;
     }
@@ -328,14 +338,23 @@ export class NodeHttpServer {
       this.server.removeListener("error", this.persistentErrorHandler);
       this.persistentErrorHandler = undefined;
     }
-    return new Promise((resolve, reject) => {
+    this.closePromise = new Promise((resolve, reject) => {
+      let deadline: ReturnType<typeof setTimeout> | undefined;
       this.server.close((err) => {
+        clearTimeout(deadline);
         this.listening = false;
+        this.closePromise = undefined;
         if (err) reject(err);
         else resolve();
       });
-      (this.server as any).closeAllConnections?.();
+      if (graceMs > 0) {
+        deadline = setTimeout(() => this.server.closeAllConnections(), graceMs);
+        deadline.unref();
+      } else {
+        this.server.closeAllConnections();
+      }
     });
+    return this.closePromise;
   }
 
   /**
