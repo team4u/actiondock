@@ -5,6 +5,7 @@ import type {
   JsonValue,
   Logger,
   ProcessAPI,
+  RunOrigin,
   RunRecord,
 } from "@actiondock/sdk";
 import type {
@@ -36,6 +37,8 @@ import type { StateEntry } from "../storage/types";
 import type { ActionBindings } from "../invocation/bindings";
 import type { UpstreamMcpConnector } from "../upstream/types";
 import type { WorkerPackageExecutor } from "../execution/worker-executor";
+import type { ProcessOwner } from "../process/process-manager";
+import type { SessionLeaseRegistry } from "../process/session-leases";
 
 /**
  * 宿主外部 MCP 上游热重载结果（同时兼容 PackagesReloader CatalogChangeFlags）。
@@ -133,7 +136,39 @@ export interface ActionDockHostOptions {
    * 以 CAPABILITY_UNAVAILABLE 拒绝；direct 与 prefer 不受影响。
    */
   persistentHost?: boolean;
+  /**
+   * 会话租约表的宿主侧能力（由装配代码注入真实租约表的结构子集）。
+   * 缺省不承载会话：带会话角色或会话引用的调用在依赖准备与业务代码之前以 CAPABILITY_UNAVAILABLE 拒绝。
+   */
+  sessionLeases?: HostSessionLeasePort;
+  /**
+   * 从已验证的运行来源解析租约主体标识：服务在鉴权边界按视图与真实凭据派生，
+   * 不记录凭据、不进入运行记录，也不接受请求方自报；无法区分身份时返回 undefined。
+   */
+  resolvePrincipal?: (origin: RunOrigin) => string | undefined;
 }
+
+/** 租约归属四字段（与受管进程所有者同构）。 */
+export type HostSessionLeaseOwner = ProcessOwner;
+
+/** 租约只读视图（续用早拒绝用，不含进程句柄与凭据）。 */
+export interface HostSessionLeaseView {
+  leaseId: string;
+  state: "active" | "closing" | "closed";
+  owner: HostSessionLeaseOwner;
+  viewName: string;
+  processId: string;
+}
+
+/**
+ * 宿主依赖的会话租约能力：真实租约表的结构子集。
+ * `get` 只读、`validateUse` 无副作用校验，用于在任何延迟包初始化之前早拒绝；
+ * `beginUse`/`forCall`/`settleRun` 由执行阶段的授权工厂在确定运行身份后原子登记、装配运行时并收尾。
+ */
+export type HostSessionLeasePort = Pick<
+  SessionLeaseRegistry,
+  "get" | "validateUse" | "beginUse" | "forCall" | "settleRun"
+>;
 
 /**
  * ActionDock 多包宿主容器领域契约。
@@ -152,6 +187,18 @@ export interface ActionDockHost extends ActionDockService {
 
   /** 立即停止接纳新根任务，等待已接纳的根任务结算 */
   beginDrain(): Promise<void>;
+
+  /**
+   * 待换代期间续用的可信前置校验：按清单角色、真实主体、视图与当前活动代次无副作用验证
+   * 会话可被该调用方续用或关闭；不通过时抛出结构化错误且不回显会话标识。
+   * 通过不代表已取得使用权，执行阶段仍原子 beginUse。
+   */
+  validateSessionContinuation(args: {
+    sessionId: string;
+    packageId: string;
+    actionId: string;
+    origin?: RunOrigin;
+  }): Promise<void>;
 
   /** 统一事件订阅端口（兼作原生订阅函数与事件服务端口） */
   readonly events: HostEventsPort;

@@ -11,6 +11,7 @@ import { ActionDockError, INVALID_ARGUMENT } from "../errors";
 import type { ProjectConfig } from "../project/types";
 import { computeDigest, computeManifestDigest } from "../project/digest";
 import { assertValidPackageId } from "../utils";
+import type { RunOrigin } from "@actiondock/sdk";
 import type { SharedExecutionTarget } from "./types";
 
 /** `/health` 响应中共享执行能力等级的键名。 */
@@ -152,12 +153,20 @@ export interface SharedExecutionRequest {
   actionId: string;
   /** 请求取消信号 */
   signal?: AbortSignal;
+  /**
+   * 已通过格式校验的会话引用，仅在请求携带时存在，供校验入口识别续用路径。
+   * 字段本身不构成授权：实例、来源与代次仍须照常核对，会话归属由宿主校验。
+   */
+  sessionId?: string;
+  /** 服务端按已验证视图构造的运行来源，供宿主在待换代续用的前置校验中派生主体；不接受请求方自报 */
+  origin?: RunOrigin;
 }
 
 /**
  * 共享执行受理结果：本次执行固定使用的包代次与校验通过的版本、摘要。
  */
 export interface SharedExecutionAcceptance {
+  /** 本次执行固定使用的运行时登记身份代次（与运行记录的 generationId 一致） */
   generationId: string;
   version: string;
   manifestDigest: string;

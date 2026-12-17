@@ -219,6 +219,55 @@ describe("PackagesReloader 按需加载（lazyLoad）", () => {
     }
   });
 
+  it("合并的首次加载不绑定首个调用方的取消信号：首个取消只结束自身，其他并发调用照常完成", async () => {
+    const root = makeTempDir("ad-lazy-cancel-");
+    const home = makeTempDir("ad-lazy-cancel-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.cancel", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    let releaseReadiness: (() => void) | undefined;
+    const readinessGate = new Promise<void>((resolve) => {
+      releaseReadiness = resolve;
+    });
+
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      checkPackageReadiness: async () => {
+        await readinessGate;
+      },
+    });
+    try {
+      await reloader.start();
+      const runtime = registry.getRuntime("pkg.cancel")!;
+      const first = new AbortController();
+      const cancelledRun = runtime.runAction("run", {}, { signal: first.signal });
+      const survivingRun = runtime.runAction("run", {});
+      // 首个调用方在加载途中取消，加载继续，不被其中断
+      await new Promise((r) => setTimeout(r, 50));
+      first.abort();
+      releaseReadiness!();
+
+      const [cancelled, survived] = await Promise.all([cancelledRun, survivingRun]);
+      assert.equal(cancelled.ok, false);
+      assert.equal(cancelled.error.code, "ACTION_CANCELLED");
+      assert.equal(survived.ok, true, JSON.stringify(survived));
+      assert.deepEqual((survived as any).data.id, "pkg.cancel");
+      assert.deepEqual(workerExecutor.listActivePackageIds(), ["pkg.cancel"]);
+      assert.equal(reloader.getDiagnostic("pkg.cancel"), undefined);
+      assert.deepEqual(reloader.listPendingPackageIds(), []);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
   it("首次加载失败只影响该包：保留诊断、不产生模块副作用、修复后下次调用重试成功", async () => {
     const root = makeTempDir("ad-lazy-fail-");
     const home = makeTempDir("ad-lazy-fail-home-");
@@ -407,9 +456,12 @@ describe("PackagesReloader 共享执行校验入口", () => {
     });
     const instanceId = "inst-shared-1";
     let dispatched = 0;
-    const runInDispatch = async () => {
+    const runInDispatch = async (acceptance: SharedExecutionAcceptance) => {
       dispatched += 1;
-      const result = await registry.getRuntime("pkg.gate")!.runAction("run", {});
+      // dispatch 内解析到的运行时就是登记运行时，其身份代次与受理结果一致
+      const runtime = registry.getRuntime("pkg.gate")!;
+      assert.equal(runtime.identity.generation, acceptance.generationId);
+      const result = await runtime.runAction("run", {});
       assert.equal(result.ok, true, JSON.stringify(result));
       return "done";
     };
@@ -447,8 +499,19 @@ describe("PackagesReloader 共享执行校验入口", () => {
         }, runInDispatch)
       );
       assert.equal(wrongSource.code, "PACKAGE_ID_CONFLICT");
-      assert.equal(wrongSource.details.registeredPath, realpathSync(pkg.dir));
+      assert.equal(wrongSource.details.registeredPath, undefined, "不回传服务端登记路径");
+      assert.equal(wrongSource.details.registeredSourceDigest, computeSourceDigest(realpathSync(pkg.dir)));
       assert.equal(existsSync(pkg.marker), false, "校验失败不得加载或执行");
+      assert.equal(dispatched, 0);
+
+      // 不存在的动作：拒绝且不触发按包加载
+      const missingAction = await expectRejection(
+        acceptThrough(reloader, instanceId, { target: valid, packageId: "pkg.gate", actionId: "missing" }, runInDispatch)
+      );
+      assert.equal(missingAction.code, "ACTION_NOT_FOUND");
+      assert.equal(missingAction.details.phase, "control");
+      assert.deepEqual(workerExecutor.listActivePackageIds(), []);
+      assert.equal(existsSync(pkg.marker), false);
       assert.equal(dispatched, 0);
 
       // 版本巡检落后：磁盘已是新版本，入口在受理前定向刷新并按新版本执行
@@ -465,7 +528,8 @@ export default { async run() { return { id: "pkg.gate", v: "1.2.0" }; } };`
       assert.equal(refreshed.acceptance?.version, "1.2.0");
       assert.equal(refreshed.acceptance?.manifestDigest, fresh.manifestDigest);
       assert.equal(refreshed.acceptance?.generationId, reloader.getGenerationId("pkg.gate"));
-      assert.equal(refreshed.acceptance?.generationId, workerExecutor.getGeneration("pkg.gate")?.generationId);
+      assert.equal(refreshed.acceptance?.generationId, registry.getRuntime("pkg.gate")!.identity.generation);
+      assert.ok(workerExecutor.getGeneration("pkg.gate"), "受理时已发布 Worker 代次");
       assert.equal(existsSync(pkg.marker), true);
       assert.deepEqual(reloader.listPendingPackageIds(), ["pkg.other"], "其他未用包保持未加载");
       assert.equal(dispatched, 1);
@@ -501,6 +565,101 @@ export default { async run() { return { id: "pkg.gate", v: "1.2.0" }; } };`
       );
       assert.equal(closed.code, "SERVICE_CLOSED");
       assert.equal(dispatched, 1);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("已加载包经共享受理定向刷新时，在途运行在旧代次上结算，新调用使用新代次", async () => {
+    const root = makeTempDir("ad-gate-drain-gen-");
+    const home = makeTempDir("ad-gate-drain-gen-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.swap", version: "1.0.0" });
+    writeFileSync(
+      join(pkg.dir, "actions", "run.ts"),
+      `export default { async run(_input, ctx) { await new Promise((r) => setTimeout(r, 400)); return { v: "1.0.0" }; } };`
+    );
+    await linkPackage(pkg.dir, home);
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+    });
+    const instanceId = "inst-swap";
+    try {
+      await reloader.start();
+      const first = targetFor(instanceId, pkg.dir);
+      const gate = reloader.createSharedExecutionGate(instanceId);
+      await gate.accept({ target: first, packageId: "pkg.swap", actionId: "run" }, async () => "loaded");
+      const gen1 = reloader.getGenerationId("pkg.swap");
+
+      // 旧代次上的长任务在途时发布新版本，并经共享受理触发定向刷新
+      const inFlight = registry.getRuntime("pkg.swap")!.runAction("run", {});
+      await new Promise((r) => setTimeout(r, 100));
+      bumpVersion(pkg.dir, "2.0.0");
+      writeFileSync(join(pkg.dir, "actions", "run.ts"), `export default { async run() { return { v: "2.0.0" }; } };`);
+      const fresh = targetFor(instanceId, pkg.dir);
+      const refreshed = await gate.accept({ target: fresh, packageId: "pkg.swap", actionId: "run" }, async (acceptance) => acceptance.generationId);
+      assert.notEqual(refreshed, gen1);
+
+      const settled = await inFlight;
+      assert.equal(settled.ok, true, JSON.stringify(settled));
+      assert.deepEqual((settled as any).data, { v: "1.0.0" }, "在途运行按原代次完成，不被刷新中止");
+      const next = await registry.getRuntime("pkg.swap")!.runAction("run", {});
+      assert.deepEqual((next as any).data, { v: "2.0.0" });
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("首次准备期间客户端取消：加载完成后在派发前以 ACTION_CANCELLED 拒绝，业务不执行", async () => {
+    const root = makeTempDir("ad-gate-cancel-");
+    const home = makeTempDir("ad-gate-cancel-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.cancelgate", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const controller = new AbortController();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      checkPackageReadiness: async () => {
+        // 模拟准备期间客户端断开：预检不可取消，加载继续完成
+        controller.abort();
+      },
+    });
+    const gate = reloader.createSharedExecutionGate("inst-cancel");
+    let dispatched = 0;
+    try {
+      await reloader.start();
+      const target = targetFor("inst-cancel", pkg.dir);
+      const rejected = await expectRejection(
+        gate.accept(
+          { target, packageId: "pkg.cancelgate", actionId: "run", signal: controller.signal },
+          async () => {
+            dispatched += 1;
+            return "done";
+          }
+        )
+      );
+      assert.equal(rejected.code, "ACTION_CANCELLED");
+      assert.equal(rejected.details.phase, "control");
+      assert.equal(dispatched, 0);
+      assert.equal(existsSync(pkg.marker), true, "预检已完成加载，但业务动作未执行");
+      assert.equal(readFileSync(pkg.marker, "utf-8"), "imported");
+      assert.deepEqual(reloader.listPendingPackageIds(), []);
     } finally {
       await reloader.close();
       await workerExecutor.close();
@@ -583,9 +742,14 @@ describe("共享执行入口与宿主排空协调", () => {
       assert.equal(existsSync(pkg.marker), false, "启动与登记不加载模块");
       const ok = await post({ input: {}, sharedTarget: target });
       assert.equal(ok.status, 200);
-      assert.equal((await ok.json()).ok, true);
+      const okBody = await ok.json();
+      assert.equal(okBody.ok, true);
       assert.equal(existsSync(pkg.marker), true);
       assert.deepEqual(reloader.listPendingPackageIds(), []);
+      // 受理后的运行记录落在已核验的登记运行时上（代次与运行时身份一致）
+      const record = await host.getRun(okBody.runId);
+      assert.equal(record?.generationId, host.getRuntime("pkg.drain")!.identity.generation);
+      assert.equal(record?.generationId, reloader.getGenerationId("pkg.drain"));
 
       // 宿主进入排空：路由与入口都以 SERVICE_CLOSED 拒绝，业务不再执行
       const drain = host.beginDrain();

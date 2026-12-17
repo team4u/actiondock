@@ -9,6 +9,7 @@ import {
   loadProjectConfig,
   parseDuration,
   startActionDockServer,
+  type RunOrigin,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
 import { DefaultPackageRuntime, InMemoryEventSink } from "@actiondock/core/package";
@@ -21,6 +22,8 @@ import {
   createServerRunOrigin,
   DEFAULT_SERVER_IDLE_GRACE_MS,
   SHARED_EXECUTION_CAPABILITY,
+  createNodeProcessManager,
+  SessionLeaseRegistry,
   DefaultActionDockHost,
   filterActionsByPolicy,
   formatHostForUrl,
@@ -526,6 +529,7 @@ function printServeReadyBanner(args: {
   projectName: string;
   resolvedPackageIds: string[];
   actionAllowlist?: string[];
+  pendingPackageCount?: number;
   viewsConfig?: Record<string, ServerViewOptions> | ServerViewOptions[];
   defaultMcpEnabled: boolean;
   catalog: { packages: number; actions: number; allowed: [name: string, count: number][] };
@@ -551,6 +555,7 @@ function printServeReadyBanner(args: {
     projectName,
     resolvedPackageIds,
     actionAllowlist,
+    pendingPackageCount,
     viewsConfig,
     catalog,
     defaultMcpEnabled,
@@ -594,7 +599,15 @@ function printServeReadyBanner(args: {
   if (projectRoot && exposeDebugInfo) {
     writeStdout(`  * Root Path:       ${projectRoot}`, context);
   }
-  writeStdout(`  * Loaded:          ${catalog.packages} package(s), ${catalog.actions} action(s)`, context);
+  // 按需加载的共享服务只登记目录，未用包在首次授权执行前不装载
+  if (pendingPackageCount) {
+    writeStdout(
+      `  * Registered:      ${catalog.packages} package(s), ${catalog.actions} action(s) (${pendingPackageCount} pending first execution)`,
+      context
+    );
+  } else {
+    writeStdout(`  * Loaded:          ${catalog.packages} package(s), ${catalog.actions} action(s)`, context);
+  }
   for (const [name, count] of catalog.allowed) {
     writeStdout(`  * Allowed Actions: ${name} (${count})`, context);
   }
@@ -803,10 +816,13 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
 
       const effectiveDataDir = options.dataDir || context?.dataDir;
       const sharedEventSink = new InMemoryEventSink();
+      // 实例共享一个受管进程管理器：平台进程接口、租约表与停机清理都指向同一实例
+      const processManager = createNodeProcessManager();
       const platform = createNodePlatform({
         customHome: context?.customHome,
         dataDir: effectiveDataDir,
         eventSink: sharedEventSink,
+        processManager,
       });
 
       const { DefaultUpstreamMcpConnector, createActionDockMcpServer, createDualEraMcpHttpHandler } =
@@ -823,7 +839,16 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         },
       });
 
-      const workerExecutor = reloadMode !== "off" ? new WorkerPackageExecutor() : undefined;
+      // Worker 崩溃时按包的当前运行时身份撤销租约：受管进程由主线程持有，会话代码已随 Worker 消失
+      const workerExecutor = reloadMode !== "off"
+        ? new WorkerPackageExecutor({
+            onWorkerCrash: (info) => {
+              void reloader?.revokeLeasesForWorkerCrash(info).catch((err) => {
+                logErr(`[Leases] Failed to revoke leases after worker crash for '${info.packageId}': ${err instanceof Error ? err.message : String(err)}`);
+              });
+            },
+          })
+        : undefined;
       const hasExplicitDirs = explicitDirs.length > 0;
       const shouldScanLinked =
         isShared || (!hasExplicitDirs && !projectRoot) || allowlists.hasSelection || Boolean(viewsConfig);
@@ -888,6 +913,14 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             }
           }
 
+          // 先封闸并撤销全部租约（停止其持有的受管进程），再关闭 Worker 与上游，最后关闭进程管理器
+          try {
+            await leaseRegistry.close();
+          } catch (err: any) {
+            hadError = true;
+            logErr(`[ERROR] Failed to close session leases: ${err?.message || String(err)}`);
+          }
+
           if (workerExecutor) {
             try {
               await workerExecutor.close();
@@ -902,6 +935,13 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           } catch (err: any) {
             hadError = true;
             logErr(`[ERROR] Failed to close upstream connector: ${err?.message || String(err)}`);
+          }
+
+          try {
+            await processManager.shutdown();
+          } catch (err: any) {
+            hadError = true;
+            logErr(`[ERROR] Failed to shut down the process manager: ${err?.message || String(err)}`);
           }
 
           if (reason !== "restart") await rotatingLogWriter?.close().catch(() => {});
@@ -925,6 +965,14 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         customHome: context.customHome,
         auto: autoRestart,
         activeRuns: () => (hostInstance?.activeRunsCount ?? 0) + sharedPreparations,
+        // 仍被租约持有的包：显式重启拒绝并列出计数，自动升级等待其归零
+        leaseBlocks: () => leaseRegistry.summary().packages
+          .filter((pkg) => pkg.active + pkg.closing > 0)
+          .map((pkg) => ({
+            packageId: hostInstance?.listRuntimes().find((rt) => rt.identity.instanceId === pkg.packageInstanceId)?.packageId ?? pkg.packageInstanceId,
+            active: pkg.active,
+            closing: pkg.closing,
+          })),
         isStopping: () => Boolean(shutdownPromise),
         shutdown: () => shutdown("restart"),
         launchArgs: () => [...context.processArgs!],
@@ -956,6 +1004,30 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         graceMs: autoIdle.graceMs,
         onIdleTimeout: async () => { await shutdown("idle", true); },
       });
+      // 租约表：有效与清理中的租约都阻止空闲退出，并驱动延期换代与延期升级的复核
+      const leaseRegistry = new SessionLeaseRegistry({
+        processManager,
+        onChange: (summary) => {
+          idleTracker.setActiveLeases(summary.active + summary.closing);
+          reloader?.onLeasesSettled(summary);
+          if (summary.active + summary.closing === 0) restarter?.onRunsSettled();
+        },
+      });
+      // 视图策略在宿主装配前归一化。会话主体按已鉴权视图映射为本次启动随机生成的不透明标识：
+      // 同视图的 HTTP 与 MCP 调用共用同一主体，不同视图隔离；标识不来自令牌（弱令牌不可离线猜测），
+      // 不记录凭据，实例重启后自然更换；没有有效令牌的匿名视图没有可区分身份
+      const policyOptions = {
+        token, enableManagement, enableMcp, views: viewsConfig,
+        packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
+      };
+      const effectiveViews = normalizeServerViews(policyOptions);
+      const viewPrincipals = new Map<string, string>();
+      for (const [viewName, view] of effectiveViews.views) {
+        if (view.policy.token) viewPrincipals.set(viewName, randomUUID());
+      }
+      const resolvePrincipal = (origin: RunOrigin): string | undefined =>
+        origin.authenticated ? viewPrincipals.get(origin.viewName) : undefined;
+
       const executionLimits = {
         maxExecutionTimeMs,
         maxConcurrentRuns,
@@ -985,6 +1057,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             ...executionLimits,
             // 常驻服务在当前调用结束后继续承载后续请求，按真实生命周期声明持久宿主能力
             persistentHost: true,
+            sessionLeases: leaseRegistry,
+            resolvePrincipal,
             autoLoadCurrentProject: false,
             scanLinkedPackages: false,
             packages: extraExplicitPackages.length > 0 ? extraExplicitPackages : undefined,
@@ -1000,6 +1074,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           hostInstance = await createActionDockHost({
             ...executionLimits,
             persistentHost: true,
+            sessionLeases: leaseRegistry,
+            resolvePrincipal,
             projectRoot: hasExplicitDirs ? undefined : projectRoot || undefined,
             projectDirs: hasExplicitDirs ? explicitDirs : undefined,
             autoLoadCurrentProject: !isShared && !hasExplicitDirs,
@@ -1059,6 +1135,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             reloadMode,
             // 本机共享服务：完整声明包启动与查询不导入模块，首次授权执行才按包加载
             lazyLoad: isShared,
+            // 有租约的活跃代次延期换代，换代替换与包移除撤销对应租约
+            leases: leaseRegistry,
             watchUpstreams: true,
             onUpstreamsChanged: async () => {
               const res = await hostInstance!.reloadUpstreamsAsync();
@@ -1120,7 +1198,10 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         const sharedExecutionEnabled = Boolean(isShared && reloader && !effectiveDataDir);
         let sharedExecution: SharedExecutionGate | undefined;
         if (sharedExecutionEnabled && reloader) {
-          const gate = reloader.createSharedExecutionGate(instanceId);
+          // 待换代期间的续用例外由宿主按真实主体与角色做前置校验，gate 不因 sessionId 自述放行
+          const gate = reloader.createSharedExecutionGate(instanceId, {
+            validateSessionContinuation: (args) => hostInstance!.validateSessionContinuation(args),
+          });
           sharedExecution = {
             async accept<T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>): Promise<T> {
               sharedPreparations += 1;
@@ -1138,11 +1219,6 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           };
         }
 
-        const policyOptions = {
-          token, enableManagement, enableMcp, views: viewsConfig,
-          packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
-        };
-        const effectiveViews = normalizeServerViews(policyOptions);
         const defaultPolicy = effectiveViews.defaultView.policy;
         const countCatalog = async () => {
           const [packages, actions] = await Promise.all([
@@ -1180,6 +1256,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           idleTracker,
           beforeDispatch,
           sharedExecution,
+          // 租约表与持久宿主已装配：发布会话租约能力，REST 受理顶层 sessionId
+          sessionLeases: true,
           onClose: closeAdapters,
           onRequestComplete: options.accessLog ? (entry) => logInfo(JSON.stringify({
             ...entry, durationMs: Math.round(entry.durationMs),
@@ -1192,6 +1270,26 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
               name: serverName, packages, actions: actions.length, activeRuns, activeRequests, activeStreams,
               mcpSessions: dualEra?.sessionPool.size ?? 0, reloadMode, lastReloadAt,
               pendingPackages: reloader?.listPendingPackageIds() ?? [],
+              // 因租约延期换代的包与待生效版本；不含租约标识与凭据
+              pendingUpdates: reloader?.listPendingUpdates() ?? [],
+              // 租约按包实例与代次聚合的计数与最近清理失败；不含租约标识与凭据
+              leases: (() => {
+                const summary = leaseRegistry.summary();
+                return {
+                  active: summary.active,
+                  closing: summary.closing,
+                  packages: summary.packages
+                    .filter((pkg) => pkg.active + pkg.closing > 0 || pkg.suspension)
+                    .map((pkg) => ({
+                      packageId: hostInstance?.listRuntimes().find((rt) => rt.identity.instanceId === pkg.packageInstanceId)?.packageId ?? pkg.packageInstanceId,
+                      generationId: pkg.generationId,
+                      active: pkg.active,
+                      closing: pkg.closing,
+                      ...(pkg.suspension ? { suspension: pkg.suspension.reason } : {}),
+                    })),
+                  ...(summary.lastCleanupFailure ? { lastCleanupFailure: summary.lastCleanupFailure.message } : {}),
+                };
+              })(),
               sharedExecution: sharedExecution ? SHARED_EXECUTION_CAPABILITY : undefined,
               reloadFailures: [
                 ...diagnostics.map(({ packageId, message }) => ({ packageId, message })),
@@ -1270,6 +1368,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             projectName,
             resolvedPackageIds: allowlists.resolvedPackageIds,
             actionAllowlist: allowlists.actionAllowlist,
+            pendingPackageCount: reloader?.listPendingPackageIds().length ?? 0,
             viewsConfig,
             catalog,
             defaultMcpEnabled: enableMcp && effectiveViews.defaultView.enableMcp,

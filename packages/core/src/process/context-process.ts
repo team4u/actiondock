@@ -15,7 +15,7 @@ import type {
   ProcessWriteInput,
   ReadResult,
 } from "@actiondock/sdk";
-import type { ProcessManager, ProcessOwner } from "./process-manager";
+import type { ProcessManager, ProcessOwner, RunDisposeOutcome } from "./process-manager";
 
 /**
  * 绑定当前 ActionContext 上下文凭据与运行标识的 ProcessAPI 适配器实现。
@@ -48,10 +48,10 @@ export class ContextProcessAPI implements ProcessAPI {
     this.runScoped = runScoped ?? Boolean(runId);
     if (this.signal) {
       if (this.signal.aborted) {
-        void this.dispose();
+        void this.dispose("failed");
       } else {
         this.onAbortHandler = () => {
-          void this.dispose();
+          void this.dispose("failed");
         };
         this.signal.addEventListener("abort", this.onAbortHandler, { once: true });
       }
@@ -74,9 +74,10 @@ export class ContextProcessAPI implements ProcessAPI {
 
   /**
    * 启动新的受管进程资源。
+   * 记录创建运行标识，供运行收尾只清理本次创建且未交付的进程。
    */
   async start(input: ProcessStartInput, call?: CallOptions): Promise<ProcessStartResult> {
-    return this.processManager.start(this.owner, input, this.mergeCallOptions(call));
+    return this.processManager.start(this.owner, input, this.mergeCallOptions(call), this.runId);
   }
 
   /**
@@ -164,9 +165,10 @@ export class ContextProcessAPI implements ProcessAPI {
   }
 
   /**
-   * 拦截 Action Run 生命周期终结,执行资源清理。
+   * 拦截 Action Run 生命周期终结，通知运行收尾监听器执行未交付进程的补偿清理。
+   * outcome 缺省表示交付结果未知；取消与超时经中止信号视为失败。
    */
-  async dispose(): Promise<void> {
+  async dispose(outcome?: RunDisposeOutcome): Promise<void> {
     if (this.isDisposed) {
       return;
     }
@@ -176,6 +178,8 @@ export class ContextProcessAPI implements ProcessAPI {
       this.signal.removeEventListener("abort", this.onAbortHandler);
       this.onAbortHandler = undefined;
     }
+
+    await this.processManager.notifyRunDisposed(this.runId, outcome);
   }
 
   /**
