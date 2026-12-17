@@ -10,9 +10,9 @@ import { ActionDockError, PROTOCOL_UNSUPPORTED } from "../src/errors";
 import type { PackageRuntimeOptions } from "../src/package/types";
 
 /**
- * 远端发现端口的执行策略元数据转发：
- * - 新远端在 show 与 list 中成对携带 execution 与 executionSource 时经边界校验入口原样转发；
- * - 旧远端缺字段时不出现该字段（消费方按 direct 处理）；
+ * 远端发现端口的执行策略与会话角色元数据转发：
+ * - 新远端在 show 与 list 中成对携带 execution 与 executionSource 并声明 session 时经边界校验入口原样转发；
+ * - 旧远端缺字段时不出现该字段（消费方按 direct 且无会话角色处理）；
  * - 残缺或非法取值抛 PROTOCOL_UNSUPPORTED，不让未校验的值进入宿主能力检查。
  */
 
@@ -37,14 +37,15 @@ function json(res: import("node:http").ServerResponse, status: number, body: unk
   res.end(JSON.stringify(body));
 }
 
-describe("远端发现端口的执行策略元数据转发", () => {
-  it("新远端 show 与 list 成对携带策略字段时原样转发", async (t) => {
+describe("远端发现端口的执行策略与会话角色元数据转发", () => {
+  it("新远端 show 与 list 成对携带策略字段并声明 session 时原样转发", async (t) => {
     const url = await listen(t, (req, res) => {
       // 客户端对动作引用整体编码后置于路径，这里还原为可读引用再匹配
       const path = decodeURIComponent(req.url ?? "");
       if (path.startsWith("/api/v2/actions?") || path === "/api/v2/actions") {
         return json(res, 200, [
-          { id: "browser/open", description: "open", packageId: "browser", execution: "required", executionSource: "package" },
+          { id: "browser/open", description: "open", packageId: "browser", execution: "required", executionSource: "package", session: "open" },
+          { id: "browser/click", description: "click", packageId: "browser", execution: "required", executionSource: "package", session: "use" },
           { id: "browser/parse-html", description: "parse", packageId: "browser", execution: "direct", executionSource: "action" },
         ]);
       }
@@ -59,6 +60,9 @@ describe("远端发现端口的执行策略元数据转发", () => {
           executionSource: "action",
         });
       }
+      if (path === "/api/v2/actions/browser/close") {
+        return json(res, 200, { id: "close", description: "close", packageId: "browser", execution: "required", executionSource: "action", session: "close" });
+      }
       return json(res, 404, { error: { code: "ACTION_NOT_FOUND", message: `unexpected ${path}` } });
     });
 
@@ -69,13 +73,20 @@ describe("远端发现端口的执行策略元数据转发", () => {
       assert.equal(spec.packageId, "browser");
       assert.equal(spec.execution, "prefer");
       assert.equal(spec.executionSource, "action");
+      assert.equal(spec.session, undefined);
+      assert.equal("session" in spec, false);
+
+      const close = await service.discovery.describeAction("browser/close");
+      assert.equal(close.execution, "required");
+      assert.equal(close.session, "close");
 
       const summaries = await service.discovery.listActions();
       assert.deepEqual(
-        summaries.map((s) => [s.id, s.execution, s.executionSource]),
+        summaries.map((s) => [s.id, s.execution, s.executionSource, s.session]),
         [
-          ["browser/open", "required", "package"],
-          ["browser/parse-html", "direct", "action"],
+          ["browser/open", "required", "package", "open"],
+          ["browser/click", "required", "package", "use"],
+          ["browser/parse-html", "direct", "action", undefined],
         ]
       );
     } finally {
@@ -83,7 +94,7 @@ describe("远端发现端口的执行策略元数据转发", () => {
     }
   });
 
-  it("旧远端缺字段时描述与列表均不出现策略字段", async (t) => {
+  it("旧远端缺字段时描述与列表均不出现策略与会话字段", async (t) => {
     const url = await listen(t, (_req, res) => {
       if ((_req.url ?? "").startsWith("/api/v2/actions?") || _req.url === "/api/v2/actions") {
         return json(res, 200, [{ id: "browser/open", description: "open", packageId: "browser" }]);
@@ -95,11 +106,14 @@ describe("远端发现端口的执行策略元数据转发", () => {
       const spec = await service.discovery.describeAction("browser/open");
       assert.equal(spec.execution, undefined);
       assert.equal(spec.executionSource, undefined);
+      assert.equal(spec.session, undefined);
       assert.equal("execution" in spec, false);
       assert.equal("executionSource" in spec, false);
+      assert.equal("session" in spec, false);
       const [summary] = await service.discovery.listActions();
       assert.equal("execution" in summary, false);
       assert.equal("executionSource" in summary, false);
+      assert.equal("session" in summary, false);
     } finally {
       await service.close();
     }
@@ -113,6 +127,12 @@ describe("远端发现端口的执行策略元数据转发", () => {
       }
       if (path === "/api/v2/actions/browser/bad-source") {
         return json(res, 200, { id: "bad-source", packageId: "browser", execution: "required", executionSource: "manifest" });
+      }
+      if (path === "/api/v2/actions/browser/bad-session") {
+        return json(res, 200, { id: "bad-session", packageId: "browser", execution: "required", executionSource: "package", session: "resume" });
+      }
+      if (path === "/api/v2/actions/browser/null-session") {
+        return json(res, 200, { id: "null-session", packageId: "browser", execution: "required", executionSource: "package", session: null });
       }
       if (path.startsWith("/api/v2/actions?") || path === "/api/v2/actions") {
         return json(res, 200, [{ id: "browser/open", packageId: "browser", execution: "sometimes" }]);
@@ -135,6 +155,21 @@ describe("远端发现端口的执行策略元数据转发", () => {
           err instanceof ActionDockError &&
           err.code === PROTOCOL_UNSUPPORTED &&
           err.details.field === "executionSource"
+      );
+      await assert.rejects(
+        () => service.discovery.describeAction("browser/bad-session"),
+        (err: unknown) =>
+          err instanceof ActionDockError &&
+          err.code === PROTOCOL_UNSUPPORTED &&
+          err.details.field === "session" &&
+          err.details.actionRef === "browser/bad-session",
+        "会话角色非法时不把未校验的值当作有效元数据"
+      );
+      await assert.rejects(
+        () => service.discovery.describeAction("browser/null-session"),
+        (err: unknown) =>
+          err instanceof ActionDockError && err.code === PROTOCOL_UNSUPPORTED && err.details.field === "session",
+        "显式 null 不视为缺省"
       );
       await assert.rejects(
         () => service.discovery.listActions(),
@@ -165,7 +200,7 @@ describe("真实 HTTP 服务的执行策略端到端转发", () => {
     client = undefined;
   });
 
-  it("第三版清单经 HTTP describe 与 list 转发后保留有效策略与来源", async () => {
+  it("第三版清单经 HTTP describe 与 list 转发后保留有效策略、来源与会话角色", async () => {
     const pkg: PackageRuntimeOptions = {
       projectConfig: {
         schemaVersion: 3,
@@ -173,7 +208,10 @@ describe("真实 HTTP 服务的执行策略端到端转发", () => {
         name: "Browser",
         version: "1.1.0",
         execution: "required",
-        actions: { open: { entry: "actions/open.ts" }, "parse-html": { entry: "actions/parse-html.ts", execution: "direct" } },
+        actions: {
+          open: { entry: "actions/open.ts", session: "open" },
+          "parse-html": { entry: "actions/parse-html.ts", execution: "direct" },
+        },
       },
       actions: {
         open: defineAction({ async run() { return { ok: true }; } }),
