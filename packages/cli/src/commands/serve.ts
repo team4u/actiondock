@@ -10,6 +10,7 @@ import {
   parseDuration,
   startActionDockServer,
   type RunOrigin,
+  type LocalPackagePreparer,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
 import { DefaultPackageRuntime, InMemoryEventSink } from "@actiondock/core/package";
@@ -1028,6 +1029,14 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       const resolvePrincipal = (origin: RunOrigin): string | undefined =>
         origin.authenticated ? viewPrincipals.get(origin.viewName) : undefined;
 
+      const workerIdle = isShared && autoIdle.enabled ? {
+        graceMs: autoIdle.graceMs,
+        hasActiveRuns: () => Boolean(hostInstance?.activeRunsCount || sharedPreparationsActive() || shutdownPromise),
+      } : undefined;
+      const prepareLocalPackage: LocalPackagePreparer = async ({ identity }, { signal }) => {
+        await reloader?.prepareIdleWorker(identity, signal);
+      };
+
       const executionLimits = {
         maxExecutionTimeMs,
         maxConcurrentRuns,
@@ -1055,6 +1064,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
 
           hostInstance = await createActionDockHost({
             ...executionLimits,
+            ...(workerIdle ? { prepareLocalPackage } : {}),
             // 常驻服务在当前调用结束后继续承载后续请求，按真实生命周期声明持久宿主能力
             persistentHost: true,
             sessionLeases: leaseRegistry,
@@ -1135,6 +1145,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             reloadMode,
             // 本机共享服务：完整声明包启动与查询不导入模块，首次授权执行才按包加载
             lazyLoad: isShared,
+            workerIdle,
             // 有租约的活跃代次延期换代，换代替换与包移除撤销对应租约
             leases: leaseRegistry,
             watchUpstreams: true,
@@ -1270,6 +1281,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
               name: serverName, packages, actions: actions.length, activeRuns, activeRequests, activeStreams,
               mcpSessions: dualEra?.sessionPool.size ?? 0, reloadMode, lastReloadAt,
               pendingPackages: reloader?.listPendingPackageIds() ?? [],
+              ...(workerIdle && reloader ? { idleReleasedPackages: reloader.listIdleReleasedPackageIds() } : {}),
               // 因租约延期换代的包与待生效版本；不含租约标识与凭据
               pendingUpdates: reloader?.listPendingUpdates() ?? [],
               // 租约按包实例与代次聚合的计数与最近清理失败；不含租约标识与凭据
