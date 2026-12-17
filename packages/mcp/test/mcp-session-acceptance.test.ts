@@ -403,17 +403,19 @@ describe("第三阶段验收：真实共享实例上的 MCP 会话", () => {
     activeSession = undefined;
     spawnedSessionPid = undefined;
 
+    // 延期换代可能在任一入口拒绝续用之前完成。
+    const closedSessionReason = /^(released|generation-retired)$/;
     const useAfterClose = await restRun(baseUrl, defaultToken, `${PACKAGE_ID}/use`, { input: { line: "late", cursor }, sessionId });
     errorTexts.push(JSON.stringify(useAfterClose.json));
     assert.strictEqual(useAfterClose.json.ok, false);
     assert.strictEqual(useAfterClose.json.error!.code, "INVALID_STATE");
-    assert.strictEqual(useAfterClose.json.error!.details?.reason, "released");
+    assert.match(String(useAfterClose.json.error!.details?.reason), closedSessionReason);
 
     const mcpUseAfterClose = parseToolResult(await mcp.request("tools/call", { name: "use", arguments: { line: "late", cursor, sessionId } }));
     errorTexts.push(JSON.stringify(mcpUseAfterClose));
     assert.strictEqual(mcpUseAfterClose.ok, false);
     assert.strictEqual(mcpUseAfterClose.error!.code, "INVALID_STATE");
-    assert.strictEqual(mcpUseAfterClose.error!.details?.reason, "released");
+    assert.match(String(mcpUseAfterClose.error!.details?.reason), closedSessionReason);
 
     for (const text of errorTexts) {
       assert.ok(!text.includes(sessionId), `error payload must not echo the session reference: ${text}`);
