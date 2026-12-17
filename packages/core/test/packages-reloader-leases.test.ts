@@ -1,0 +1,443 @@
+import { describe, it, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WorkerPackageExecutor } from "../src/execution/worker-executor";
+import {
+  PackagesReloader,
+  type LeaseSummaryView,
+  type PackagesReloaderLeasePort,
+} from "../src/host/packages-reloader";
+import { HostRuntimeRegistry } from "../src/host/runtime-registry";
+import { InvocationPolicy } from "../src/invocation/policy";
+import { computeManifestDigest } from "../src/project/digest";
+import { loadProjectConfig } from "../src/project/loader";
+import { linkPackage } from "../src/registry/registry";
+import { buildSharedExecutionTarget, type SharedExecutionAcceptance } from "../src/service/shared-target";
+import type { Clock } from "../src/storage/clock";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+class MutableTestClock implements Clock {
+  private currentMs: number;
+  constructor(initialMs = 1_700_000_000_000) {
+    this.currentMs = initialMs;
+  }
+  now(): Date {
+    return new Date(this.currentMs);
+  }
+  monotonic(): number {
+    return this.currentMs;
+  }
+  async sleep(ms: number): Promise<void> {
+    this.currentMs += ms;
+  }
+  advance(ms: number): void {
+    this.currentMs += ms;
+  }
+}
+
+interface LeaseCount {
+  packageInstanceId: string;
+  generationId: string;
+  active: number;
+  closing: number;
+}
+
+/** 按换代器端口契约实现的内存租约表：只记录封禁、解除与撤销，不模拟进程。 */
+class FakeLeases implements PackagesReloaderLeasePort {
+  readonly counts = new Map<string, LeaseCount>();
+  readonly suspended: Array<{ target: { packageInstanceId: string; generationId: string }; reason: string }> = [];
+  readonly resumed: Array<{ packageInstanceId: string; generationId: string }> = [];
+  readonly revocations: Array<{ filter: { packageInstanceId: string; generationId?: string }; reason: string }> = [];
+
+  summary(): LeaseSummaryView {
+    return { packages: Array.from(this.counts.values()).filter((c) => c.active + c.closing > 0) };
+  }
+  suspendAcquisition(
+    target: { packageInstanceId: string; generationId: string },
+    reason: string
+  ): void {
+    this.suspended.push({ target: { ...target }, reason });
+  }
+  resumeAcquisition(target: { packageInstanceId: string; generationId: string }): void {
+    this.resumed.push({ ...target });
+  }
+  async revoke(
+    filter: { packageInstanceId: string; generationId?: string },
+    reason: string
+  ): Promise<unknown> {
+    this.revocations.push({ filter: { ...filter }, reason });
+    for (const [key, count] of this.counts) {
+      if (count.packageInstanceId === filter.packageInstanceId &&
+          (filter.generationId === undefined || count.generationId === filter.generationId)) {
+        this.counts.delete(key);
+      }
+    }
+    return { revoked: 1 };
+  }
+  hold(packageInstanceId: string, generationId: string, active = 1): void {
+    this.counts.set(`${packageInstanceId}/${generationId}`, { packageInstanceId, generationId, active, closing: 0 });
+  }
+  release(packageInstanceId: string, generationId: string): void {
+    this.counts.delete(`${packageInstanceId}/${generationId}`);
+  }
+}
+
+function createMarkerPackage(root: string, opts: { id: string; version: string }): { dir: string; marker: string } {
+  const dir = join(root, ...opts.id.split("."));
+  const marker = join(root, `${opts.id}.marker`);
+  mkdirSync(join(dir, "actions"), { recursive: true });
+  writeFileSync(
+    join(dir, "actions", "run.ts"),
+    `export default { async run() { return { id: ${JSON.stringify(opts.id)}, v: ${JSON.stringify(opts.version)} }; } };`,
+    "utf-8"
+  );
+  writeFileSync(
+    join(dir, "actiondock.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 2,
+        id: opts.id,
+        name: opts.id,
+        version: opts.version,
+        actions: { run: { entry: "actions/run.ts", description: `run ${opts.id}` } },
+      },
+      null,
+      2
+    ),
+    "utf-8"
+  );
+  return { dir, marker };
+}
+
+function publish(dir: string, opts: { id: string; version: string; broken?: boolean }): void {
+  const manifestPath = join(dir, "actiondock.json");
+  const raw = JSON.parse(readFileSync(manifestPath, "utf-8"));
+  raw.version = opts.version;
+  writeFileSync(manifestPath, JSON.stringify(raw, null, 2), "utf-8");
+  writeFileSync(
+    join(dir, "actions", "run.ts"),
+    opts.broken
+      ? `export default { broken( !!!`
+      : `export default { async run() { return { id: ${JSON.stringify(opts.id)}, v: ${JSON.stringify(opts.version)} }; } };`,
+    "utf-8"
+  );
+}
+
+function createTestRegistry(): HostRuntimeRegistry {
+  return new HostRuntimeRegistry({
+    policy: new InvocationPolicy(),
+    createInvoker: () => async () => {
+      throw new Error("unused");
+    },
+  });
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 5000, intervalMs = 25): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error("Condition not met within timeout");
+}
+
+async function expectRejection(promise: Promise<unknown>): Promise<{ code: string; message: string; details: any; hint?: string }> {
+  try {
+    await promise;
+  } catch (err: any) {
+    return { code: err.code, message: err.message, details: err.details ?? {}, hint: err.hint };
+  }
+  throw new Error("expected rejection");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("PackagesReloader 租约生命周期", () => {
+  it("有效租约让已加载代次延期换代：封禁新增、仍按旧清单服务，租约归零后自动换代并撤销退役代次", async () => {
+    const root = makeTempDir("ad-lease-defer-");
+    const home = makeTempDir("ad-lease-defer-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.hold", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+    });
+    const instanceId = "inst-hold";
+    try {
+      await reloader.start();
+      const runtime = registry.getRuntime("pkg.hold")!;
+      const first = await runtime.runAction("run", {});
+      assert.equal((first as any).data.v, "1.0.0");
+      const identity = {
+        packageInstanceId: runtime.identity.instanceId,
+        generationId: reloader.getGenerationId("pkg.hold")!,
+      };
+      const loadedTarget = buildSharedExecutionTarget({
+        instanceId,
+        manifest: loadProjectConfig(pkg.dir),
+        realPath: pkg.dir,
+      });
+      leases.hold(identity.packageInstanceId, identity.generationId, 2);
+
+      // 发布新版本：有租约，换代延期
+      publish(pkg.dir, { id: "pkg.hold", version: "2.0.0" });
+      const freshManifest = loadProjectConfig(pkg.dir);
+      const deferred = await reloader.reload("pkg.hold");
+      assert.deepEqual(deferred.deferred, ["pkg.hold"]);
+      assert.deepEqual(deferred.reloaded, []);
+      assert.deepEqual(deferred.failed, []);
+      assert.equal(reloader.getGenerationId("pkg.hold"), identity.generationId, "活跃代次未被替换");
+      assert.equal(leases.suspended.at(-1)?.reason, "package-update-pending");
+      assert.deepEqual(leases.suspended.at(-1)?.target, identity);
+      assert.deepEqual(reloader.listPendingUpdates(), [
+        { packageId: "pkg.hold", version: "2.0.0", manifestDigest: computeManifestDigest(freshManifest) },
+      ]);
+      const stillOld = await registry.getRuntime("pkg.hold")!.runAction("run", {});
+      assert.equal((stillOld as any).data.v, "1.0.0");
+
+      // 待换代期间：新清单摘要的共享调用拒绝执行旧实现，并带待更新信息
+      const gate = reloader.createSharedExecutionGate(instanceId);
+      let dispatched = 0;
+      const dispatch = async (_acceptance: SharedExecutionAcceptance) => {
+        dispatched += 1;
+        return "done";
+      };
+      const freshTarget = buildSharedExecutionTarget({ instanceId, manifest: freshManifest, realPath: pkg.dir });
+      const rejected = await expectRejection(
+        gate.accept({ target: freshTarget, packageId: "pkg.hold", actionId: "run" }, dispatch)
+      );
+      assert.equal(rejected.code, "ACTION_PACKAGE_VERSION_CONFLICT");
+      assert.equal(rejected.details.pendingUpdate.version, "2.0.0");
+      assert.match(String(rejected.hint), /waiting for the active sessions/);
+      assert.equal(dispatched, 0);
+
+      // 与当前代次清单一致的调用（会话续用的目标校验）照常受理，会话归属由宿主另行校验
+      const continued = await gate.accept(
+        { target: loadedTarget, packageId: "pkg.hold", actionId: "run" },
+        dispatch
+      );
+      assert.equal(continued, "done");
+      assert.equal(dispatched, 1);
+
+      // 租约归零：复核后自动换代
+      leases.release(identity.packageInstanceId, identity.generationId);
+      reloader.onLeasesSettled(leases.summary());
+      await waitUntil(() => reloader.getGenerationId("pkg.hold") !== identity.generationId);
+      await waitUntil(() => reloader.listPendingUpdates().length === 0);
+      const upgraded = await registry.getRuntime("pkg.hold")!.runAction("run", {});
+      assert.equal((upgraded as any).data.v, "2.0.0");
+      assert.ok(
+        leases.revocations.some(
+          (r) => r.reason === "generation-retired" &&
+            r.filter.packageInstanceId === identity.packageInstanceId &&
+            r.filter.generationId === identity.generationId
+        ),
+        "换代替换后撤销退役代次"
+      );
+      assert.ok(
+        leases.resumed.some((r) => r.packageInstanceId === identity.packageInstanceId && r.generationId === identity.generationId),
+        "换代后解除对退役代次的封禁"
+      );
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("无租约换代在预检前封禁：失败解除封禁并保留旧代次，成功后撤销退役代次", async () => {
+    const root = makeTempDir("ad-lease-swap-");
+    const home = makeTempDir("ad-lease-swap-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.swap", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+    });
+    try {
+      await reloader.start();
+      const runtime = registry.getRuntime("pkg.swap")!;
+      await runtime.runAction("run", {});
+      const identity = { packageInstanceId: runtime.identity.instanceId, generationId: reloader.getGenerationId("pkg.swap")! };
+
+      publish(pkg.dir, { id: "pkg.swap", version: "2.0.0", broken: true });
+      const failed = await reloader.reload("pkg.swap");
+      assert.equal(failed.failed.length, 1);
+      assert.equal(leases.suspended.at(-1)?.reason, "package-update");
+      assert.deepEqual(leases.resumed.at(-1), identity, "预检失败后解除封禁");
+      assert.equal(reloader.getGenerationId("pkg.swap"), identity.generationId);
+      assert.equal(leases.revocations.length, 0, "未换代替换不撤销租约");
+
+      publish(pkg.dir, { id: "pkg.swap", version: "2.0.0" });
+      const swapped = await reloader.reload("pkg.swap");
+      assert.deepEqual(swapped.reloaded, ["pkg.swap"]);
+      assert.notEqual(reloader.getGenerationId("pkg.swap"), identity.generationId);
+      assert.deepEqual(leases.revocations.at(-1), { filter: identity, reason: "generation-retired" });
+      assert.deepEqual(leases.resumed.at(-1), identity);
+      assert.deepEqual(reloader.listPendingUpdates(), []);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("包移除立即封禁并撤销租约，再排水关闭 Worker 与运行时", async () => {
+    const root = makeTempDir("ad-lease-remove-");
+    const home = makeTempDir("ad-lease-remove-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.remove", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+    });
+    try {
+      await reloader.start();
+      const runtime = registry.getRuntime("pkg.remove")!;
+      await runtime.runAction("run", {});
+      const identity = { packageInstanceId: runtime.identity.instanceId, generationId: reloader.getGenerationId("pkg.remove")! };
+      leases.hold(identity.packageInstanceId, identity.generationId, 1);
+
+      rmSync(join(pkg.dir, "actiondock.json"));
+      const summary = await reloader.reload("pkg.remove");
+      assert.deepEqual(summary.removed, ["pkg.remove"]);
+      assert.equal(leases.suspended.at(-1)?.reason, "package-removed");
+      assert.deepEqual(leases.revocations.at(-1), { filter: identity, reason: "package-removed" });
+      assert.equal(leases.counts.size, 0, "移除后租约全部撤销");
+      assert.equal(registry.hasRuntime("pkg.remove"), false);
+      assert.deepEqual(workerExecutor.listActivePackageIds(), []);
+      assert.deepEqual(reloader.listPendingUpdates(), []);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("Worker 崩溃按当前运行时身份撤销租约（按需加载的 Worker 代次与登记身份不同）", async () => {
+    const root = makeTempDir("ad-lease-crash-");
+    const home = makeTempDir("ad-lease-crash-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.crash", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+    });
+    try {
+      await reloader.start();
+      await registry.getRuntime("pkg.crash")!.runAction("run", {});
+      const runtime = registry.getRuntime("pkg.crash")!;
+      const workerGenerationId = workerExecutor.getGeneration("pkg.crash")!.generationId;
+      assert.notEqual(workerGenerationId, reloader.getGenerationId("pkg.crash"), "懒加载包的 Worker 代次与登记身份不同");
+      const identity = { packageInstanceId: runtime.identity.instanceId, generationId: reloader.getGenerationId("pkg.crash")! };
+      leases.hold(identity.packageInstanceId, identity.generationId, 1);
+
+      await reloader.revokeLeasesForWorkerCrash({ packageId: "pkg.crash", generationId: workerGenerationId });
+      assert.deepEqual(leases.revocations, [{ filter: identity, reason: "worker-crashed" }]);
+      assert.equal(leases.counts.size, 0);
+
+      // 非当前 Worker 代次或未加载包不撤销
+      await reloader.revokeLeasesForWorkerCrash({ packageId: "pkg.crash", generationId: "gen-stale" });
+      assert.equal(leases.revocations.length, 1);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
+  it("磁盘清单回到已加载版本时清除待更新记录并解除封禁", async () => {
+    const root = makeTempDir("ad-lease-revert-");
+    const home = makeTempDir("ad-lease-revert-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.revert", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const clock = new MutableTestClock();
+    const leases = new FakeLeases();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      leases,
+      clock,
+    });
+    try {
+      await reloader.start();
+      const runtime = registry.getRuntime("pkg.revert")!;
+      await runtime.runAction("run", {});
+      const identity = { packageInstanceId: runtime.identity.instanceId, generationId: reloader.getGenerationId("pkg.revert")! };
+      leases.hold(identity.packageInstanceId, identity.generationId, 1);
+
+      publish(pkg.dir, { id: "pkg.revert", version: "2.0.0" });
+      clock.advance(2500);
+      const deferred = await reloader.checkForUpdates();
+      assert.deepEqual(deferred.deferred, ["pkg.revert"]);
+      assert.equal(reloader.listPendingUpdates().length, 1);
+
+      // 回滚磁盘到已加载版本：巡检发现无变化，撤销待更新记录并解除封禁
+      publish(pkg.dir, { id: "pkg.revert", version: "1.0.0" });
+      clock.advance(2500);
+      const reverted = await reloader.checkForUpdates();
+      assert.deepEqual(reverted.reloaded, []);
+      assert.deepEqual(reverted.deferred, []);
+      assert.equal(reloader.listPendingUpdates().length, 0);
+      assert.deepEqual(leases.resumed.at(-1), identity);
+      // 租约仍在：不会误触发换代替换
+      assert.equal(reloader.getGenerationId("pkg.revert"), identity.generationId);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+});
