@@ -4,7 +4,8 @@ import type { ActionDockService, RunOptions } from "@actiondock/core";
 import { createPackageRuntime } from "@actiondock/core/package";
 import { createActionDockHost } from "@actiondock/core/server";
 import { defineAction, type ExecutionResult, type JsonSchema } from "@actiondock/sdk";
-import { createActionDockMcpServer, SESSION_ID_ARGUMENT } from "../src/adapter";
+import { createActionDockMcpServer } from "../src/adapter";
+import { RESERVED_SESSION_INPUT_FIELD as SESSION_ID_ARGUMENT } from "@actiondock/core/project";
 import {
   mergeSessionArgument,
   readActionSessionRole,
@@ -626,8 +627,8 @@ describe("gateway 模式会话参数", () => {
   });
 });
 
-describe("未声明会话角色的旧动作保持契约", () => {
-  it("真实宿主下普通动作的 Schema、描述与执行结果不变", async () => {
+describe("真实宿主下的契约", () => {
+  it("未声明会话角色的旧动作保持 Schema、描述与执行结果不变", async () => {
     let received: unknown;
     const runtime = await createPackageRuntime({
       projectConfig: {
@@ -661,6 +662,70 @@ describe("未声明会话角色的旧动作保持契约", () => {
       assert.deepStrictEqual(JSON.parse(result.content[0].text).data, { echoed: { selector: "#x" } });
     } finally {
       await server.close();
+      await host.close();
+    }
+  });
+
+  it("第三版清单声明的会话角色经目录投影到 flat 工具与 gateway 提示", async () => {
+    const runtime = await createPackageRuntime({
+      projectConfig: {
+        schemaVersion: 3,
+        id: "browser.pkg",
+        name: "browser",
+        version: "1.1.0",
+        execution: "required",
+        actions: {
+          open: { entry: "", description: "opens a browser session", session: "open" },
+          click: { entry: "", description: "clicks in a session", session: "use", inputSchema: CLICK_SCHEMA },
+          close: { entry: "", description: "closes a session", session: "close" },
+          "parse-html": { entry: "", description: "parses html", execution: "direct", inputSchema: CLICK_SCHEMA },
+        },
+      },
+      actions: {
+        open: defineAction({ run: () => ({ sessionId: "lease-real" }) }),
+        click: defineAction({ run: (input) => ({ clicked: input }) }),
+        close: defineAction({ run: () => ({ closed: true }) }),
+        "parse-html": defineAction({ run: () => ({ parsed: true }) }),
+      },
+      inMemory: true,
+    });
+    const host = await createActionDockHost({ packages: [runtime], autoLoadCurrentProject: false, inMemory: true });
+
+    // flat：目录摘要的 session 决定保留参数的合并，无需逐个 describe
+    const flat = await createActionDockMcpServer({ service: host, packageAllowlist: ["*"] });
+    const gateway = await createActionDockMcpServer({ service: host, exposure: "gateway", packageAllowlist: ["*"] });
+    try {
+      const flatClient = await connectMcpInMemory(flat, { clientName: "session-test", clientVersion: "1.0" });
+      const byName = new Map(
+        ((await flatClient.request("tools/list")).result.tools as ListedTool[]).map((tool) => [tool.name, tool.inputSchema])
+      );
+      assert.deepStrictEqual(byName.get("open"), { type: "object" });
+      assert.deepStrictEqual(byName.get("click")!.required, ["selector", "sessionId"]);
+      assert.strictEqual(byName.get("click")!.additionalProperties, false);
+      expectSessionProperty({ name: "click", inputSchema: byName.get("click")! });
+      assert.deepStrictEqual(byName.get("close")!.required, ["sessionId"]);
+      assert.deepStrictEqual(byName.get("parse-html"), CLICK_SCHEMA);
+
+      const gatewayClient = await connectMcpInMemory(gateway, { clientName: "session-test", clientVersion: "1.0" });
+      const described = async (action: string) =>
+        (await gatewayClient.request("tools/call", { name: "describe_action", arguments: { action } })).result
+          .structuredContent;
+      const click = await described("browser.pkg/click");
+      assert.strictEqual(click.session, "use");
+      assert.deepStrictEqual(
+        { ...click.sessionArgument, description: typeof click.sessionArgument.description },
+        { role: "use", sessionId: "required", description: "string" }
+      );
+      assert.ok(click.sessionArgument.description.startsWith("use (continues an existing session)"));
+      const open = await described("browser.pkg/open");
+      assert.ok(open.sessionArgument.description.startsWith("open (creates a session)"));
+      const plain = await described("browser.pkg/parse-html");
+      assert.strictEqual("sessionArgument" in plain, false);
+      // 未声明角色的动作按缺省处理，适配层不补默认值
+      assert.strictEqual(plain.session, undefined);
+    } finally {
+      await flat.close();
+      await gateway.close();
       await host.close();
     }
   });

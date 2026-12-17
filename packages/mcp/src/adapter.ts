@@ -58,12 +58,6 @@ import type { ActionDockMcpOptions, McpExposureMode } from "./types";
 
 export { resolveService };
 export {
-  SESSION_ID_ARGUMENT,
-  readActionSessionRole,
-  type ActionSessionRole,
-  type SessionRoleRead as ActionSessionRoleRead,
-} from "./session-argument";
-export {
   activeBridgeSessions,
   bridgeSessionRegistry,
   BridgeSessionRegistry,

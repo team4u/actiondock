@@ -1,18 +1,17 @@
 import { CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT } from "@actiondock/core";
+import {
+  isActionSessionRole,
+  RESERVED_SESSION_INPUT_FIELD,
+  type ActionSessionRole,
+} from "@actiondock/core/project";
 import type { JsonSchema } from "@actiondock/sdk";
 
 /**
- * 动作会话角色，与清单动作项的 session 声明同构。
- * open 创建会话并在业务结果中返回 sessionId；use 与 close 以 sessionId 定位既有会话。
- */
-export type ActionSessionRole = "open" | "use" | "close";
-
-/**
- * MCP 对外保留的会话参数名。
+ * MCP 对外保留的会话参数名，直接取清单锚点的保留字段（单一事实源）。
  * flat 模式下作为 use 与 close 工具的必填根属性，gateway 模式下作为 run_action 的独立参数；
  * 两种模式都在派发前拆出并交给执行选项，绝不进入业务 input。
  */
-export const SESSION_ID_ARGUMENT = "sessionId";
+const SESSION_ID_ARGUMENT = RESERVED_SESSION_INPUT_FIELD;
 
 const SESSION_ID_PROPERTY = {
   type: "string",
@@ -47,15 +46,16 @@ export type SessionRoleRead =
   | { kind: "invalid"; value: unknown };
 
 /**
- * 读取动作摘要或规范上的会话角色声明。
- * 只有 open、use、close 三个显式值有效；其余非空值一律视为非法声明，由调用方明确拒绝而不是回退为普通动作。
+ * 读取动作摘要或规范上的会话角色声明，枚举判断复用清单锚点。
+ * 清单读取入口与远端投影已拒绝非法值，这里是适配层边界的兜底：
+ * 其余非空值一律视为非法声明并明确拒绝，不回退为普通动作。
  */
 export function readActionSessionRole(action: object): SessionRoleRead {
   const raw: unknown = "session" in action ? action.session : undefined;
   if (raw === undefined) {
     return { kind: "none" };
   }
-  if (raw === "open" || raw === "use" || raw === "close") {
+  if (isActionSessionRole(raw)) {
     return { kind: "role", role: raw };
   }
   return { kind: "invalid", value: raw };
@@ -234,6 +234,7 @@ function mentionsSessionId(value: unknown): boolean {
  * - false 拒绝一切输入，true 与缺省允许一切输入，后者归一为仅含 sessionId 的对象；
  * - 根层级出现 $ref、组合或条件关键字时无法静态证明合并后语义不变，判定不可表达；
  * - 根层级任何位置已经定义、要求或依赖 sessionId 时判定冲突，不静默覆盖；
+ *   清单读取入口已对 use 与 close 拒绝同名根属性，此处兜底未经清单校验的来源；
  * - 合并结果剥离 $id：它是业务 Schema 的身份，复用会让 MCP SDK 按 $id 复用旧校验器而跳过新 Schema。
  */
 export function mergeSessionArgument(schema: JsonSchema | undefined): SessionSchemaMerge {
@@ -436,12 +437,13 @@ export function describeSessionArgument(read: SessionRoleRead): SessionArgumentH
     return {
       role: "open",
       sessionId: "not-accepted",
-      description: `Creates a session. Save data.${SESSION_ID_ARGUMENT} from the successful result and pass it to later use or close calls; do not pass '${SESSION_ID_ARGUMENT}' to this action.`,
+      description: `open (creates a session). Save data.${SESSION_ID_ARGUMENT} from the successful result and pass it to later use or close calls; do not pass '${SESSION_ID_ARGUMENT}' to this action.`,
     };
   }
+  const usage = read.role === "use" ? "continues an existing session" : "releases an existing session";
   return {
     role: read.role,
     sessionId: "required",
-    description: `Pass the session reference returned as data.${SESSION_ID_ARGUMENT} by the open action as the independent '${SESSION_ID_ARGUMENT}' argument of run_action; it is forwarded to the host separately and never becomes part of the action input.`,
+    description: `${read.role} (${usage}). Pass the session reference returned as data.${SESSION_ID_ARGUMENT} by the open action as the independent '${SESSION_ID_ARGUMENT}' argument of run_action; it is forwarded to the host separately and never becomes part of the action input.`,
   };
 }
