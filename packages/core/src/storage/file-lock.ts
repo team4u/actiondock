@@ -57,6 +57,11 @@ export interface FileLockOptions {
   createLockError?: (message: string) => Error;
   assertHolderReclaimable?: (metadata: FileLockMetadata) => void;
   clock?: Clock;
+  /**
+   * 取消信号（仅异步获取）：等待期间中止时以 `signal.reason` 拒绝并停止重试，
+   * 已持有者不受影响；中止恰逢获取成功时由调用方释放。
+   */
+  signal?: AbortSignal;
 }
 
 export interface FileLockHandle {
@@ -520,6 +525,26 @@ function* arbitrateMainLockOwnership(
   return false;
 }
 
+/** 可取消的退避休眠：等待期间中止立即以取消原因拒绝，不再等待计时器到期。 */
+function sleepUnlessAborted(clock: Clock, ms: number, signal: AbortSignal | undefined): Promise<void> {
+  const sleeping = clock.sleep(ms);
+  if (!signal) {
+    return sleeping;
+  }
+  if (signal.aborted) {
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    const settle = (fn: () => void) => {
+      signal.removeEventListener("abort", onAbort);
+      fn();
+    };
+    sleeping.then(() => settle(resolve), (err) => settle(() => reject(err)));
+  });
+}
+
 function* acquireLockMachine(
   lockPath: string,
   options: FileLockOptions | undefined,
@@ -548,6 +573,7 @@ function* acquireLockMachine(
   // 未接管时按同步快速失败或异步退避重试推进。
   let acquired = false;
   while (!acquired) {
+    options?.signal?.throwIfAborted();
     const guardActive = yield* checkIsReclaimGuardActive(reclaimPath, staleMs, clock);
     if (guardActive) {
       if (!isAsync) {
@@ -610,13 +636,14 @@ function* acquireLockMachine(
 
     if (!acquired) {
       if (isAsync) {
+        options?.signal?.throwIfAborted();
         if (clock.monotonic() >= deadline) {
           if (options?.createLockError) {
             throw options.createLockError(`Failed to acquire lock '${lockPath}' within ${acquireTimeoutMs}ms`);
           }
           throw new ActionDockError(TIMEOUT, `Failed to acquire lock '${lockPath}' within ${acquireTimeoutMs}ms`);
         }
-        yield () => clock.sleep(retryDelayMs);
+        yield () => sleepUnlessAborted(clock, retryDelayMs, options?.signal);
       } else {
         throw createBusyError(
           options,
@@ -725,6 +752,11 @@ export async function acquireFileLock(
     origRelease();
     await safeReleaseFileLock(lockPath, handle.metadata.token, handle.metadata.sessionToken);
   };
+  // 拿到候选锁后及时观察中止：仅按自己的 token 安全释放，再以取消原因拒绝
+  if (options?.signal?.aborted) {
+    await handle.release();
+    throw options.signal.reason;
+  }
   return handle;
 }
 

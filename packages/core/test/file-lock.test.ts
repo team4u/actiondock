@@ -127,6 +127,87 @@ describe("文件锁时钟源注入与确定性测试", () => {
     assert.ok((caughtError.message).includes(`Failed to acquire lock '${lockPath}' within ${acquireTimeoutMs}ms`));
   });
 
+  it("等待退避期间取消：立即以取消原因拒绝、不再依赖时钟推进，持有者元数据不受影响", async () => {
+    const lockPath = join(tempDir, "cancel-wait.lock");
+    mkdirSync(lockPath, { recursive: true });
+    writeFileSync(
+      join(lockPath, "metadata.json"),
+      JSON.stringify({ pid: FOREIGN_LIVE_PID, token: "live-token", createdAt: new Date().toISOString() }, null, 2)
+    );
+
+    const clock = new DeterministicTestClock();
+    const controller = new AbortController();
+    let caughtError: any;
+    const acquirePromise = acquireFileLock(lockPath, {
+      acquireTimeoutMs: 60_000,
+      retryDelayMs: 50,
+      clock,
+      signal: controller.signal,
+    }).catch((err) => {
+      caughtError = err;
+    });
+
+    const waitStart = Date.now();
+    while (!clock.hasPendingSleeps() && Date.now() - waitStart < 2000) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.strictEqual(clock.hasPendingSleeps(), true, "waiter must be parked in the retry backoff");
+
+    // 不推进虚拟时钟：取消必须直接打断休眠
+    const abortAt = Date.now();
+    controller.abort();
+    await acquirePromise;
+    assert.ok(Date.now() - abortAt < 500, "cancellation must settle without waiting for the retry timer");
+    assert.strictEqual(caughtError?.name, "AbortError");
+    assert.strictEqual(readLockMetadataSync(lockPath)?.token, "live-token", "holder metadata must stay untouched");
+    assert.strictEqual(isLockHeld(lockPath), true);
+
+    // 旧的休眠被取消后不再被唤醒：推进时钟不会产生新的退避或获取
+    clock.advance(60_000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.strictEqual(clock.hasPendingSleeps(), false);
+    assert.strictEqual(readLockMetadataSync(lockPath)?.token, "live-token");
+  });
+
+  it("拿到候选锁后才观察到取消：仅按自己的 token 安全释放锁并以取消原因拒绝", async () => {
+    const lockPath = join(tempDir, "cancel-acquired.lock");
+    const controller = new AbortController();
+    const clock = new DeterministicTestClock();
+    const originalNow = clock.now.bind(clock);
+    let abortTriggered = false;
+    // 锁目录创建成功、写入元数据时才触发取消，模拟获取与取消几乎同时发生
+    clock.now = () => {
+      if (!abortTriggered) {
+        abortTriggered = true;
+        controller.abort();
+      }
+      return originalNow();
+    };
+
+    await assert.rejects(
+      acquireFileLock(lockPath, { clock, signal: controller.signal }),
+      (err: any) => err?.name === "AbortError"
+    );
+    assert.strictEqual(abortTriggered, true);
+    assert.strictEqual(existsSync(lockPath), false, "aborted candidate lock must be released by its own token");
+    assert.strictEqual(isLockHeld(lockPath), false);
+  });
+
+  it("调用前已取消：不创建任何锁目录，直接以取消原因拒绝（同步与异步）", async () => {
+    const lockPath = join(tempDir, "pre-cancel.lock");
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      acquireFileLock(lockPath, { signal: controller.signal }),
+      (err: any) => err?.name === "AbortError"
+    );
+    assert.throws(
+      () => acquireFileLockSync(lockPath, { signal: controller.signal }),
+      (err: any) => err?.name === "AbortError"
+    );
+    assert.strictEqual(existsSync(lockPath), false);
+  });
+
   it("当锁被其他活跃进程持有且不满足接管条件时，acquireFileLockSync 抛出 STORAGE_BUSY", () => {
     const lockPath = join(tempDir, "sync.lock");
     mkdirSync(lockPath, { recursive: true });

@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  acquireServerStartupLock,
   createServerRegistryRecord,
   LOCAL_SHARED_SERVER_NAME,
   probeSharedServer,
   readServerRecord,
   removeServerRecord,
+  resolveServerLockPath,
   resolveServerRecordPath,
   writeServerRecord,
   type ServerRegistryRecord,
@@ -412,6 +414,38 @@ describe("ad mcp cold start against the real CLI", () => {
 
     await Promise.all([first.close(), second.close(), third.close()]);
     await stopShared(home, dir);
+  });
+
+  it("exits promptly when a bridge waiting for the startup lock is interrupted, without touching the holder", { timeout: 30_000 }, async () => {
+    const { dir, home } = makeHome();
+    const holder = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    try {
+      const child = spawn(process.execPath, [cliPath, "mcp"], {
+        cwd: dir,
+        env: { ...process.env, ACTIONDOCK_HOME: home },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      spawned.push(child);
+      let stderr = "";
+      child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+      const closed = new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
+        child.once("close", (code, signal) => resolveExit({ code, signal }));
+      });
+      // 等待桥接进入启动锁等待，再模拟 Ctrl-C
+      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(child.exitCode, null);
+      const interruptAt = Date.now();
+      child.kill("SIGINT");
+      const result = await Promise.race([closed, new Promise<undefined>((r) => setTimeout(() => r(undefined), 5_000))]);
+      assert.ok(result, `ad mcp must exit promptly after SIGINT; stderr=${stderr}`);
+      assert.ok(Date.now() - interruptAt < 3_000, "interrupted waiter must not keep retrying the lock");
+      assert.ok(result.code === 130 || result.signal === "SIGINT" || result.code === 1, `unexpected exit ${JSON.stringify(result)}; stderr=${stderr}`);
+      assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), true, "holder lock must survive the cancelled waiter");
+      assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "no instance may be started");
+    } finally {
+      await holder.release();
+    }
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
   });
 
   it("refuses a corrupt or non-reusable record and rebuilds only a confirmed dead one", { timeout: 90_000 }, async () => {
