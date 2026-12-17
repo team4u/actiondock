@@ -68,7 +68,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 ### 系统健康探针 (`GET /api/v2/health`)
 
-用于检查服务存活。`GET /health` 在纯 MCP 模式下也可用。健康响应的 `capabilities.rest` 和 `capabilities.mcp` 表示当前视图的协议入口是否开放。`capabilities.sharedExecution` 表示服务具备共享执行目标的完整校验入口，首版取值为数字 `1`，仅在以 `--shared` 启动、使用默认数据目录且热换代未关闭的回环共享服务上发布。`ad run --shared` 只以该字段的精确等级 `1` 放行业务请求，缺失或未知等级在发送前以 `PROTOCOL_UNSUPPORTED` 拒绝，不按版本大小推断。
+用于检查服务存活。`GET /health` 在纯 MCP 模式下也可用。健康响应的 `capabilities.rest` 和 `capabilities.mcp` 表示当前视图的协议入口是否开放。`capabilities.sharedExecution` 表示服务具备共享执行目标的完整校验入口，首版取值为数字 `1`，仅在以 `--shared` 启动、使用默认数据目录且热换代未关闭的回环共享服务上发布。`ad run --shared` 只以该字段的精确等级 `1` 放行业务请求，缺失或未知等级在发送前以 `PROTOCOL_UNSUPPORTED` 拒绝，不按版本大小推断。`capabilities.sessionLeases` 表示宿主已接线会话租约表，同样只在明确装配后发布，取值为数字 `1`，不能由 `sharedExecution` 推断；客户端在发送带 `sessionId` 的请求前先核对该字段，`redirect: "manual"` 不跟随重定向，仅 404 回退 `/api/v2/health`。
 
 - 请求方式：`GET`
 - 鉴权说明：服务端配置令牌时需要通过鉴权校验。未配置令牌时可公开访问。
@@ -82,7 +82,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     "instanceId": "8f2a9c10-...",
     "timestamp": "2026-09-12T10:00:00.000Z",
     "uptime": 3600.5,
-    "capabilities": { "rest": true, "mcp": true, "sharedExecution": 1 }
+    "capabilities": { "rest": true, "mcp": true, "sharedExecution": 1, "sessionLeases": 1 }
   }
   ```
   配置实例标识时返回 `instanceId`，供本机共享服务发现流程结合 `PID` 做防复用验活（若服务端启动时开启了 `--expose-debug-info`，响应中额外包含 `projectRoot` 字段）。
@@ -240,10 +240,13 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
         "properties": {
           "message": { "type": "string" }
         }
-      }
+      },
+      "execution": "direct",
+      "executionSource": "default"
     }
   ]
   ```
+  第三版清单声明的动作额外携带 `execution` 与 `executionSource`（`action`、`package`、`default`，两者成对出现），声明会话角色的动作还携带 `session`（`open`、`use`、`close`）。旧清单与外部虚拟包恒为 `direct`、`default`，不带 `session`。远端发现经 `connectActionDock` 转发这三类字段时校验其形态：旧服务缺省全部字段时按 `direct` 处理，成对残缺或取值非法（含显式 `null`）抛 `PROTOCOL_UNSUPPORTED` 并定位字段与动作引用。
 
 #### 查询特定 Action 契约模式
 - 请求端点：
@@ -279,6 +282,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     "execution": {
       "timeoutMs": 10000
     },
+    "sessionId": "lease-abc123",
     "sharedTarget": {
       "instanceId": "8f2a9c10-...",
       "packageId": "sample",
@@ -288,6 +292,7 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
     }
   }
   ```
+- 会话引用（`sessionId`，可选）：请求体顶层的字符串，格式为 1 到 128 个字符、以字母或数字开头，允许 `.`、`_`、`:` 与 `-`。服务端在令牌、视图与白名单鉴权之后受理：未接线租约能力的服务返回 501 `PROTOCOL_UNSUPPORTED`（`details.phase` 为 `control`），非法形态返回 400 且响应不回显原值，嵌套在 `execution` 内显式返回 400 以免静默忽略。同步 `run`、异步 `start` 与共享 `sharedTarget` 路径都原样透传到宿主执行入口，宿主在首个 `await` 前校验并快照。会话引用只负责定位，不构成授权，归属、角色与代次由宿主校验。
 - 共享执行目标（`sharedTarget`，可选）：由 `ad run --shared` 经 `connectActionDock().execution.run` 原样放入请求体顶层，字段由核心包统一定义。`instanceId` 为目标实例，`packageId` 必须与请求的包标识一致，`version` 为清单版本（缺省按 `0.1.0`），`manifestDigest` 为清单摘要，`sourceDigest` 对规范化真实包根路径计算，仅用于同机来源比对。请求不传明文路径，不把摘要当作授权凭据。服务端先按令牌、视图及动作白名单鉴权，再校验目标与字段，并在同一次宿主调度中完成定向刷新、代次固定与受理。请求对象不能改变包来源、执行策略或授权。普通调用不附带该字段。
 - 共享路径拒绝（均在业务执行前，`details.phase` 为 `control` 或 `load`，含 `packageId` 与 `hint`）：
   - `501 PROTOCOL_UNSUPPORTED`：服务未装配共享校验入口、请求来自非回环连接。

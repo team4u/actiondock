@@ -203,10 +203,10 @@ describe("技能说明轻量化", () => {
   });
 });
 
-describe("共享执行指引按显式 --shared 契约生成", () => {
+describe("共享执行指引按清单策略隐式路由与显式 --shared 契约生成", () => {
   const config = { id: "pkg.shared", name: "Shared", version: "1.0.0" } as any;
 
-  it("required 动作指引显式 --shared 调用与追踪，不暗示隐式路由或会话用法", () => {
+  it("required 动作指引按策略自动路由，保留显式 --shared、异步与追踪选项，不出现会话用法", () => {
     const md = generateSourceSkillMd(
       config,
       [
@@ -216,30 +216,30 @@ describe("共享执行指引按显式 --shared 契约生成", () => {
       []
     );
     const section = md.slice(md.indexOf("## 执行要求"), md.indexOf("## Action 目录"));
-    assert.ok(section.includes("通过 `ad run <action-id> --shared` 调用"));
-    assert.ok(section.includes("未显式选择共享服务时，一次性宿主在业务代码执行前拒绝"));
+    assert.ok(section.includes("`required` 动作必须由具备共享执行能力的宿主执行"));
+    assert.ok(section.includes("`ad run <action-id>` 调用时按策略自动复用或按需启动本机共享服务（显式 `--shared` 同样可用）"));
+    assert.ok(section.includes("未注册时按提示执行 `ad link`，不要把当前目录自动登记"));
+    assert.ok(section.includes("指定自定义数据目录时在启动前拒绝"));
+    assert.ok(section.includes("`--async --request-id <id>`"));
     assert.ok(section.includes("`ad runs watch --shared --request-id <id>`"));
     assert.ok(section.includes("`ad runs cancel <runId> --shared`"));
-    assert.ok(section.includes("不要把当前目录自动登记"));
     assert.ok(section.includes("禁止为清理本次任务而停止共享实例"));
-    // 旧措辞暗示不加 --shared 也会自动复用共享服务，与当前 CLI 契约不符
-    assert.strictEqual(section.includes("自动复用或启动"), false);
     assert.strictEqual(md.includes("sessionId"), false);
     assert.strictEqual(md.includes("--session"), false);
   });
 
-  it("prefer 动作只在显式 --shared 时复用共享实例，否则本地前台执行", () => {
+  it("prefer 动作只在确认缺席时前台执行，异步提交显式追加 --shared", () => {
     const md = generateSourceSkillMd(
       config,
       [{ id: "query", description: "查询", execution: "prefer" }] as any,
       []
     );
-    assert.ok(md.includes("`prefer` 动作正常调用即可，业务结果与执行位置一致"));
-    assert.ok(md.includes("追加 `--shared` 时复用或按需启动共享实例并支持异步提交，不追加时在本地前台执行"));
+    assert.ok(md.includes("`prefer` 动作正常调用即可：已登记且存在合格共享实例时复用，确认缺席时在前台执行且不启动服务，未登记时同样前台执行"));
+    assert.ok(md.includes("实例状态不明或拒绝访问时明确报错而不改投本地。需要异步提交时显式追加 `--shared`。"));
     assert.strictEqual(md.includes("ad runs cancel <runId> --shared"), false);
   });
 
-  it("运行参考的共享执行排查覆盖登记、依赖、版本冲突与定向重载，不引导全局安装", () => {
+  it("运行参考的共享执行排查覆盖登记、依赖、一次性宿主、版本冲突与定向重载，不引导全局安装", () => {
     const ref = renderRuntimeReferenceContent({
       dependencyStepLabel: "安装技能源码依赖",
       relinkStepLabel: "完成安装后重新链接本技能",
@@ -247,11 +247,13 @@ describe("共享执行指引按显式 --shared 契约生成", () => {
       executionPolicies: { prefer: true, required: true },
     });
     const troubleshooting = ref.slice(ref.indexOf("## 共享执行排查"));
-    assert.ok(troubleshooting.includes("`prefer` 动作显式追加 `--shared` 调用时"));
+    assert.ok(troubleshooting.includes("`prefer` 动作经 `ad run` 调用时"));
     assert.ok(troubleshooting.includes("`required` 动作首次启动失败"));
     assert.ok(troubleshooting.includes("`PACKAGE_NOT_FOUND`"));
     assert.ok(troubleshooting.includes("`DEPENDENCIES_NOT_READY`"));
     assert.ok(troubleshooting.includes("在本技能目录安装生产依赖后重试，不做全局安装"));
+    assert.ok(troubleshooting.includes("当前入口为一次性宿主"));
+    assert.ok(troubleshooting.includes("改用 `ad run <action-id>` 经共享服务执行"));
     assert.ok(troubleshooting.includes("`ACTION_PACKAGE_VERSION_CONFLICT`"));
     assert.ok(troubleshooting.includes("`ad serve reload -P <package-id>`"));
     assert.ok(troubleshooting.includes("`SERVICE_RESULT_UNKNOWN`"));
@@ -259,7 +261,7 @@ describe("共享执行指引按显式 --shared 契约生成", () => {
     assert.strictEqual(troubleshooting.includes("ad serve restart"), false);
   });
 
-  it("复合模板对 required 子包动作输出显式 --shared 指引", () => {
+  it("复合模板对 required 子包动作输出按策略自动路由的指引", () => {
     const md = generateCompositeSkillMd("Suite", "复合套件", [
       {
         config: { ...config, id: "pkg.a", name: "A" } as any,
@@ -268,7 +270,7 @@ describe("共享执行指引按显式 --shared 契约生成", () => {
         packageDir: "a",
       },
     ]);
-    assert.ok(md.includes("通过 `ad run <action-id> --shared` 调用"));
+    assert.ok(md.includes("`ad run <action-id>` 调用时按策略自动复用或按需启动本机共享服务"));
     assert.ok(md.includes("`ad runs watch --shared --request-id <id>`"));
   });
 });

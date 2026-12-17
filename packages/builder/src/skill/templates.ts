@@ -61,17 +61,17 @@ function renderExecutionRequirementSection(
   if (options.singleExecution) {
     return `## 执行要求
 
-本目录为单次执行入口：\`prefer\` 动作在当前进程内直接执行，不复用共享服务，业务结果一致。需要复用共享服务或异步提交时，先按运行参考链接本目录，再通过 \`ad run <action-id> --shared\` 调用。`;
+本目录为单次执行入口：\`prefer\` 动作在当前进程内直接执行，不复用共享服务，业务结果一致。需要复用共享服务或异步提交时，先按运行参考链接本目录，再通过 \`ad run <action-id>\` 调用（已登记且存在合格共享实例时复用，需要异步提交时追加 \`--shared\`）。`;
   }
   const lines: string[] = [];
   if (summary.required) {
     lines.push(
-      `- \`required\` 动作必须由具备共享执行能力的宿主执行，通过 \`ad run <action-id> --shared\` 调用：复用当前用户环境的共享实例，缺席时自动启动；未显式选择共享服务时，一次性宿主在业务代码执行前拒绝。先完成上述注册链接与依赖准备，并确认运行环境的 \`ad\` 支持第三版清单与共享执行。未注册时按提示执行 \`ad link\`，不要把当前目录自动登记。可直接追加 \`--async --request-id <id>\` 异步提交，再用 \`ad runs watch --shared --request-id <id>\` 跟踪，\`ad runs cancel <runId> --shared\` 取消。`
+      `- \`required\` 动作必须由具备共享执行能力的宿主执行：先完成上述注册链接与依赖准备，并确认运行环境的 \`ad\` 支持第三版清单与共享执行。\`ad run <action-id>\` 调用时按策略自动复用或按需启动本机共享服务（显式 \`--shared\` 同样可用），未注册时按提示执行 \`ad link\`，不要把当前目录自动登记；指定自定义数据目录时在启动前拒绝。可直接追加 \`--async --request-id <id>\` 异步提交，再用 \`ad runs watch --shared --request-id <id>\` 跟踪，\`ad runs cancel <runId> --shared\` 取消。`
     );
   }
   if (summary.prefer) {
     lines.push(
-      "- \`prefer\` 动作正常调用即可，业务结果与执行位置一致：追加 \`--shared\` 时复用或按需启动共享实例并支持异步提交，不追加时在本地前台执行。"
+      "- \`prefer\` 动作正常调用即可：已登记且存在合格共享实例时复用，确认缺席时在前台执行且不启动服务，未登记时同样前台执行；实例状态不明或拒绝访问时明确报错而不改投本地。需要异步提交时显式追加 \`--shared\`。"
     );
   }
   lines.push(
@@ -325,12 +325,12 @@ function renderSharedExecutionTroubleshooting(summary?: ExecutionPolicySummary):
   const lines: string[] = [];
   if (summary.prefer) {
     lines.push(
-      "- \`prefer\` 动作显式追加 \`--shared\` 调用时，服务状态不明或拒绝访问会明确报错而不改投本地：先执行 \`ad serve ps\` 与 \`ad serve status\` 核对实例来源、版本与数据目录；权限或环境不一致时用 \`ad doctor\` 核对注册来源与当前用户环境。"
+      "- \`prefer\` 动作经 \`ad run\` 调用时，实例状态不明、不可复用或拒绝访问会明确报错而不改投本地：先执行 \`ad serve ps\` 与 \`ad serve status\` 核对实例来源、版本与数据目录；权限或环境不一致时用 \`ad doctor\` 核对注册来源与当前用户环境。"
     );
   }
   if (summary.required) {
     lines.push(
-      "- \`required\` 动作首次启动失败时用 \`ad serve logs\` 查看原因；报 \`PACKAGE_NOT_FOUND\` 表示包未登记，按提示执行 \`ad link\`；报 \`DEPENDENCIES_NOT_READY\` 表示依赖未就绪，在本技能目录安装生产依赖后重试，不做全局安装；报 \`UNSUPPORTED_MANIFEST_SCHEMA\` 或 \`PROTOCOL_UNSUPPORTED\` 表示当前 \`ad\` 或共享服务版本过旧，升级后重试；报 \`CAPABILITY_UNAVAILABLE\` 表示目标宿主不具备共享执行能力，改用 \`ad run <action-id> --shared\` 或支持的宿主；报 \`PACKAGE_ID_CONFLICT\` 表示当前工程与已登记包同 ID 不同源，用 \`ad doctor\` 核对后解除多余登记；报 \`ACTION_PACKAGE_VERSION_CONFLICT\` 表示包版本或清单已变更，等待版本巡检或执行 \`ad serve reload -P <package-id>\` 后重试。"
+      "- \`required\` 动作首次启动失败时用 \`ad serve logs\` 查看原因；报 \`PACKAGE_NOT_FOUND\` 表示包未登记，按提示执行 \`ad link\`；报 \`DEPENDENCIES_NOT_READY\` 表示依赖未就绪，在本技能目录安装生产依赖后重试，不做全局安装；报 \`UNSUPPORTED_MANIFEST_SCHEMA\` 或 \`PROTOCOL_UNSUPPORTED\` 表示当前 \`ad\` 或共享服务版本过旧，升级后重试；报 \`CAPABILITY_UNAVAILABLE\` 表示当前入口为一次性宿主（如 Node 目录型入口或独立 STDIO），改用 \`ad run <action-id>\` 经共享服务执行；报 \`PACKAGE_ID_CONFLICT\` 表示当前工程与已登记包同 ID 不同源，用 \`ad doctor\` 核对后解除多余登记；报 \`ACTION_PACKAGE_VERSION_CONFLICT\` 表示包版本或清单已变更，等待版本巡检或执行 \`ad serve reload -P <package-id>\` 后重试。"
     );
   }
   lines.push(

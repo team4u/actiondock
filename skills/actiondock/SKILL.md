@@ -15,7 +15,7 @@ description: >-
   配置持久化状态与环境变量，管理全局路由注册表，执行环境体检。
   配置动作命名绑定。在 ctx.actions 调用中混合本地与远端依赖。
   处理同一动作多目标调用与显式降级。
-  支持 ad run --shared 显式共享调用与 ad runs --shared 任务追踪，声明 execution 执行策略并按包升级。
+  支持按 execution 策略的共享调用、显式 ad run --shared 与 ad runs --shared 任务追踪，并按包升级。
   将工具构建为 Node.js 运行时交付目录。
   打包为 npm 压缩包，或导出为 Agent Skill 资产。
   用户询问 ActionDock、ad 命令、@actiondock/sdk 时使用此技能。
@@ -59,14 +59,14 @@ Action 业务继续使用 `ctx.process`。
 | **列出可用 Action** | `ad list [patterns...] [-P <pkg>]` | 按包或关键词检索。列出当前包、工作区或远端的所有 Action。 | [cli.md](references/cli.md) |
 | **查看 Action 详情** | `ad describe <id> [-P <pkg>]` | 查阅字段明细、Flat 编码指引与赋值样例。充当编码顾问。 | [cli.md](references/cli.md) |
 | **执行原子 Action** | `ad run <action> [control-options] [-- <assignments...>]` | 遵守规范调用语法。本地执行默认按实际调用准备依赖。支持 `--no-install` 显式禁用。`--timeout` 预算覆盖恢复、准备与执行。 | [cli.md](references/cli.md) |
-| **显式共享执行** | `ad run <pkg>/<action> --shared [--async --request-id <id>]`，`ad runs list/show/watch/cancel --shared` | 只接受当前用户环境已登记的唯一包来源。实例缺席时按需拉起 `local-shared`。查询与取消只连接不启动。结果未知先按原请求标识查询，禁止重放。 | [shared-execution.md](references/shared-execution.md) |
-| **声明执行策略与按包升级** | `actiondock.json` 的 `schemaVersion: 3` 与 `execution`，`ad describe` 查看 `Execution`；`ad serve reload -P <pkg>` | 动作声明 > 包声明 > `direct`。`required` 必须由共享服务执行，一次性交付拒绝承载。发布源码技能提升包版本，不在每次调用时扫描源码树。 | [shared-execution.md](references/shared-execution.md) |
+| **共享执行与任务追踪** | `ad run <pkg>/<action>`（按 `execution` 策略路由）或显式 `--shared [--async --request-id <id>]`，`ad runs list/show/watch/cancel --shared` | 只接受当前用户环境已登记的唯一包来源。`required` 复用或按需启动 `local-shared`，`prefer` 确认缺席才前台。查询与取消只连接不启动。结果未知先按原请求标识查询，禁止重放。 | [shared-execution.md](references/shared-execution.md) |
+| **声明执行策略与按包升级** | `actiondock.json` 的 `schemaVersion: 3` 与 `execution`，`ad describe` 查看 `Execution`，`ad validate` 查看可达 `required` 警告；`ad serve reload -P <pkg>` | 动作声明 > 包声明 > `direct`。一次性宿主拒绝 `required`，单次交付不承载。发布源码技能提升包版本，不在每次调用时扫描源码树。 | [shared-execution.md](references/shared-execution.md) |
 | **混合本地与远端依赖** | `ctx.actions.invoke(ref, input, { binding })` | 由调用方 `.actiondock/bindings.json` 选择目标。支持同一引用多绑定。`uses` 只声明逻辑权限，不自动降级。 | [action-bindings.md](references/action-bindings.md) |
 | **编程式接入依赖准备** | `createActionDock({ prepareLocalPackage })` | SDK 默认不首装。显式注入准备器。统一事务恢复与首装策略。 | [developer.md](references/developer.md#本地包执行前准备) |
 | **执行受管系统命令** | `ctx.process.run` 与 `ctx.process.start` | 短时命令直接执行。长期交互会话通过写入与控制指令交互。 | [process-execution.md](references/process-execution.md) |
 | **异步长任务调用** | `ad run <action> --async`，结合 `ad runs` 追踪 | 提交异步任务并获取凭据，追踪进度与结果。多条后台任务可用 `ad runs watch` 阻塞等待。后台派工无 runId 时以 `--request-id` 反查。 | [cli.md](references/cli.md) |
 | **执行复合业务任务** | `ad playbook show <id>`，依步骤调度对应 Action | 遵循规程优先原则。阅读规程正文后，按步骤编排调度。 | [developer.md](references/developer.md) |
-| **校验清单与规程** | `ad validate` 与 `ad playbook validate` | 校验 Action 清单完整性。校验规程引用合法性。 | [developer.md](references/developer.md) |
+| **校验清单与规程** | `ad validate` 与 `ad playbook validate` | 校验 Action 清单完整性。校验规程引用合法性。对单次宿主可达的 `required` 子动作输出 warning 与修复方式。 | [developer.md](references/developer.md) |
 | **生成 TypeScript 类型** | `ad generate types` | 基于清单 Schema 生成强类型声明文件。 | [developer.md](references/developer.md) |
 | **安装与锁定依赖** | `ad add <package>` | 正式项目引入外部 Action 包。操作受原子事务保护。 | [cli.md](references/cli.md) |
 | **移除外部依赖** | `ad remove <package>` | 自动校验反向引用。安全移除依赖包。 | [cli.md](references/cli.md) |
@@ -112,9 +112,10 @@ Action 业务继续使用 `ctx.process`。
   - 严禁擅自执行安装命令绕过策略。
   - 仅当依赖损坏或用户明确要求预装时，按所用包管理器执行修复命令。
 - 技能包含共享执行动作时：
-  - 先用 `ad describe <pkg>/<action>` 查看 `Execution` 行。`direct` 前台执行；`prefer` 正常调用即可，需要异步提交时显式追加 `--shared`；`required` 必须通过 `ad run <pkg>/<action> --shared` 由共享服务执行。
-  - `--shared` 只接受当前用户环境已登记的唯一包来源。未登记时按提示执行 `ad link "<skill_root>"`，不要把当前目录自动登记，也不要在工作区并不可信时登记整个工作区。
+  - 先用 `ad describe <pkg>/<action>` 查看 `Execution` 行。`direct` 前台执行；`prefer` 正常调用即可，已登记且存在合格共享实例时复用，确认缺席才前台，需要异步提交时显式追加 `--shared`；`required` 正常调用即按策略复用或按需启动共享服务，可直接追加 `--async --request-id <id>`，显式 `--shared` 同样可用。
+  - 本地调用按策略进入共享服务时只接受当前用户环境已登记的唯一包来源。未登记时按提示执行 `ad link "<skill_root>"`，不要把当前目录自动登记，也不要在工作区并不可信时登记整个工作区。实例状态不明或拒绝访问时按诊断报错，不改投本地，也不要自行改用其他目标重试。
   - 异步提交携带 `--request-id`，用 `ad runs watch --shared --request-id <id>` 跟踪，`ad runs cancel <runId> --shared` 取消。查询与取消只连接已有实例，不启动、不升级、不重发。
+  - 技能声明了会话角色（`describe` 出现 `Session` 行）时，只把它当作清单元数据。租约运行时仍在接线，不要凭上一次调用留下的内存状态续用资源，也不要自行拼造会话引用。
   - 返回 `SERVICE_RESULT_UNKNOWN` 时先用原请求标识查询并核实业务状态，禁止重发或本地补跑。共享路径缺依赖时在技能目录内手动修复后重试，不做全局 npm 安装。
   - 不为单个技能启停共享实例。实例的启动、对齐、空闲退出与升级由 CLI 与宿主管理。
   - 完整契约与按包升级说明见 [shared-execution.md](references/shared-execution.md)。
@@ -338,8 +339,9 @@ Action 业务继续使用 `ctx.process`。
   - `ad link` 登记源码位置，HTTP 与 MCP 视图决定可见范围，执行策略决定调用落在哪个宿主。三者分别检查，登记不等于可见。
   - 共享调用只认当前 `ACTIONDOCK_HOME` 下已登记的唯一包来源。当前工程与已登记包同 ID 不同源时返回 `PACKAGE_ID_CONFLICT`，不回退到当前目录执行。
   - `local-shared` 默认视图在未缩窄授权时允许全部已加载包。通过 `server.views` 或 `-P`、`-A` 缩窄后，未授权的包或动作返回 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`，修正授权属于服务配置。
-  - `--shared` 与 `--profile`、`--server`、`--token`、`--insecure`、`--allow-insecure-http` 及 `--data-dir` 互斥，冲突在业务请求前以退出码 2 拒绝。只使用共享实例的登记凭据，忽略远端目标环境变量。
-  - 共享执行能力以 `/health` 的 `capabilities.sharedExecution` 精确为 `1` 放行，仅在以 `--shared` 启动且使用默认数据目录的实例上发布。缺失时在发送业务请求前以 `PROTOCOL_UNSUPPORTED` 拒绝，不改投本地。
+  - `--shared` 与 `--profile`、`--server`、`--token`、`--insecure`、`--allow-insecure-http` 及 `--data-dir` 互斥，冲突在业务请求前以退出码 2 拒绝。`required` 在自定义数据目录下启动前拒绝。只使用共享实例的登记凭据，忽略远端目标环境变量。
+  - 共享执行能力以 `/health` 的 `capabilities.sharedExecution` 精确为 `1` 放行，仅在以 `--shared` 启动且使用默认数据目录的实例上发布。缺失时在发送业务请求前以 `PROTOCOL_UNSUPPORTED` 拒绝，不改投本地。会话引用另以 `capabilities.sessionLeases` 精确为 `1` 协商，不能由共享执行能力推断。
+  - 发现阶段只有注册记录缺失或确认原进程已失效才允许按需拉起。记录损坏、进程存活但验活超时、实例不符或标记为不可复用一律拒绝而不视为缺席，不覆盖记录、不启动第二个实例。
   - 共享服务按包懒加载，目录查询不导入模块；共享路径不安装依赖、不修改源码目录，缺依赖时报 `DEPENDENCIES_NOT_READY` 并给出修复指引。
 - 外部 MCP、双代次双向网关与本机共享实例安全边界：
   - 声明式配置 `~/.actiondock/upstreams.json` 严禁保存明文密钥或同步缓存状态；HTTP 上游对非回环明文地址默认拒绝并抛出 `INSECURE_TRANSPORT`（仅显式 `allowInsecureHttp: true` 豁免）；STDIO 上游仅传递最小基础系统路径与显式 `env` 或解密后的 `secretEnv`，不透传宿主全量环境变量。
@@ -386,7 +388,7 @@ Action 业务继续使用 `ctx.process`。
 - 诊断与授权安全边界：`ad doctor` 授权范围仅控制报告对象，默认不扩大授权。已链接依赖在白名单外不等于缺失。依赖按完整引用定向确认，无关包冲突不干扰。失效来源保留清理诊断。损坏清单通过宿主告警与 `registry.global` 报告。受限诊断不能确认归属时不暴露未授权物理路径。
 - 目标选择边界：CLI 的 `--profile` 选择整条命令的宿主。内部依赖由宿主的命名绑定选择。CLI 未提供 `--binding` 参数。未指定绑定时仅查询 `default`，未配置则保持本地。显式绑定不存在时直接报告错误，禁止猜测目标。
 - 降级安全边界：框架不自动重试或回退。父任务取消后停止调用。网络断链、外部 MCP 调用超时或 `local-shared` 在途断链产生的 `SERVICE_RESULT_UNKNOWN` 不代表远端未执行。严禁自动重试或盲目重跑有副作用的 Action。
-- 共享执行红线：不为单个技能启停共享实例，禁止为清理本次任务而停止 `local-shared`。`required` 动作显式追加 `--shared`，未显式选择共享服务的一次性宿主在业务代码前拒绝。不做全局 npm 安装，共享路径缺依赖时在技能目录内修复。登记范围最小化，只在工作区全部可信时登记整个工作区。详见 [shared-execution.md](references/shared-execution.md)。
+- 共享执行红线：不为单个技能启停共享实例，禁止为清理本次任务而停止 `local-shared`。`required` 动作按策略进入共享服务，一次性宿主在业务代码前拒绝；`prefer` 不启动服务。不做全局 npm 安装，共享路径缺依赖时在技能目录内修复。登记范围最小化，只在工作区全部可信时登记整个工作区。租约运行时接线完成前不使用会话续用。详见 [shared-execution.md](references/shared-execution.md)。
 - 外部 MCP 与热换代边界：严禁向 `upstreams.json` 写入明文密钥或默认放行高危 `allowBridge` 能力。遇到 `UPSTREAM_SNAPSHOT_MISSING` 执行 `ad upstream sync`，遇到 `UPSTREAM_NOT_FOUND` 执行 `ad upstream add`。`ad serve -d <dir>` 与 `ad mcp -d <dir>` 指向不存在或无任何包的目录时立即报错，不向上回退。
 - 交付隔离边界：`.actiondock/bindings.json`、Profile 凭据、`upstreams.json`、工具快照与运行态文件均不进入交付产物。目标宿主需独立配置。远端执行记录必须在对应 Profile 中查询。
 - 响应式取消原则：对于网络通信与耗时循环，始终绑定并检测 `ctx.signal`。

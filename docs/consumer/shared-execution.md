@@ -2,7 +2,7 @@
 
 一个用户可以安装几十个源码型技能。转换 CSV 时，命令完成就可以退出；查询数据库时，已有连接池可以节省初始化开销。ActionDock 按动作声明的执行要求选择执行宿主，按用户环境共享 `local-shared`，按资源的实际使用情况决定何时退出。
 
-本文说明三种调用形态、显式共享调用的命令契约、后台任务追踪、执行策略声明、实例复用与按包升级。使用者日常仍用 `ad run`，无须在每个技能里维护端口、令牌或启停脚本。
+本文说明三种调用形态、按清单策略路由与显式共享调用的命令契约、后台任务追踪、执行策略声明、实例复用与按包升级，以及已交付的会话引用传输契约。使用者日常仍用 `ad run`，无须在每个技能里维护端口、令牌或启停脚本。
 
 ---
 
@@ -10,13 +10,30 @@
 
 | 调用形态 | 典型入口 | 执行位置 | 是否产生后台进程 |
 | :--- | :--- | :--- | :--- |
-| 普通源码调用 | `ad run <package-id>/<action>` | 当前进程前台原地执行 | 否 |
+| 普通源码调用 | `ad run <package-id>/<action>`，动作为 `direct` 或旧清单 | 当前进程前台原地执行 | 否 |
 | 服务动作 | `ad serve` 的 HTTP、MCP 端点，或 `--profile`、`--server` 远端目标 | 已选定的那个宿主 | 由该宿主自身生命周期决定 |
-| 显式共享调用 | `ad run <package-id>/<action> --shared` 与 `ad runs ... --shared` | 当前用户环境的 `local-shared` | 实例缺席时由 `ad run --shared` 按需拉起 |
+| 共享调用 | `ad run <package-id>/<action>`（动作为 `prefer` 或 `required`，按策略路由）与显式 `--shared`，以及 `ad runs ... --shared` | 当前用户环境的 `local-shared` | `required` 或显式 `--shared` 在实例缺席时按需拉起；`prefer` 不启动 |
 
-- 普通源码调用保持前台零后台残留承诺。本地目标拒绝单独使用 `--async`，需要异步提交时显式追加 `--shared` 或指定远端目标。
-- 服务动作在已选定宿主内校验并执行，不再向本机寻找第二个服务。显式远端目标不读取本机清单，也不启动本机服务。
-- 显式共享调用只接受当前 `ACTIONDOCK_HOME` 下已登记的唯一包来源。普通工程目录、临时路径、同名包或客户端提供的文件路径都不能动态注入服务。
+- 普通源码调用保持前台零后台残留承诺。`direct` 与旧清单不探测共享服务，实例在线也不会访问健康端点。本地最终在前台执行时仍拒绝单独使用 `--async`，提示显式选择常驻目标。
+- 服务动作在已选定宿主内校验并执行，不再向本机寻找第二个服务。显式远端目标与 `mcp.*` 不读取本机清单，也不启动本机服务。
+- 共享调用只接受当前 `ACTIONDOCK_HOME` 下已登记的唯一包来源。普通工程目录、临时路径、同名包或客户端提供的文件路径都不能动态注入服务。
+
+### 一次调用如何选择宿主
+
+先确定用户指定的环境，再只对本地拓扑求值 `resolveExecutionPolicy`（来源依次为 `-P`、当前工程、注册表中的唯一包）。决策先于依赖安装、数据库写入与业务请求，且只读取清单元数据与注册表。
+
+| 输入或有效策略 | 有合格的共享实例 | 确认没有实例 | 实例状态不明或拒绝访问 |
+| :--- | :--- | :--- | :--- |
+| 已解析为远端目标 | 在原目标执行 | 在原目标执行 | 报告原目标错误 |
+| 本地 `direct` 或旧清单 | 前台执行，不探测共享服务 | 前台执行 | 前台执行 |
+| 本地 `prefer` | 复用共享服务，不对齐、不替换 | 前台执行，不启动服务 | 报错，保留诊断 |
+| 本地 `required` | 复用共享服务 | 启动后执行 | 报错，不改投本地 |
+| 本地显式 `--shared` | 复用共享服务 | 启动后执行 | 报错，不改投本地 |
+
+- `prefer` 在自定义数据目录或包未登记（且无身份冲突）时直接前台执行；已登记时严格探测，实例在线且能力恰为 `1` 才复用，缺席前台且不启动，记录损坏、不可复用、实例不符等阻塞按诊断报错，排空时在剩余预算内等待替换实例，超时按控制阶段 `ACTION_TIMEOUT` 报告。
+- `required` 在自定义数据目录下于启动前以 `INVALID_ARGUMENT` 拒绝，提示改用独立服务；未登记返回 `PACKAGE_NOT_FOUND` 并提示 `ad link`，不自动登记也不启动；已登记时复用、对齐或冷启动，并可直接追加 `--async --request-id <id>`，无须 `--shared`。
+- 显式 `--shared` 优先于清单策略与默认 Profile。已选定服务后，鉴权失败、版本不符、包不可见、连接中断均不改投其他宿主，一笔写入只向一个目标提交一次。
+- 控制阶段错误自带结构化提示，`details` 含 `packageId`、`actionId`、`execution`、`executionSource` 与可用的 `instanceId`，`phase` 为 `control`，错误引导优先采用抛出方提示，不把令牌或动态地址写进可复制命令。
 
 ---
 
@@ -39,14 +56,14 @@ ad link "$HOME/work/trusted-action-packages" --workspace
 
 ---
 
-## 显式共享调用
+## 共享调用命令契约
 
 ```bash
-# 同步调用，保持现有输出与退出码
-ad run mysql/query --shared -- sql='SELECT 1'
+# 按清单策略路由：required 复用或按需启动共享实例，可直接异步提交
+ad run downloader/download --async --request-id job-42 -- url=https://example.org/file
 
-# 异步提交，受理后返回票据
-ad run downloader/download --shared --async --request-id job-42 -- url=https://example.org/file
+# 显式选择共享实例，同步调用保持现有输出与退出码
+ad run mysql/query --shared -- sql='SELECT 1'
 
 # 查询、等待与取消只连接已有实例
 ad runs watch --shared --request-id job-42
@@ -54,12 +71,13 @@ ad runs show "$RUN_ID" --shared
 ad runs cancel "$RUN_ID" --shared
 ```
 
-- 互斥关系：`--shared` 与 `--profile`、`--server`、`--token`、`--insecure`、`--allow-insecure-http` 及 `--data-dir` 互斥。冲突在启动服务、安装依赖与发送业务请求之前以退出码 2 拒绝。显式 `--shared` 优先于目标地址环境变量及当前默认 Profile。
+- 互斥关系：`--shared` 与 `--profile`、`--server`、`--token`、`--insecure`、`--allow-insecure-http` 及 `--data-dir` 互斥。冲突在启动服务、安装依赖与发送业务请求之前以退出码 2 拒绝。`--shared` 配合 `-P` 只接受已登记的包 ID，不接受路径。显式 `--shared` 优先于目标地址环境变量及当前默认 Profile。
 - 自定义数据目录禁止自动复用默认实例。需要独立数据目录时显式执行 `ad serve --data-dir <path>`，再用 `--profile <name>` 或 `--server <url>` 选择。
-- 引用必须能定位到包：使用 `<packageId>/<actionId>` 或 `-P <package-id>`。未登记的包返回 `PACKAGE_NOT_FOUND`，提示执行 `ad link`，不会把当前目录自动登记。`mcp.*` 虚拟包不是已登记的源码包，直接去掉 `--shared` 调用。
+- 引用必须能定位到包：使用 `<packageId>/<actionId>` 或 `-P <package-id>`。未登记的包返回 `PACKAGE_NOT_FOUND`，提示执行 `ad link`，不会把当前目录自动登记。`mcp.*` 虚拟包不是已登记的源码包，按既有连接器调用，去掉 `--shared`。
 - 能力放行：`/health` 的 `capabilities.sharedExecution` 必须精确为 `1`。该标记仅在以 `--shared` 启动、使用默认数据目录且热换代未关闭的实例上发布。缺失或为未知等级时，CLI 在发送业务请求前以 `PROTOCOL_UNSUPPORTED` 拒绝，不改投本地。
 - 时间预算：从解析共享目标开始建立截止时间，等待启动锁、确认版本、来源核对、请求发送与同步等待共用剩余预算。预算在业务提交前耗尽时返回 `ACTION_TIMEOUT`，动作没有提交。
 - 异步票据：`--json` 输出 `ok`、`runId`、`status` 与非敏感的 `target`（`name`、`instanceId`、`packageId`）。终端正常退出不取消任务，受理不等于业务成功。
+- 发现阶段只有注册记录缺失或确认原进程已失效才允许按需拉起。记录损坏、非回环地址、进程存活但验活超时、实例不符或标记为不可复用时一律拒绝而不视为缺席，不覆盖记录、不启动第二个实例，错误码为 `SERVER_ERROR`、`STORAGE_BUSY` 或 `UNAUTHORIZED`，`details.reason` 区分原因。
 
 ---
 
@@ -99,28 +117,45 @@ ad runs cancel "$RUN_ID" --shared
 | 有效策略 | 含义 | 调用方式 |
 | :--- | :--- | :--- |
 | `direct` | 默认值。本地 CLI 前台执行，仍可由已获授权的 HTTP 或 MCP 宿主执行 | `ad run <package-id>/<action>` |
-| `prefer` | 两条路径下权限、数据来源和业务结果一致时优先复用兼容的共享实例；确认缺席才前台执行 | `ad run <package-id>/<action>` 正常调用；显式追加 `--shared` 时复用或按需启动共享实例，并支持异步提交 |
-| `required` | 必须由具备共享执行能力的宿主执行，任何入口都不能绕过 | `ad run <package-id>/<action> --shared`，可追加 `--async --request-id <id>` |
+| `prefer` | 两条路径下权限、数据来源和业务结果一致时优先复用兼容的共享实例；确认缺席才前台执行 | `ad run <package-id>/<action>` 正常调用即按策略路由；需要异步提交时显式追加 `--shared` |
+| `required` | 必须由具备共享执行能力的宿主执行，任何入口都不能绕过 | `ad run <package-id>/<action>` 按策略自动复用或按需启动共享服务，可追加 `--async --request-id <id>`；显式 `--shared` 同样可用 |
 
 - 有效值依次取动作声明、包声明、`direct`。`ad describe` 展示 `Execution` 行与来源，`--json` 载荷携带 `execution` 与 `executionSource`。非法声明报 `MANIFEST_INVALID` 并定位字段路径；旧运行时读取第三版清单报 `UNSUPPORTED_MANIFEST_SCHEMA`，不导入动作。
-- `required` 在一次性宿主中于业务代码执行前以 `CAPABILITY_UNAVAILABLE` 拒绝，并指引改用共享服务。一次性宿主包括未选择共享服务的本地 CLI 前台、独立 STDIO、Node 目录型入口与测试宿主。
+- `required` 在一次性宿主中于业务代码执行前以 `CAPABILITY_UNAVAILABLE` 拒绝，`details.reason` 为 `persistent-host-required`，`capability` 为 `sharedExecution`，并附 `callChain` 与修复指引。一次性宿主包括本地最终为前台的调用、独立 STDIO、Node 目录型入口与测试宿主。
 - 宿主内子调用遵循同一规则：一次性父动作调用 `required` 子动作时在派发前拒绝，父动作已产生的副作用不回滚也不重跑。作者应把父动作一并声明为 `required`，或为该依赖配置明确的远端绑定。
-- 构建器在单次执行交付中拒绝承载 `required` 动作：`ad build`、`ad export skill --mode node` 与 `--standalone` 在创建任何产物前报 `CAPABILITY_UNAVAILABLE`，并列出动作、声明位置与调用链。源码型导出与 `ad pack` 保留原声明，详见 [构建打包与 Skill 导出规范](../developer/build-and-export.md#执行策略在导出链路的保留与拒绝)。
+- `ad validate` 对可静态确定的本地依赖给出 warning：有效策略为 `direct` 或 `prefer` 的本包动作经 `uses` 到达 `required` 子动作时，在既有 `results[].warnings` 中输出最短调用链、声明位置与三种修复（父动作声明 `required`、绑定远端 Profile、以 `ad run <id> --shared` 运行）。warning 不改变退出码，校验不导入动作、不安装依赖、不启动服务，旧版清单与无 `required` 的项目零变化。
+- 构建器在单次执行交付中拒绝承载 `required` 动作：`ad build`、`ad export skill --mode node` 与 `--standalone` 在创建任何产物前报 `CAPABILITY_UNAVAILABLE`，`details.phase` 为 `build`，并列出动作、声明位置与调用链（每个动作最多 10 条）。`ad build` 与 `ad pack` 原样透出该结构化错误信封。源码型导出与 `ad pack` 保留原声明，详见 [构建打包与 Skill 导出规范](../developer/build-and-export.md#执行策略在导出链路的保留与拒绝)。
+
+---
+
+## 会话引用的传输契约
+
+跨调用保持的资源租约仍在接线。以下只描述已交付的清单声明与传输层契约，`open` 创建、`use` 与 `close` 续用关闭、CLI `--session` 与 SDK `ctx.runtime` 的完整用法待租约运行时就绪后补充。接线完成前不要依赖上一次调用留下的内存状态。
+
+- 清单声明：仅 `schemaVersion: 3` 的动作项可声明 `session: "open" | "use" | "close"`，声明时有效 `execution` 必须为 `required`，否则报 `MANIFEST_INVALID`。`use` 与 `close` 的业务 `inputSchema` 不得在根 `properties` 或 `required` 中占用 `sessionId`，该名称保留给 MCP 对外参数。包级不声明 `session`，导出、裁剪与 `ad pack` 原样保留该字段。字段规范见 [actiondock.json 清单规范](../reference/schema.md#会话角色声明-session)。
+- 元数据：`ad describe` 对已声明动作展示 `Session` 行（`open (creates a session)`、`use (continues an existing session)`、`close (releases an existing session)`），`--json` 载荷携带 `session`。旧清单、内存注入动作与外部 `mcp.*` 虚拟包不带该字段。字段只描述清单角色，不承诺当前宿主具备会话能力。
+- 能力协商：`/health` 的 `capabilities.sessionLeases` 必须精确为 `1`，仅在宿主明确接线租约表后发布，不能由 `sharedExecution` 推断。客户端在发送带会话引用的请求前先核对 `/health`（不跟随重定向），缺失或未知等级以 `PROTOCOL_UNSUPPORTED` 在控制阶段拒绝（`details.reason` 为 `session_leases_unsupported`），健康检查失败为 `NETWORK_ERROR`，不发送业务请求。
+- REST：同步 `run` 与异步 `start` 的请求体顶层可带 `sessionId`，格式为 1 到 128 个字符、以字母或数字开头，允许 `.`、`_`、`:` 与 `-`。非法形态返回 400 且不回显原值；嵌套在 `execution` 内返回 400，避免静默忽略；未接线租约的服务返回 501。显式远端与共享 `sharedTarget` 路径同样透传。会话引用只负责定位，不构成授权，实例、来源、归属与代次仍由宿主校验。接口细节见 [HTTP API 接口契约](../reference/http-api.md)。
+- MCP：flat 模式仅为 `use` 与 `close` 工具在对外 Schema 合并必填字符串参数 `sessionId`，回调在业务输入校验前拆出该参数交给执行选项，动作收到的业务输入不含会话引用；`open` 与普通动作保持业务 Schema 原样。gateway 的 `run_action` 提供独立 `sessionId` 参数，`use` 与 `close` 必填，`open` 与普通动作携带即拒绝，`describe_action` 给出用法提示。详见 [开发工具 MCP 接入](use-as-mcp.md)。
+- 边界：会话引用不进入错误消息、日志或可复制命令。宿主返回的会话错误原样透传，不自动重发。旧服务缺少租约能力时在派发前拒绝，不会收到有副作用的会话动作。
+
+---
 
 ---
 
 ## 实例复用与版本对齐
 
-| 发现结果 | `ad run --shared`（允许启动与对齐） | `ad runs ... --shared`（只连接） |
+| 发现结果 | 进入共享实例的 `ad run`（`required` 与显式 `--shared` 允许启动与对齐） | `ad runs ... --shared`（只连接） |
 | :--- | :--- | :--- |
 | 注册记录不存在，或确认原进程已失效 | 持启动锁重新读取并验活，确认已死的旧记录只按原实例清理后冷启动 | 返回 `UPSTREAM_UNAVAILABLE` |
 | 记录有效且可复用 | 核对回环地址、实例身份、服务能力与就绪状态后取得连接 | 取得连接 |
 | 记录损坏、进程存活但验活超时、实例不一致、禁止复用 | 拒绝覆盖记录或启动第二个实例，提示检查 `ad serve ps` 与服务日志 | 同左 |
 | 已进入排空或版本切换 | 在剩余预算内等待已知替换实例 | 同左，超时返回 `SERVICE_CLOSED` |
 
+- `prefer` 只做探测：记录缺失或原进程已失效即前台执行且不启动，记录有效且能力齐全才复用，不申请版本对齐。
 - 冷启动沿用 `ad serve --shared --auto-idle`，后台启动只传递宿主运行所需的环境配置，不把首个调用者的远端目标、一次性凭据和临时配置带给其他技能。同一用户环境并发冷启动只产生一个实例，一个等待者取消不影响其余请求。
 - 版本对齐只针对自动拉起的同主版本旧稳定版申请升级，在途任务归零后切换。手动实例、跨主版本及预发布版保持人工管理。版本不同但能力齐全时允许复用，需要的新能力缺失时在发送业务请求前报错。
-- 默认 `ad mcp` 与显式 `--shared` 可以申请版本对齐。禁止仅凭版本大小推断协议支持，放行依据只有 `capabilities.sharedExecution` 的精确等级。
+- 默认 `ad mcp`、显式 `--shared` 与按策略进入共享实例的 `required` 调用可以申请版本对齐；`prefer` 只探测，不对齐、不替换。禁止仅凭版本大小推断协议支持，放行依据只有 `capabilities.sharedExecution` 的精确等级。
 
 ---
 
@@ -150,8 +185,8 @@ ad runs cancel "$RUN_ID" --shared
 - 不做全局 npm 安装。技能依赖在技能目录内按锁文件准备，共享路径缺依赖时按错误指引修复后重试。
 - 登记范围最小化。优先登记单个技能目录，只在工作区全部可信时登记整个工作区。
 - 不把令牌、动态地址或整份终端环境写进命令、日志或请求。
-- 调用前用 `ad describe` 确认执行策略。`required` 动作显式追加 `--shared`；一次性交付形态不承载 `required` 动作，改用源码型技能或共享服务。
-- 会话类资源（两次调用之间必须保持的进程或对象）在当前版本不承诺跨调用持续可用。跨调用租约、空闲与换代保护将在后续版本交付，交付前不要依赖上一次调用留下的内存状态。
+- 调用前用 `ad describe` 确认执行策略。`required` 动作按策略自动复用或按需启动共享服务，显式 `--shared` 同样可用；`prefer` 动作正常调用即可，确认缺席才前台执行，实例状态不明时按诊断排查而不改投本地。一次性交付形态不承载 `required` 动作，改用源码型技能或共享服务。
+- 会话类资源（两次调用之间必须保持的进程或对象）在当前版本只交付了清单声明与传输层契约，租约运行时仍在接线。交付前不要依赖上一次调用留下的内存状态，也不要在生成的操作指引里写入 `--session` 或会话续用步骤。
 
 ---
 

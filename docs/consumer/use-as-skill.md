@@ -57,9 +57,9 @@ ActionDock 支持两种交付形态的 Skill：
 源码型 Skill 可以在 `actiondock.json` 中声明动作的执行要求。导出的 `SKILL.md` 只在最终选中动作包含 `prefer` 或 `required` 时输出「执行要求」，并在动作目录逐项标注。使用者按说明书调用即可，不需要在每个技能里维护端口、令牌或启停脚本。
 
 - `direct` 为默认值，本地 `ad run` 前台执行。
-- `prefer` 正常调用即可：存在兼容的共享实例时复用，确认没有实例时在前台执行，业务结果一致。需要异步提交时显式追加 `--shared`。
-- `required` 必须由共享服务执行：`ad run <package-id>/<action> --shared`。初次接入时在技能根目录执行 `ad link .` 完成注册，并按项目锁文件安装生产依赖。未登记时按提示登记，不要把当前目录自动登记。
-- 异步提交携带 `--request-id`，用 `ad runs watch --shared --request-id <id>` 跟踪，`ad runs cancel <runId> --shared` 取消。查询与取消只连接已有实例，不启动、不升级、不重发。
+- `prefer` 正常调用即可：已登记且存在合格的共享实例时复用，确认没有实例时在前台执行，业务结果一致。实例状态不明或拒绝访问时明确报错，不改投本地。需要异步提交时显式追加 `--shared`。
+- `required` 必须由共享服务执行：`ad run <package-id>/<action>` 按策略自动复用或按需启动共享服务，可直接追加 `--async --request-id <id>`，显式 `--shared` 同样可用。初次接入时在技能根目录执行 `ad link .` 完成注册，并按项目锁文件安装生产依赖。未登记时按提示登记，不要把当前目录自动登记。
+- 异步提交携带 `--request-id`，用 `ad runs watch --shared --request-id <id>` 跟踪，`ad runs cancel <runId> --shared` 取消。查询与取消只连接已有实例，不启动、不升级、不重发。`ad validate` 对单次宿主可达的 `required` 子动作输出警告与修复方式，不改变退出码。
 - 返回 `SERVICE_RESULT_UNKNOWN` 时先用原请求标识查询并核实业务状态，禁止重发或本地补跑。共享路径缺依赖时在技能目录内修复后重试，技能升级不触发全局 npm 安装。
 - Node 目录型 Skill 不承载 `required` 动作：`ad build` 与 `ad export skill --mode node` 在创建产物前拒绝并指引改用源码型 Skill 或共享服务。`prefer` 动作在该交付内直接于进程内执行。
 - 实例由宿主管理。`SKILL.md` 不要求每次调用前运行 `ad serve ps`、`ad doctor` 或 `ad serve restart`，单个技能只释放自己创建的资源，禁止为清理本次任务而停止共享实例。
