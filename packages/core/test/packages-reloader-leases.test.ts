@@ -54,6 +54,7 @@ interface LeaseCount {
 /** 按换代器端口契约实现的内存租约表：只记录封禁、解除与撤销，不模拟进程。 */
 class FakeLeases implements PackagesReloaderLeasePort {
   readonly counts = new Map<string, LeaseCount>();
+  onChange?: () => void;
   readonly suspended: Array<{ target: { packageInstanceId: string; generationId: string }; reason: string }> = [];
   readonly resumed: Array<{ packageInstanceId: string; generationId: string }> = [];
   readonly revocations: Array<{ filter: { packageInstanceId: string; generationId?: string }; reason: string }> = [];
@@ -66,9 +67,11 @@ class FakeLeases implements PackagesReloaderLeasePort {
     reason: string
   ): void {
     this.suspended.push({ target: { ...target }, reason });
+    this.onChange?.();
   }
   resumeAcquisition(target: { packageInstanceId: string; generationId: string }): void {
     this.resumed.push({ ...target });
+    this.onChange?.();
   }
   async revoke(
     filter: { packageInstanceId: string; generationId?: string },
@@ -392,7 +395,7 @@ describe("PackagesReloader 租约生命周期", () => {
     }
   });
 
-  it("待更新包重试预检失败时保持封禁与待更新记录，修复后才换代并解除", async () => {
+  it("租约归零只重试一次，预检失败后保留诊断并等待显式重载或新清单", async () => {
     const root = makeTempDir("ad-lease-retry-");
     const home = makeTempDir("ad-lease-retry-home-");
     const pkg = createMarkerPackage(root, { id: "pkg.retry", version: "1.0.0" });
@@ -400,6 +403,8 @@ describe("PackagesReloader 租约生命周期", () => {
     const leases = new FakeLeases();
     const registry = createTestRegistry();
     const workerExecutor = new WorkerPackageExecutor();
+    const clock = new MutableTestClock();
+    let failures = 0;
     const reloader = new PackagesReloader({
       scanLinkedPackages: true,
       customHome: home,
@@ -409,7 +414,10 @@ describe("PackagesReloader 租约生命周期", () => {
       lazyLoad: true,
       inMemory: true,
       leases,
+      clock,
+      onError: () => { failures += 1; },
     });
+    leases.onChange = () => reloader.onLeasesSettled(leases.summary());
     try {
       await reloader.start();
       const runtime = registry.getRuntime("pkg.retry")!;
@@ -424,7 +432,22 @@ describe("PackagesReloader 租约生命周期", () => {
       leases.release(identity.packageInstanceId, identity.generationId);
       const resumedBefore = leases.resumed.length;
       reloader.onLeasesSettled(leases.summary());
+      reloader.onLeasesSettled(leases.summary());
       await waitUntil(() => reloader.getDiagnostics().some((d) => d.packageId === "pkg.retry" && d.stage === "preflight"));
+
+      // 通知、版本巡检和同一失败清单的共享调用都不应再次触发预检。
+      clock.advance(60_000);
+      const unchanged = await reloader.checkForUpdates();
+      assert.deepEqual(unchanged.failed.map((diagnostic) => diagnostic.packageId), ["pkg.retry"]);
+      const instanceId = "inst-retry";
+      const target = buildSharedExecutionTarget({ instanceId, manifest: loadProjectConfig(pkg.dir), realPath: pkg.dir });
+      const rejected = await expectRejection(reloader.createSharedExecutionGate(instanceId).accept(
+        { target, packageId: "pkg.retry", actionId: "run" },
+        async () => assert.fail("failed update must not dispatch")
+      ));
+      assert.equal(rejected.code, "ACTION_PACKAGE_VERSION_CONFLICT");
+      assert.match(rejected.hint ?? "", /failed to load/);
+      assert.equal(failures, 1);
       assert.equal(reloader.getGenerationId("pkg.retry"), identity.generationId, "预检失败不换代替换");
       assert.equal(reloader.listPendingUpdates().length, 1, "待更新记录保留");
       assert.equal(leases.suspended.at(-1)?.reason, "package-update-pending", "失败后仍封禁新增租约");
@@ -432,8 +455,16 @@ describe("PackagesReloader 租约生命周期", () => {
       const stillOld = await registry.getRuntime("pkg.retry")!.runAction("run", {});
       assert.equal((stillOld as any).data.v, "1.0.0");
 
-      // 修复后显式重载成功：切换代次、清除待更新并解除对退役代次的封禁
-      publish(pkg.dir, { id: "pkg.retry", version: "2.0.0" });
+      // 新清单允许巡检再试一次，即使新版本仍然损坏。
+      publish(pkg.dir, { id: "pkg.retry", version: "3.0.0", broken: true });
+      clock.advance(60_000);
+      const changed = await reloader.checkForUpdates();
+      assert.deepEqual(changed.failed.map((diagnostic) => diagnostic.packageId), ["pkg.retry"]);
+      assert.equal(failures, 2);
+      assert.equal(reloader.listPendingUpdates()[0]?.version, "3.0.0");
+
+      // 只修动作源码后显式重载，成功时切换代次并解除对退役代次的封禁。
+      publish(pkg.dir, { id: "pkg.retry", version: "3.0.0" });
       const fixed = await reloader.reload("pkg.retry");
       assert.deepEqual(fixed.reloaded, ["pkg.retry"]);
       assert.notEqual(reloader.getGenerationId("pkg.retry"), identity.generationId);

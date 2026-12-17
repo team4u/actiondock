@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { ExecutionError } from "../errors";
+import { wrapAsExecutionError } from "../errors";
 import { renderResult, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
 import { getEffectiveOptions, requirePackageRoot } from "../utils";
@@ -30,7 +30,8 @@ export function registerPackCommand(program: Command, context?: CliContext): voi
           dryRun: options.dryRun,
         });
       } catch (err: any) {
-        throw new ExecutionError(`Pack failed: ${err.message}`);
+        // 与构建、导出一致：核心错误模型原样透出，保留错误码、details 与修复指引
+        throw wrapAsExecutionError(err, "Pack failed: ");
       }
 
       renderResult(result, {

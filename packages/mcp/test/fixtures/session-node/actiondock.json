@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 3,
+  "id": "session.node",
+  "name": "Session Node",
+  "version": "1.0.0",
+  "description": "Cross-call session acceptance package: open starts a counter process, use continues it, close releases it",
+  "execution": "required",
+  "actions": {
+    "open": {
+      "entry": "actions/open.ts",
+      "description": "Starts a line-based counter process and returns the session reference with the first read cursor",
+      "session": "open",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    "use": {
+      "entry": "actions/use.ts",
+      "description": "Sends one line to the session process and returns its in-memory counter, pid and the next read cursor",
+      "session": "use",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "line": { "type": "string", "description": "Line to send to the session process" },
+          "cursor": { "type": "string", "description": "Read cursor returned by open or the previous use" }
+        },
+        "required": ["line", "cursor"],
+        "additionalProperties": false
+      }
+    },
+    "close": {
+      "entry": "actions/close.ts",
+      "description": "Releases the session and stops its process",
+      "session": "close",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    }
+  }
+}

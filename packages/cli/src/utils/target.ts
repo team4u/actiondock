@@ -136,6 +136,47 @@ export function resolvedTargetSuffix(resolved: ResolvedTarget): string {
 }
 
 /**
+ * 校验共享目标与其他显式目标、传输选项的互斥（只看显式选项，环境变量由共享目标覆盖）。
+ *
+ * 显式 `--shared` 与清单策略隐式选中共享实例同口径：远端凭据与传输选项不能与只使用
+ * 注册凭据的共享调用混用，任何冲突都在启动服务、安装依赖与发送业务请求之前拒绝。
+ *
+ * @param selection 冲突措辞：显式 --shared 或策略隐式选中
+ */
+export function assertSharedCredentialOptions(
+  options: TargetResolutionOptions,
+  selection: "explicit" | "implicit"
+): void {
+  const conflicts: string[] = [];
+  if (selection === "explicit") {
+    if (hasText(options.profile)) conflicts.push("--profile");
+    if (hasText(options.server)) conflicts.push("--server");
+  }
+  if (hasText(options.token)) conflicts.push("--token");
+  if (options.insecure === true) conflicts.push("--insecure");
+  if (options.allowInsecureHttp === true) conflicts.push("--allow-insecure-http");
+  if (conflicts.length === 0) {
+    return;
+  }
+  if (selection === "explicit") {
+    throw new ArgumentError(
+      `Conflicting options: --shared cannot be combined with ${conflicts.join(", ")}. ` +
+        "Explicit --shared overrides target environment variables and the current default profile, and uses only the registered credentials of the shared instance.",
+      undefined,
+      "INVALID_ARGUMENT",
+      "Drop --shared to target the explicit profile or server, or drop the conflicting options to use the shared instance."
+    );
+  }
+  throw new ArgumentError(
+    `Conflicting options: ${conflicts.join(", ")} cannot be combined with the shared instance selected by the action's execution policy. ` +
+      "Shared calls override target environment variables and the current default profile, and use only the registered credentials of the shared instance.",
+    undefined,
+    "INVALID_ARGUMENT",
+    "Drop the conflicting options to use the registered credentials of the shared instance, or select a target explicitly with --profile or --server."
+  );
+}
+
+/**
  * 校验 `--shared` 与其他目标选项的互斥关系（只看显式选项，环境变量由 --shared 覆盖）。
  * 任何冲突都在启动服务、安装依赖与发送业务请求之前拒绝。
  */
@@ -146,21 +187,7 @@ export function assertSharedTargetOptions(
   if (!options.shared) {
     return;
   }
-  const conflicts: string[] = [];
-  if (hasText(options.profile)) conflicts.push("--profile");
-  if (hasText(options.server)) conflicts.push("--server");
-  if (hasText(options.token)) conflicts.push("--token");
-  if (options.insecure === true) conflicts.push("--insecure");
-  if (options.allowInsecureHttp === true) conflicts.push("--allow-insecure-http");
-  if (conflicts.length > 0) {
-    throw new ArgumentError(
-      `Conflicting options: --shared cannot be combined with ${conflicts.join(", ")}. ` +
-        "Explicit --shared overrides target environment variables and the current default profile, and uses only the registered credentials of the shared instance.",
-      undefined,
-      "INVALID_ARGUMENT",
-      "Drop --shared to target the explicit profile or server, or drop the conflicting options to use the shared instance."
-    );
-  }
+  assertSharedCredentialOptions(options, "explicit");
   if (hasText(options.dataDir) || hasText(context?.dataDir)) {
     throw new ArgumentError(
       "Conflicting options: --shared cannot be combined with a custom --data-dir. " +
@@ -176,7 +203,8 @@ function hasText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function toResolvedSharedTarget(connection: SharedServerConnection): ResolvedSharedTarget {
+/** 由统一入口的连接结果构造共享目标（远端拓扑，附带非敏感实例身份）。 */
+export function toResolvedSharedTarget(connection: SharedServerConnection): ResolvedSharedTarget {
   const { record, health } = connection;
   return {
     type: "remote",
@@ -203,7 +231,7 @@ export async function resolveSharedTargetFromOptions(
   options: TargetResolutionOptions,
   context: CliContext | undefined,
   mode: Exclude<SharedServerMode, "probe">,
-  args: { signal?: AbortSignal; deadline?: number; onNotice?: (message: string) => void } = {}
+  args: { signal?: AbortSignal; deadline?: number; onNotice?: (message: string) => void; sessionId?: string } = {}
 ): Promise<ResolvedSharedTarget> {
   assertSharedTargetOptions(options, context);
   const connection = await resolveSharedRunTarget({
@@ -212,6 +240,7 @@ export async function resolveSharedTargetFromOptions(
     signal: args.signal,
     deadline: args.deadline,
     onNotice: args.onNotice,
+    sessionId: args.sessionId,
   });
   return toResolvedSharedTarget(connection);
 }

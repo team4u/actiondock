@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { ExecutionError } from "../errors";
+import { wrapAsExecutionError } from "../errors";
 import { renderResult, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
 import { getEffectiveOptions, parseListOption, requirePackageRoot } from "../utils";
@@ -40,10 +40,9 @@ export function registerBuildCommand(program: Command, context?: CliContext): vo
           requireReproducible: options.requireReproducible,
         });
       } catch (err: any) {
-        if (err?.code === "UNSUPPORTED_BUILD_MODE") {
-          throw new ExecutionError(err.message, undefined, "UNSUPPORTED_BUILD_MODE");
-        }
-        throw new ExecutionError(`Build failed: ${err.message}`);
+        // 结构化错误原样透出：单次执行交付拒绝 required 动作的 CAPABILITY_UNAVAILABLE
+        // 需在 --json 信封中保留错误码、交付形态与修复指引，其余错误保留原错误码
+        throw wrapAsExecutionError(err, "Build failed: ");
       }
 
       renderResult(result, {

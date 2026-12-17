@@ -13,6 +13,7 @@ import {
   LOCAL_SHARED_SERVER_NAME,
   readServerRecord,
   readSessionLeaseCapability,
+  type ServerRegistryRecord,
 } from "@actiondock/core/server";
 
 const cliPath = resolve(import.meta.dirname, "../bin/ad.js");
@@ -76,6 +77,44 @@ async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error("Condition not met within timeout");
+}
+
+async function openMcpNotificationStream(record: ServerRegistryRecord): Promise<ReadableStream<Uint8Array>> {
+  const endpoint = `${record.url}/mcp`;
+  const protocolVersion = "2025-11-25";
+  const headers = { Authorization: `Bearer ${record.token}`, "MCP-Protocol-Version": protocolVersion };
+  const post = (body: object, sessionId?: string) => fetch(endpoint, {
+    method: "POST",
+    headers: {
+      ...headers,
+      Accept: "application/json, text/event-stream",
+      "Content-Type": "application/json",
+      ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  const initialized = await post({
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion, capabilities: {}, clientInfo: { name: "lease-reload-test", version: "1" } },
+  });
+  const sessionId = initialized.headers.get("Mcp-Session-Id");
+  await initialized.text();
+  assert.equal(initialized.status, 200);
+  assert.ok(sessionId);
+  const notified = await post({ method: "notifications/initialized" }, sessionId);
+  await notified.text();
+  assert.equal(notified.status, 202);
+
+  const stream = await fetch(endpoint, {
+    headers: { ...headers, Accept: "text/event-stream", "Mcp-Session-Id": sessionId },
+    signal: AbortSignal.timeout(25_000),
+  });
+  assert.equal(stream.status, 200);
+  assert.match(stream.headers.get("content-type") ?? "", /text\/event-stream/);
+  assert.ok(stream.body);
+  return stream.body;
 }
 
 /** 第三版清单的会话包：open 启动一个只回显自身进程号的 Node 子进程并取得租约，use 续用，close 释放。 */
@@ -165,6 +204,7 @@ describe("ad serve --shared 会话租约真实验收", () => {
     const targetFor = () => buildSharedExecutionTarget({ instanceId: record.instanceId, manifest: loadProjectConfig(pkgDir), realPath: realpathSync(pkgDir) });
     const status = async () => JSON.parse((await runCli(["serve", "status", "--json"], { cwd: root, customHome: home })).stdout);
 
+    let notifications: ReadableStream<Uint8Array> | undefined;
     try {
       const health = await (await fetch(`${record.url}/health`, { headers: { Authorization: `Bearer ${record.token}` } })).json();
       assert.equal(readSessionLeaseCapability(health), 1, "完整装配后发布会话租约能力");
@@ -216,7 +256,10 @@ describe("ad serve --shared 会话租约真实验收", () => {
       assert.equal(stillAlive.alive, true);
       assert.equal(stillAlive.record.instanceId, record.instanceId, "被拒绝的重启不替换实例");
 
-      // 租约持有期间超过空闲宽限也不退出
+      // 没有通知流或在途调用时，租约本身也能让服务跨过空闲宽限。
+      const idle = await status();
+      assert.equal(idle.activeStreams, 0);
+      assert.equal(idle.activeRuns, 0);
       await new Promise((r) => setTimeout(r, 1500));
       assert.equal((await discoverReusableServer(LOCAL_SHARED_SERVER_NAME, { customHome: home })).alive, true, "租约阻止空闲退出");
 
@@ -225,6 +268,10 @@ describe("ad serve --shared 会话租约真实验收", () => {
       assert.equal(bogus.ok, false);
       assert.equal(bogus.error.code, "NOT_FOUND");
       assert.ok(!JSON.stringify(bogus).includes("lease-bogus-xyz"));
+
+      // 保持真实 MCP 通知流，直到已观察到延期换代完成。
+      notifications = await openMcpNotificationStream(record);
+      assert.equal((await status()).activeStreams, 1);
 
       // close：释放租约并真实停止子进程
       const closed = await service.execution.run("demo.session/close", {}, { sessionId, sharedTarget: targetFor() });
@@ -244,7 +291,11 @@ describe("ad serve --shared 会话租约真实验收", () => {
       assert.equal(afterClose.error.code, "INVALID_STATE");
       assert.ok(!JSON.stringify(afterClose).includes(sessionId));
     } finally {
-      await service.close();
+      try {
+        await notifications?.cancel();
+      } finally {
+        await service.close();
+      }
     }
 
     // 无租约、无在途请求后按空闲宽限自行退出，登记记录被清理
