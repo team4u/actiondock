@@ -1199,6 +1199,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
               name: serverName, packages, actions: actions.length, activeRuns, activeRequests, activeStreams,
               mcpSessions: dualEra?.sessionPool.size ?? 0, reloadMode, lastReloadAt,
               pendingPackages: reloader?.listPendingPackageIds() ?? [],
+              // 因租约延期换代的包与待生效版本；不含租约标识与凭据
+              pendingUpdates: reloader?.listPendingUpdates() ?? [],
               sharedExecution: sharedExecution ? SHARED_EXECUTION_CAPABILITY : undefined,
               reloadFailures: [
                 ...diagnostics.map(({ packageId, message }) => ({ packageId, message })),
