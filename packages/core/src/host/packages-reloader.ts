@@ -6,6 +6,7 @@ import type { ActionBindings } from "../invocation/bindings";
 import { loadActionBindingsAsync } from "../invocation/bindings";
 import { DefaultPackageRuntime } from "../package/runtime";
 import type { PackageRuntime } from "../package/types";
+import { assertPackageDependenciesReady } from "../execution/package-readiness";
 import type { LocalActionLoader } from "../execution/local-action-loader";
 import type { LocalActionResolver } from "../execution/types";
 import { WorkerPackageExecutor, type WorkerGenerationRunner } from "../execution/worker-executor";
@@ -17,11 +18,20 @@ import { collectLinkedPackageEntriesAsync } from "../registry/linked-packages";
 import { createPackageIdConflictError, isSameRealPathAsync, safeRealPathAsync } from "../registry/package-conflict";
 import { loadRegistryAsync } from "../registry/registry";
 import { discoverProjectsAsync } from "../registry/scan";
+import { computeSourceDigest } from "../service/shared-target";
+import type {
+  SharedExecutionAcceptance,
+  SharedExecutionGate,
+  SharedExecutionRequest,
+} from "../service/shared-target";
 import { type Clock, SystemClock } from "../storage/clock";
 import {
   ActionDockError,
+  ACTION_PACKAGE_VERSION_CONFLICT,
+  INVALID_ARGUMENT,
   MANIFEST_NOT_FOUND,
   PACKAGE_ID_CONFLICT,
+  PACKAGE_NOT_FOUND,
   PROJECT_ROOT_NOT_FOUND,
   SERVICE_CLOSED,
 } from "../errors";
@@ -116,8 +126,10 @@ export interface ReloaderRuntimeFactoryArgs {
   packageId: string;
   packageRoot: string;
   projectConfig: ProjectConfig;
+  /** 当前登记身份的代次标识；按需加载包在首次执行前尚无 Worker 代次 */
   generationId: string;
-  generation: WorkerGenerationRunner;
+  /** 预检完成的 Worker 代次；按需加载包首次登记时缺省，执行经 actionResolver 触发加载 */
+  generation?: WorkerGenerationRunner;
   actionResolver: LocalActionResolver;
   localActionLoader: LocalActionLoader;
 }
@@ -148,6 +160,13 @@ export interface PackagesReloaderOptions {
   drainGraceMs?: number;
   /** 换代前是否在独立 Worker 中预检入口语法（默认 true）。 */
   preflight?: boolean;
+  /**
+   * 完整声明包按需加载：登记与目录查询只建静态元数据，不启动 Worker、不预检、不导入模块；
+   * 首次授权执行时按包与代次合并并发加载，失败只影响该包并保留诊断。
+   */
+  lazyLoad?: boolean;
+  /** 按需加载前的依赖与事务就绪检查（不安装依赖）；缺省使用 assertPackageDependenciesReady。 */
+  checkPackageReadiness?: (packageRoot: string, options?: { signal?: AbortSignal }) => Promise<void>;
   /** 启动及显式重载遇到重复 packageId 冲突时的策略（默认 `"throw"`）。 */
   conflictPolicy?: "throw" | "isolate";
   /** 是否开启对 `upstreams.json` 与 `upstream-snapshots/` 的防抖监听。 */
@@ -179,7 +198,12 @@ interface ManagedPackageState {
   packageId: string;
   packageRoot: string;
   realPath: string;
+  /** 当前登记身份的代次标识；按需加载包在首次加载前尚无 Worker 代次 */
   generationId: string;
+  /** 按需加载包尚未完成首次加载（无 Worker 代次） */
+  pendingLoad: boolean;
+  /** 登记时读取的清单快照（按需加载时预检使用） */
+  projectConfig: ProjectConfig;
   version: string;
   manifestDigest: string;
   actionsDigest: string;
@@ -193,6 +217,34 @@ interface ManagedPackageState {
 
 function isIgnoredDirName(name: string): boolean {
   return name === "node_modules" || name.startsWith(".");
+}
+
+/**
+ * 判定包是否完整声明：清单显式声明了至少一个动作且每个动作都带入口文件。
+ * 只有完整声明的包才能在不导入模块的前提下构建可查询目录，从而按需加载；
+ * 未完整声明的旧包沿用启动即装载的发现规则。
+ */
+export function isFullyDeclaredPackage(projectConfig: ProjectConfig): boolean {
+  const actions = projectConfig.actions;
+  if (!actions || typeof actions !== "object") return false;
+  const entries = Object.values(actions as Record<string, { entry?: unknown }>);
+  return entries.length > 0 && entries.every((item) => typeof item?.entry === "string" && item.entry.length > 0);
+}
+
+/**
+ * 把按需加载阶段的异常统一补齐包标识与阶段，保留原错误码、消息与修复指引。
+ */
+function withPackageLoadScope(packageId: string, err: unknown): unknown {
+  if (err instanceof ActionDockError) {
+    return new ActionDockError(
+      err.code,
+      err.message,
+      { ...(err.details || {}), packageId, phase: "load" },
+      undefined,
+      err.hint
+    );
+  }
+  return err;
 }
 
 /**
@@ -458,6 +510,8 @@ export class PackagesReloader {
   private readonly versionCheckThrottleMs: number;
   private readonly drainGraceMs?: number;
   private readonly preflight: boolean;
+  private readonly lazyLoad: boolean;
+  private readonly checkPackageReadiness: (packageRoot: string, options?: { signal?: AbortSignal }) => Promise<void>;
   private readonly conflictPolicy: "throw" | "isolate";
   private readonly customHome?: string;
   private readonly watchUpstreams: boolean;
@@ -479,6 +533,8 @@ export class PackagesReloader {
 
   private lastVersionCheckMonotonic = -Infinity;
   private versionCheckInFlight?: Promise<ReloadSummary>;
+  /** 按包合并的首次加载在途任务：并发首次执行共享同一次预检与代次发布 */
+  private readonly pendingLoads = new Map<string, Promise<WorkerGenerationRunner>>();
   private opQueue: Promise<void> = Promise.resolve();
   private started = false;
   private closed = false;
@@ -497,6 +553,8 @@ export class PackagesReloader {
     );
     this.drainGraceMs = options.drainGraceMs;
     this.preflight = options.preflight !== false;
+    this.lazyLoad = Boolean(options.lazyLoad);
+    this.checkPackageReadiness = options.checkPackageReadiness ?? assertPackageDependenciesReady;
     this.conflictPolicy = options.conflictPolicy ?? "throw";
     this.customHome = options.customHome;
     this.watchUpstreams = Boolean(options.watchUpstreams || options.onUpstreamsChanged);
@@ -530,9 +588,53 @@ export class PackagesReloader {
     return Array.from(this.managed.keys());
   }
 
-  /** 获取指定受管包的当前代次标识。 */
+  /** 获取指定受管包的当前代次标识（按需加载包在首次加载前返回登记身份，不代表已有 Worker 代次）。 */
   getGenerationId(packageId: string): string | undefined {
     return this.managed.get(packageId)?.generationId;
+  }
+
+  /** 列出已登记但尚未首次加载的按需加载包（启动与目录查询不导入其模块）。 */
+  listPendingPackageIds(): string[] {
+    return Array.from(this.managed.values())
+      .filter((state) => state.pendingLoad)
+      .map((state) => state.packageId);
+  }
+
+  /**
+   * 确保按需加载包已完成首次加载并返回其活跃代次。
+   * 首次调用在换代串行队列中执行依赖就绪检查、Worker 预检与代次发布；并发调用合并到同一在途任务。
+   * 加载失败只影响该包：保留诊断、保持待加载状态并透传结构化错误，下次调用可重试。
+   */
+  ensurePackageLoaded(packageId: string, signal?: AbortSignal): Promise<WorkerGenerationRunner> {
+    if (this.closed) {
+      return Promise.reject(new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed"));
+    }
+    const state = this.managed.get(packageId);
+    if (!state) {
+      return Promise.reject(new ActionDockError(PACKAGE_NOT_FOUND, `Package '${packageId}' is not registered on this host`));
+    }
+    if (!state.pendingLoad) {
+      const active = this.workerExecutor.getGeneration(packageId);
+      if (active) return Promise.resolve(active);
+    }
+    let inFlight = this.pendingLoads.get(packageId);
+    if (!inFlight) {
+      inFlight = this.enqueueOp(() => this.loadPendingPackage(packageId, signal))
+        .finally(() => this.pendingLoads.delete(packageId));
+      this.pendingLoads.set(packageId, inFlight);
+    }
+    return inFlight;
+  }
+
+  /**
+   * 构造绑定到当前服务实例的共享执行校验入口。
+   * 实例标识由服务启动方提供，用于拒绝验活后已被替换实例的过期身份。
+   */
+  createSharedExecutionGate(instanceId: string): SharedExecutionGate {
+    return {
+      accept: <T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>) =>
+        this.acceptSharedExecution(instanceId, request, dispatch),
+    };
   }
 
   /**
@@ -1101,6 +1203,12 @@ export class PackagesReloader {
     pkg: DiscoveredPackageDir,
     prev: ManagedPackageState | undefined
   ): Promise<{ ok: true } | { ok: false; diagnostic: PackageDiagnostic }> {
+    // 按需加载：完整声明包在尚未首次加载（或首次登记）时不预检、不导入模块，只登记静态目录与懒加载解析器。
+    // 已加载的包继续走预检换代替换，失败保留旧代次及诊断。
+    if (this.lazyLoad && isFullyDeclaredPackage(pkg.projectConfig) && (!prev || prev.pendingLoad)) {
+      return this.registerLazyPackage(pkg, prev);
+    }
+
     const generationId = `gen-${randomUUID().slice(0, 8)}`;
 
     let nextGeneration: WorkerGenerationRunner;
@@ -1217,6 +1325,8 @@ export class PackagesReloader {
       packageRoot: pkg.packageRoot,
       realPath: pkg.realPath,
       generationId,
+      pendingLoad: false,
+      projectConfig: pkg.projectConfig,
       version: pkg.version,
       manifestDigest: pkg.manifestDigest,
       actionsDigest: pkg.actionsDigest,
@@ -1252,6 +1362,371 @@ export class PackagesReloader {
     }
 
     return { ok: true };
+  }
+
+  /**
+   * 登记按需加载包：发布静态目录与运行时，但不创建 Worker、不预检。
+   * 运行时的动作解析器在首次解析时触发按包加载并绑定到加载产生的代次。
+   */
+  private async registerLazyPackage(
+    pkg: DiscoveredPackageDir,
+    prev: ManagedPackageState | undefined
+  ): Promise<{ ok: true } | { ok: false; diagnostic: PackageDiagnostic }> {
+    const generationId = `gen-${randomUUID().slice(0, 8)}`;
+    const actionResolver: LocalActionResolver = async (actionId) => {
+      const generation = await this.ensurePackageLoaded(pkg.packageId);
+      return generation.createActionResolver()(actionId);
+    };
+    const localActionLoader: LocalActionLoader = async (targetPackageId, targetActionId) => {
+      const generation = await this.ensurePackageLoaded(pkg.packageId);
+      return generation.createLocalActionLoader()(targetPackageId, targetActionId);
+    };
+
+    let nextRuntime: PackageRuntime;
+    let previousRuntime: PackageRuntime | undefined;
+    try {
+      nextRuntime = this.options.createRuntime
+        ? this.options.createRuntime({
+            packageId: pkg.packageId,
+            packageRoot: pkg.packageRoot,
+            projectConfig: pkg.projectConfig,
+            generationId,
+            actionResolver,
+            localActionLoader,
+          })
+        : new DefaultPackageRuntime({
+            packageRoot: pkg.packageRoot,
+            projectConfig: pkg.projectConfig,
+            identity: createPackageIdentity({
+              id: pkg.packageId,
+              generation: generationId,
+            }),
+            actionResolver,
+            customHome: this.customHome,
+            dataDir: this.options.dataDir,
+            inMemory: this.options.inMemory,
+          });
+
+      const bindings = this.options.loadBindings
+        ? await this.options.loadBindings(nextRuntime)
+        : await loadActionBindingsAsync(pkg.packageRoot);
+
+      previousRuntime = await this.registry.replaceRuntimeAsync(
+        pkg.packageId,
+        nextRuntime,
+        true,
+        bindings
+      );
+    } catch (err: any) {
+      const diag: PackageDiagnostic = {
+        packageId: pkg.packageId,
+        path: pkg.packageRoot,
+        stage: "load",
+        code: err?.code || "ACTION_LOAD_FAILED",
+        message: err?.message || String(err),
+        timestamp: this.clock.now().toISOString(),
+      };
+      this.diagnostics.set(pkg.packageId, diag);
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)), {
+        packageId: pkg.packageId,
+        path: pkg.packageRoot,
+      });
+      return { ok: false, diagnostic: diag };
+    }
+    if (previousRuntime && previousRuntime !== nextRuntime) {
+      void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+    }
+
+    this.diagnostics.delete(pkg.packageId);
+    this.diagnostics.delete(pkg.packageRoot);
+
+    const actionsDir = pkg.projectConfig.actionsDir || "actions";
+    const playbooksDir = pkg.projectConfig.playbooksDir || "playbooks";
+    const watchersReused =
+      prev &&
+      prev.packageRoot === pkg.packageRoot &&
+      prev.actionsDir === actionsDir &&
+      prev.playbooksDir === playbooksDir;
+    if (prev && !watchersReused) {
+      this.closePackageWatchers(prev);
+    }
+    this.managed.set(pkg.packageId, {
+      packageId: pkg.packageId,
+      packageRoot: pkg.packageRoot,
+      realPath: pkg.realPath,
+      generationId,
+      pendingLoad: true,
+      projectConfig: pkg.projectConfig,
+      version: pkg.version,
+      manifestDigest: pkg.manifestDigest,
+      actionsDigest: pkg.actionsDigest,
+      playbooksDigest: pkg.playbooksDigest,
+      hasActions: pkg.hasActions,
+      hasPlaybooks: pkg.hasPlaybooks,
+      actionsDir,
+      playbooksDir,
+      watchers: watchersReused ? prev.watchers : [],
+    });
+    if (this.reloadMode === "dev" && !watchersReused && !this.closed) {
+      this.setupPackageWatchers(this.managed.get(pkg.packageId)!);
+    }
+
+    const toolsChanged = prev ? prev.actionsDigest !== pkg.actionsDigest : pkg.hasActions;
+    const playbooksChanged = prev
+      ? prev.playbooksDigest !== pkg.playbooksDigest
+      : pkg.hasPlaybooks;
+    if (toolsChanged || playbooksChanged) {
+      this.emitCatalogChange({
+        tools: toolsChanged,
+        resources: playbooksChanged,
+        prompts: playbooksChanged,
+        reason: prev ? "package-reloaded" : "package-added",
+        packageIds: [pkg.packageId],
+        timestamp: this.clock.now().toISOString(),
+      });
+    }
+    return { ok: true };
+  }
+
+  /**
+   * 首次加载按需加载包（在换代串行队列内执行）：
+   * 依赖与事务就绪检查（不安装）→ Worker 预检 → 发布代次；任一步失败只影响该包并保留诊断。
+   */
+  private async loadPendingPackage(
+    packageId: string,
+    signal?: AbortSignal
+  ): Promise<WorkerGenerationRunner> {
+    // 在队列内重新解析当前登记：等待期间可能已被换代替换，禁止用过时快照加载
+    const state = this.managed.get(packageId);
+    if (!state) {
+      throw new ActionDockError(PACKAGE_NOT_FOUND, `Package '${packageId}' is not registered on this host`, {
+        packageId,
+        phase: "load",
+      });
+    }
+    if (!state.pendingLoad) {
+      const active = this.workerExecutor.getGeneration(packageId);
+      if (active) return active;
+    }
+    if (this.closed) {
+      throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed", { packageId, phase: "load" });
+    }
+    signal?.throwIfAborted();
+
+    try {
+      await this.checkPackageReadiness(state.packageRoot, { signal });
+    } catch (err) {
+      const diag: PackageDiagnostic = {
+        packageId,
+        path: state.packageRoot,
+        stage: "load",
+        code: (err as any)?.code || "PACKAGE_LOAD_FAILED",
+        message: (err as any)?.message || String(err),
+        timestamp: this.clock.now().toISOString(),
+      };
+      this.diagnostics.set(packageId, diag);
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)), {
+        packageId,
+        path: state.packageRoot,
+      });
+      throw withPackageLoadScope(packageId, err);
+    }
+
+    const generationId = `gen-${randomUUID().slice(0, 8)}`;
+    let nextGeneration: WorkerGenerationRunner;
+    try {
+      nextGeneration = await this.workerExecutor.prepareGeneration({
+        packageId,
+        packageRoot: state.packageRoot,
+        generationId,
+        projectConfig: state.projectConfig,
+        preflight: this.preflight,
+        drainGraceMs: this.drainGraceMs,
+      });
+    } catch (err) {
+      const diag: PackageDiagnostic = {
+        packageId,
+        path: state.packageRoot,
+        stage: "preflight",
+        code: (err as any)?.code || "ACTION_LOAD_FAILED",
+        message: (err as any)?.message || String(err),
+        timestamp: this.clock.now().toISOString(),
+      };
+      this.diagnostics.set(packageId, diag);
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)), {
+        packageId,
+        path: state.packageRoot,
+      });
+      throw withPackageLoadScope(packageId, err);
+    }
+
+    this.workerExecutor.commitGeneration(nextGeneration, { drainGraceMs: this.drainGraceMs });
+    state.generationId = generationId;
+    state.pendingLoad = false;
+    this.diagnostics.delete(packageId);
+    this.diagnostics.delete(state.packageRoot);
+    return nextGeneration;
+  }
+
+  /**
+   * 共享执行受理：在同一换代调度内核对实例、注册来源、版本与摘要，必要时定向刷新目标包，
+   * 固定本次执行使用的代次（首次执行触发按包加载）后调用 dispatch 受理执行。
+   */
+  private async acceptSharedExecution<T>(
+    instanceId: string,
+    request: SharedExecutionRequest,
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+  ): Promise<T> {
+    if (this.closed) {
+      throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed", { phase: "control" });
+    }
+    return this.enqueueOp(() => this.acceptSharedExecutionInternal(instanceId, request, dispatch));
+  }
+
+  private async acceptSharedExecutionInternal<T>(
+    instanceId: string,
+    request: SharedExecutionRequest,
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+  ): Promise<T> {
+    const { target, packageId, actionId, signal } = request;
+    if (target.instanceId !== instanceId) {
+      throw new ActionDockError(
+        SERVICE_CLOSED,
+        `Shared service instance '${target.instanceId}' has been replaced by '${instanceId}'; re-resolve the shared service before retrying`,
+        { phase: "control", instanceId, requestedInstanceId: target.instanceId, packageId },
+        undefined,
+        "The task was not submitted. Check 'ad serve ps' and retry against the current instance; do not replay writes blindly."
+      );
+    }
+    if (target.packageId !== packageId) {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `sharedTarget.packageId '${target.packageId}' does not match the requested action '${packageId}/${actionId}'`,
+        { phase: "control", packageId, actionId, sharedPackageId: target.packageId }
+      );
+    }
+    let state = this.managed.get(packageId);
+    if (!state) {
+      throw new ActionDockError(
+        PACKAGE_NOT_FOUND,
+        `Package '${packageId}' is not registered on this shared service; link it with 'ad link <package-dir>' and retry`,
+        { phase: "control", packageId, actionId },
+        undefined,
+        "Run 'ad link <package-dir>' to register the package source for the current ACTIONDOCK_HOME, then retry."
+      );
+    }
+
+    // 注册来源：只接受本机注册表已登记的唯一来源，摘要不同即拒绝，不改投其他目录
+    const registeredDigest = computeSourceDigest(state.realPath);
+    if (registeredDigest !== target.sourceDigest) {
+      throw new ActionDockError(
+        PACKAGE_ID_CONFLICT,
+        `Package '${packageId}' is registered from a different source on this shared service; refusing to execute the requested implementation`,
+        {
+          phase: "control",
+          packageId,
+          actionId,
+          registeredPath: state.realPath,
+          registeredSourceDigest: registeredDigest,
+          requestedSourceDigest: target.sourceDigest,
+        },
+        undefined,
+        "Check 'ad doctor' and 'ad link' for conflicting sources of this package ID, then retry with the registered source."
+      );
+    }
+
+    // 版本巡检落后时允许一次定向刷新：重新读取目标包清单（已加载的包先预检，失败保留旧代次）
+    if (state.version !== target.version || state.manifestDigest !== target.manifestDigest) {
+      state = await this.refreshSharedPackage(state);
+    }
+
+    if (state.version !== target.version || state.manifestDigest !== target.manifestDigest) {
+      const hint = "Publishing a source skill requires bumping the package version; for development run 'ad serve reload --package <package-id>' or use a dedicated development service with --reload dev.";
+      throw new ActionDockError(
+        ACTION_PACKAGE_VERSION_CONFLICT,
+        `Package '${packageId}' version ${target.version} (${target.manifestDigest}) does not match the loaded ${state.version} (${state.manifestDigest}); refusing to run a different implementation`,
+        {
+          phase: "control",
+          packageId,
+          actionId,
+          requested: { version: target.version, manifestDigest: target.manifestDigest },
+          loaded: { version: state.version, manifestDigest: state.manifestDigest },
+        },
+        undefined,
+        hint
+      );
+    }
+
+    // 首次执行触发按包加载（依赖就绪检查 + 预检 + 发布代次），与受理在同一调度内完成
+    const generation = await this.loadPendingPackage(packageId, signal);
+    return dispatch({
+      generationId: generation.generationId,
+      version: state.version,
+      manifestDigest: state.manifestDigest,
+    });
+  }
+
+  /**
+   * 定向刷新共享目标包：仅重新读取该包清单（不扫描整个源码树）。
+   * 清单损坏或已移除时保留诊断并拒绝本次执行；未加载的按需包只替换静态登记。
+   */
+  private async refreshSharedPackage(state: ManagedPackageState): Promise<ManagedPackageState> {
+    const packageId = state.packageId;
+    let projectConfig: ProjectConfig;
+    try {
+      projectConfig = await loadProjectConfigAsync(state.packageRoot);
+    } catch (err: any) {
+      const diag: PackageDiagnostic = {
+        packageId,
+        path: state.packageRoot,
+        stage: "manifest",
+        code: err?.code || "MANIFEST_LOAD_FAILED",
+        message: err?.message || String(err),
+        timestamp: this.clock.now().toISOString(),
+      };
+      this.diagnostics.set(packageId, diag);
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)), {
+        packageId,
+        path: state.packageRoot,
+      });
+      throw new ActionDockError(
+        err?.code || "MANIFEST_LOAD_FAILED",
+        `Manifest for package '${packageId}' can no longer be read: ${err?.message || String(err)}`,
+        { phase: "control", packageId, path: state.packageRoot },
+        undefined,
+        "Restore a valid actiondock.json or run 'ad serve reload --package <package-id>' after fixing the package."
+      );
+    }
+    if (projectConfig.id !== packageId) {
+      throw new ActionDockError(
+        PACKAGE_ID_CONFLICT,
+        `Manifest at the registered source of '${packageId}' now declares id '${projectConfig.id}'`,
+        { phase: "control", packageId, actionId: undefined, declaredId: projectConfig.id },
+        undefined,
+        "Run 'ad doctor' to inspect registry conflicts, then relink the correct source."
+      );
+    }
+    const pkg = await buildDiscoveredPackageDir({
+      packageRoot: state.packageRoot,
+      sourceDir: state.packageRoot,
+      sourceKind: "linked",
+      projectConfig,
+    });
+    if (pkg.realPath !== state.realPath) {
+      throw new ActionDockError(
+        PACKAGE_ID_CONFLICT,
+        `Registered source of package '${packageId}' now resolves to a different real path`,
+        { phase: "control", packageId },
+        undefined,
+        "Check 'ad doctor' for conflicting sources of this package ID."
+      );
+    }
+    const result = await this.activateAndSwapPackage(pkg, state);
+    if (!result.ok) {
+      // 刷新失败：已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝
+      return this.managed.get(packageId) ?? state;
+    }
+    return this.managed.get(packageId) ?? state;
   }
 
   private emitCatalogChange(event: CatalogChangeEvent): void {
