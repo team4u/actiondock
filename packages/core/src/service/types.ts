@@ -390,6 +390,11 @@ export interface CreateActionDockOptions {
   allowInstall?: boolean;
   /** 本地包准备协调器回调 */
   prepareLocalPackage?: LocalPackagePreparer;
+  /**
+   * 是否以持久宿主身份承载动作（与 hostOptions.persistentHost 同义，便于直接传给工厂）。
+   * 只应由真实的常驻服务装配注入；缺省为一次性执行入口，required 动作在业务代码前被拒绝。
+   */
+  persistentHost?: boolean;
 }
 
 /**
