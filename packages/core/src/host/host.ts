@@ -1307,6 +1307,8 @@ export class DefaultActionDockHost implements ActionDockHost {
     return failTicket(context.runId, CAPABILITY_UNAVAILABLE, message, {
       phase: "control",
       reason: "persistent-host-required",
+      // 能力判别字段：与 guidance 的 resolveExecutionHint 兜底约定一致，hint 缺失时仍能命中共享执行指引
+      capability: "sharedExecution",
       packageId: targetRuntime.packageId,
       actionId: targetActionId,
       execution: policy.execution,
