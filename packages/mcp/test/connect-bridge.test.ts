@@ -11,12 +11,15 @@ import {
   createActionDockHost,
   createServerRegistryRecord,
   LOCAL_SHARED_SERVER_NAME,
+  probeSharedServer,
   readServerRecord,
   removeServerRecord,
   ServerIdleTracker,
+  sharedServerBlockedError,
   startActionDockServer,
   writeServerRecord,
   type ServerRegistryRecord,
+  type SharedServerProbe,
 } from "@actiondock/core/server";
 import { createPackageRuntime } from "@actiondock/core/package";
 import { INSECURE_TRANSPORT, SERVICE_RESULT_UNKNOWN } from "@actiondock/core/upstream";
@@ -652,6 +655,41 @@ describe("startMcpConnectBridge (thin STDIO <-> local-shared HTTP /mcp bridge)",
       await bridge.close();
       await server.stop();
     }
+  });
+
+  it("never falls back to the built-in launcher when the injected resolver reports an unverifiable instance", async () => {
+    const home = makeTempDir("ad-bridge-injected-blocked-");
+    const recordPath = join(home, ".actiondock", "servers", `${LOCAL_SHARED_SERVER_NAME}.json`);
+    mkdirSync(dirname(recordPath), { recursive: true });
+    writeFileSync(recordPath, "{broken");
+    let launcherCalls = 0;
+    const ide = new FakeIdeStdioClient();
+    await assert.rejects(
+      startMcpConnectBridge({
+        customHome: home,
+        stdin: ide.stdin,
+        stdout: ide.stdout,
+        stderr: ide.stderr,
+        handleProcessSignals: false,
+        startServer: async () => {
+          launcherCalls += 1;
+          throw new Error("must not start");
+        },
+        resolveTarget: async () => {
+          const probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+          if (probe.state !== "ready") {
+            throw probe.state === "blocked"
+              ? sharedServerBlockedError(LOCAL_SHARED_SERVER_NAME, probe)
+              : new Error(`unexpected probe state ${probe.state satisfies SharedServerProbe["state"]}`);
+          }
+          return { record: probe.record, reused: true };
+        },
+      }),
+      (err: any) => err?.code === "SERVER_ERROR" && err?.details?.reason === "record_corrupt"
+    );
+    assert.equal(launcherCalls, 0);
+    assert.equal(readFileSync(recordPath, "utf-8"), "{broken");
+    assert.equal(existsSync(join(home, ".actiondock", "servers", `${LOCAL_SHARED_SERVER_NAME}.lock`)), false);
   });
 
   it("cancelling the start wait rejects the bridge while the launched instance still registers and releases the lock", async () => {

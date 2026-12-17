@@ -7,6 +7,7 @@ import type {
   Logger,
   ProcessAPI,
   ProgressReporter,
+  RuntimeAPI,
   StateStore,
 } from "@actiondock/sdk";
 import type { ProjectConfig } from "../project/types";
@@ -290,6 +291,11 @@ export interface ContextOptions {
   owner?: ProcessOwner;
   progress?: ProgressReporter;
   logger?: Logger;
+  /**
+   * 跨调用资源运行时能力；仅宿主已验明的会话调用由 ExecutionService 注入，
+   * 未提供时不挂载该属性，动作侧 `ctx.runtime` 保持 undefined。
+   */
+  runtime?: RuntimeAPI;
   onActionInvoke?: (
     action: ActionRef | string,
     input: unknown,
@@ -440,5 +446,6 @@ export function createActionContext(options: ContextOptions): ActionContext {
       rootId: currentRootRunId,
       parentId: options.parentRunId,
     },
+    ...(options.runtime ? { runtime: options.runtime } : {}),
   };
 }

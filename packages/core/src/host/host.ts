@@ -7,6 +7,7 @@ import type {
   ExecutionEvent,
   ExecutionResult,
   JsonValue,
+  RunOrigin,
   RunRecord,
 } from "@actiondock/sdk";
 import { DefaultPackageRuntime } from "../package/runtime";
@@ -25,6 +26,9 @@ import type {
   CancelResult,
   ExecutionTicket,
   LocalActionResolver,
+  SessionCallAuthorizer,
+  SessionCallBinding,
+  SessionCallScope,
 } from "../execution/types";
 import { WorkerGenerationRunner } from "../execution/worker-executor";
 import {
@@ -38,6 +42,7 @@ import { createPackageIdentity, type PackageIdentity } from "../runtime/identity
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import {
   ActionDockError,
+  ACCESS_DENIED,
   ACTION_CANCELLED,
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
@@ -46,6 +51,7 @@ import {
   INVALID_ACTION_REF,
   INVALID_ARGUMENT,
   MANIFEST_INVALID,
+  NOT_FOUND,
   PACKAGE_NOT_FOUND,
   SERVICE_CLOSED,
   UNDECLARED_ACTION_DEPENDENCY,
@@ -72,7 +78,13 @@ import {
   listVisiblePlaybooks,
   packageNotFoundMessage,
 } from "./routing";
-import type { ActionDockHost, ActionDockHostOptions, HostEventsPort, ReloadUpstreamsResult } from "./types";
+import type {
+  ActionDockHost,
+  ActionDockHostOptions,
+  HostEventsPort,
+  HostSessionLeaseView,
+  ReloadUpstreamsResult,
+} from "./types";
 import { HostRootRuns } from "./root-runs";
 import { HostRuntimeRegistry } from "./runtime-registry";
 import { HostProjectLoader, isPackageRuntime } from "./project-loader";
@@ -117,6 +129,13 @@ function hasProgrammaticActions(actions: unknown): boolean {
   if (typeof actions === "object") return Object.keys(actions as Record<string, unknown>).length > 0;
   return false;
 }
+
+/** 根调用会话早拒绝的结论：无会话、按角色放行（续用附带已核对的租约视图）或拒绝票据。 */
+type SessionCallResolution =
+  | { kind: "none" }
+  | { kind: "open"; principalId: string }
+  | { kind: "use" | "close"; principalId: string; lease: HostSessionLeaseView }
+  | { kind: "rejected"; ticket: ExecutionTicket };
 
 /** 并发解析运行记录归属包（公共端口查询，不新建执行服务） */
 async function findRunOwnerRuntime(
@@ -194,6 +213,9 @@ export class DefaultActionDockHost implements ActionDockHost {
   public readonly options: ActionDockHostOptions;
   /** 可信宿主能力开关：是否以持久宿主身份承载 required 动作（只由装配代码按真实生命周期注入） */
   public readonly persistentHost: boolean;
+  /** 会话租约表能力与主体解析器：只由装配代码注入，不接受请求方自报 */
+  private readonly sessionLeases?: ActionDockHostOptions["sessionLeases"];
+  private readonly resolvePrincipal?: ActionDockHostOptions["resolvePrincipal"];
   public readonly allowInstall?: boolean;
   public readonly policy: InvocationPolicy;
   /** 运行时注册表：包登记、身份路由与图目录重建的单一事实源 */
@@ -267,6 +289,8 @@ export class DefaultActionDockHost implements ActionDockHost {
       });
     }
     this.persistentHost = options.persistentHost === true;
+    this.sessionLeases = options.sessionLeases;
+    this.resolvePrincipal = options.resolvePrincipal;
     this.rootRuns = new HostRootRuns(options.maxConcurrentRuns, options.onActiveRunsChange);
     this.maxActiveRunsPerPackage = options.maxActiveRunsPerPackage;
     this.maxExecutionTimeMs = options.maxExecutionTimeMs;
@@ -1242,6 +1266,17 @@ export class DefaultActionDockHost implements ActionDockHost {
       );
     }
 
+    // 会话运行路径在实际模块解析与延迟包初始化之前早拒绝：按真实主体、视图、角色与当前活动代次做无副作用校验
+    const sessionCall = this.resolveSessionCall({
+      sessionId: effectiveOptions.sessionId,
+      targetRuntime,
+      targetActionId,
+      origin: effectiveOptions.origin,
+    });
+    if (sessionCall.kind === "rejected") {
+      return sessionCall.ticket;
+    }
+
     // 在边界安全组装受信任的根调用上下文（纯 Root Call，无父级血缘）
     const rootKey = `${targetPackageId}/${targetActionId}`;
     const rootContext = createRootInvocationContext({
@@ -1255,6 +1290,18 @@ export class DefaultActionDockHost implements ActionDockHost {
       maxCallDepth: this.maxCallDepth,
       process: this.options.process,
       origin: effectiveOptions.origin,
+      // 会话调用的主体来自服务派生的可信标识，进程与租约归属据此区分；普通调用沿用缺省主体
+      ...(sessionCall.kind === "none" ? {} : { principalId: sessionCall.principalId }),
+      // 会话授权工厂只挂在根调用：执行服务在输入校验与幂等回放之后、确定运行身份时恰好调用一次
+      ...(sessionCall.kind === "none"
+        ? {}
+        : {
+            session: this.createSessionAuthorizer({
+              operation: sessionCall.kind,
+              sessionId: effectiveOptions.sessionId,
+              viewName: effectiveOptions.origin?.viewName ?? "default",
+            }),
+          }),
     });
 
     // 调度目标包执行服务（经由本地分发中枢统一准备与复核）
@@ -1264,6 +1311,213 @@ export class DefaultActionDockHost implements ActionDockHost {
       input,
       rootContext
     ));
+  }
+
+  /**
+   * 为根调用装配会话授权工厂。
+   * 工厂在执行服务确定实际 owner、runId 与取消信号后调用：use 与 close 先原子 beginUse 验明归属，
+   * 再经租约表装配本次调用的 ctx.runtime；open 不带会话。close 以租约自身代次验明，允许关闭已退役代次上的会话。
+   * 幂等指纹对 operation 与 sessionId 计算摘要，使同一 requestId 换会话不复用原运行。
+   * 收尾先释放在用标记再结算：open 显式声明 operation 以补偿未交付进程，use 与 close 只释放在用。
+   */
+  private createSessionAuthorizer(args: {
+    operation: "open" | "use" | "close";
+    sessionId: string | undefined;
+    viewName: string;
+  }): SessionCallAuthorizer {
+    const leases = this.sessionLeases!;
+    const { operation, sessionId, viewName } = args;
+    return Object.assign(
+      (scope: SessionCallScope): SessionCallBinding => {
+        let use: ReturnType<typeof leases.beginUse> | undefined;
+        let runtime: ReturnType<typeof leases.forCall>;
+        if (operation === "open") {
+          runtime = leases.forCall({ owner: scope.owner, viewName, runId: scope.runId, operation, signal: scope.signal });
+        } else {
+          const lease = operation === "close" && sessionId !== undefined ? leases.get(sessionId) : undefined;
+          const owner = lease ? { ...scope.owner, generationId: lease.owner.generationId } : scope.owner;
+          use = leases.beginUse(sessionId!, { owner, viewName, runId: scope.runId });
+          runtime = leases.forCall({ owner, viewName, runId: scope.runId, operation, signal: scope.signal, use });
+        }
+        let settled = false;
+        return {
+          operation,
+          runtime,
+          settle: async (outcome) => {
+            if (settled) return;
+            settled = true;
+            use?.end();
+            // 租约表只区分成功交付与失败交付：取消与崩溃都按失败交付补偿未交付的进程
+            await leases.settleRun(scope.runId, {
+              outcome: outcome === "succeeded" ? "succeeded" : "failed",
+              ...(operation === "open" ? { operation: "open" as const } : {}),
+            });
+          },
+        };
+      },
+      { fingerprint: computeDigest({ operation, sessionId: sessionId ?? null }) }
+    );
+  }
+
+  /**
+   * 待换代期间续用的可信前置校验（共享校验入口的例外路径调用）：只接受 use 或 close 角色，
+   * 经与根调用相同的无副作用校验；非会话动作与无效会话抛出结构化错误，不回显会话标识。
+   */
+  async validateSessionContinuation(args: {
+    sessionId: string;
+    packageId: string;
+    actionId: string;
+    origin?: RunOrigin;
+  }): Promise<void> {
+    await this.ensureInitialized();
+    const targetRuntime = this.getRuntime(args.packageId);
+    if (!targetRuntime) {
+      throw new ActionDockError(PACKAGE_NOT_FOUND, `Package '${args.packageId}' not found in host`, {
+        phase: "control",
+        packageId: args.packageId,
+        actionId: args.actionId,
+      });
+    }
+    const resolution = this.resolveSessionCall({
+      sessionId: args.sessionId,
+      targetRuntime,
+      targetActionId: args.actionId,
+      origin: snapshotRunOrigin(args.origin),
+    });
+    if (resolution.kind === "rejected") {
+      const result = await resolution.ticket.result;
+      if (!result || result.ok) {
+        throw new ActionDockError(EXECUTION_FAILED, "Unexpected successful result for a rejected session continuation");
+      }
+      const details = result.error.details as Record<string, unknown> | undefined;
+      throw new ActionDockError(
+        result.error.code as ErrorCode,
+        result.error.message,
+        result.error.details,
+        undefined,
+        typeof details?.hint === "string" ? details.hint : undefined
+      );
+    }
+    if (resolution.kind !== "use" && resolution.kind !== "close") {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `Action '${args.packageId}/${args.actionId}' does not continue a session; the pending-update continuation only applies to session use or close`,
+        { phase: "control", packageId: args.packageId, actionId: args.actionId, reason: "session-continuation-required" }
+      );
+    }
+  }
+
+  /**
+   * 根调用的会话早拒绝：只读取清单角色、运行来源与租约视图，不触发按包加载、不登记使用。
+   *
+   * - 动作会话角色来自已校验清单；open 创建新会话且不得携带会话引用，use 与 close 必须携带；
+   * - 会话只能由持久且持有租约表的宿主承载，缺少任一能力在业务之前以 CAPABILITY_UNAVAILABLE 拒绝；
+   * - 主体由服务按视图与真实凭据派生，无法区分身份的匿名调用不得续用或创建会话；
+   * - 续用的租约必须仍有效、归属与视图一致，且属于目标包的当前活动代次；close 忽略代次但仍校验归属与视图。
+   * 执行阶段的原子 beginUse 由执行服务在确定运行标识后再次核对，这里不做任何登记。
+   */
+  private resolveSessionCall(args: {
+    sessionId: string | undefined;
+    targetRuntime: PackageRuntime;
+    targetActionId: string;
+    origin: ReturnType<typeof snapshotRunOrigin>;
+  }): SessionCallResolution {
+    const { sessionId, targetRuntime, targetActionId, origin } = args;
+    const role = targetRuntime.projectConfig.actions?.[targetActionId]?.session;
+    if (sessionId === undefined && role === undefined) {
+      return { kind: "none" };
+    }
+    const runId = randomUUID();
+    const actionRef = `${targetRuntime.packageId}/${targetActionId}`;
+    const reject = (code: ErrorCode, message: string, details: Record<string, unknown>, hint?: string): SessionCallResolution => ({
+      kind: "rejected",
+      ticket: failTicket(runId, code, message, {
+        phase: "control",
+        packageId: targetRuntime.packageId,
+        actionId: targetActionId,
+        ...details,
+        ...(hint ? { hint } : {}),
+      }),
+    });
+
+    if (role === undefined) {
+      return reject(
+        INVALID_ARGUMENT,
+        `Action '${actionRef}' does not participate in sessions; a session reference cannot be attached`,
+        { reason: "session-not-declared" },
+        "Run the action without a session reference, or declare 'session' on the action in a schemaVersion 3 manifest."
+      );
+    }
+    if (!this.persistentHost || !this.sessionLeases) {
+      return reject(
+        CAPABILITY_UNAVAILABLE,
+        `Action '${actionRef}' requires a persistent host that holds session leases; this host cannot ${role} a session`,
+        { reason: "session-leases-unavailable", sessionRole: role, persistentHost: this.persistentHost },
+        "Run the action on the shared service ('ad run <action> --shared') or a deployed service that keeps serving across calls."
+      );
+    }
+    if (role === "open") {
+      if (sessionId !== undefined) {
+        return reject(
+          INVALID_ARGUMENT,
+          `Action '${actionRef}' creates a new session and must not receive a session reference`,
+          { reason: "open-rejects-session" }
+        );
+      }
+    } else if (sessionId === undefined) {
+      return reject(
+        INVALID_ARGUMENT,
+        `Action '${actionRef}' ${role}s an existing session and requires a session reference`,
+        { reason: "session-reference-required", sessionRole: role },
+        `Pass the session returned by the open action, for example 'ad run ${actionRef} --session <sessionId>'.`
+      );
+    }
+
+    // 主体只来自服务在鉴权边界的派生，绝不取自输入；匿名或不可区分身份不能持有会话
+    const principalId = origin ? this.resolvePrincipal?.(origin) : undefined;
+    if (!principalId) {
+      return reject(
+        ACCESS_DENIED,
+        `Session ${role} for '${actionRef}' requires an authenticated caller with a distinguishable identity`,
+        { reason: "principal-unavailable", authenticated: origin?.authenticated === true }
+      );
+    }
+    if (role === "open" || sessionId === undefined) {
+      return { kind: "open", principalId };
+    }
+
+    const lease = this.sessionLeases.get(sessionId);
+    const viewName = origin?.viewName ?? "default";
+    // close 允许关闭已退役代次上的会话：按租约自身的代次校验归属；use 必须属于当前活动代次
+    const callerOwner = {
+      tenantId: "default",
+      principalId,
+      packageInstanceId: targetRuntime.identity.instanceId,
+      generationId: role === "close" && lease ? lease.owner.generationId : targetRuntime.identity.generation,
+    };
+    try {
+      this.sessionLeases.validateUse(sessionId, { owner: callerOwner, viewName });
+    } catch (err: any) {
+      // 租约表的判定原码与原因保留，消息由宿主重写：不回显会话标识，只说明角色与修复方式
+      const reason = typeof err?.details?.reason === "string" ? err.details.reason : undefined;
+      const code = (err?.code ?? NOT_FOUND) as ErrorCode;
+      const hintByReason: Record<string, string> = {
+        "generation-retired":
+          "The session can only be closed now: run the action's close role with the same session reference, then open a new one on the current package version.",
+        closing: "The session is being released; wait for the close action to finish or open a new session.",
+      };
+      const unavailable = "Open a new session with the action's open role; do not replay side-effecting calls automatically.";
+      return reject(
+        code,
+        `Session for '${actionRef}' cannot be ${role === "use" ? "used" : "closed"} on this host (${reason ?? "not available"})`,
+        { reason: reason ?? "session-not-found", sessionRole: role },
+        hintByReason[reason ?? ""] ?? unavailable
+      );
+    }
+    if (!lease) {
+      return reject(NOT_FOUND, `Session for '${actionRef}' is not available on this host`, { reason: "session-not-found", sessionRole: role });
+    }
+    return { kind: role, principalId, lease };
   }
 
   /**
@@ -1307,6 +1561,8 @@ export class DefaultActionDockHost implements ActionDockHost {
     return failTicket(context.runId, CAPABILITY_UNAVAILABLE, message, {
       phase: "control",
       reason: "persistent-host-required",
+      // 能力判别字段：与 guidance 的 resolveExecutionHint 兜底约定一致，hint 缺失时仍能命中共享执行指引
+      capability: "sharedExecution",
       packageId: targetRuntime.packageId,
       actionId: targetActionId,
       execution: policy.execution,

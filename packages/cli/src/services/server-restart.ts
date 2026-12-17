@@ -153,11 +153,20 @@ export async function alignSharedServer(options: SharedServerAlignmentOptions): 
   }
 }
 
+/** 仍被会话租约持有的包：有效与清理中的租约都阻止服务切换。 */
+export interface RestartLeaseBlock {
+  packageId: string;
+  active: number;
+  closing: number;
+}
+
 interface RestartOwner {
   name: string;
   customHome?: string;
   auto: boolean;
   activeRuns(): number;
+  /** 当前被租约持有的包计数；缺省视为无租约（未接线租约表的实例） */
+  leaseBlocks?(): RestartLeaseBlock[];
   isStopping(): boolean;
   shutdown(): Promise<boolean>;
   launchArgs(): string[];
@@ -179,6 +188,23 @@ export function createServerRestarter(owner: RestartOwner) {
   let preparation: { request: ServerRestartRequest; result: Promise<ServerRestartPlan> } | undefined;
   let switching = false;
 
+  /** 在途运行、准备中的任务与仍被租约持有的包都视为未结算。 */
+  const busy = (): boolean => owner.activeRuns() > 0 || (owner.leaseBlocks?.().length ?? 0) > 0;
+
+  /** 手动重启遇有效租约直接拒绝并列出受影响包，提示先关闭会话；自动升级只延期不拒绝。 */
+  const assertNoLeasesForManualRestart = (): void => {
+    const blocks = owner.leaseBlocks?.() ?? [];
+    if (blocks.length === 0) return;
+    const summary = blocks.map((b) => `${b.packageId}: ${b.active} active, ${b.closing} closing`).join("; ");
+    throw new ActionDockError(
+      STORAGE_BUSY,
+      `Cannot restart '${owner.name}' while sessions hold leases (${summary}); close the sessions first`,
+      { affectedPackages: blocks.map((b) => ({ packageId: b.packageId, active: b.active, closing: b.closing })) },
+      undefined,
+      "Run each session's close action (or wait for the leases to expire) and retry 'ad serve restart'. Persistent sessions are not recovered across restarts."
+    );
+  };
+
   async function checkInstalledVersion(entry: string, expectedVersion: string): Promise<void> {
     const { stdout } = await runFile(process.execPath, [...process.execArgv, entry, "--version"], {
       cwd, env: owner.launchEnv, timeout: 5_000, maxBuffer: 8192, windowsHide: true,
@@ -190,7 +216,7 @@ export function createServerRestarter(owner: RestartOwner) {
 
   async function perform(): Promise<void> {
     const plan = pending;
-    if (!plan?.activated || switching || owner.isStopping() || (plan.automatic && owner.activeRuns() > 0)) return;
+    if (!plan?.activated || switching || owner.isStopping() || (plan.automatic && busy())) return;
     switching = true;
     let lock: Awaited<ReturnType<typeof acquireServerStartupLock>> | undefined;
     let child: ChildProcess | undefined;
@@ -209,10 +235,12 @@ export function createServerRestarter(owner: RestartOwner) {
       if (record?.instanceId !== plan.currentInstanceId) {
         throw new ActionDockError(STORAGE_BUSY, "The registered server instance changed before restart");
       }
-      if (owner.isStopping() || (plan.automatic && owner.activeRuns() > 0)) return;
+      if (owner.isStopping() || (plan.automatic && busy())) return;
       const entry = resolveCliEntrypoint();
       if (plan.deferred) await checkInstalledVersion(entry, plan.expectedVersion);
-      if (owner.isStopping() || (plan.automatic && owner.activeRuns() > 0)) return;
+      if (owner.isStopping() || (plan.automatic && busy())) return;
+      // 显式重启在停机前的同步段再查一次租约，封住 prepare 通过后到排空前的一拍窗口
+      if (!plan.automatic) assertNoLeasesForManualRestart();
       const argv = owner.launchArgs();
       const handoff: RestartHandoff = { instanceId: plan.instanceId, port: owner.port(), version: plan.expectedVersion };
       const env = { ...owner.launchEnv, [RESTART_ENV]: JSON.stringify(handoff) };
@@ -231,7 +259,12 @@ export function createServerRestarter(owner: RestartOwner) {
     } catch (err) {
       pending = undefined;
       if (child && child.exitCode === null && child.signalCode === null) child.kill();
-      await log(`Server restart failed: ${err instanceof Error ? err.message : String(err)}`);
+      // 停机前才发现租约：切换安全取消，未停止任何进程，精确记录原因
+      const cancelledBeforeShutdown = !stopped && err instanceof ActionDockError && err.code === STORAGE_BUSY &&
+        Array.isArray(err.details?.affectedPackages);
+      await log(cancelledBeforeShutdown
+        ? `Server restart cancelled before shutdown: ${err.message}`
+        : `Server restart failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       try {
         await lock?.release();
@@ -240,7 +273,7 @@ export function createServerRestarter(owner: RestartOwner) {
       }
       switching = false;
       if (stopped) await owner.complete(success);
-      else if (pending && !owner.isStopping() && owner.activeRuns() === 0) void perform();
+      else if (pending && !owner.isStopping() && !busy()) void perform();
     }
   }
 
@@ -256,12 +289,15 @@ export function createServerRestarter(owner: RestartOwner) {
           preparation.request.automatic === request.automatic) return preparation.result;
       if (pending || preparation) throw new ActionDockError(STORAGE_BUSY, "A server restart is already pending");
       const result = (async () => {
+        // 手动重启在版本核对前后各检查一次租约：两次之间会话可能已被持有或释放
+        if (!request.automatic) assertNoLeasesForManualRestart();
         await checkInstalledVersion(resolveCliEntrypoint(), request.expectedVersion);
         if (owner.isStopping()) throw new ActionDockError(SERVICE_CLOSED, "Server is stopping");
+        if (!request.automatic) assertNoLeasesForManualRestart();
         const plan: PendingRestart = {
           instanceId: randomUUID(),
           currentInstanceId: request.instanceId,
-          deferred: request.automatic && owner.activeRuns() > 0,
+          deferred: request.automatic && busy(),
           expectedVersion: request.expectedVersion,
           automatic: request.automatic,
           activated: false,

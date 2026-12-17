@@ -43,6 +43,12 @@ export interface ManagedProcessRecord {
   info: ProcessInfo;
   owner: ProcessOwner;
   scope: string;
+  /** 创建该进程的运行标识（经运行级上下文派生时记录），供运行收尾只清理本次创建的未交付进程 */
+  createdRunId?: string;
+  /** 是否被租约持有：持有期间暂停空闲计时，寿命硬上限不受影响 */
+  leaseHeld?: boolean;
+  /** 最近一次驱动终止失败的错误消息，供清理方如实报告未释放原因 */
+  lastTerminateError?: string;
   handle?: ProcessHandle & ProcessDriverHandle;
   outputLog: ProcessOutputLog;
   outputUnavailable?: boolean;

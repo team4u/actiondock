@@ -5,7 +5,10 @@ import { filterByIntent } from "../../utils/intent";
 import { isLoopbackHost } from "../../utils";
 import {
   ACTION_PACKAGE_VERSION_CONFLICT,
+  ACCESS_DENIED,
   ActionDockError,
+  ACTION_CANCELLED,
+  CAPABILITY_UNAVAILABLE,
   ACTION_EXECUTION_ERROR,
   ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
@@ -16,10 +19,12 @@ import {
   EXECUTION_CONCURRENCY_LIMIT,
   IDEMPOTENCY_CONFLICT,
   INVALID_ARGUMENT,
+  INVALID_STATE,
   INPUT_VALIDATION_FAILED,
   INVALID_JSON,
   PACKAGE_FORBIDDEN,
   PACKAGE_ID_CONFLICT,
+  NOT_FOUND,
   PACKAGE_NOT_FOUND,
   PROJECT_RECOVERY_REQUIRED,
   PROTOCOL_UNSUPPORTED,
@@ -234,8 +239,15 @@ const EXECUTION_ERROR_HTTP_STATUS: Record<string, number> = {
   [EXECUTION_CONCURRENCY_LIMIT]: 429,
   [SERVICE_CLOSED]: 503,
   [ACTION_TIMEOUT]: 504,
+  // 客户端在派发前取消：沿用“客户端已关闭请求”的非标准状态码，便于日志与代理识别
+  [ACTION_CANCELLED]: 499,
   [PACKAGE_FORBIDDEN]: 403,
+  [ACCESS_DENIED]: 403,
+  [INVALID_STATE]: 409,
+  [NOT_FOUND]: 404,
   [PROTOCOL_UNSUPPORTED]: 501,
+  // 已选宿主缺少承载能力（持久宿主、会话租约等）：业务未执行，按“失败依赖”语义返回
+  [CAPABILITY_UNAVAILABLE]: 424,
   [PACKAGE_ID_CONFLICT]: 409,
   [ACTION_PACKAGE_VERSION_CONFLICT]: 409,
   [DEPENDENCIES_NOT_READY]: 409,
@@ -363,8 +375,26 @@ async function handleActionExecution(
     return invalid("execution.timeoutMs must be a positive safe integer");
   }
 
+  // 会话引用：服务端只在宿主明确接线租约能力时受理，否则按协议不支持拒绝；
+  // 校验失败只回字段与原因，不回显会话标识；宿主自行按已保存的租约与代次校验，不信任客户端声称的代次
+  let sessionId: string | undefined;
+  if (body.sessionId !== undefined) {
+    try {
+      sessionId = parseSessionId(body.sessionId);
+    } catch (err) {
+      return executionErrorResponse(ctx, err, ACTION_START_FAILED);
+    }
+    if (!options.sessionLeases) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        PROTOCOL_UNSUPPORTED,
+        "This service does not support session leases; upgrade the service or run the action without a session reference",
+        { phase: "control", ...(pkgId ? { packageId: pkgId } : {}) }
+      ), ACTION_START_FAILED);
+    }
+  }
+
   // 共享执行目标：仅在服务装配了完整校验入口、请求来自回环连接且包标识与动作引用一致时受理；
-  // 请求对象不能改变包来源、执行策略或授权。
+  // 请求对象不能改变包来源、执行策略或授权。会话引用只随请求附带，入口仍照常核对实例与来源。
   let sharedRequest: SharedExecutionRequest | undefined;
   if (body.sharedTarget !== undefined) {
     let target;
@@ -391,25 +421,15 @@ async function handleActionExecution(
     if (target.packageId !== pkgId) {
       return invalid(`sharedTarget.packageId '${target.packageId}' does not match the requested action '${actionRef}'`);
     }
-    sharedRequest = { target, packageId: pkgId!, actionId: actId!, signal: req.signal };
-  }
-
-  // 会话引用：服务端只在宿主明确接线租约能力时受理，否则按协议不支持拒绝；
-  // 校验失败只回字段与原因，不回显会话标识；宿主自行按已保存的租约与代次校验，不信任客户端声称的代次
-  let sessionId: string | undefined;
-  if (body.sessionId !== undefined) {
-    try {
-      sessionId = parseSessionId(body.sessionId);
-    } catch (err) {
-      return executionErrorResponse(ctx, err, ACTION_START_FAILED);
-    }
-    if (!options.sessionLeases) {
-      return executionErrorResponse(ctx, new ActionDockError(
-        PROTOCOL_UNSUPPORTED,
-        "This service does not support session leases; upgrade the service or run the action without a session reference",
-        { phase: "control", ...(pkgId ? { packageId: pkgId } : {}) }
-      ), ACTION_START_FAILED);
-    }
+    // 运行来源由服务端按已验证视图构造：待换代续用的宿主前置校验据此派生主体，不接受请求方自报
+    sharedRequest = {
+      target,
+      packageId: pkgId!,
+      actionId: actId!,
+      signal: req.signal,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      origin: createServerRunOrigin(policy, "http"),
+    };
   }
 
   const input = "input" in body ? body.input : {};

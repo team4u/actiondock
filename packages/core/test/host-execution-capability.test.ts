@@ -176,6 +176,7 @@ describe("宿主侧执行能力校验：一次性宿主与持久宿主", () => {
         {
           phase: details.phase,
           reason: details.reason,
+          capability: details.capability,
           packageId: details.packageId,
           actionId: details.actionId,
           execution: details.execution,
@@ -186,6 +187,7 @@ describe("宿主侧执行能力校验：一次性宿主与持久宿主", () => {
         {
           phase: "control",
           reason: "persistent-host-required",
+          capability: "sharedExecution",
           packageId: "test.browser",
           actionId: "open",
           execution: "required",
@@ -383,6 +385,7 @@ describe("宿主侧执行能力校验：一次性宿主与持久宿主", () => {
       const details = result.error.details as Record<string, unknown>;
       assert.equal(details.phase, "control");
       assert.equal(details.reason, "persistent-host-required");
+      assert.equal(details.capability, "sharedExecution");
       assert.equal(details.caller, "test.reports/export");
       assert.equal(details.packageId, "test.browser");
       assert.equal(details.actionId, "open");

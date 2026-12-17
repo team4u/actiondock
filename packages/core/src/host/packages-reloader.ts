@@ -28,10 +28,12 @@ import { type Clock, SystemClock } from "../storage/clock";
 import {
   ActionDockError,
   ACTION_CANCELLED,
+  ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
   ACTION_PACKAGE_VERSION_CONFLICT,
   INVALID_ARGUMENT,
   MANIFEST_NOT_FOUND,
+  NOT_FOUND,
   PACKAGE_ID_CONFLICT,
   PACKAGE_NOT_FOUND,
   PROJECT_ROOT_NOT_FOUND,
@@ -169,6 +171,11 @@ export interface PackagesReloaderOptions {
   lazyLoad?: boolean;
   /** 按需加载前的依赖与事务就绪检查（不安装依赖）；缺省使用 assertPackageDependenciesReady。 */
   checkPackageReadiness?: (packageRoot: string, options?: { signal?: AbortSignal }) => Promise<void>;
+  /**
+   * 租约生命周期能力：存在有效或清理中租约的已加载代次不换代，只记录待更新版本并封禁新增租约；
+   * 换代替换后撤销退役代次，包移除立即撤销。缺省不启用租约保护。
+   */
+  leases?: PackagesReloaderLeasePort;
   /** 启动及显式重载遇到重复 packageId 冲突时的策略（默认 `"throw"`）。 */
   conflictPolicy?: "throw" | "isolate";
   /** 是否开启对 `upstreams.json` 与 `upstream-snapshots/` 的防抖监听。 */
@@ -186,24 +193,81 @@ export interface PackagesReloaderOptions {
   inMemory?: boolean;
 }
 
+/**
+ * 换代器依赖的租约生命周期能力（宿主注入租约表的结构子集）。
+ * 换代器只在唯一替换点同步封禁新增租约、等待有效租约归零并撤销退役代次，不持有租约细节。
+ */
+export interface PackagesReloaderLeasePort {
+  /** 按包实例与代次聚合的租约计数；active 与 closing 都阻塞换代 */
+  summary(): {
+    packages: Array<{ packageInstanceId: string; generationId: string; active: number; closing: number }>;
+  };
+  /** 同步封禁目标代次的新增租约；已有会话的续用、续期与关闭不受影响 */
+  suspendAcquisition(target: { packageInstanceId: string; generationId: string }, reason: string): void;
+  /** 解除封禁 */
+  resumeAcquisition(target: { packageInstanceId: string; generationId: string }): void;
+  /** 撤销匹配的活跃租约并等待清理结束 */
+  revoke(
+    filter: { packageInstanceId: string; generationId?: string },
+    reason: string,
+    graceMs?: number
+  ): Promise<unknown>;
+}
+
+/** 租约表按包实例与代次聚合的计数视图。 */
+export type LeaseSummaryView = ReturnType<PackagesReloaderLeasePort["summary"]>;
+
+/** 待更新包的已登记信息（有租约时换代延期，供状态输出与诊断使用）。 */
+export interface PendingPackageUpdate {
+  packageId: string;
+  /** 磁盘上等待生效的版本与清单摘要 */
+  version: string;
+  manifestDigest: string;
+}
+
 /** 单次重载汇总结果。 */
 export interface ReloadSummary {
   added: string[];
   reloaded: string[];
   removed: string[];
   unchanged: string[];
+  /** 因有效或清理中的租约而延期换代的包（仍以当前代次服务，待租约归零后自动重试） */
+  deferred: string[];
   failed: PackageDiagnostic[];
   skippedByThrottle?: boolean;
 }
+
+/**
+ * 共享校验入口的宿主侧可信前置校验。
+ * 待换代期间的续用只有经宿主按真实主体、视图与角色验证原代次上的会话可用后，才允许按已加载快照受理。
+ */
+export interface SharedExecutionGateHooks {
+  /** 无副作用校验会话在原代次上可被该调用方续用或关闭；不通过时抛出结构化错误，不回显会话标识 */
+  validateSessionContinuation?(args: {
+    sessionId: string;
+    packageId: string;
+    actionId: string;
+    origin?: SharedExecutionRequest["origin"];
+  }): Promise<void> | void;
+}
+
+/** 换代替换点的结果：成功、失败诊断或因租约延期。 */
+type ActivateResult = { ok: true } | { ok: false; diagnostic: PackageDiagnostic } | { ok: false; deferred: true };
 
 interface ManagedPackageState {
   packageId: string;
   packageRoot: string;
   realPath: string;
-  /** 当前登记身份的代次标识；按需加载包在首次加载前尚无 Worker 代次 */
+  /** 运行时登记身份的实例标识（租约归属四字段之一） */
+  packageInstanceId: string;
+  /** 运行时登记身份的代次标识（与运行记录 generationId、受管进程归属一致）；Worker 代次以 workerExecutor 为准 */
   generationId: string;
+  /** 当前运行时绑定的 Worker 代次标识；按需加载包在首次加载前缺省 */
+  workerGenerationId?: string;
   /** 按需加载包尚未完成首次加载（无 Worker 代次） */
   pendingLoad: boolean;
+  /** 有租约时延期换代的待更新信息；租约归零后自动重试 */
+  pendingUpdate?: { version: string; manifestDigest: string };
   /** 登记时读取的清单快照（按需加载时预检使用） */
   projectConfig: ProjectConfig;
   version: string;
@@ -514,6 +578,7 @@ export class PackagesReloader {
   private readonly preflight: boolean;
   private readonly lazyLoad: boolean;
   private readonly checkPackageReadiness: (packageRoot: string, options?: { signal?: AbortSignal }) => Promise<void>;
+  private readonly leases?: PackagesReloaderLeasePort;
   private readonly conflictPolicy: "throw" | "isolate";
   private readonly customHome?: string;
   private readonly watchUpstreams: boolean;
@@ -557,6 +622,7 @@ export class PackagesReloader {
     this.preflight = options.preflight !== false;
     this.lazyLoad = Boolean(options.lazyLoad);
     this.checkPackageReadiness = options.checkPackageReadiness ?? assertPackageDependenciesReady;
+    this.leases = options.leases;
     this.conflictPolicy = options.conflictPolicy ?? "throw";
     this.customHome = options.customHome;
     this.watchUpstreams = Boolean(options.watchUpstreams || options.onUpstreamsChanged);
@@ -590,7 +656,7 @@ export class PackagesReloader {
     return Array.from(this.managed.keys());
   }
 
-  /** 获取指定受管包的当前代次标识（按需加载包在首次加载前返回登记身份，不代表已有 Worker 代次）。 */
+  /** 获取指定受管包的运行时登记身份代次（按需加载包在首次加载前不代表已有 Worker 代次）。 */
   getGenerationId(packageId: string): string | undefined {
     return this.managed.get(packageId)?.generationId;
   }
@@ -602,14 +668,59 @@ export class PackagesReloader {
       .map((state) => state.packageId);
   }
 
+  /** 列出因有效租约延期换代的包及其待更新版本（不含租约标识与凭据）。 */
+  listPendingUpdates(): PendingPackageUpdate[] {
+    return Array.from(this.managed.values())
+      .filter((state) => state.pendingUpdate !== undefined)
+      .map((state) => ({
+        packageId: state.packageId,
+        version: state.pendingUpdate!.version,
+        manifestDigest: state.pendingUpdate!.manifestDigest,
+      }));
+  }
+
+  /**
+   * 租约计数变化后复核延期换代：待更新包的当前代次不再持有有效或清理中租约时，在换代队列内重试换代替换。
+   * 由宿主在租约表 onChange 时调用，重复调用安全。
+   */
+  onLeasesSettled(summary: LeaseSummaryView): void {
+    if (this.closed) return;
+    for (const state of this.managed.values()) {
+      if (!state.pendingUpdate || state.pendingLoad) continue;
+      if (this.heldLeases(summary, state) > 0) continue;
+      const packageId = state.packageId;
+      void this.enqueueOp(() => this.reloadSinglePackageInternal(packageId, true)).catch((err) => {
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)), { packageId });
+      });
+    }
+  }
+
+  /**
+   * Worker 崩溃后撤销该包当前运行时身份下的租约（受管进程由主线程持有，会话代码已随 Worker 消失）。
+   * 崩溃回调携带 Worker 代次标识，按需加载包的运行时身份与之不同，经登记映射解析。
+   */
+  async revokeLeasesForWorkerCrash(info: { packageId: string; generationId: string }): Promise<void> {
+    const state = this.managed.get(info.packageId);
+    if (!this.leases || !state || state.pendingLoad || state.workerGenerationId !== info.generationId) return;
+    await this.leases.revoke(this.identityOf(state), "worker-crashed");
+  }
+
   /**
    * 确保按需加载包已完成首次加载并返回其活跃代次。
    * 首次调用在换代串行队列中执行依赖就绪检查、Worker 预检与代次发布；并发调用合并到同一在途任务。
+   * 合并的加载任务不绑定任何调用方的取消信号：首个调用方取消只结束自身等待，不中断其他仍有效的调用；
+   * 调用方自身的取消由后续执行链路按其信号处理。
    * 加载失败只影响该包：保留诊断、保持待加载状态并透传结构化错误，下次调用可重试。
    */
   ensurePackageLoaded(packageId: string, signal?: AbortSignal): Promise<WorkerGenerationRunner> {
     if (this.closed) {
       return Promise.reject(new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed"));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new ActionDockError(ACTION_CANCELLED, "Package load was cancelled before execution", {
+        packageId,
+        phase: "load",
+      }));
     }
     const state = this.managed.get(packageId);
     if (!state) {
@@ -621,7 +732,7 @@ export class PackagesReloader {
     }
     let inFlight = this.pendingLoads.get(packageId);
     if (!inFlight) {
-      inFlight = this.enqueueOp(() => this.loadPendingPackage(packageId, signal))
+      inFlight = this.enqueueOp(() => this.loadPendingPackage(packageId))
         .finally(() => this.pendingLoads.delete(packageId));
       this.pendingLoads.set(packageId, inFlight);
     }
@@ -632,10 +743,10 @@ export class PackagesReloader {
    * 构造绑定到当前服务实例的共享执行校验入口。
    * 实例标识由服务启动方提供，用于拒绝验活后已被替换实例的过期身份。
    */
-  createSharedExecutionGate(instanceId: string): SharedExecutionGate {
+  createSharedExecutionGate(instanceId: string, hooks: SharedExecutionGateHooks = {}): SharedExecutionGate {
     return {
       accept: <T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>) =>
-        this.acceptSharedExecution(instanceId, request, dispatch),
+        this.acceptSharedExecution(instanceId, request, dispatch, hooks),
     };
   }
 
@@ -652,6 +763,7 @@ export class PackagesReloader {
         reloaded: [],
         removed: [],
         unchanged: this.listManagedPackageIds(),
+        deferred: [],
         failed: this.getDiagnostics(),
       };
     }
@@ -695,6 +807,7 @@ export class PackagesReloader {
         reloaded: [],
         removed: [],
         unchanged: [],
+        deferred: [],
         failed: [],
         skippedByThrottle: true,
       };
@@ -708,6 +821,7 @@ export class PackagesReloader {
         reloaded: [],
         removed: [],
         unchanged: this.listManagedPackageIds(),
+        deferred: [],
         failed: this.getDiagnostics(),
         skippedByThrottle: true,
       };
@@ -994,6 +1108,7 @@ export class PackagesReloader {
       reloaded: [],
       removed: [],
       unchanged: [],
+      deferred: [],
       failed: [],
     };
 
@@ -1041,15 +1156,7 @@ export class PackagesReloader {
         continue;
       }
 
-      this.closePackageWatchers(prev);
-      this.managed.delete(pkgId);
-      const removedRuntime = await this.registry.unregisterRuntimeAsync(pkgId);
-      await this.workerExecutor.removePackage(pkgId, { graceMs: this.drainGraceMs });
-      if (removedRuntime) {
-        void removedRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
-      }
-      this.diagnostics.delete(pkgId);
-      this.diagnostics.delete(prev.packageRoot);
+      await this.removeManagedPackage(prev);
       summary.removed.push(pkgId);
 
       if (prev.hasActions || prev.hasPlaybooks) {
@@ -1068,9 +1175,12 @@ export class PackagesReloader {
     for (const pkg of scan.packages) {
       const prev = this.managed.get(pkg.packageId);
       if (!prev) {
+        // 首次登记没有可延期的活跃代次，结果只会是成功或失败诊断
         const result = await this.activateAndSwapPackage(pkg, undefined);
         if (result.ok) {
           summary.added.push(pkg.packageId);
+        } else if ("deferred" in result) {
+          summary.unchanged.push(pkg.packageId);
         } else {
           summary.failed.push(result.diagnostic);
         }
@@ -1089,6 +1199,8 @@ export class PackagesReloader {
         manifestOrPlaybookChanged;
 
       if (!shouldReload) {
+        // 磁盘清单回到已加载版本时撤销待更新记录并解除封禁
+        if (prev.pendingUpdate) this.clearPendingUpdate(prev);
         summary.unchanged.push(pkg.packageId);
         continue;
       }
@@ -1096,7 +1208,11 @@ export class PackagesReloader {
       const result = await this.activateAndSwapPackage(pkg, prev);
       if (result.ok) {
         summary.reloaded.push(pkg.packageId);
+      } else if ("deferred" in result) {
+        summary.deferred.push(pkg.packageId);
+        summary.unchanged.push(pkg.packageId);
       } else {
+        // 失败时保留待更新记录与封禁：磁盘版本仍未生效，待修复后由巡检或租约归零重试
         summary.failed.push(result.diagnostic);
         summary.unchanged.push(pkg.packageId);
       }
@@ -1118,6 +1234,7 @@ export class PackagesReloader {
       reloaded: [],
       removed: [],
       unchanged: [],
+      deferred: [],
       failed: [],
     };
 
@@ -1132,13 +1249,7 @@ export class PackagesReloader {
     }
 
     if (!(await pathExistsAsync(join(prev.packageRoot, "actiondock.json")))) {
-      this.closePackageWatchers(prev);
-      this.managed.delete(packageId);
-      const removedRuntime = await this.registry.unregisterRuntimeAsync(packageId);
-      await this.workerExecutor.removePackage(packageId, { graceMs: this.drainGraceMs });
-      if (removedRuntime) {
-        void removedRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
-      }
+      await this.removeManagedPackage(prev);
       summary.removed.push(packageId);
       if (prev.hasActions || prev.hasPlaybooks) {
         this.emitCatalogChange({
@@ -1194,6 +1305,9 @@ export class PackagesReloader {
     const result = await this.activateAndSwapPackage(pkg, prev);
     if (result.ok) {
       summary.reloaded.push(packageId);
+    } else if ("deferred" in result) {
+      summary.deferred.push(packageId);
+      summary.unchanged.push(packageId);
     } else {
       summary.failed.push(result.diagnostic);
       summary.unchanged.push(packageId);
@@ -1201,16 +1315,99 @@ export class PackagesReloader {
     return summary;
   }
 
+  /**
+   * 移除受管包：先封禁并注销运行时阻断新访问，再撤销该代次租约，最后排水关闭 Worker 与运行时。
+   */
+  private async removeManagedPackage(prev: ManagedPackageState): Promise<void> {
+    const pkgId = prev.packageId;
+    const identity = this.identityOf(prev);
+    this.closePackageWatchers(prev);
+    this.managed.delete(pkgId);
+    if (this.leases && !prev.pendingLoad) {
+      this.leases.suspendAcquisition(identity, "package-removed");
+    }
+    const removedRuntime = await this.registry.unregisterRuntimeAsync(pkgId);
+    if (this.leases && !prev.pendingLoad) {
+      await this.leases.revoke(identity, "package-removed", this.drainGraceMs);
+    }
+    await this.workerExecutor.removePackage(pkgId, { graceMs: this.drainGraceMs });
+    if (removedRuntime) {
+      void removedRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
+    }
+    this.diagnostics.delete(pkgId);
+    this.diagnostics.delete(prev.packageRoot);
+  }
+
+  /** 清除待更新记录并解除对该代次的封禁（换代成功、失败或磁盘回到已加载版本时调用）。 */
+  private clearPendingUpdate(state: ManagedPackageState): void {
+    if (!state.pendingUpdate) return;
+    state.pendingUpdate = undefined;
+    this.leases?.resumeAcquisition(this.identityOf(state));
+  }
+
+  /**
+   * 唯一换代替换点：按需加载的未加载包只替换静态登记；已加载包先做租约保护再预检换代替换。
+   * 有有效或清理中租约时不换活跃代次，只记录待更新版本并同步封禁新增租约，待租约归零后由 onLeasesSettled 重试。
+   */
   private async activateAndSwapPackage(
     pkg: DiscoveredPackageDir,
     prev: ManagedPackageState | undefined
-  ): Promise<{ ok: true } | { ok: false; diagnostic: PackageDiagnostic }> {
+  ): Promise<ActivateResult> {
     // 按需加载：完整声明包在尚未首次加载（或首次登记）时不预检、不导入模块，只登记静态目录与懒加载解析器。
     // 已加载的包继续走预检换代替换，失败保留旧代次及诊断。
     if (this.lazyLoad && isFullyDeclaredPackage(pkg.projectConfig) && (!prev || prev.pendingLoad)) {
       return this.registerLazyPackage(pkg, prev);
     }
 
+    if (prev && this.leases) {
+      const identity = this.identityOf(prev);
+      if (this.heldLeases(this.leases.summary(), prev) > 0) {
+        // 同步封禁新增租约：旧会话可继续或关闭，待租约归零后再换代
+        this.leases.suspendAcquisition(identity, "package-update-pending");
+        prev.pendingUpdate = { version: pkg.version, manifestDigest: pkg.manifestDigest };
+        return { ok: false, deferred: true };
+      }
+      // 无租约：预检 await 之前同步封禁，杜绝预检期间新建租约
+      this.leases.suspendAcquisition(identity, "package-update");
+      const result = await this.swapLoadedGeneration(pkg, prev, identity);
+      if (!result.ok && "diagnostic" in result) {
+        // 失败时若仍是待更新包（磁盘版本尚未生效）保持封禁，不再接受新租约；否则解除封禁
+        if (prev.pendingUpdate) {
+          this.leases.suspendAcquisition(identity, "package-update-pending");
+        } else {
+          this.leases.resumeAcquisition(identity);
+        }
+      }
+      return result;
+    }
+
+    return this.swapLoadedGeneration(pkg, prev, prev ? this.identityOf(prev) : undefined);
+  }
+
+  /** 当前运行时身份（租约归属的包实例与代次）；运行时已注销时回退到登记快照。 */
+  private identityOf(state: ManagedPackageState): { packageInstanceId: string; generationId: string } {
+    const runtime = this.registry.getRuntime(state.packageId);
+    return {
+      packageInstanceId: runtime?.identity.instanceId || state.packageInstanceId || state.packageId,
+      generationId: runtime?.identity.generation || state.generationId,
+    };
+  }
+
+  /** 当前代次上仍有效的租约数（active 与 closing 都阻塞换代）。 */
+  private heldLeases(summary: LeaseSummaryView, state: ManagedPackageState): number {
+    const identity = this.identityOf(state);
+    const entry = summary.packages.find(
+      (item) => item.packageInstanceId === identity.packageInstanceId && item.generationId === identity.generationId
+    );
+    return entry ? entry.active + entry.closing : 0;
+  }
+
+  /** 预检新代次并原子替换；成功后撤销退役代次上残留的租约并解除封禁。 */
+  private async swapLoadedGeneration(
+    pkg: DiscoveredPackageDir,
+    prev: ManagedPackageState | undefined,
+    retiredIdentity: { packageInstanceId: string; generationId: string } | undefined
+  ): Promise<{ ok: true } | { ok: false; diagnostic: PackageDiagnostic }> {
     const generationId = `gen-${randomUUID().slice(0, 8)}`;
 
     let nextGeneration: WorkerGenerationRunner;
@@ -1307,11 +1504,20 @@ export class PackagesReloader {
     if (previousRuntime && previousRuntime !== nextRuntime) {
       void previousRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
     }
+    if (this.leases && retiredIdentity) {
+      // 兜底撤销退役代次上残留的租约（正常应为空），再解除对该代次的封禁
+      await this.leases.revoke(retiredIdentity, "generation-retired", this.drainGraceMs);
+      this.leases.resumeAcquisition(retiredIdentity);
+    }
 
     this.diagnostics.delete(pkg.packageId);
     this.diagnostics.delete(pkg.packageRoot);
 
-    return this.publishManagedPackage(pkg, prev, { generationId, pendingLoad: false });
+    return this.publishManagedPackage(pkg, prev, {
+      generationId,
+      pendingLoad: false,
+      workerGenerationId: nextGeneration.generationId,
+    });
   }
 
   /**
@@ -1390,7 +1596,7 @@ export class PackagesReloader {
     this.diagnostics.delete(pkg.packageId);
     this.diagnostics.delete(pkg.packageRoot);
 
-    return this.publishManagedPackage(pkg, prev, { generationId, pendingLoad: true });
+    return this.publishManagedPackage(pkg, prev, { generationId, pendingLoad: true, workerGenerationId: undefined });
   }
 
   /**
@@ -1399,7 +1605,7 @@ export class PackagesReloader {
   private publishManagedPackage(
     pkg: DiscoveredPackageDir,
     prev: ManagedPackageState | undefined,
-    identity: { generationId: string; pendingLoad: boolean }
+    identity: { generationId: string; pendingLoad: boolean; workerGenerationId?: string }
   ): { ok: true } {
     const actionsDir = pkg.projectConfig.actionsDir || "actions";
     const playbooksDir = pkg.projectConfig.playbooksDir || "playbooks";
@@ -1417,7 +1623,9 @@ export class PackagesReloader {
       packageId: pkg.packageId,
       packageRoot: pkg.packageRoot,
       realPath: pkg.realPath,
+      packageInstanceId: this.registry.getRuntime(pkg.packageId)?.identity.instanceId || pkg.packageId,
       generationId: identity.generationId,
+      workerGenerationId: identity.workerGenerationId,
       pendingLoad: identity.pendingLoad,
       projectConfig: pkg.projectConfig,
       version: pkg.version,
@@ -1491,7 +1699,7 @@ export class PackagesReloader {
         packageId,
         path: state.packageRoot,
         stage: "load",
-        code: (err as any)?.code || "PACKAGE_LOAD_FAILED",
+        code: (err as any)?.code || ACTION_LOAD_FAILED,
         message: (err as any)?.message || String(err),
         timestamp: this.clock.now().toISOString(),
       };
@@ -1532,8 +1740,9 @@ export class PackagesReloader {
     }
 
     this.workerExecutor.commitGeneration(nextGeneration, { drainGraceMs: this.drainGraceMs });
-    state.generationId = generationId;
+    // 登记身份代次保持不变：运行记录与受管进程归属沿用运行时身份，Worker 代次以 workerExecutor 为准
     state.pendingLoad = false;
+    state.workerGenerationId = nextGeneration.generationId;
     this.diagnostics.delete(packageId);
     this.diagnostics.delete(state.packageRoot);
     return nextGeneration;
@@ -1546,18 +1755,20 @@ export class PackagesReloader {
   private async acceptSharedExecution<T>(
     instanceId: string,
     request: SharedExecutionRequest,
-    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>,
+    hooks: SharedExecutionGateHooks
   ): Promise<T> {
     if (this.closed) {
       throw new ActionDockError(SERVICE_CLOSED, "PackagesReloader is closed", { phase: "control" });
     }
-    return this.enqueueOp(() => this.acceptSharedExecutionInternal(instanceId, request, dispatch));
+    return this.enqueueOp(() => this.acceptSharedExecutionInternal(instanceId, request, dispatch, hooks));
   }
 
   private async acceptSharedExecutionInternal<T>(
     instanceId: string,
     request: SharedExecutionRequest,
-    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>,
+    hooks: SharedExecutionGateHooks
   ): Promise<T> {
     const { target, packageId, actionId, signal } = request;
     if (target.instanceId !== instanceId) {
@@ -1612,20 +1823,43 @@ export class PackagesReloader {
     }
 
     if (state.version !== target.version || state.manifestDigest !== target.manifestDigest) {
-      const hint = "Publishing a source skill requires bumping the package version; for development run 'ad serve reload --package <package-id>' or use a dedicated development service with --reload dev.";
-      throw new ActionDockError(
-        ACTION_PACKAGE_VERSION_CONFLICT,
-        `Package '${packageId}' version ${target.version} (${target.manifestDigest}) does not match the loaded ${state.version} (${state.manifestDigest}); refusing to run a different implementation`,
-        {
-          phase: "control",
+      const pending = state.pendingUpdate;
+      // 待换代期间的严格例外：请求摘要恰为已记录的待更新版本、当前代次仍活跃且同源，并携带会话引用时，
+      // 由宿主对原代次做真实 lease/role/owner 前置校验，通过后才按已加载快照受理续用；执行阶段仍原子 beginUse。
+      // 无效会话、任意错误摘要、其他来源与非会话动作仍按版本冲突拒绝，sessionId 自述不能放行。
+      const continuesPendingSession =
+        pending !== undefined &&
+        !state.pendingLoad &&
+        request.sessionId !== undefined &&
+        target.version === pending.version &&
+        target.manifestDigest === pending.manifestDigest &&
+        hooks.validateSessionContinuation !== undefined;
+      if (continuesPendingSession) {
+        await hooks.validateSessionContinuation!({
+          sessionId: request.sessionId!,
           packageId,
           actionId,
-          requested: { version: target.version, manifestDigest: target.manifestDigest },
-          loaded: { version: state.version, manifestDigest: state.manifestDigest },
-        },
-        undefined,
-        hint
-      );
+          origin: request.origin,
+        });
+      } else {
+        const hint = pending
+          ? `Version ${pending.version} is waiting for the active sessions on the loaded generation to close. Retry after the sessions are released, or keep using the loaded version ${state.version}; do not replay side-effecting calls.`
+          : "Publishing a source skill requires bumping the package version; for development run 'ad serve reload --package <package-id>' or use a dedicated development service with --reload dev.";
+        throw new ActionDockError(
+        ACTION_PACKAGE_VERSION_CONFLICT,
+        `Package '${packageId}' version ${target.version} (${target.manifestDigest}) does not match the loaded ${state.version} (${state.manifestDigest}); refusing to run a different implementation`,
+          {
+            phase: "control",
+            packageId,
+            actionId,
+            requested: { version: target.version, manifestDigest: target.manifestDigest },
+            loaded: { version: state.version, manifestDigest: state.manifestDigest },
+            ...(pending ? { pendingUpdate: { version: pending.version, manifestDigest: pending.manifestDigest } } : {}),
+          },
+          undefined,
+          hint
+        );
+      }
     }
 
     // 动作必须在登记清单中存在：不存在的动作不得触发按包加载
@@ -1639,10 +1873,30 @@ export class PackagesReloader {
       );
     }
 
-    // 首次执行触发按包加载（依赖就绪检查 + 预检 + 发布代次），与受理在同一调度内完成
-    const generation = await this.loadPendingPackage(packageId, signal);
+    // 续用必须已有活动代次：尚未首次加载的包不可能持有有效会话，绝不为过期标识激活未知包
+    if (request.sessionId !== undefined && state.pendingLoad) {
+      throw new ActionDockError(
+        NOT_FOUND,
+        `Session reference for '${packageId}/${actionId}' does not match an active generation on this shared service`,
+        { phase: "control", packageId, actionId, reason: "generation-not-active" },
+        undefined,
+        "Open a new session with the action's open role; do not replay side-effecting calls automatically."
+      );
+    }
+
+    // 首次执行触发按包加载（依赖就绪检查 + 预检 + 发布代次），与受理在同一调度内完成；
+    // 受理后 dispatch 内解析到的运行时即当前登记运行时，其动作解析器绑定到刚发布的 Worker 代次
+    await this.loadPendingPackage(packageId, signal);
+    // 预检不可取消：准备期间客户端断开时在派发前拒绝，保证业务请求尚未提交
+    if (signal?.aborted) {
+      throw new ActionDockError(ACTION_CANCELLED, "Shared execution was cancelled before dispatch", {
+        phase: "control",
+        packageId,
+        actionId,
+      });
+    }
     return dispatch({
-      generationId: generation.generationId,
+      generationId: state.generationId,
       version: state.version,
       manifestDigest: state.manifestDigest,
     });
@@ -1703,11 +1957,8 @@ export class PackagesReloader {
         "Check 'ad doctor' for conflicting sources of this package ID."
       );
     }
-    const result = await this.activateAndSwapPackage(pkg, state);
-    if (!result.ok) {
-      // 刷新失败：已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝
-      return this.managed.get(packageId) ?? state;
-    }
+    // 刷新失败或因租约延期时已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝本次执行
+    await this.activateAndSwapPackage(pkg, state);
     return this.managed.get(packageId) ?? state;
   }
 
