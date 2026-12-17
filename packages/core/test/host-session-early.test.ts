@@ -3,6 +3,7 @@ import { afterEach, describe, it } from "node:test";
 import { defineAction, type RunOrigin } from "@actiondock/sdk";
 import { createActionDockHost, type ActionDockHost } from "../src/host";
 import type { HostSessionLeaseView } from "../src/host/types";
+import { startActionDockServer, type ActionDockServerInstance } from "../src/server";
 import { makeMemoryPackage } from "./helpers/runtime-fixtures";
 
 /**
@@ -146,6 +147,51 @@ describe("宿主会话早拒绝", () => {
     const closedRetired = await host.execution.run("pkg.sessions/close", {}, { sessionId: "lease-retired", origin: origin() });
     assert.equal(closedRetired.ok, true, JSON.stringify(closedRetired));
     assert.equal(runtime.identity.generation, host.grant("probe").owner.generationId, "只读校验不改变运行时代次");
+  });
+
+  it("REST 对缺少承载能力的已选宿主返回 424 CAPABILITY_UNAVAILABLE，业务不执行", async () => {
+    let executions = 0;
+    const ping = defineAction({
+      run: () => {
+        executions += 1;
+        return { ok: true };
+      },
+    });
+    const host = await createActionDockHost({
+      autoLoadCurrentProject: false,
+      inMemory: true,
+      persistentHost: true,
+      resolvePrincipal: principalOf,
+      packages: [
+        makeMemoryPackage({
+          id: "pkg.sessions",
+          manifestActions: { use: { entry: "", session: "use" } },
+          actions: { use: ping },
+        }),
+      ],
+    });
+    hosts.push(host);
+    const server: ActionDockServerInstance = await startActionDockServer({
+      service: host,
+      hostname: "127.0.0.1",
+      port: 0,
+      packageAllowlist: ["*"],
+      sessionLeases: true,
+    });
+    try {
+      const res = await fetch(`${server.url}/api/v2/actions/pkg.sessions/use/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: {}, sessionId: "lease-abc123" }),
+      });
+      assert.equal(res.status, 424);
+      const body = await res.json();
+      assert.equal(body.error.code, "CAPABILITY_UNAVAILABLE");
+      assert.equal(body.error.details.reason, "session-leases-unavailable");
+      assert.equal(executions, 0);
+    } finally {
+      await server.stop();
+    }
   });
 
   it("归属与代次一致的续用与 open 放行，并把服务派生的主体带入根调用上下文", async () => {

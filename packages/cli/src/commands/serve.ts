@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -967,19 +967,20 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         graceMs: autoIdle.graceMs,
         onIdleTimeout: async () => { await shutdown("idle", true); },
       });
-      // 视图策略在宿主装配前归一化：会话主体按已验证视图与真实令牌派生，
-      // 只产生稳定的不透明标识，不记录凭据，也不进入运行记录；匿名视图没有可区分身份
+      // 视图策略在宿主装配前归一化。会话主体按已鉴权视图映射为本次启动随机生成的不透明标识：
+      // 同视图的 HTTP 与 MCP 调用共用同一主体，不同视图隔离；标识不来自令牌（弱令牌不可离线猜测），
+      // 不记录凭据，实例重启后自然更换；没有有效令牌的匿名视图没有可区分身份
       const policyOptions = {
         token, enableManagement, enableMcp, views: viewsConfig,
         packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
       };
       const effectiveViews = normalizeServerViews(policyOptions);
-      const resolvePrincipal = (origin: RunOrigin): string | undefined => {
-        if (!origin.authenticated) return undefined;
-        const viewToken = effectiveViews.views.get(origin.viewName)?.policy.token;
-        if (!viewToken) return undefined;
-        return createHash("sha256").update(`${origin.viewName}\n${viewToken}`).digest("hex");
-      };
+      const viewPrincipals = new Map<string, string>();
+      for (const [viewName, view] of effectiveViews.views) {
+        if (view.policy.token) viewPrincipals.set(viewName, randomUUID());
+      }
+      const resolvePrincipal = (origin: RunOrigin): string | undefined =>
+        origin.authenticated ? viewPrincipals.get(origin.viewName) : undefined;
 
       const executionLimits = {
         maxExecutionTimeMs,
