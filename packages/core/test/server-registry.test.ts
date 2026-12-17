@@ -585,7 +585,7 @@ describe("ensureServerStartedWithLock startup decisions (shared mode)", () => {
         name: LOCAL_SHARED_SERVER_NAME,
         customHome: home,
         ...fast,
-      shared: true,
+        shared: true,
         startServer: async () => {
           await writeServerRecord(deadRecord(home), { customHome: home });
           return childRecord;
@@ -593,9 +593,37 @@ describe("ensureServerStartedWithLock startup decisions (shared mode)", () => {
       }),
       (err: ActionDockError) => err.code === STORAGE_BUSY && err.details.reason === "instance_mismatch"
     );
-    const survivor = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    let survivor = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
     assert.notEqual(survivor?.instanceId, "inst-child");
     assert.notEqual(survivor?.instanceId, undefined);
+
+    // 4. 变更后的记录指向非回环地址：不发送令牌、不覆盖、不启动
+    let fetchCalls = 0;
+    const countingFetch: typeof fetch = (input, init) => {
+      fetchCalls += 1;
+      return fetch(input, init);
+    };
+    await removeServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    const hijacked = { ...childRecord, instanceId: "inst-hijacked", url: "http://192.0.2.10:5177" };
+    await assert.rejects(
+      ensureServerStartedWithLock({
+        name: LOCAL_SHARED_SERVER_NAME,
+        customHome: home,
+        ...fast,
+        shared: true,
+        liveness: { fetchImpl: countingFetch },
+        startServer: async () => {
+          await writeServerRecord(hijacked, { customHome: home });
+          return childRecord;
+        },
+      }),
+      (err: ActionDockError) => err.code === STORAGE_BUSY && err.details.reason === "not_loopback"
+    );
+    assert.equal(fetchCalls, 0, "no request may be sent to a non-loopback record");
+    survivor = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal(survivor?.instanceId, "inst-hijacked");
+    assert.equal(survivor?.url, hijacked.url);
+    await removeServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
     assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
   });
 

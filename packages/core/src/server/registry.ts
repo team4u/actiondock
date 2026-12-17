@@ -870,14 +870,22 @@ async function confirmStartedRecord(
   } else if (current.record.instanceId === startedRecord.instanceId) {
     record = current.record;
   } else {
-    const live = await checkServerLiveness(current.record, options.liveness);
-    if (live.alive && current.record.reusable) {
+    // 先核对地址再决定是否发送该记录自带的令牌，与探测路径的口径一致
+    const address = parseLoopbackServerUrl(current.record);
+    const live = address.ok ? await checkServerLiveness(current.record, options.liveness) : undefined;
+    if (live?.alive && current.record.reusable) {
       return { record: live.record, reused: true, health: live.health };
     }
     throw new ActionDockError(
       STORAGE_BUSY,
-      `Registry record for server '${name}' changed to instance '${current.record.instanceId}' during startup; refusing to overwrite it with '${startedRecord.instanceId}'`,
-      { name, reason: "instance_mismatch", instanceId: current.record.instanceId, startedInstanceId: startedRecord.instanceId },
+      `Registry record for server '${name}' changed to instance '${current.record.instanceId}' during startup` +
+        `${address.ok ? "" : ` (points to ${address.detail})`}; refusing to overwrite it with '${startedRecord.instanceId}'`,
+      {
+        name,
+        reason: address.ok ? "instance_mismatch" : "not_loopback",
+        instanceId: current.record.instanceId,
+        startedInstanceId: startedRecord.instanceId,
+      },
       undefined,
       "Inspect the instance with 'ad serve ps'"
     );

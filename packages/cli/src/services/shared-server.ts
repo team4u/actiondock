@@ -17,6 +17,7 @@ import {
   type SharedServerProbe,
 } from "@actiondock/core/server";
 import { SERVICE_CLOSED, SERVICE_RESULT_UNKNOWN, UPSTREAM_UNAVAILABLE } from "@actiondock/core/upstream";
+import { CLI_VERSION } from "../commands/index";
 import { alignSharedServer, resolveCliEntrypoint } from "./server-restart";
 
 /**
@@ -169,6 +170,10 @@ function assertSharedExecutionCapability(
   }
   const version = typeof health.version === "string" ? health.version : "unknown";
   const label = `Shared server '${name}' (version ${version}) does not advertise shared execution capability`;
+  // 已是当前安装版本却缺能力：不是升级问题，通常是自定义数据目录或关闭了包换代
+  const hint = version === CLI_VERSION
+    ? `The instance runs the installed CLI but does not serve shared execution, usually because it was started with a custom data directory (ad mcp --data-dir) or '--reload off'. Stop it with 'ad serve stop ${name}' and let it start again with the default data directory.`
+    : `Upgrade the CLI and run 'ad serve restart ${name}', or stop the instance so it starts again with the installed version and the default data directory.`;
   if (request.requireSharedExecution) {
     throw new ActionDockError(
       PROTOCOL_UNSUPPORTED,
@@ -181,7 +186,7 @@ function assertSharedExecutionCapability(
         phase: "control",
       },
       undefined,
-      `Upgrade the CLI and run 'ad serve restart ${name}', or stop the instance so it starts again with the installed version`
+      hint
     );
   }
   request.onNotice?.(
