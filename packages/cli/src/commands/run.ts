@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   validateActionInputValue,
   mapInputValidationFailure,
@@ -7,9 +8,7 @@ import {
   ensureNoPendingTransactions,
   isAutoInstallAllowed,
 } from "@actiondock/core/project";
-import {
-  resolveTarget,
-} from "@actiondock/core/profile";
+import type { ResolvedTarget } from "@actiondock/core/profile";
 import {
   discoverReusableServer,
   LOCAL_SHARED_SERVER_NAME,
@@ -19,6 +18,7 @@ import { parseActionRef } from "@actiondock/core/graph";
 import {
   isUpstreamMcpPassthroughPayload,
   isUpstreamPackageId,
+  SERVICE_RESULT_UNKNOWN,
   UPSTREAM_NOT_FOUND,
   type ErrorCode,
   type UpstreamCallToolOptions,
@@ -28,6 +28,7 @@ import {
   type UpstreamMcpConnector,
 } from "@actiondock/core/upstream";
 import {
+  ACTION_CANCELLED,
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
   ActionDockError,
@@ -54,11 +55,50 @@ import {
   getEffectiveOptions,
   resolveInput,
   resolveLocalPackageRoot,
+  resolveTargetFromOptions,
   resolveTimeoutMs,
   resolveUpstreamPackageEntry,
   parseConfigOverrideAssignment,
   withService,
 } from "../utils";
+
+type ExecutionFailure = Extract<ExecutionResult, { ok: false }>;
+type RemoteRunTarget = Omit<ResolvedTarget, "type">;
+
+function quoteShellArgument(value: string): string {
+  return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+function withRemoteRunTracking(
+  result: ExecutionFailure,
+  requestId: string,
+  target: RemoteRunTarget
+): ExecutionFailure {
+  const { error } = result;
+  const rawDetails = error.details;
+  const details = rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
+    ? { ...rawDetails, requestId }
+    : { ...(rawDetails === undefined ? {} : { remoteDetails: rawDetails }), requestId };
+  if (error.code !== SERVICE_RESULT_UNKNOWN) {
+    return { ...result, error: { ...error, details } };
+  }
+
+  let targetArgs: string;
+  if (target.profileName) {
+    targetArgs = `--profile ${quoteShellArgument(target.profileName)}`;
+  } else {
+    const url = new URL(target.serverUrl!);
+    url.search = url.hash = url.username = url.password = "";
+    targetArgs = `--server ${quoteShellArgument(url.href)}`;
+  }
+  const transportArgs = [target.insecure && "--insecure", target.allowInsecureHttp && "--allow-insecure-http"]
+    .filter(Boolean).join(" ");
+  const watch = ["ad runs watch", targetArgs, transportArgs, `--request-id ${quoteShellArgument(requestId)}`]
+    .filter(Boolean).join(" ");
+  const auth = target.token ? " Use the same authentication settings." : "";
+  const hint = `Tip: Check the run on the same target with \`${watch}\`.${auth} Do not retry while the result is unknown.`;
+  return { ...result, error: { code: error.code, message: error.message, details: { ...details, hint } } };
+}
 
 /**
  * 构造前景 `ad run` 专用的智能外部 MCP 连接器：
@@ -94,10 +134,9 @@ function createSmartRunUpstreamConnector(options: {
           customHome: options.customHome,
         });
         if (shared.alive) {
-          const remote = await connectActionDock({
-            serverUrl: shared.record.url,
-            token: shared.record.token,
-          });
+          const target = { serverUrl: shared.record.url, token: shared.record.token };
+          const requestId = opts.requestId ?? randomUUID();
+          const remote = await connectActionDock(target);
           try {
             const res = await remote.execution.run(
               `${opts.packageId}/${opts.actionId}`,
@@ -105,22 +144,19 @@ function createSmartRunUpstreamConnector(options: {
               {
                 signal: opts.signal,
                 timeoutMs: opts.timeoutMs,
-                requestId: opts.requestId,
+                requestId,
               }
             );
             if (!res.ok) {
-              throw new ActionDockError(
-                res.error.code as ErrorCode,
-                res.error.message,
-                res.error.details
-              );
+              const { error } = withRemoteRunTracking(res, requestId, target);
+              throw new ActionDockError(error.code as ErrorCode, error.message, error.details);
             }
             if (isUpstreamMcpPassthroughPayload(res.data)) {
               return { content: res.data.content };
             }
             return { structuredContent: res.data };
           } finally {
-            await remote.close().catch(() => {});
+            await remote.close();
           }
         }
       }
@@ -415,15 +451,7 @@ function resolveExecutionTargetRef(
   context?: CliContext
 ): { resolvedTopologyType: "local" | "remote"; targetRef: string } {
   // 异步执行仅支持远端目标，本地模式直接拒绝
-  const resolvedTopology = resolveTarget(
-    {
-      profile: options.profile,
-      server: options.server,
-      token: options.token,
-      insecure: options.insecure,
-    },
-    context?.customHome
-  );
+  const resolvedTopology = resolveTargetFromOptions(options, context);
   if (resolvedTopology.type === "local" && options.async) {
     throw new ExecutionError(
       "Async execution requires a long-running ActionDock server.\nUse --profile, --server, or start 'ad serve'."
@@ -454,6 +482,7 @@ async function renderExecutionOutcome(args: {
   executionSignal: AbortSignal | undefined;
   timeoutMs: number | undefined;
   configOverrides: Record<string, JsonValue>;
+  remoteTarget?: RemoteRunTarget;
   isSigintCancellation: boolean;
 }): Promise<void> {
   const {
@@ -465,84 +494,74 @@ async function renderExecutionOutcome(args: {
     executionSignal,
     timeoutMs,
     configOverrides,
+    remoteTarget,
     isSigintCancellation,
   } = args;
   const isMachine = Boolean(options.json);
 
+  const requestId = options.requestId ?? (remoteTarget ? randomUUID() : undefined);
+  if (remoteTarget && !requestId?.trim()) {
+    throw new ArgumentError("The --request-id option requires a non-empty ID.");
+  }
+  const runOptions = { signal: executionSignal, timeoutMs, config: configOverrides, requestId };
+  let effectiveTextField: string | undefined = options.textField;
+  let result: ExecutionResult;
   if (options.async) {
-    const ticket = await service.execution.start(targetRef, input, {
-      signal: executionSignal,
-      timeoutMs,
-      config: configOverrides,
-      requestId: options.requestId,
-    });
-
-    if (isMachine) {
-      const asyncOutput = {
-        ok: ticket.status !== "failed",
-        runId: ticket.runId,
-        status: ticket.status,
-      };
-      writeStdout(JSON.stringify(asyncOutput, null, 2), context);
-    } else {
-      writeStderr(`[${ticket.status}] runId: ${ticket.runId}`, context);
-      writeStdout(ticket.runId, context);
-    }
-
-    if (ticket.status === "failed") {
-      if (context) {
-        context.exitCode = 1;
+    const ticket = await service.execution.start(targetRef, input, runOptions);
+    if (ticket.status !== "failed" && ticket.runId) {
+      if (isMachine) {
+        writeStdout(JSON.stringify({ ok: true, runId: ticket.runId, status: ticket.status }, null, 2), context);
+      } else {
+        writeStderr(`[${ticket.status}] runId: ${ticket.runId}`, context);
+        writeStdout(ticket.runId, context);
       }
       return;
     }
-    return;
-  }
 
-  let effectiveTextField: string | undefined = options.textField;
-
-  if (!isMachine && effectiveTextField === undefined) {
-    try {
-      const spec = await service.discovery.describeAction(targetRef);
-      effectiveTextField = resolveActionDefaultTextField(spec.annotations);
-    } catch (err: any) {
-      if (err?.code === ACTION_NOT_FOUND || err?.code === NOT_FOUND) {
-        // 若动作未找到，继续交由 execution.run 生成统一的执行与提示结果
-      } else {
-        throw err;
+    const failure = await ticket.result;
+    result = failure && !failure.ok ? failure : {
+      ok: false,
+      runId: "",
+      error: {
+        code: SERVICE_RESULT_UNKNOWN,
+        message: "Remote submission did not return a valid execution ticket",
+      },
+    };
+  } else {
+    if (!isMachine && effectiveTextField === undefined) {
+      try {
+        const spec = await service.discovery.describeAction(targetRef);
+        effectiveTextField = resolveActionDefaultTextField(spec.annotations);
+      } catch (err: any) {
+        if (err?.code !== ACTION_NOT_FOUND && err?.code !== NOT_FOUND) {
+          throw err;
+        }
       }
     }
+    result = await service.execution.run(targetRef, input, runOptions);
   }
 
-  const result = await service.execution.run(targetRef, input, {
-    signal: executionSignal,
-    timeoutMs,
-    config: configOverrides,
-    requestId: options.requestId,
-  });
-
-  if (
-    isSigintCancellation &&
-    (executionSignal?.aborted || (!result.ok && result.error?.code === "ACTION_CANCELLED"))
-  ) {
+  if (!result.ok) {
+    if (isSigintCancellation && (executionSignal?.aborted || result.error.code === ACTION_CANCELLED) &&
+        result.error.code !== SERVICE_RESULT_UNKNOWN) {
+      throw new SigintError();
+    }
+    if (remoteTarget && requestId) {
+      result = withRemoteRunTracking(result, requestId, remoteTarget);
+    }
+    if (context) {
+      context.exitCode = 1;
+    }
+  } else if (isSigintCancellation && executionSignal?.aborted) {
     throw new SigintError();
   }
 
   if (isMachine) {
-    if (!result.ok) {
-      const hint = resolveExecutionHint(targetRef, result.error);
-      const machineOutput = hint !== undefined ? { ...result, hint } : result;
-      writeStdout(JSON.stringify(machineOutput, null, 2), context);
-    } else {
-      writeStdout(JSON.stringify(result, null, 2), context);
-    }
+    const hint = result.ok ? undefined : resolveExecutionHint(targetRef, result.error);
+    const status = options.async ? { status: "failed" } : undefined;
+    writeStdout(JSON.stringify({ ...result, ...status, ...(hint === undefined ? {} : { hint }) }, null, 2), context);
   } else {
     renderRawExecutionResult(targetRef, result, context, { textField: effectiveTextField });
-  }
-
-  if (!result.ok) {
-    if (context) {
-      context.exitCode = 1;
-    }
   }
 }
 
@@ -616,10 +635,8 @@ export async function executeAction(
         customHome: context?.customHome,
       });
       if (shared.alive) {
-        const remoteService = await connectActionDock({
-          serverUrl: shared.record.url,
-          token: shared.record.token,
-        });
+        const remoteTarget = { serverUrl: shared.record.url, token: shared.record.token };
+        const remoteService = await connectActionDock(remoteTarget);
         try {
           await renderExecutionOutcome({
             service: remoteService,
@@ -630,6 +647,7 @@ export async function executeAction(
             executionSignal,
             timeoutMs,
             configOverrides,
+            remoteTarget,
             isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
           });
         } finally {
@@ -652,7 +670,7 @@ export async function executeAction(
       await withService(
         options,
         context,
-        async (service) => {
+        async (service, resolved) => {
           await renderExecutionOutcome({
             service,
             targetRef,
@@ -662,6 +680,7 @@ export async function executeAction(
             executionSignal,
             timeoutMs,
             configOverrides,
+            remoteTarget: resolved.type === "remote" ? resolved : undefined,
             isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
           });
         },
@@ -764,7 +783,7 @@ export function registerRunCommand(program: Command, context?: CliContext): void
 
   applyTargetOptions(cmd)
     .option("--timeout <duration>", "Execution timeout (e.g. 30s, 5m, 500ms)")
-    .option("--request-id <id>", "Idempotency request ID for deduplication")
+    .option("--request-id <id>", "Idempotency request ID for deduplication (generated by default for remote runs)")
     .option("--async", "Execute asynchronously in background (requires remote server or profile)")
     .option("--data-dir <path>", "Custom database directory")
     .option("--json", "Output as JSON")

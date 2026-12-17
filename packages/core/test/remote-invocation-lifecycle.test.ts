@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { RemoteInvocationExecutor } from "../src/invocation/remote";
 import { createInvocationContext } from "../src/invocation/types";
-import { ActionDockError, ACTION_CANCELLED, SERVICE_RESULT_UNKNOWN, TIMEOUT } from "../src/errors";
+import { ActionDockError, ACTION_CANCELLED, ACTION_TIMEOUT, NETWORK_ERROR, SERVICE_RESULT_UNKNOWN } from "../src/errors";
 import type { RemoteServiceOptions } from "../src/service/types";
 
 const ref = { packageId: "pricing", actionId: "quote" };
@@ -17,7 +17,7 @@ function fixture() {
   const service = {
     discovery: { describeAction: async () => ({ id: "quote" }) },
     execution: {
-      start: async (): Promise<any> => ({
+      start: async (..._args: any[]): Promise<any> => ({
         runId: "remote-run", status: "running",
         result: Promise.resolve({ ok: true, runId: "remote-run", data: {} }),
       }),
@@ -38,7 +38,7 @@ describe("远端调用生命周期边界", () => {
     service.execution.start = async () => ({
       runId: "remote-run", status: "running",
       result: Promise.resolve({
-        ok: false, runId: "remote-run", error: { code: TIMEOUT, message: "Waiting timed out" },
+        ok: false, runId: "remote-run", error: { code: SERVICE_RESULT_UNKNOWN, message: "Waiting timed out" },
       }),
     });
     try {
@@ -48,6 +48,47 @@ describe("远端调用生命周期边界", () => {
         assert.equal(error.details.remoteRunId, "remote-run");
         return true;
       });
+    } finally { await executor.close(); }
+  });
+
+  it("仅在提交结果未知时按 requestId 反查，保留确定失败与超时", async () => {
+    const { executor, target, context, service } = fixture();
+    let requestId: string | undefined;
+    let lookups = 0;
+    service.runs.list = async (query?: { requestIds?: string[] }) => {
+      lookups += 1;
+      assert.ok(requestId);
+      assert.deepEqual(query?.requestIds, [requestId]);
+      return [];
+    };
+    try {
+      for (const code of [NETWORK_ERROR, ACTION_TIMEOUT, SERVICE_RESULT_UNKNOWN]) {
+        service.execution.start = async (...args: any[]) => {
+          requestId = args[2]?.requestId;
+          return {
+            runId: "", status: "failed",
+            result: Promise.resolve({ ok: false, runId: "", error: { code, message: "Remote error" } }),
+          };
+        };
+        await assert.rejects(executor.invoke(target, ref, {}, context, metadata), (error: any) => {
+          assert.equal(error.code, code);
+          assert.equal(error.details.resultUnknown, code === SERVICE_RESULT_UNKNOWN);
+          return true;
+        });
+      }
+      service.execution.start = async () => ({
+        runId: "confirmed-run", status: "failed",
+        result: Promise.resolve({
+          ok: false, runId: "confirmed-run", error: { code: SERVICE_RESULT_UNKNOWN, message: "Downstream result unknown" },
+        }),
+      });
+      await assert.rejects(executor.invoke(target, ref, {}, context, metadata), (error: any) => {
+        assert.equal(error.code, SERVICE_RESULT_UNKNOWN);
+        assert.equal(error.details.remoteRunId, "confirmed-run");
+        assert.equal(error.details.resultUnknown, true);
+        return true;
+      });
+      assert.equal(lookups, 1);
     } finally { await executor.close(); }
   });
 

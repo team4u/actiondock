@@ -36,6 +36,7 @@ import {
   deleteRemoteConfig,
   deleteRemoteStateKey,
   executeRemoteAction,
+  type RemoteExecutionResult,
   fetchRemoteActionShow,
   fetchRemoteActions,
   fetchRemoteConfig,
@@ -79,7 +80,6 @@ export interface RemoteServiceCore {
   readonly serverUrl: string;
   readonly token?: string;
   readonly timeoutMs?: number;
-  readonly baseTimeoutMs: number;
   /** 统一传输选项单一事实源：全部远端调用共享同一组传输参数展开 */
   readonly transportOptions: () => {
     allowInsecureHttp?: boolean;
@@ -91,7 +91,8 @@ export interface RemoteServiceCore {
   waitForRunCompletion(
     runId: string,
     signal?: AbortSignal,
-    timeoutMs?: number
+    timeoutMs?: number,
+    requestId?: string
   ): Promise<ExecutionResult>;
   /** 运行记录读取桥接（构造器回填）：取消终态反查复用。 */
   getRun?(runId: string): Promise<RunRecord | undefined>;
@@ -235,7 +236,7 @@ export function createRemoteExecution(self: RemoteServiceCore): ExecutionPort {
     input: unknown,
     opts: RunOptions | undefined,
     asyncMode: boolean
-  ): Promise<ExecutionResult> => {
+  ): Promise<RemoteExecutionResult<JsonValue>> => {
     self.assertNotClosed();
     return executeRemoteAction(
       self.serverUrl,
@@ -264,12 +265,15 @@ export function createRemoteExecution(self: RemoteServiceCore): ExecutionPort {
         return { runId: res.runId, status: "failed", result: Promise.resolve(res) };
       }
 
-      const runId = (res as any).runId || (res.data as any)?.runId;
-      const status = (res as any).status || (res.data as any)?.status || "running";
+      const { runId } = res;
+      const { signal, timeoutMs, requestId } = opts ?? {};
+      let result: Promise<ExecutionResult> | undefined;
       return {
         runId,
-        status,
-        result: self.waitForRunCompletion(runId, opts?.signal, opts?.timeoutMs),
+        status: res.status ?? "running",
+        get result() {
+          return result ??= self.waitForRunCompletion(runId, signal, timeoutMs, requestId);
+        },
       };
     },
   };

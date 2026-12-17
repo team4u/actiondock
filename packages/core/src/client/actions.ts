@@ -1,13 +1,13 @@
-import { randomUUID } from "node:crypto";
-import type { ExecutionResult } from "@actiondock/sdk";
-import { ACTION_CANCELLED, ACTION_TIMEOUT, NETWORK_ERROR } from "../errors";
+import type { ExecutionResult, JsonValue, RunStatus } from "@actiondock/sdk";
+import { ACTION_CANCELLED, INVALID_ARGUMENT, NETWORK_ERROR, REMOTE_REQUEST_FAILED, SERVICE_RESULT_UNKNOWN, UNAUTHORIZED } from "../errors";
+import { sanitizeStringWithToken, sanitizeUrlForLog } from "../security/sanitize";
+import { isTerminalRunStatus } from "../storage/types";
 import {
   applyTransportOptions,
   assertSecureTransport,
   buildHeaders,
   buildQueryString,
   fetchRemoteJson,
-  fetchRemoteRoute,
   normalizeServerUrl,
   type RemoteClientRequestOptions,
 } from "./transport";
@@ -38,8 +38,43 @@ export interface RemoteExecuteOptions extends RemoteClientRequestOptions {
  * 远端 Action 执行结果信封对象。
  */
 export type RemoteExecutionResult<T = unknown> = ExecutionResult<T> & {
-  status?: string;
+  status?: RunStatus;
 };
+
+type RemoteExecutionFailure = Extract<RemoteExecutionResult, { ok: false }>;
+
+function isRunId(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isExecutionError(error: any): error is RemoteExecutionFailure["error"] {
+  return typeof error?.code === "string" && error.code.length > 0 && typeof error.message === "string";
+}
+
+// SSE 终态与同步响应共用校验，避免把残缺事件或其它运行的事件当作结果。
+export function isRemoteTerminalResult<T = JsonValue>(data: any, runId?: string): data is ExecutionResult<T> {
+  return isRunId(data?.runId) && (runId === undefined || data.runId === runId) && (
+    (data.ok === true && Object.hasOwn(data, "data")) ||
+    (data.ok === false && isExecutionError(data.error))
+  );
+}
+
+const PRE_DISPATCH_CONNECTION_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "CERT_HAS_EXPIRED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
+function isConnectionFailure(cause: any): boolean {
+  if (cause instanceof AggregateError) {
+    return cause.errors.length > 0 && cause.errors.every(isConnectionFailure);
+  }
+  return cause?.syscall === "connect" || cause?.syscall === "getaddrinfo" ||
+    PRE_DISPATCH_CONNECTION_CODES.has(cause?.code);
+}
 
 /**
  * 执行远端 Action：支持幂等标识、异步触发、外部取消信号与本地超时守卫组合。
@@ -101,118 +136,122 @@ export async function executeRemoteAction<T = unknown>(
     executionPayload.requestId = requestId;
   }
 
-  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-  let localTimedOut = false;
+  const failed = (code: string, message: string, details?: unknown): RemoteExecutionFailure => ({
+    ok: false,
+    runId: "",
+    error: { code, message, ...(details === undefined ? {} : { details }) },
+  });
+  const unknown = (message: string, details?: Record<string, unknown>) => failed(
+    SERVICE_RESULT_UNKNOWN,
+    message,
+    { requestId, resultUnknown: true, ...details }
+  );
+  const cancelled = () => failed(ACTION_CANCELLED, "Action execution was cancelled before dispatch");
+  if (signal?.aborted) {
+    return cancelled();
+  }
 
+  let request: Request;
+  const controller = new AbortController();
+  const transport: RequestInit & { dispatcher?: unknown } = {};
+  const describeError = (err: unknown) => sanitizeStringWithToken(
+    err instanceof Error ? err.message : String(err), token
+  );
   try {
-    const headers: Record<string, string> = {
-      ...buildHeaders(token),
-      "Content-Type": "application/json",
-    };
+    const headers = buildHeaders(token);
+    headers["Content-Type"] = "application/json";
     if (requestId) {
       headers["Idempotency-Key"] = requestId;
       headers["x-request-id"] = requestId;
     }
-
-    const reqBody = JSON.stringify({
-      input,
-      config: configOverrides,
-      execution: Object.keys(executionPayload).length > 0 ? executionPayload : undefined,
-    });
-
-    const controller = new AbortController();
-    const onExternalAbort = () => controller.abort(signal?.reason);
-    if (signal) {
-      if (signal.aborted) {
-        controller.abort(signal.reason);
-      } else {
-        signal.addEventListener("abort", onExternalAbort, { once: true });
+    request = new Request(
+      `${normalizeServerUrl(serverUrl)}/api/v2/actions/${encodeURIComponent(actionId)}/run`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          input,
+          config: configOverrides,
+          execution: Object.keys(executionPayload).length > 0 ? executionPayload : undefined,
+        }),
+        signal: controller.signal,
+        // 自动跟随 307/308 会再次提交 POST。
+        redirect: "manual",
       }
-    }
-    if (typeof timeoutMs === "number" && timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => {
+    );
+    applyTransportOptions(transport, { dispatcher, insecure });
+  } catch (err) {
+    return failed(INVALID_ARGUMENT, `Unable to prepare remote execution request: ${describeError(err)}`);
+  }
+  if (signal?.aborted) {
+    return cancelled();
+  }
+
+  const onExternalAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
+  let localTimedOut = false;
+  const timeoutTimer = typeof timeoutMs === "number" && timeoutMs > 0 && Number.isFinite(timeoutMs)
+    ? setTimeout(() => {
         localTimedOut = true;
         controller.abort();
-      }, timeoutMs);
+      }, timeoutMs)
+    : undefined;
+  let response: Response | undefined;
+  try {
+    response = await fetch(request, transport);
+    const data = await response.json();
+    if (data?.ok === false && isExecutionError(data.error)) {
+      const error = typeof data.hint === "string" && data.error.hint === undefined
+        ? { ...data.error, hint: data.hint }
+        : data.error;
+      return { ...data, error, runId: isRunId(data.runId) ? data.runId : "" };
     }
-
-    const fetchInit: RequestInit & { dispatcher?: any } = {
-      method: "POST",
-      headers,
-      body: reqBody,
-      signal: controller.signal,
-    };
-    applyTransportOptions(fetchInit, { dispatcher, insecure });
-
-    let res: Response;
-    try {
-      res = await fetchRemoteRoute(
-        normalizeServerUrl(serverUrl),
-        `/api/v2/actions/${encodeURIComponent(actionId)}/run`,
-        fetchInit
-      );
-    } finally {
-      if (timeoutTimer !== undefined) {
-        clearTimeout(timeoutTimer);
-      }
-      if (signal) {
-        signal.removeEventListener("abort", onExternalAbort);
+    if (response.ok && data?.ok === true) {
+      if (isAsync) {
+        const runId = data.runId ?? data.data?.runId;
+        const status = data.status ?? data.data?.status ?? (response.status === 202 ? "running" : undefined);
+        if (isRunId(runId) && typeof status === "string" && status !== "failed" &&
+            (status === "running" || isTerminalRunStatus(status))) {
+          return { ...data, runId, status };
+        }
+      } else if (response.status !== 202 && isRemoteTerminalResult<T>(data)) {
+        return data;
       }
     }
-
-    const data = (await res.json().catch(() => null)) as any;
-
-    if (data && typeof data === "object" && typeof data.ok === "boolean") {
-      return data;
+    if (isHttpRejection(response)) {
+      return failed(httpRejectionCode(response), `Remote server HTTP ${response.status}: ${response.statusText}`, data);
     }
-
-    if (!res.ok) {
-      return {
-        ok: false,
-        runId: "",
-        error: {
-          code: res.status === 401 ? "UNAUTHORIZED" : "REMOTE_EXECUTION_FAILED",
-          message: `Remote server HTTP ${res.status}: ${res.statusText}`,
-          details: data,
-        },
-      };
+    return unknown(`Remote execution response did not confirm the result (HTTP ${response.status})`);
+  } catch (err) {
+    const cause = err instanceof Error ? err.cause : undefined;
+    if (!response && !controller.signal.aborted && isConnectionFailure(cause)) {
+      const target = sanitizeUrlForLog(normalizeServerUrl(serverUrl), { queryStrategy: "drop-search" });
+      const reason = cause instanceof AggregateError ? cause.errors.map(describeError).join(", ") : describeError(cause);
+      return failed(NETWORK_ERROR, `Failed to connect to remote ActionDock server at ${target}: ${reason}`);
     }
-
-    return {
-      ok: true,
-      runId: randomUUID(),
-      data,
-    };
-  } catch (err: any) {
-    if (localTimedOut) {
-      return {
-        ok: false,
-        runId: "",
-        error: {
-          code: ACTION_TIMEOUT,
-          message: `Remote execution exceeded local timeout of ${timeoutMs}ms`,
-        },
-      };
+    if (response && isHttpRejection(response)) {
+      return failed(httpRejectionCode(response), `Remote server HTTP ${response.status}: ${response.statusText}`);
     }
-    if (err.name === "AbortError" || signal?.aborted) {
-      return {
-        ok: false,
-        runId: "",
-        error: {
-          code: ACTION_CANCELLED,
-          message: "Action execution was cancelled",
-        },
-      };
-    }
-    return {
-      ok: false,
-      runId: "",
-      error: {
-        code: NETWORK_ERROR,
-        message: `Failed to connect to remote ActionDock server at ${serverUrl}: ${err.message}`,
-      },
-    };
+    const message = localTimedOut
+      ? `Timed out waiting for the remote execution response after ${timeoutMs}ms`
+      : signal?.aborted
+        ? "Stopped waiting for the remote execution response after dispatch"
+        : "Failed to receive a valid remote execution response";
+    const reason = err instanceof SyntaxError ? "Response body is not valid JSON" : describeError(err);
+    return unknown(message, { reason });
+  } finally {
+    clearTimeout(timeoutTimer);
+    signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+// 408 可能来自代理的等待超时，缺少执行信封时无法确认结果。
+function isHttpRejection(response: Response): boolean {
+  return response.status >= 400 && response.status < 500 && response.status !== 408;
+}
+
+function httpRejectionCode(response: Response): string {
+  return response.status === 401 ? UNAUTHORIZED : REMOTE_REQUEST_FAILED;
 }
 
 /**
