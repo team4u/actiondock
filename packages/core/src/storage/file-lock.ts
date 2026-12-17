@@ -57,6 +57,11 @@ export interface FileLockOptions {
   createLockError?: (message: string) => Error;
   assertHolderReclaimable?: (metadata: FileLockMetadata) => void;
   clock?: Clock;
+  /**
+   * 取消信号（仅异步获取）：等待期间中止时以 `signal.reason` 拒绝并停止重试，
+   * 已持有者不受影响；中止恰逢获取成功时由调用方释放。
+   */
+  signal?: AbortSignal;
 }
 
 export interface FileLockHandle {
@@ -610,6 +615,8 @@ function* acquireLockMachine(
 
     if (!acquired) {
       if (isAsync) {
+        // 等待者取消后不再安排下一次重试休眠，避免遗留计时器拖住进程退出
+        options?.signal?.throwIfAborted();
         if (clock.monotonic() >= deadline) {
           if (options?.createLockError) {
             throw options.createLockError(`Failed to acquire lock '${lockPath}' within ${acquireTimeoutMs}ms`);

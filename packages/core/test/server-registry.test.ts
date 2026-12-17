@@ -37,6 +37,7 @@ import {
   type SharedServerProbe,
 } from "../src/server/registry";
 import { readSharedExecutionCapability } from "../src/service/shared-target";
+import type { Clock } from "../src/storage/clock";
 
 const tempDirs: string[] = [];
 const activeServers: Server[] = [];
@@ -710,6 +711,43 @@ describe("ensureServerStartedWithLock startup decisions (shared mode)", () => {
     assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
     const again = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home, acquireTimeoutMs: 1_000 });
     await again.release();
+  });
+
+  it("stops retrying the lock acquisition once the waiting caller is cancelled", async () => {
+    const home = makeTempDir("ad-srv-cancel-retry-");
+    const holder = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    let sleeps = 0;
+    const clock: Clock = {
+      now: () => new Date(),
+      monotonic: () => Date.now(),
+      sleep: async (ms: number) => {
+        sleeps += 1;
+        await new Promise((r) => setTimeout(r, ms));
+      },
+    };
+    const controller = new AbortController();
+    const pending = ensureServerStartedWithLock({
+      name: LOCAL_SHARED_SERVER_NAME,
+      customHome: home,
+      shared: true,
+      acquireTimeoutMs: 10_000,
+      retryDelayMs: 5,
+      clock,
+      signal: controller.signal,
+      startServer: async () => {
+        throw new Error("must not start");
+      },
+    });
+    setTimeout(() => controller.abort(), 60);
+    const cancelAt = Date.now();
+    await assert.rejects(pending, (err: Error) => err.name === "AbortError");
+    assert.ok(Date.now() - cancelAt < 400, "cancelled waiter must return promptly");
+    const sleepsAtAbort = sleeps;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(sleeps - sleepsAtAbort <= 1, `acquisition must stop retrying after cancellation (sleeps=${sleeps - sleepsAtAbort})`);
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), true, "holder lock must survive");
+    await holder.release();
+    assert.equal(existsSync(resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home)), false);
   });
 
   it("rejects a startServer result for a different instance name", async () => {
