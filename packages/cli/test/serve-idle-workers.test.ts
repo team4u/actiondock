@@ -93,13 +93,19 @@ export default { async run() {
         assert.equal(details.reason, "session-reference-required");
         assert.equal(details.sessionRole, role);
       }
-      const res = await fetch(`${serve.url}/views/guest/api/v2/packages/${packageId}/actions/open/run`, {
+      const openPath = `/api/v2/packages/${packageId}/actions/open/run`;
+      const request = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sharedTarget: oldTarget }),
-      });
-      const rejected = await res.json();
-      assert.equal(res.status, 403, JSON.stringify(rejected));
+      };
+      const unauthenticated = await fetch(`${serve.url}${openPath}`, request);
+      assert.equal(unauthenticated.status, 401);
+      assert.equal((await unauthenticated.json()).error.code, "UNAUTHORIZED");
+
+      const anonymous = await fetch(`${serve.url}/views/guest${openPath}`, request);
+      const rejected = await anonymous.json();
+      assert.equal(anonymous.status, 403, JSON.stringify(rejected));
       assert.equal(rejected.error.details.reason, "principal-unavailable");
     };
     await rejectInvalidSessions();
