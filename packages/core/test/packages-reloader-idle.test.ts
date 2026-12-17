@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { WorkerPackageExecutor } from "../src/execution/worker-executor";
@@ -72,7 +72,7 @@ async function setup(t: TestContext) {
   });
   const gate = reloader.createSharedExecutionGate(instanceId);
   return {
-    host, reloader, imported, executed, pkgId, target, workerExecutor,
+    host, reloader, imported, executed, pkgId, target, workerExecutor, packageRoot,
     advance: (ms: number) => { now += ms; },
     prepare: (active: boolean) => { preparing = active; },
     setLeases: (leases: LeaseSummaryView["packages"]) => { heldLeases = leases; },
@@ -177,4 +177,24 @@ it("首次装载的准备期间清单变化，刷新静态登记并拒绝旧请�
   assert.equal((await env.host.discovery.describeAction(`${env.pkgId}/run`)).description, "two");
   assert.ok((await env.runShared()).ok);
   assert.equal(readFileSync(env.executed, "utf8"), "two\n");
+});
+
+
+it("准备期间登记路径被重指向时拒绝加载原请求，即使清单摘要未变", async (t) => {
+  const env = await setup(t);
+  const ready = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  env.setReadiness(async () => { ready.resolve(); await release.promise; });
+  const submitted = env.runShared();
+  await ready.promise;
+  try {
+    const movedRoot = `${env.packageRoot}-moved`;
+    renameSync(env.packageRoot, movedRoot);
+    symlinkSync(movedRoot, env.packageRoot, "junction");
+  } finally {
+    release.resolve();
+  }
+  await assert.rejects(submitted, { code: "PACKAGE_ID_CONFLICT" });
+  assert.equal(existsSync(env.imported), false);
+  assert.equal(existsSync(env.executed), false);
 });

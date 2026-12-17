@@ -485,14 +485,12 @@ export class WorkerGenerationRunner {
    * 返回是否处于已回收状态；忙碌、排水、已终止或缺少守卫时返回 false 且不改变任何状态。
    */
   async hibernate(): Promise<boolean> {
+    if (this.terminated || this.draining || this.wakePromise) return false;
     if (this.hibernated) {
       return true;
     }
     if (
-      this.terminated ||
-      this.draining ||
       this.hibernating ||
-      this.wakePromise ||
       this.worker === undefined ||
       this.activeCalls.size > 0 ||
       this.pendingPreflights.size > 0 ||

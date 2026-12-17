@@ -1211,6 +1211,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         if (sharedExecutionEnabled && reloader) {
           // 待换代期间的续用例外由宿主按真实主体与角色做前置校验，gate 不因 sessionId 自述放行
           const gate = reloader.createSharedExecutionGate(instanceId, {
+            validateSessionBeforeLoad: (args) => (hostInstance as DefaultActionDockHost).validateSessionBeforeLoad(args),
             validateSessionContinuation: (args) => hostInstance!.validateSessionContinuation(args),
           });
           sharedExecution = {
