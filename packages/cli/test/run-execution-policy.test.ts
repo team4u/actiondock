@@ -339,11 +339,13 @@ it("显式 --shared 优先于清单策略，-P 路径提示只接受已登记包
   assert.equal(sharedPosts(instance).length, 1);
 });
 
-it("同版本实例缺少能力时的提示与 CLI 版本一致地指向升级安装", async (t) => {
+it("同版本实例缺少能力时的提示沿用统一入口：停启到默认数据目录而非重启原实例", async (t) => {
   const { workspace } = await fixture(t, {
     health: { ok: true, version: CLI_VERSION, instanceId: FAKE_SHARED_INSTANCE_ID, capabilities: { rest: true } },
   });
   const proc = await workspace.runInproc(["run", "demo.policy/must", "--json"], { cwd: workspace.home });
   assert.equal(proc.exitCode, 1);
-  assert.match(JSON.parse(proc.stdout.toString("utf8")).hint, /Upgrade ActionDock/);
+  const hint = JSON.parse(proc.stdout.toString("utf8")).hint;
+  assert.match(hint, /ad serve stop local-shared/);
+  assert.match(hint, /default data directory/);
 });

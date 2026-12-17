@@ -18,7 +18,6 @@ import {
   type SharedExecutionTarget,
 } from "@actiondock/core/server";
 import { isUpstreamPackageId, type ErrorCode } from "@actiondock/core/upstream";
-import { CLI_VERSION } from "../commands/index";
 import {
   resolveSharedServer,
   type SharedServerConnection,
@@ -88,18 +87,8 @@ export async function resolveSharedRunTarget(args: {
       onNotice: args.onNotice,
     });
   } catch (err) {
-    const failure = err as { code?: string; details?: { reason?: string; version?: unknown }; hint?: string };
+    const failure = err as { details?: { reason?: string } };
     const reason = failure?.details?.reason;
-    // 实例已是当前安装版本仍缺能力：重启无济于事，只能升级安装；旧版本实例才引导切换
-    if (failure?.code === PROTOCOL_UNSUPPORTED && reason === "capability_missing" && failure.details?.version === CLI_VERSION) {
-      throw new ActionDockError(
-        PROTOCOL_UNSUPPORTED,
-        (err as ActionDockError).message,
-        (err as ActionDockError).details,
-        undefined,
-        "The installed CLI does not publish shared execution for its shared service. Upgrade ActionDock."
-      );
-    }
     if (args.mode === "connect" && (reason === "absent" || reason === "dead")) {
       const original = err as ActionDockError;
       throw new ActionDockError(
@@ -125,16 +114,13 @@ export function assertSharedExecutionCapability(connection: SharedServerConnecti
     return;
   }
   const version = typeof health.version === "string" ? health.version : "unknown version";
-  // 实例已是当前安装版本仍缺能力：重启无济于事，只能升级安装；旧版本实例才引导切换
-  const hint = version === CLI_VERSION
-    ? "The installed CLI does not publish shared execution for its shared service. Upgrade ActionDock."
-    : `Upgrade ActionDock and switch the instance with 'ad serve restart ${record.name}', or stop it and start it again with the installed CLI.`;
+  // 统一入口已处理能力缺失的指引；这里只剩未知等级，按原运行配置停启到默认数据目录或升级后切换
   throw new ActionDockError(
     PROTOCOL_UNSUPPORTED,
     `Shared instance '${record.name}' (${version}) does not support verified shared execution (capabilities.sharedExecution must be ${SHARED_EXECUTION_CAPABILITY}, received ${level ?? "none"}). No action was submitted.`,
-    controlDetails({ name: record.name, instanceId: record.instanceId, reason: "capability_missing" }),
+    controlDetails({ name: record.name, instanceId: record.instanceId, reason: "capability_unsupported" }),
     undefined,
-    hint
+    `Upgrade ActionDock and switch the instance with 'ad serve restart ${record.name}', or stop it with 'ad serve stop ${record.name}' and let it start again with the installed CLI and the default data directory.`
   );
 }
 

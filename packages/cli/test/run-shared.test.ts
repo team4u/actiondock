@@ -214,15 +214,17 @@ it("共享实例缺少或使用未知 sharedExecution 能力等级时在业务�
   }
 });
 
-it("与当前安装同版本的实例缺少能力时提示升级安装而非重启", async (t) => {
+it("与当前安装同版本的实例缺少能力时按原配置停启到默认数据目录，而非重启原实例", async (t) => {
   const { workspace, instance } = await fixture(t, {
     health: { ok: true, version: CLI_VERSION, instanceId: INSTANCE_ID, capabilities: { rest: true, mcp: true } },
   });
   const proc = await workspace.runInproc(["run", "csv.tools/convert", "--shared", "--json"]);
   assert.equal(proc.exitCode, 1);
   assert.equal(errorOf(proc).code, "PROTOCOL_UNSUPPORTED");
-  assert.match(stdoutJson(proc).hint, /Upgrade ActionDock/);
-  assert.doesNotMatch(stdoutJson(proc).hint, /ad serve restart/);
+  const hint = stdoutJson(proc).hint;
+  assert.match(hint, /ad serve stop local-shared/);
+  assert.match(hint, /default data directory/);
+  assert.doesNotMatch(hint, /ad serve restart/);
   assert.equal(postCount(instance), 0);
 });
 
