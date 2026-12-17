@@ -9,9 +9,11 @@ export * from "./http-server";
 export * from "./registry";
 export {
   SHARED_EXECUTION_CAPABILITY,
+  SHARED_EXECUTION_CAPABILITY_KEY,
   buildSharedExecutionTarget,
   computeSourceDigest,
   parseSharedExecutionTarget,
+  readSharedExecutionCapability,
   resolveManifestVersion,
 } from "../service/shared-target";
 export type { SharedExecutionTarget } from "../service/types";

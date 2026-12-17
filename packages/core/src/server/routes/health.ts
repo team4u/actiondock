@@ -1,6 +1,6 @@
 import { ACTIONDOCK_VERSION } from "../../version";
 import { SERVICE_CLOSED, SERVICE_ERROR, UNAUTHORIZED } from "../../errors";
-import { SHARED_EXECUTION_CAPABILITY } from "../../service/shared-target";
+import { SHARED_EXECUTION_CAPABILITY, SHARED_EXECUTION_CAPABILITY_KEY } from "../../service/shared-target";
 import { verifyBearerToken } from "../security";
 import { type RouteContext, jsonResponse } from "./common";
 
@@ -55,7 +55,7 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
     capabilities: {
       rest: !options.mcpOnly,
       mcp: ctx.mcpAvailable === true,
-      ...(options.sharedExecution ? { sharedExecution: SHARED_EXECUTION_CAPABILITY } : {}),
+      ...(options.sharedExecution ? { [SHARED_EXECUTION_CAPABILITY_KEY]: SHARED_EXECUTION_CAPABILITY } : {}),
     },
   };
 

@@ -13,6 +13,9 @@ import { computeDigest, computeManifestDigest } from "../project/digest";
 import { assertValidPackageId } from "../utils";
 import type { SharedExecutionTarget } from "./types";
 
+/** `/health` 响应中共享执行能力等级的键名。 */
+export const SHARED_EXECUTION_CAPABILITY_KEY = "sharedExecution";
+
 /**
  * 共享执行能力标记首版值。
  * 仅在支持完整目标校验、使用默认数据目录的回环本机共享服务上发布。
@@ -43,6 +46,17 @@ export function resolveManifestVersion(manifest: { version?: string }): string {
  */
 export function computeSourceDigest(realPath: string): string {
   return computeDigest({ realPath });
+}
+
+/**
+ * 读取健康体中的共享执行能力等级。
+ * 协议首版只支持精确值 1：缺失、类型不符或未知未来等级一律返回 undefined，
+ * 消费方必须在发送业务请求前据此拒绝，不得按大小推断协议支持。
+ */
+export function readSharedExecutionCapability(health: unknown): number | undefined {
+  if (!isPlainObject(health) || !isPlainObject(health.capabilities)) return undefined;
+  const level = health.capabilities[SHARED_EXECUTION_CAPABILITY_KEY];
+  return level === SHARED_EXECUTION_CAPABILITY ? SHARED_EXECUTION_CAPABILITY : undefined;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

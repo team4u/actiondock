@@ -12,6 +12,7 @@ import {
   computeSourceDigest,
   discoverReusableServer,
   LOCAL_SHARED_SERVER_NAME,
+  readSharedExecutionCapability,
   SHARED_EXECUTION_CAPABILITY,
 } from "@actiondock/core/server";
 
@@ -137,7 +138,7 @@ describe("ad serve --shared 共享执行：能力标记、按包加载与目标�
     assert.equal(record.instanceId.length > 0, true);
 
     const health = await (await fetch(`${record.url}/health`, { headers: { Authorization: `Bearer ${record.token}` } })).json();
-    assert.equal(health.capabilities.sharedExecution, SHARED_EXECUTION_CAPABILITY);
+    assert.equal(readSharedExecutionCapability(health), SHARED_EXECUTION_CAPABILITY);
 
     const status = JSON.parse(
       (await runCli(["serve", "status", "--json"], { cwd: root, customHome: home })).stdout.toString()
@@ -233,7 +234,7 @@ describe("ad serve --shared 共享执行：能力标记、按包加载与目标�
     const serve = spawnServe(["--shared", "--auto-idle", "--data-dir", dataDir], { cwd: root, customHome: home });
     const record = await waitForSharedAlive(home);
     const health = await (await fetch(`${record.url}/health`, { headers: { Authorization: `Bearer ${record.token}` } })).json();
-    assert.equal("sharedExecution" in health.capabilities, false);
+    assert.equal(readSharedExecutionCapability(health), undefined);
 
     const service = await connectActionDock(record.url, { token: record.token });
     try {

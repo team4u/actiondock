@@ -9,6 +9,7 @@ import {
   buildSharedExecutionTarget,
   computeSourceDigest,
   parseSharedExecutionTarget,
+  readSharedExecutionCapability,
   resolveManifestVersion,
   SHARED_EXECUTION_CAPABILITY,
 } from "../src/service/shared-target";
@@ -79,6 +80,15 @@ describe("共享执行目标单一事实源", () => {
       sourceDigest: computeDigest({ realPath: dir }),
     });
     assert.equal(computeSourceDigest(dir), computeDigest({ realPath: dir }));
+  });
+
+  it("能力读取只认精确等级 1：缺失、字符串、未知未来等级都返回 undefined", () => {
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: 1 } }), 1);
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: 2 } }), undefined);
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: "1" } }), undefined);
+    assert.equal(readSharedExecutionCapability({ capabilities: {} }), undefined);
+    assert.equal(readSharedExecutionCapability({}), undefined);
+    assert.equal(readSharedExecutionCapability(undefined), undefined);
   });
 
   it("严格解析 sharedTarget：拒绝缺失、错类型、非法摘要与附加字段", () => {
