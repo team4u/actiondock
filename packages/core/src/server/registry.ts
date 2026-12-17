@@ -32,14 +32,11 @@ export const DEFAULT_SERVER_LOCK_TIMEOUT_MS = 60_000;
 /** `/health` 短超时验活默认时限（毫秒）。 */
 export const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 1_500;
 
-/** `/health` 响应 `capabilities` 中标记本机共享执行能力的键名。 */
-export const SHARED_EXECUTION_CAPABILITY = "sharedExecution" as const;
-
-/** 共享执行能力首版值；服务端仅在默认数据目录且完整校验的回环共享服务上发布。 */
-export const SHARED_EXECUTION_CAPABILITY_LEVEL = 1 as const;
+/** `/health` 响应 `capabilities` 中标记本机共享执行能力的键名；能力等级值由服务端 shared-target 契约定义（首版 1）。 */
+export const SHARED_EXECUTION_CAPABILITY_KEY = "sharedExecution" as const;
 
 /**
- * 读取 `/health` 响应中的共享执行能力等级；缺失或非法返回 undefined。
+ * 读取 `/health` 响应中的共享执行能力等级；缺失或低于首版返回 undefined。
  * 能力标记是 CLI 放行共享业务请求的唯一依据，不得以版本大小推断协议支持。
  */
 export function readSharedExecutionCapability(health: unknown): number | undefined {
@@ -47,10 +44,8 @@ export function readSharedExecutionCapability(health: unknown): number | undefin
   if (!capabilities || typeof capabilities !== "object") {
     return undefined;
   }
-  const level = (capabilities as Record<string, unknown>)[SHARED_EXECUTION_CAPABILITY];
-  return typeof level === "number" && Number.isInteger(level) && level >= SHARED_EXECUTION_CAPABILITY_LEVEL
-    ? level
-    : undefined;
+  const level = (capabilities as Record<string, unknown>)[SHARED_EXECUTION_CAPABILITY_KEY];
+  return typeof level === "number" && Number.isInteger(level) && level >= 1 ? level : undefined;
 }
 
 /** 有界双文件轮转日志单文件体积上限（5 MiB）。 */
@@ -130,6 +125,14 @@ export interface ServerStartupLockOptions {
   staleMs?: number;
   retryDelayMs?: number;
   clock?: Clock;
+}
+
+/** 并发防重拉启动编排结果：`health` 为就绪时最后一次 `/health` 响应体。 */
+export interface EnsureServerStartedResult {
+  record: ServerRegistryRecord;
+  /** true 表示复用了已就绪实例（含启动期间被并发替换的实例），false 表示本次拉起 */
+  reused: boolean;
+  health: Record<string, unknown>;
 }
 
 /** 并发防重拉启动编排选项。 */
@@ -825,7 +828,7 @@ async function confirmStartedRecord(
   name: string,
   startedRecord: ServerRegistryRecord,
   options: EnsureServerStartedOptions
-): Promise<{ record: ServerRegistryRecord; reused: boolean }> {
+): Promise<EnsureServerStartedResult> {
   const customHome = options.customHome;
   const current = await inspectServerRecord(name, { customHome });
   let record: ServerRegistryRecord;
@@ -847,7 +850,7 @@ async function confirmStartedRecord(
   } else {
     const live = await checkServerLiveness(current.record, options.liveness);
     if (live.alive && current.record.reusable) {
-      return { record: live.record, reused: true };
+      return { record: live.record, reused: true, health: live.health };
     }
     throw new ActionDockError(
       STORAGE_BUSY,
@@ -868,7 +871,7 @@ async function confirmStartedRecord(
       `Newly started server '${name}' failed post-start health verification (${check.reason}): ${check.detail || ""}`
     );
   }
-  return { record: check.record, reused: false };
+  return { record: check.record, reused: false, health: check.health };
 }
 
 /**
@@ -881,7 +884,7 @@ async function confirmStartedRecord(
  */
 export async function ensureServerStartedWithLock(
   options: EnsureServerStartedOptions
-): Promise<{ record: ServerRegistryRecord; reused: boolean }> {
+): Promise<EnsureServerStartedResult> {
   const name = assertValidServerName(options.name ?? LOCAL_SHARED_SERVER_NAME);
   const signal = options.signal;
   signal?.throwIfAborted();
@@ -889,7 +892,7 @@ export async function ensureServerStartedWithLock(
   // 1. 无锁快路径
   const fast = await probeSharedServer(name, { customHome: options.customHome, liveness: options.liveness });
   if (fast.state === "ready") {
-    return { record: fast.record, reused: true };
+    return { record: fast.record, reused: true, health: fast.health };
   }
 
   // 2. 获取带心跳续期的异步启动锁
@@ -909,7 +912,7 @@ export async function ensureServerStartedWithLock(
     // 3. 持锁后二次探测
     const second = await probeSharedServer(name, { customHome: options.customHome, liveness: options.liveness });
     if (second.state === "ready") {
-      return { record: second.record, reused: true };
+      return { record: second.record, reused: true, health: second.health };
     }
     if (second.state === "blocked") {
       throw sharedServerBlockedError(name, second);
