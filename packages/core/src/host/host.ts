@@ -1369,6 +1369,30 @@ export class DefaultActionDockHost implements ActionDockHost {
     actionId: string;
     origin?: RunOrigin;
   }): Promise<void> {
+    const kind = await this.validateSessionAdmission(args);
+    if (kind !== "use" && kind !== "close") {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `Action '${args.packageId}/${args.actionId}' does not continue a session; the pending-update continuation only applies to session use or close`,
+        { phase: "control", packageId: args.packageId, actionId: args.actionId, reason: "session-continuation-required" }
+      );
+    }
+  }
+
+  async validateSessionBeforeLoad(args: {
+    packageId: string;
+    actionId: string;
+    origin?: RunOrigin;
+  }): Promise<void> {
+    await this.validateSessionAdmission(args);
+  }
+
+  private async validateSessionAdmission(args: {
+    sessionId?: string;
+    packageId: string;
+    actionId: string;
+    origin?: RunOrigin;
+  }): Promise<Exclude<SessionCallResolution["kind"], "rejected">> {
     await this.ensureInitialized();
     const targetRuntime = this.getRuntime(args.packageId);
     if (!targetRuntime) {
@@ -1387,7 +1411,7 @@ export class DefaultActionDockHost implements ActionDockHost {
     if (resolution.kind === "rejected") {
       const result = await resolution.ticket.result;
       if (!result || result.ok) {
-        throw new ActionDockError(EXECUTION_FAILED, "Unexpected successful result for a rejected session continuation");
+        throw new ActionDockError(EXECUTION_FAILED, "Unexpected successful result for a rejected session call");
       }
       const details = result.error.details as Record<string, unknown> | undefined;
       throw new ActionDockError(
@@ -1398,13 +1422,7 @@ export class DefaultActionDockHost implements ActionDockHost {
         typeof details?.hint === "string" ? details.hint : undefined
       );
     }
-    if (resolution.kind !== "use" && resolution.kind !== "close") {
-      throw new ActionDockError(
-        INVALID_ARGUMENT,
-        `Action '${args.packageId}/${args.actionId}' does not continue a session; the pending-update continuation only applies to session use or close`,
-        { phase: "control", packageId: args.packageId, actionId: args.actionId, reason: "session-continuation-required" }
-      );
-    }
+    return resolution.kind;
   }
 
   /**

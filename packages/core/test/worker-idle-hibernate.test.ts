@@ -358,6 +358,44 @@ describe("Worker 代次闲置识别与回收", () => {
     }
   });
 
+  it("并发执行等待唤醒预检，预检失败时两个请求都收到错误", { timeout: 20_000 }, async () => {
+    const pkg = writeIdlePackage(makeTempDir("ad-worker-idle-wake-race-"));
+    const storage = new SqliteRuntimeStorage({ dbPath: ":memory:", packageId: "demo.worker.idle" });
+    const runner = new WorkerGenerationRunner({
+      packageId: "demo.worker.idle",
+      packageRoot: pkg.root,
+      beforeReactivate: async () => {},
+    });
+    try {
+      await runner.execute("ping", {}, ctx(storage, "initial"));
+      assert.equal(await runner.hibernate(), true);
+      writeFileSync(join(pkg.root, "actions", "slow.ts"), `
+        import { existsSync, writeFileSync } from "node:fs";
+        writeFileSync(${JSON.stringify(pkg.startedMarker)}, "preflight started");
+        while (!existsSync(${JSON.stringify(pkg.releaseMarker)})) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        throw new Error("controlled preflight failure");
+      `);
+      const waking = Promise.allSettled([runner.reactivate()]);
+      assert.equal(await waitFor(() => existsSync(pkg.startedMarker), 5000), true);
+      const calling = Promise.allSettled([runner.execute("ping", {}, ctx(storage, "concurrent"))]);
+      assert.equal((await runner.preflight()).ok, false);
+      assert.equal(await runner.hibernate(), false);
+      assert.equal(runner.activeCallsCount, 0, "预检期间已收到的请求还未发送给线程");
+      writeFileSync(pkg.releaseMarker, "release");
+      for (const [outcome] of await Promise.all([waking, calling])) {
+        assert.equal(outcome.status, "rejected");
+        assert.match(String(outcome.reason), /controlled preflight failure/);
+      }
+      assert.equal(runner.isHibernated, true);
+      assert.equal(runner.isWorkerAlive, false);
+    } finally {
+      await runner.terminateNow();
+      storage.close();
+    }
+  });
+
   it("已回收代次被退役或替换后不再唤醒，调用与显式重新激活均以关闭拒绝", { timeout: 60000 }, async () => {
     const pkg = writeIdlePackage(makeTempDir("ad-worker-idle-retire-"));
     const storage = new SqliteRuntimeStorage({ dbPath: ":memory:", packageId: "demo.worker.idle" });
@@ -400,7 +438,7 @@ describe("Worker 代次闲置识别与回收", () => {
     }
   });
 
-  it("真实崩溃不是闲置回收：崩溃后无线程、不可回收、不可Idle", { timeout: 60000 }, async () => {
+  it("闲置线程自行退出会清除闲置起点并报告真实崩溃", { timeout: 60000 }, async () => {
     const pkg = writeIdlePackage(makeTempDir("ad-worker-idle-crash-"));
     const storage = new SqliteRuntimeStorage({ dbPath: ":memory:", packageId: "demo.worker.idle" });
     const crashes: WorkerCrashInfo[] = [];
@@ -411,7 +449,18 @@ describe("Worker 代次闲置识别与回收", () => {
       beforeReactivate: async () => {},
     });
     try {
-      await assert.rejects(() => runner.execute("crash", {}, ctx(storage, "run-crash")));
+      writeFileSync(join(pkg.root, "actions", "crash.ts"), `
+        import { existsSync } from "node:fs";
+        export default { async run() {
+          setInterval(() => {
+            if (existsSync(${JSON.stringify(pkg.releaseMarker)})) process.exit(7);
+          }, 15).unref();
+        } };
+      `);
+      await runner.execute("crash", {}, ctx(storage, "run-crash"));
+      assert.equal(runner.isIdle, true);
+      writeFileSync(pkg.releaseMarker, "exit");
+      assert.equal(await waitFor(() => crashes.length === 1, 5000), true);
       assert.equal(crashes.length, 1);
       assert.equal(crashes[0].generationId, runner.generationId);
       assert.equal(runner.isWorkerAlive, false);

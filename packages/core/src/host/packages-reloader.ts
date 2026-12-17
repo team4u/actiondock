@@ -31,6 +31,7 @@ import {
   ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
   ACTION_PACKAGE_VERSION_CONFLICT,
+  CAPABILITY_UNAVAILABLE,
   INVALID_ARGUMENT,
   MANIFEST_NOT_FOUND,
   NOT_FOUND,
@@ -41,6 +42,7 @@ import {
 } from "../errors";
 import { getActionDockHome, pathExistsAsync } from "../utils";
 import type { HostRuntimeRegistry } from "./runtime-registry";
+import type { ActionDockHost } from "./types";
 
 /** 支持的热换代触发模式。 */
 export type ReloadMode = "dev" | "version" | "off";
@@ -244,6 +246,8 @@ export interface ReloadSummary {
  * 待换代期间的续用只有经宿主按真实主体、视图与角色验证原代次上的会话可用后，才允许按已加载快照受理。
  */
 export interface SharedExecutionGateHooks {
+  /** 使用宿主的会话入口校验，拒绝后不加载或唤醒 Worker。 */
+  validateSessionBeforeLoad?: ActionDockHost["validateSessionBeforeLoad"];
   /** 无副作用校验会话在原代次上可被该调用方续用或关闭；不通过时抛出结构化错误，不回显会话标识 */
   validateSessionContinuation?(args: {
     sessionId: string;
@@ -1984,7 +1988,8 @@ export class PackagesReloader {
     }
 
     // 动作必须在登记清单中存在：不存在的动作不得触发按包加载
-    if (!state.projectConfig.actions?.[actionId]) {
+    const action = state.projectConfig.actions?.[actionId];
+    if (!action) {
       throw new ActionDockError(
         ACTION_NOT_FOUND,
         `Action '${actionId}' not found in package '${packageId}'`,
@@ -1995,7 +2000,8 @@ export class PackagesReloader {
     }
 
     // 续用必须已有活动代次：尚未首次加载的包不可能持有有效会话，绝不为过期标识激活未知包
-    if (request.sessionId !== undefined && (state.pendingLoad || this.workerExecutor.getGeneration(packageId)?.isHibernated)) {
+    const needsLoad = state.pendingLoad || this.workerExecutor.getGeneration(packageId)?.isHibernated;
+    if (request.sessionId !== undefined && needsLoad) {
       throw new ActionDockError(
         NOT_FOUND,
         `Session reference for '${packageId}/${actionId}' does not match an active generation on this shared service`,
@@ -2003,6 +2009,15 @@ export class PackagesReloader {
         undefined,
         "Open a new session with the action's open role; do not replay side-effecting calls automatically."
       );
+    }
+
+    if (needsLoad && action.session !== undefined) {
+      if (!hooks.validateSessionBeforeLoad) {
+        throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Shared execution requires a host session check before loading this action", {
+          phase: "control", packageId, actionId, reason: "session-leases-unavailable",
+        });
+      }
+      await hooks.validateSessionBeforeLoad({ packageId, actionId, origin: request.origin });
     }
 
     // 首次执行触发按包加载（依赖就绪检查 + 预检 + 发布代次），与受理在同一调度内完成；
