@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import type { ActionSpec, ProjectConfig } from "@actiondock/core";
-import type { ActionExecutionPolicy, PlaybookDefinition } from "@actiondock/core/project";
+import type { ActionExecutionPolicy, ActionSessionRole, PlaybookDefinition } from "@actiondock/core/project";
 import type {
   CompositeCustomSlot,
   CompositeCustomSection,
@@ -9,7 +9,12 @@ import type {
 export type SkillActionItem = (
   | ActionSpec
   | { id: string; description?: string; inputSchema?: any; outputSchema?: any; annotations?: any }
-) & { execution?: ActionExecutionPolicy };
+) & {
+  execution?: ActionExecutionPolicy;
+  /** 目录投影的会话角色（ActionSpec）或规划闭包保留的清单声明（ActionDependency.declaredSession） */
+  session?: ActionSessionRole;
+  declaredSession?: ActionSessionRole;
+};
 
 export type SkillPlaybookItem =
   | PlaybookDefinition
@@ -29,17 +34,28 @@ export interface ExecutionPolicySummary {
   prefer: boolean;
   /** 是否包含有效策略为 required 的动作 */
   required: boolean;
+  /** 是否包含会话动作 */
+  hasSessionActions?: boolean;
+}
+
+/** 读取动作的会话角色：目录投影字段优先，其次规划闭包保留的清单声明。 */
+function readSessionRole(
+  action: { session?: ActionSessionRole; declaredSession?: ActionSessionRole }
+): ActionSessionRole | undefined {
+  return action.session ?? action.declaredSession;
 }
 
 /**
  * 汇总一组动作的执行策略（按最终选中的动作计算，裁剪后不保留被裁掉动作的指引）。
+ * 同时汇总会话角色，供运行参考追加恢复边界。
  */
 export function summarizeExecutionPolicies(
-  actions: ReadonlyArray<{ execution?: ActionExecutionPolicy }>
+  actions: ReadonlyArray<{ execution?: ActionExecutionPolicy; session?: ActionSessionRole; declaredSession?: ActionSessionRole }>
 ): ExecutionPolicySummary {
   return {
     prefer: actions.some((a) => a.execution === "prefer"),
     required: actions.some((a) => a.execution === "required"),
+    ...(actions.some(readSessionRole) ? { hasSessionActions: true } : {}),
   };
 }
 
@@ -61,23 +77,48 @@ function renderExecutionRequirementSection(
   if (options.singleExecution) {
     return `## 执行要求
 
-本目录为单次执行入口：\`prefer\` 动作在当前进程内直接执行，不复用共享服务，业务结果一致。需要复用共享服务或异步提交时，先按运行参考链接本目录，再通过 \`ad run <action-id>\` 调用。`;
+本目录为单次执行入口：\`prefer\` 动作在当前进程内直接执行，不复用共享服务，业务结果一致。需要复用共享服务或异步提交时，先按运行参考链接本目录，再通过 \`ad run <action-id>\` 调用（已登记且存在合格共享实例时复用，需要异步提交时追加 \`--shared\`）。`;
   }
   const lines: string[] = [];
   if (summary.required) {
     lines.push(
-      `- \`required\` 动作必须由具备共享执行能力的宿主执行：先完成上述注册链接与依赖准备，并确认运行环境的 \`ad\` 支持第三版清单与共享执行。\`ad run\` 调用时自动复用或启动本机共享服务，未注册时按提示执行 \`ad link\`，不要把当前目录自动登记。可直接追加 \`--async --request-id <id>\` 异步提交，再用 \`ad runs watch --shared --request-id <id>\` 跟踪，\`ad runs cancel <runId> --shared\` 取消。`
+      `- \`required\` 动作必须由具备共享执行能力的宿主执行：先完成上述注册链接与依赖准备，并确认运行环境的 \`ad\` 支持第三版清单与共享执行。\`ad run <action-id>\` 调用时按策略自动复用或按需启动本机共享服务（显式 \`--shared\` 同样可用），未注册时按提示执行 \`ad link\`，不要把当前目录自动登记；指定自定义数据目录时在启动前拒绝。可直接追加 \`--async --request-id <id>\` 异步提交，再用 \`ad runs watch --shared --request-id <id>\` 跟踪，\`ad runs cancel <runId> --shared\` 取消。`
     );
   }
   if (summary.prefer) {
     lines.push(
-      "- \`prefer\` 动作正常调用即可：存在兼容的共享实例时复用，确认没有实例时在前台执行，业务结果一致；需要异步提交时显式追加 \`--shared\`。"
+      "- \`prefer\` 动作正常调用即可：已登记且存在合格共享实例时复用，确认缺席时在前台执行且不启动服务，未登记时同样前台执行；实例状态不明或拒绝访问时明确报错而不改投本地。需要异步提交时显式追加 \`--shared\`。"
     );
   }
   lines.push(
     "- 上述动作不要求在每次调用前运行 \`ps\`、\`doctor\` 或 \`restart\`；禁止为清理本次任务而停止共享实例。"
   );
   return `## 执行要求\n\n本技能包含声明了执行策略的动作，\`ad describe ${options.packageId}/<action-id> --json\` 的 \`execution\` 与 \`executionSource\` 给出有效策略与来源：\n\n${lines.join("\n")}`;
+}
+
+function renderSessionSection(entries: ReadonlyArray<{ ref: string; role: ActionSessionRole }>): string {
+  if (entries.length === 0) return "";
+
+  const commands = entries.map(({ ref, role }) => {
+    if (role === "open") {
+      return `- 创建会话（\`open\`）使用 \`ad run ${ref} --json\`。从成功结果中保存 \`data.sessionId\` 及动作返回的续用参数。`;
+    }
+    const command = `ad run ${ref} --session "$SESSION_ID"`;
+    return role === "close"
+      ? `- 关闭会话（\`close\`）使用 \`${command}\`。按动作结果确认资源已经释放。`
+      : `- 续用会话（\`use\`）使用 \`${command}\`，按动作契约传入业务参数。`;
+  });
+  return `## 会话操作
+
+按规程使用同一包的配套动作。先用 \`ad describe\` 查看参数契约。将创建动作返回的会话引用保存到 \`SESSION_ID\`，并始终在原宿主使用创建时的视图与凭据。
+
+${commands.join("\n")}
+
+\`--session\` 只连接持有会话的在线实例，不冷启动、不对齐。实例重启、会话到期或资源故障后，先核实上次操作结果，再创建会话。禁止自动重放提交类操作或将后续操作自动转发到新会话。任务结束时释放自己创建的会话，由宿主管理共享实例的空闲退出与升级。`;
+}
+
+function sessionRunOption(role?: ActionSessionRole): string {
+  return role === "use" || role === "close" ? ' --session "$SESSION_ID"' : "";
 }
 
 /** 执行策略标注行：仅非缺省策略需要提示，direct 不额外标注 */
@@ -87,6 +128,20 @@ function renderExecutionAnnotation(execution: ActionExecutionPolicy | undefined)
   }
   if (execution === "prefer") {
     return "执行策略: 优先复用兼容的共享实例，确认缺席才前台执行（prefer）";
+  }
+  return undefined;
+}
+
+/** 会话角色标注行：描述清单声明的角色与对应的调用方式 */
+function renderSessionAnnotation(role: ActionSessionRole | undefined): string | undefined {
+  if (role === "open") {
+    return "会话角色: 创建会话（open），调用时不要传会话引用，从结果保存会话标识";
+  }
+  if (role === "use") {
+    return "会话角色: 续用已有会话（use），须以 --session 传入 open 返回的会话标识";
+  }
+  if (role === "close") {
+    return "会话角色: 关闭已有会话（close），须以 --session 传入会话标识";
   }
   return undefined;
 }
@@ -126,6 +181,10 @@ function renderActionListMarkdown(
       const executionNote = renderExecutionAnnotation(a.execution);
       if (executionNote) {
         lines.push(`  - ${executionNote}`);
+      }
+      const sessionNote = renderSessionAnnotation(readSessionRole(a));
+      if (sessionNote) {
+        lines.push(`  - ${sessionNote}`);
       }
 
       return lines.join("\n");
@@ -325,12 +384,23 @@ function renderSharedExecutionTroubleshooting(summary?: ExecutionPolicySummary):
   const lines: string[] = [];
   if (summary.prefer) {
     lines.push(
-      "- \`prefer\` 动作经 \`ad run\` 调用时，服务状态不明或拒绝访问会明确报错而不改投本地：先执行 \`ad serve ps\` 与 \`ad serve status\` 核对实例来源、版本与数据目录；权限或环境不一致时用 \`ad doctor\` 核对注册来源与当前用户环境。"
+      "- \`prefer\` 动作经 \`ad run\` 调用时，实例状态不明、不可复用或拒绝访问会明确报错而不改投本地：先执行 \`ad serve ps\` 与 \`ad serve status\` 核对实例来源、版本与数据目录；权限或环境不一致时用 \`ad doctor\` 核对注册来源与当前用户环境。"
     );
   }
   if (summary.required) {
     lines.push(
-      "- \`required\` 动作首次启动失败时用 \`ad serve logs\` 查看原因；报 \`UNSUPPORTED_MANIFEST_SCHEMA\` 或 \`PROTOCOL_UNSUPPORTED\` 表示当前 \`ad\` 或共享服务版本过旧，升级后重试；报 \`CAPABILITY_UNAVAILABLE\` 表示目标宿主不具备共享执行能力，改用支持的宿主；报 \`PACKAGE_ID_CONFLICT\` 表示当前工程与已登记包同 ID 不同源，用 \`ad doctor\` 核对后解除多余登记。"
+      "- \`required\` 动作首次启动失败时用 \`ad serve logs\` 查看原因；报 \`PACKAGE_NOT_FOUND\` 表示包未登记，按提示执行 \`ad link\`；报 \`DEPENDENCIES_NOT_READY\` 表示依赖未就绪，在本技能目录安装生产依赖后重试，不做全局安装；报 \`UNSUPPORTED_MANIFEST_SCHEMA\` 或 \`PROTOCOL_UNSUPPORTED\` 表示当前 \`ad\` 或共享服务版本过旧，升级后重试；报 \`CAPABILITY_UNAVAILABLE\` 表示当前入口为一次性宿主（如 Node 目录型入口或独立 STDIO），改用 \`ad run <action-id>\` 经共享服务执行；报 \`PACKAGE_ID_CONFLICT\` 表示当前工程与已登记包同 ID 不同源，用 \`ad doctor\` 核对后解除多余登记；报 \`ACTION_PACKAGE_VERSION_CONFLICT\` 表示包版本或清单已变更，等待版本巡检或执行 \`ad serve reload -P <package-id>\` 后重试。"
+    );
+  }
+  if (summary.hasSessionActions) {
+    lines.push(
+      "- 会话续用返回 \`UPSTREAM_UNAVAILABLE\` 表示持有会话的实例已不在：会话不跨实例重启或替换存活，核实上次操作结果后重新执行创建动作。历史记录只用于查明执行结果。"
+    );
+    lines.push(
+      "- 会话返回 \`NOT_FOUND\`（\`session-not-found\`）或 \`INVALID_STATE\`（如 \`released\`、\`expired\`、\`generation-retired\`）表示会话已不可用：先核实上次操作结果，再重新创建；禁止自动重放提交类操作。\`generation-retired\` 时仍可用关闭动作释放。\`ACCESS_DENIED\`（\`principal-unavailable\`）表示宿主无法识别已认证的主体，用创建时的同一视图与凭据续用。"
+    );
+    lines.push(
+      "- \`CAPABILITY_UNAVAILABLE\`（\`session-leases-unavailable\`）表示当前宿主不持有会话租约，改用 \`ad run <action> --shared\`；\`PROTOCOL_UNSUPPORTED\`（\`session_leases_unsupported\`）表示目标未发布租约能力，检查原宿主的能力和版本。\`ad serve restart\` 报 \`STORAGE_BUSY\` 并列出受影响包时先关闭会话或等待到期；换代因会话延期时 \`ad serve status --json\` 的 \`pendingUpdates\` 给出待生效版本。"
     );
   }
   lines.push(
@@ -392,7 +462,8 @@ export function generateSourceSkillMd(
 ): string {
   const { cleanName, desc } = getCleanSkillMetadata(config, options?.description);
   const pkgId = config.id;
-  const firstAction = actions[0]?.id || "sample.greet";
+  const sampleAction = actions.find((action) => !readSessionRole(action)) ?? actions[0];
+  const firstAction = sampleAction?.id || "sample.greet";
 
   const playbookSection = renderPlaybookSectionMarkdown(playbooks, config.playbooksDir || "playbooks");
   const actionListMd = renderActionListMarkdown(actions, { packageId: pkgId });
@@ -441,7 +512,7 @@ ad describe ${pkgId}/${firstAction}
 
 为避免多技能之间的 Action ID 命名冲突，建议统一使用带有 Package 前缀的完全限定 ID。
 
-${renderInvocationGuidance(`ad describe ${pkgId}/${firstAction}`, `ad run ${pkgId}/${firstAction}`)}
+${renderInvocationGuidance(`ad describe ${pkgId}/${firstAction}`, `ad run ${pkgId}/${firstAction}${sessionRunOption(sampleAction && readSessionRole(sampleAction))}`)}
 
 ${renderJsonEnvelopeSection("envelope")}`;
 
@@ -450,6 +521,13 @@ ${renderJsonEnvelopeSection("envelope")}`;
     packageId: pkgId,
     singleExecution: false,
   });
+  // 会话操作按最终选中动作声明的会话角色生成：无声明时不输出本段
+  const sSession = renderSessionSection(
+    actions.flatMap((a) => {
+      const role = readSessionRole(a);
+      return role ? [{ ref: `${pkgId}/${a.id}`, role }] : [];
+    })
+  );
 
   const sPlaybooks = playbookSection.trim();
 
@@ -483,6 +561,7 @@ ad state get KEY --package ${pkgId}
     { slot: "after-describe", text: sDescribe },
     { slot: "after-invoke", text: sInvoke },
     { slot: "after-invoke", text: sExecution },
+    { slot: "after-invoke", text: sSession },
     { slot: "after-playbooks", text: sPlaybooks },
     { slot: "after-actions", text: sActions },
     { slot: "append", text: sTroubleshooting },
@@ -589,8 +668,8 @@ npm install --omit=dev
 
 export interface CompositeSkillPackageInfo {
   config: ProjectConfig;
-  /** 选中动作及其有效执行策略（按各子包自身清单逐包求值） */
-  actions: Array<{ id: string; description?: string; execution?: ActionExecutionPolicy }>;
+  /** 选中动作及其有效执行策略与会话角色（按各子包自身清单逐包求值） */
+  actions: Array<{ id: string; description?: string; execution?: ActionExecutionPolicy; session?: ActionSessionRole }>;
   playbooks: Array<{ id: string; name?: string; description?: string; filePath: string }>;
   packageDir: string;
 }
@@ -609,18 +688,21 @@ export function generateCompositeSkillMd(
   }
 ): string {
   const cleanName = bundleName.replace(/[^a-zA-Z0-9-_]/g, "-").toLowerCase();
-  const samplePkg = packages.find((p) => p.actions && p.actions.length > 0);
-  const sampleActionId = samplePkg
-    ? `${samplePkg.config.id}/${samplePkg.actions[0].id}`
-    : "sample.greet";
+  const samplePkg = packages.find((pkg) => pkg.actions.some((action) => !readSessionRole(action))) ??
+    packages.find((pkg) => pkg.actions.length > 0);
+  const sampleAction = samplePkg?.actions.find((action) => !readSessionRole(action)) ?? samplePkg?.actions[0];
+  const sampleActionId = samplePkg && sampleAction ? `${samplePkg.config.id}/${sampleAction.id}` : "sample.greet";
 
   const actionSections = packages
     .map((pkg) => {
       const actList = pkg.actions
         .map((a) => {
           const desc = a.description ? `: ${a.description}` : "";
-          const executionNote = renderExecutionAnnotation(a.execution);
-          return `- \`${pkg.config.id}/${a.id}\`${desc}${executionNote ? `\n  - ${executionNote}` : ""}`;
+          const notes = [
+            renderExecutionAnnotation(a.execution),
+            renderSessionAnnotation(readSessionRole(a)),
+          ].filter((note): note is string => Boolean(note));
+          return `- \`${pkg.config.id}/${a.id}\`${desc}${notes.map((note) => `\n  - ${note}`).join("")}`;
         })
         .join("\n");
       return `### ${pkg.config.name} (${pkg.config.id})\n${actList || "- 无可用 Action"}`;
@@ -697,7 +779,7 @@ ${playbookEntries.join("\n")}
 
   const sInvoke = `## 标准调用命令
  
-${renderInvocationGuidance(`ad describe ${sampleActionId}`, `ad run ${sampleActionId}`)}
+${renderInvocationGuidance(`ad describe ${sampleActionId}`, `ad run ${sampleActionId}${sessionRunOption(sampleAction && readSessionRole(sampleAction))}`)}
 
 ${renderJsonEnvelopeSection("envelope", { withDescriptions: false })}`;
 
@@ -707,6 +789,15 @@ ${renderJsonEnvelopeSection("envelope", { withDescriptions: false })}`;
     packageId: samplePkg ? samplePkg.config.id : "sample",
     singleExecution: false,
   });
+  // 会话操作按各子包选中动作声明的会话角色生成：无声明时不输出本段
+  const sSession = renderSessionSection(
+    packages.flatMap((pkg) =>
+      pkg.actions.flatMap((a) => {
+        const role = readSessionRole(a);
+        return role ? [{ ref: `${pkg.config.id}/${a.id}`, role }] : [];
+      })
+    )
+  );
 
   const parts: Array<{ slot: CompositeCustomSlot; text: string }> = [
     { slot: "intro", text: sIntro },
@@ -716,6 +807,7 @@ ${renderJsonEnvelopeSection("envelope", { withDescriptions: false })}`;
     { slot: "after-playbooks", text: sPlaybooks },
     { slot: "after-invoke", text: sInvoke },
     { slot: "after-invoke", text: sExecution },
+    { slot: "after-invoke", text: sSession },
     { slot: "append", text: sTroubleshooting },
   ];
 

@@ -55,13 +55,14 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 | 错误代码 | 产生原因 | 标准排查与自愈步骤 |
 | :--- | :--- | :--- |
 | `ACTION_NOT_FOUND` | 所选执行目标中找不到指定动作。 | 本地调用通过 `ad list` 查验。命名远端调用在对应 Profile 执行 `ad describe <pkg>/<action> --profile <name>`。不要在错误的宿主查找。 |
-| `PACKAGE_ID_CONFLICT` | 加载范围内同一完整包 ID 由不同真实目录声明。比较完整 ID 与真实目录，同短名不同完整 ID 不冲突。失效路径与损坏清单不作为有效身份参与冲突。 | 命令以退出码 1 拒绝，不自动覆盖。执行 `ad doctor` 查看 `registry.duplicates`。移除多余工作区或独立包。同工作区内部重复则修改子包清单 ID 或移出目录。 |
-| `PACKAGE_NOT_FOUND` | 本地解析缺少实现，或所选远端未装载对应包。 | 先校验实际绑定。需要本地实现时用 `ad add` 安装，开发源码用 `ad link` 挂载。纯远端依赖校验调用方绑定和远端服务，不盲目安装远端源码。 |
+| `PACKAGE_ID_CONFLICT` | 加载范围内同一完整包 ID 由不同真实目录声明，或 `--shared` 调用时当前工程与已登记包同 ID 不同源。比较完整 ID 与真实目录，同短名不同完整 ID 不冲突。失效路径与损坏清单不作为有效身份参与冲突。 | 命令以退出码 1 拒绝，不自动覆盖。执行 `ad doctor` 查看 `registry.duplicates`。移除多余工作区或独立包。同工作区内部重复则修改子包清单 ID 或移出目录。共享调用不改投当前目录，从已登记目录执行或用 `ad unlink <path>` 解除多余来源后再链接。 |
+| `ACTION_PACKAGE_VERSION_CONFLICT` | 共享服务在受理前对目标包串行刷新后，版本或清单摘要仍与请求不符；或依赖图中存在同包不兼容版本。 | 本次执行未返回旧实现的结果。`details` 含 `requested` 与 `loaded`。核对磁盘上的包版本与清单，等待版本巡检或执行 `ad serve reload -P <package-id>`，再按新摘要重试。 |
+| `PACKAGE_NOT_FOUND` | 本地解析缺少实现，所选远端未装载对应包，或 `--shared` 引用的包未在当前用户环境登记、登记路径已不可读。 | 先校验实际绑定。需要本地实现时用 `ad add` 安装，开发源码用 `ad link` 挂载。纯远端依赖校验调用方绑定和远端服务，不盲目安装远端源码。共享调用只接受已登记的唯一来源，按提示执行 `ad link <path>`，不要把当前目录自动登记。 |
 | `NOT_FOUND` | 显式指定的命名绑定不存在，错误详情含 `action` 与 `binding`。 | 校验调用方 `.actiondock/bindings.json` 的完全限定引用与绑定名，或编程式覆盖配置。修正后重新装配宿主，禁止修改为其他目标以绕过错误。 |
 | `INVALID_ARGUMENT` | 绑定配置或第三参数非法，或远端同名动作的输入输出模式与本地参照不一致。 | 第三参数仅保留 `binding`。远端目标只配置 `type` 与 `profile`，不放地址或令牌。若是契约不一致，核验两端模式，不绕过校验降级。 |
 | `EXECUTION_CONCURRENCY_LIMIT` | 包或宿主达到并发上限，本次请求未启动。 | 查看 `ad runs list`，等待已有任务结束后再提交。 |
-| `SERVICE_CLOSED` | 服务已关闭或正在排空，本次新调用被拒绝。 | 使用 `ad serve status` 或 `ad profile test` 检查目标状态。 |
-| `SERVICE_RESULT_UNKNOWN` | 远端服务、外部 MCP 上游或 `local-shared` 在请求已发出后发生断链、超时或未能确认结果。 | 保留 `profile`、`requestId`、`remoteRunId` 与 `resultUnknown`。使用 `ad runs watch --request-id <id>` 查询原目标。核验远端实际状态后再决定是否人工重试。框架对已发出调用严禁自动重试或静默重放，严禁无幂等保障地重跑有副作用操作。 |
+| `SERVICE_CLOSED` | 服务已关闭或正在排空，本次新调用被拒绝。`ad runs ... --shared` 在剩余预算内未等到替换实例时同样返回。 | 使用 `ad serve status` 或 `ad profile test` 检查目标状态。不自动重放，待实例就绪后重新发起。 |
+| `SERVICE_RESULT_UNKNOWN` | 远端服务、外部 MCP 上游或 `local-shared` 在请求已发出后发生断链、超时或未能确认结果。 | 保留 `requestId`、`runId` 与 `target` 等详情。共享调用执行 `ad runs watch --shared --request-id <id>`，远端调用在对应 Profile 执行 `ad runs watch --request-id <id>` 查询原目标。核验实际状态后再决定是否人工重试。框架对已发出调用严禁自动重试或静默重放，严禁无幂等保障地重跑有副作用操作。 |
 | `ACTION_CANCELLED` | 父任务取消或执行中止。 | 停止发起新调用，不进入降级分支。`cancelOutcome: requested` 仅表示已请求，结合 `resultUnknown` 核验远端是否终止。 |
 | `PACKAGE_NOT_ALLOWED` | 目标包未列入服务端启动白名单。 | 确认服务端启动参数 `-P, --package` 是否包含该包标识，或调整调用的包名。 |
 | `ACTION_FORBIDDEN` | 目标动作未列入服务端允许白名单。 | 确认服务端启动参数 `-A, --action` 是否包含该动作标识（短名或全限定名），或调整调用的动作名。 |
@@ -70,10 +71,27 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 | `ACTION_CALL_CYCLE` | 级联调用发生循环调用或超深递归。 | 校验 Action 间的相互调用链路，消除死锁环路逻辑。 |
 | `ACTION_SUBRUN_LIMIT` | 单个根任务派生的活跃子任务数超出配额限制。 | 优化业务编排逻辑，避免高并发派生大量子任务。 |
 | `ACTION_TIMEOUT` | Action 执行时间超过了配置的超时阈值。本地 `ad run` 指定 `--timeout` 时，同一预算覆盖建图前事务恢复、依赖准备与动作执行。 | 优化底层耗时操作，或在调用时添加 `--timeout 60s` 增大超时时间。 |
-| `ACTION_LOAD_FAILED` | Action 源码入口模块加载失败（语法错误或依赖缺失）。 | 校验入口文件物理路径与 TypeScript 语法，并在包目录下执行依赖安装。 |
+| `ACTION_LOAD_FAILED` | Action 源码入口模块加载失败（语法错误或依赖缺失）；共享服务首次加载包时预检新代次失败也返回该码。 | 校验入口文件物理路径与 TypeScript 语法，并在包目录下执行依赖安装。共享路径的失败只影响该包，修复后直接重试，用 `ad serve status` 与 `ad serve logs` 查看诊断。 |
 | `UNMET_LOCAL_DEPENDENCY` | Action 源码引用了未在 files 字段中声明的本地代码模块。 | 在 `actiondock.json` 中配置 `"files": ["<dir>"]`（例如 `"files": ["src"]`）。 |
-| `DEPENDENCIES_NOT_READY` | 必需直接生产依赖未物化且禁止自动首装，或已有 node_modules 存在损坏。 | 若使用了 `--no-install` 或环境变量禁用，说明明确禁止安装，报告依赖未就绪，禁止擅自安装绕过策略。用户要求预装或依赖损坏时，在根目录执行安装修复。 |
+| `DEPENDENCIES_NOT_READY` | 必需直接生产依赖未物化且禁止自动首装，已有 node_modules 存在损坏；或共享服务在首次加载包时发现依赖未就绪。 | 若使用了 `--no-install` 或环境变量禁用，说明明确禁止安装，报告依赖未就绪，禁止擅自安装绕过策略。用户要求预装或依赖损坏时，在包根目录执行安装修复。共享路径不安装依赖、不修改源码目录，在技能目录内按锁文件修复后重试，不要做全局 npm 安装。 |
 | `DEPENDENCY_INSTALL_FAILED` | 自动依赖安装进程启动失败、超时、退出码错误，或 Windows 环境下未检索到标准包管理器布局。 | 校验安装根目录包管理器配置、网络或锁文件冲突。Windows 下确保 PATH 包含标准 npm 安装或原生程序。非标准 wrapper 须更换为标准环境。 |
+
+---
+
+### 共享执行与执行策略声明
+
+| 错误代码 | 产生原因 | 标准排查与自愈步骤 |
+| :--- | :--- | :--- |
+| `PROTOCOL_UNSUPPORTED` | 共享实例未发布 `capabilities.sharedExecution` 的精确等级 `1`（旧版本、自定义数据目录或未知未来等级），CLI 在发送业务请求前拒绝；或旧远端响应缺少必需的协议字段。 | 业务请求未提交。实例版本低于当前 CLI 时执行 `ad serve restart local-shared` 或停启一次；实例已是当前安装版本却缺能力时只能升级 ActionDock。不按版本大小推断协议支持，不改投本地。 |
+| `PROTOCOL_UNSUPPORTED`（会话引用） | 带 `sessionId` 的 REST 或 MCP 请求在目标未发布 `capabilities.sessionLeases` 精确等级 `1` 时，客户端在发送前拒绝（`details.reason` 为 `session_leases_unsupported`）；未接线租约的服务对会话请求返回 501。 | 业务请求未提交，旧服务不会收到有副作用的会话动作。升级宿主并完成租约接线后再调用；健康检查失败为 `NETWORK_ERROR`，同样不发送。 |
+| `INVALID_ARGUMENT`（会话引用） | `sessionId` 缺失或格式非法（非 1 到 128 个字符、未以字母或数字开头、含 `.`、`_`、`:`、`-` 以外字符），或嵌套在 `execution` 内。MCP flat 的 `use`/`close` 工具缺失该参数、gateway `run_action` 对 `open` 与普通动作携带该参数同样拒绝。 | 派发前拒绝，消息与细节不回显原值。从 `open` 的成功结果中取得会话引用后原样传入，不自行拼造；实例重启后重新创建会话。 |
+| `CAPABILITY_UNAVAILABLE` | 一次性宿主在业务代码执行前拒绝 `required` 动作（本地最终为前台的调用、独立 STDIO、Node 目录型入口），`details.reason` 为 `persistent-host-required`，`capability` 为 `sharedExecution`，附 `callChain`；`ad build` 与 `ad export skill --mode node` 在创建产物前拒绝承载 `required` 动作（`details.phase` 为 `build`，列出动作、声明位置与调用链，每个动作最多 10 条）；或请求了目标宿主未启用的能力。MCP 适配层对声明与暴露方式不兼容的会话工具也用该码（`details.phase` 为 `mcp-adapter`）。 | 改用 `ad run <action>` 经共享服务执行，或使用源码型技能交付。需要常驻宿主的父动作一并声明 `required`，或为依赖配置明确的远端绑定。错误引导优先采用抛出方提示；父任务可能已有副作用，不盲目重跑。禁止只删除 `required` 字段或把清单版本改回 2 来绕过。 |
+| `MANIFEST_INVALID` | 第三版清单的 `execution` 声明非法（无效枚举、空值、错误类型），或旧版与缺省版本清单携带新字段。消息定位字段路径。 | 按字段路径修正 `actiondock.json` 后执行 `ad validate`。不会静默回落 `direct`。 |
+| `UNSUPPORTED_MANIFEST_SCHEMA` | 当前运行时不支持清单的 `schemaVersion`（旧运行时读取第三版清单）。 | 升级运行环境。旧运行时拒绝时不导入动作，不要降级清单版本来迁就旧环境。 |
+| `UPSTREAM_UNAVAILABLE` | `ad runs ... --shared` 只连接已有实例，但注册记录不存在或原进程已失效。 | 不启动、不升级。包已登记且使用默认数据目录时用 `ad runs show <runId> --profile local -P <package-id>` 读取持久化历史；取消只能发给持有任务的在线实例。 |
+| `ACTION_TIMEOUT`（共享控制阶段） | `--shared` 调用在业务提交前耗尽时间预算（等待启动锁、版本确认、来源核对或请求发送）。`details.phase` 为 `control`。 | 动作没有提交。核对 `ad serve ps` 与 `ad serve status` 的实例状态，排除启动或排空耗时后重试。 |
+| `ACTION_CANCELLED`（共享控制阶段） | 共享服务在首次包准备期间调用方断开，派发前以 `ACTION_CANCELLED` 拒绝，`details.phase` 为 `control` 并含 `packageId` 与 `actionId`。 | 动作没有派发。模块可能已完成加载，重新调用即可命中已加载代次。 |
+| `SERVER_ERROR` / `STORAGE_BUSY` / `UNAUTHORIZED`（`details.reason` 为 `record_corrupt`、`not_loopback`、`instance_mismatch`、`pid_alive_unverified`、`health_status`、`not_ready`、`not_reusable`） | `ad mcp`、`ad run --shared` 或 `ad runs ... --shared` 发现 `local-shared` 时记录损坏、非回环地址、进程存活但验活超时、实例不符或禁止复用。 | 不视为缺席，不覆盖记录、不启动第二个实例。按 `details.reason` 执行 `ad serve ps`、`ad serve status` 与 `ad serve logs` 核对来源与版本；`401`/`403` 为 `UNAUTHORIZED`，核对实例登记凭据。 |
 
 ---
 
@@ -148,6 +166,16 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
   - 适用现象：同名动作执行位置不符、绑定不存在，或远端结果无法确认。
   - 排查流程：从错误详情及父任务事件确定调用方、引用、绑定与 Profile。校验执行宿主上的绑定快照配置。使用远端 `runId` 或本次子调用的 `requestId` 在对应 Profile 查询记录。
   - 边界：调整配置后重新装配宿主。不以切换 CLI 默认 Profile 替代内部绑定。不记录凭据，不把断链视作未执行。详见 [action-bindings.md](action-bindings.md)。
+- 共享调用失败自愈：
+  - 适用现象：`ad run --shared` 或 `ad runs ... --shared` 报错，或 `required` 动作在一次性宿主被拒绝。
+  - 静态预防：`ad validate` 对 `direct` 或 `prefer` 起点经 `uses` 可达的 `required` 子动作输出 warning（不改变退出码），按警告中的调用链把起点声明为 `required`、为依赖绑定远端 Profile，或以 `ad run <id> --shared` 运行起点动作。
+  - 排查流程：先看 `details.phase`。`control` 表示业务请求尚未派发，可按错误码修正后重试；`load` 表示包加载或依赖准备失败，在技能目录内修复依赖或源码后重试；业务阶段沿用原错误码。再执行 `ad serve ps` 与 `ad serve status --json` 核对实例版本、`sharedExecution`、`pendingPackages` 与 `reloadFailures`，用 `ad serve logs` 补充启动与换代原因。
+  - 常见拦截原因：
+    - `--shared` 与 `--profile`、`--server`、`--token`、`--insecure`、`--allow-insecure-http`、`--data-dir` 互斥，退出码 2，尚未占用任何资源。
+    - 包未登记返回 `PACKAGE_NOT_FOUND`，按提示执行 `ad link <path>`，不登记当前目录。当前工程与已登记包同 ID 不同源返回 `PACKAGE_ID_CONFLICT`，从已登记目录执行或解除多余来源。
+    - 实例缺共享能力返回 `PROTOCOL_UNSUPPORTED`，业务请求未提交。以 `--data-dir` 启动的实例不发布 `sharedExecution`，需要共享调用时改用默认数据目录的实例。实例已被替换时，在同一数据目录核对持久化记录，不把新实例当作原任务仍在运行的证明。
+    - `SERVICE_RESULT_UNKNOWN` 只表示结果未知，先用 `ad runs watch --shared --request-id <id>` 查询并核实业务状态，禁止重发或本地补跑。
+  - 边界：不为单个技能启停共享实例，禁止为清理本次任务而停止 `local-shared`。共享路径不安装依赖，技能升级不触发全局 npm 安装。详见 [shared-execution.md](shared-execution.md)。
 - 配置项缺失自愈：
   - 适用现象：执行 Action 报告未注入必填配置。
   - 自愈流程：执行 `ad config schema [pkg]` 查看所需配置项与模板定义。组装完整配置值再写入。敏感字段可引用已有环境变量：`printf '%s' "$MYSQL_PASSWORD" | ad config set MYSQL_191 -P db.tools --stdin-field password -- host=localhost port:=3306 username=root`。受控完整文件可用 `ad config set MYSQL_191 --stdin < connection.json`。不要把真实密码直接写入命令文本。
@@ -164,6 +192,7 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
 - 本机共享服务、远端桥接与双向 MCP 端点排查：
   - 适用现象：默认 `ad mcp` 桥接异常、`ad mcp -p`/`-s` 远端桥接报错、参数冲突、本地 Skill 修改后未生效、单包热换代熔断，或 HTTP `/mcp*` 端点返回 403 或 404。
   - 排查流程：本机共享服务执行 `ad serve ps` 确认 `local-shared` 存活与端口状态，执行 `ad serve logs` 查看有界轮转日志；需要手工刷新时执行 `ad serve reload`，异常卡死时执行 `ad serve stop` 后由默认 `ad mcp` 自动重建。
+  - 发现被阻塞：默认 `ad mcp` 与 `ad run --shared` 发现实例时，只有记录缺失或确认原进程已失效才按需拉起。注册记录损坏、非回环地址、进程存活但验活超时、实例不符或标记为不可复用一律拒绝而不视为缺席，错误码为 `SERVER_ERROR`、`STORAGE_BUSY` 或 `UNAUTHORIZED`，`details.reason` 区分原因。不覆盖记录、不启动第二个实例，按提示核对 `ad serve ps`、`ad serve status` 与 `ad serve logs`。
   - 更新 npm 后仍连到旧实例时，用 `ad serve status` 与 `ad --version` 对照版本。若服务报告重启能力不可用，先停止旧实例再以原配置启动。若重启结果未知，检查 `ad serve ps` 和 `ad serve logs <name>` 确认替换实例的状态。
   - 常见拦截原因：
     - 若某包 `actiondock.json` 损坏或入口语法错误，单包故障隔离会保留旧健康代次并在日志中报告诊断；若连续 3 次 Worker 崩溃进入熔断态，修复代码后执行 `ad serve reload` 恢复。

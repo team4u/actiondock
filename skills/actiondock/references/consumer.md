@@ -91,6 +91,22 @@ npx skills remove <skill-name>
 
 ---
 
+## 技能包含共享执行动作时
+
+导出的 `SKILL.md` 只在最终选中动作包含 `prefer` 或 `required` 时输出「执行要求」，动作目录对非缺省策略逐项标注。智能体按下列规则调度，不自行维护端口、令牌或启停脚本：
+
+- 契约查验先行：`ad describe <pkg>/<action>` 的 `Execution` 行给出有效策略与来源（动作声明、包声明或默认）。`direct` 前台执行即可。
+- `prefer` 动作正常调用即可：存在兼容的共享实例时复用，确认没有实例时在前台执行，业务结果一致；需要异步提交时显式追加 `--shared`。服务状态不明或拒绝访问时明确报错，不改投本地，按 [shared-execution.md](shared-execution.md) 排查。
+- `required` 动作正常调用即按策略复用或按需启动共享服务（显式 `--shared` 同样可用），由具备共享执行能力的宿主执行。初次接入时完成注册链接与依赖准备：`ad link "<skill_root>"`，再在技能目录内按项目锁文件安装生产依赖（如 `npm install --omit=dev`）。未登记时按提示登记，不要把当前目录自动登记。
+- 异步提交：`ad run <pkg>/<action> --async --request-id <id>`（`prefer` 动作需显式追加 `--shared`）返回票据后，用 `ad runs watch --shared --request-id <id>` 跟踪，`ad runs cancel <runId> --shared` 取消。查询与取消只连接已有实例，不启动、不升级、不重发。
+- 结果未知：返回 `SERVICE_RESULT_UNKNOWN` 时先用原请求标识查询并核实业务状态，禁止重发或本地补跑。实例已退出时，持久化历史可用 `ad runs show <runId> --profile local -P <package-id>` 读取。
+- 缺依赖：共享路径不安装依赖、不修改源码目录，报 `DEPENDENCIES_NOT_READY` 时在技能目录内修复后重试。技能升级不触发全局 npm 安装。
+- 登记范围：优先登记单个技能目录；只在工作区全部可信时执行 `ad link <dir> --workspace`。登记不等于可见，共享视图未授权时返回 `PACKAGE_NOT_ALLOWED` 或 `ACTION_FORBIDDEN`，修正授权属于服务配置。
+- 实例由宿主管理：`SKILL.md` 不要求每次调用前运行 `ad serve ps`、`ad doctor` 或 `ad serve restart`。单个技能只释放自己创建的资源，禁止为清理本次任务而停止共享实例。
+- 单次执行交付（Node 目录型）不承载 `required` 动作：`ad build` 与 `ad export skill --mode node` 在创建产物前拒绝并指引改用源码型技能或共享服务；`prefer` 动作在该交付内直接于进程内执行，业务结果一致。安装后可用 `ad validate` 查看单次宿主可达 `required` 子动作的警告。
+
+---
+
 ## 外部 MCP 统一接管与前台调用边界
 
 当本机或团队需要统一管理多个外部 Streamable HTTP 或 STDIO MCP 服务时，可通过 `ad upstream` 将其接管为 `mcp.<name>` 虚拟包，集中完成凭据加密、工具裁剪与审计：
@@ -98,7 +114,7 @@ npx skills remove <skill-name>
 - **配置与快照分离**：用户维护的声明式配置位于 `~/.actiondock/upstreams.json`（兼容标准 `mcpServers` 结构，不存同步状态与明文密钥）；机器同步的工具元数据缓存位于 `~/.actiondock/upstream-snapshots/<name>.json`。
 - **一键导入与凭据加密**：可通过 `ad upstream import ./mcp.json --dry-run` 预览主流客户端配置导入计划，正式导入时自动剥离明文密钥并迁入 `mcp.<name>` 加密数据库；日常也可通过 `ad upstream add` 登记并配合 `ad config set <KEY> -P mcp.<name> --browser` 或 `--stdin` 录入密钥。凭据更新后，连接池按凭据摘要自动退役旧连接并重连，无需重启服务。
 - **离线自省与安全默认**：`ad list`、`ad describe mcp.<name>/<tool>` 与 `ad config list -P mcp.<name>` 基于静态快照离线运行，不会拉起子进程或发起网络请求。HTTP 上游默认阻断非回环明文传输（`INSECURE_TRANSPORT`），STDIO 上游仅传递最小基础环境变量与显式声明环境，`allowBridge` 默认仅放行 `["progress"]`。
-- **前台零守护进程承诺**：执行 `ad run` 时，本地源码包始终在当前进程原地直跑，绝不隐式拉起后台守护进程；若直接调用 `mcp.<name>/<tool>` 或本地 Skill 内部 `ctx.actions.invoke("mcp.*")`，命令行会优先探测已在线的 `local-shared` 并顺路复用其热连接池，未在线则在当前进程内直连外部上游并在退出时干净关闭。
+- 本地 `direct` 与旧清单动作默认在前台执行。`prefer` 可以复用合格的在线实例，已登记的 `required` 或显式 `--shared` 调用可以按需启动实例。调用 `mcp.*` 时沿用上游连接器，复用现有共享连接或在前台直连并在退出时关闭。
 
 ---
 
@@ -126,6 +142,7 @@ npx skills remove <skill-name>
 - **本机共享服务瘦桥接（多 IDE 默认入口）**：所有本机 IDE 统一配置 `"command": "ad", "args": ["mcp"]`（或 `["mcp", "--exposure", "gateway"]`）。未传 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone` 时，无论当前工作目录为何，瘦桥接均自动发现或按需拉起本机唯一的共享聚合服务 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 权限为 `0600`），维持持久通知长流并在本地 Skill 热换代或上游同步时实时推送 `list_changed`。不同 IDE 可通过 `/mcp/flat` 与 `/mcp/gateway` 同时复用同一 `local-shared` 实例。按需拉起的 `local-shared` 在全部通知流与在途任务归零后经默认 60 秒宽限期优雅退出（需要调整时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）；后端意外重启时，桥接仅对尚未发出的新请求透明重连并补发 `list_changed`，在途 `tools/call` 断链则立即返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
 - **远端服务与虚拟视图 STDIO 桥接**：客户端若仅支持 STDIO 而目标部署在远端 `ad serve`（含 `/views/<view>` 专属虚拟视图），可配置 `"command": "ad", "args": ["mcp", "-p", "<profile>"]` 或 `["mcp", "-s", "<url>", "--exposure", "gateway"]`。桥接跳过本机运行态与启动锁，对非回环明文 HTTP 强制拦截（`INSECURE_TRANSPORT`），在远端不支持 `/mcp/gateway` 返回 404 时显式报错不降级，并严禁与 `-d`/`-P`/`--all`/`--standalone`/`--data-dir` 混用。
 - **检索网关模式防上下文膨胀**：接管大量外部 MCP 与 Skill 时，可在 `ad mcp` 或 `ad serve` 上追加 `--exposure gateway`（默认 `flat` 平铺）。网关模式恒定仅暴露四个受视图策略约束的正交元工具：`search_actions`（支持关键词、包名、标签过滤与游标分页，默认 20 条、上限 50 条）、`describe_action`、`run_action`（支持实时进度、日志推送与上游多模态 `content` 原生透传）与 `read_playbook`。
+- **会话动作的独立参数**：第三版清单声明 `session` 角色（`open`、`use`、`close`）的动作经 MCP 暴露时，适配器把会话引用作为独立工具参数处理，不混入业务输入。flat 模式仅为 `use` 与 `close` 工具合并必填字符串参数 `sessionId`，`open` 与普通动作保持业务 Schema 原样；gateway 的 `run_action` 对 `use` 与 `close` 必填 `sessionId`，`open` 与普通动作携带即拒绝。`sessionId` 为 1 到 128 个字符、以字母或数字开头，允许 `.`、`_`、`:` 与 `-`，非法值在派发前以 `INVALID_ARGUMENT` 拒绝且不回显。发送前核对目标 `/health` 的 `capabilities.sessionLeases` 必须精确为 `1`，缺失以 `PROTOCOL_UNSUPPORTED` 在控制阶段拒绝，不发送业务请求。声明与暴露方式冲突时工具仍注册但调用即明确拒绝（`details.phase` 为 `mcp-adapter`）。会话仅在持有它的宿主实例内有效。详见 [shared-execution.md](shared-execution.md#会话操作与资源租约)。
 - **源码工作区持久化与热换代**：对存放源码型 Skill 或普通 Action 包的目录执行 `ad link <dir> --workspace` 后，`local-shared` 在 `--reload version`（默认）或 `--reload dev` 下通过单宿主按包代次隔离的 `node:worker_threads` 无感换代，端口、MCP 会话与外部长连接不中断。临时启动亦可在 `ad serve` 或 `ad mcp` 中多次传入 `-d <dir>` 加载单包或工作区目录。
 - **本地独立隔离 STDIO 挂载**：需要与当前客户端同生共死且不接入 `local-shared` 时，在 `mcp.json` 中显式指定 `["mcp", "-d", "<dir>"]`（或配合 `cwd` 使用 `["mcp", "-d", "."]` / `["mcp", "--standalone"]`）、`["mcp", "-P", "<pkg>"]` 或 `["mcp", "--all"]`。
 - **远程 HTTP 直连、纯 MCP 模式与双代次双向通信**：支持远程 HTTP MCP 的客户端可直接接入 `ad serve`（仅需 MCP 时可加 `--mcp-only` 关闭 `/api/v2/*`）的根端点 `/mcp`、`/mcp/flat`、`/mcp/gateway` 或专属视图端点 `/views/:viewName/mcp`、`/views/:viewName/mcp/flat`、`/views/:viewName/mcp/gateway`（请求头携带 `Authorization: Bearer <token>`）。服务端共享同一 `InMemoryServerEventBus`，同时支持 2026 协议（`subscriptions/listen`、自动 SSE 升级）与 2025 协议（`GET /mcp*` SSE、`DELETE /mcp*`、与 `(viewName, exposure)` 严格绑定的有状态 `Mcp-Session-Id` 会话池与工具/资源/提示词全量句柄对账），并将 Action 的 `ctx.progress` 与 `ctx.log` 实时推送给客户端。
@@ -189,4 +206,5 @@ npx skills remove <skill-name>
 - **第六阶段：跨生命周期状态与执行追踪**：
   - 异步任务执行 `ad runs show <runId>` 追踪执行进度与事件流。需要中止时执行 `ad runs cancel <runId>` 取消。
   - 多条后台任务用 `ad runs watch [ids...]` 阻塞等待全部终态聚合退出。后台派工无 runId 时以 `--request-id` 反查等待。
+  - 共享实例上的任务为上述命令追加 `--shared`，只连接已有实例，不启动、不升级、不重发。`SERVICE_RESULT_UNKNOWN` 时先用 `ad runs watch --shared --request-id <id>` 查询原目标，核实后再决定是否人工重试。
   - Action 持久化状态自动跨多次执行保持，支持通过 `ad state get` 查验上下文延续。`ad state set <key> [value] [options] [-- <assignments...>]` 与配置写入共用上述输入规则。状态仍为整键替换，保留 `-a`、`-n`、`ns:key` 与 `--ttl` 规则。例如 `ad state set article -n drafts --stdin-field content -- title=草稿 tags.0=笔记 < article.md`。字段绑定只改变输入渠道，不自动加密或脱敏状态。状态读取可能显示原文，不具有配置安全视图的保护。

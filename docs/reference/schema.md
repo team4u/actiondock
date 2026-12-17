@@ -11,9 +11,11 @@
 根级对象基于 ActionDockManifest 契约，遵循以下字段规范：
 
 - 模式规范指示：`$schema`
-  类型为字符串。指向官方规范约束文档，标准规范地址为 `https://actiondock.dev/schema/v2.json`。
+  类型为字符串。指向官方规范约束文档，第二版标准规范地址为 `https://actiondock.dev/schema/v2.json`。第三版清单当前没有发布 Schema 地址，`ad pack` 产物也不为第三版写 `$schema`，不要填写不存在的地址。
 - 清单规范版本：`schemaVersion`
-  类型为整数。新项目推荐声明为 `2`。运行时仍兼容 `1` 或缺省。
+  类型为整数。新项目推荐声明为 `2`。运行时兼容 `1` 至 `3` 与缺省；只有使用 `execution` 执行策略声明的包才采用 `3`，未使用声明的项目保持原版本，不批量改写。旧运行时读取第三版清单时返回 `UNSUPPORTED_MANIFEST_SCHEMA`，不导入动作。
+- 包默认执行策略：`execution`
+  类型为枚举字符串，取值 `direct`、`prefer` 或 `required`，仅 `schemaVersion: 3` 可用。作为包内动作的缺省策略，动作级声明可以覆盖。详见下文「执行策略声明」。
 - 包唯一标识：`id`
   类型为字符串。作为当前包在本地与远程调用中的命名空间标识，遵循小写字母、数字、中划线与点号组合。若缺省则自动基于当前工程目录名推断。
 - 包友好名称：`name`
@@ -176,6 +178,10 @@
   类型为标准 JSON Schema 对象或布尔值。运行时在动作返回后执行出参合法性校验。支持通过 `examples` 补充输出结构样例。
 - 级联依赖声明：`uses`
   类型为字符串数组。列出当前动作直接调用的子动作标识。构建与导出工具根据该字段分析依赖闭包。
+- 动作执行策略：`execution`
+  类型为枚举字符串，取值 `direct`、`prefer` 或 `required`，仅 `schemaVersion: 3` 可用。覆盖包级声明，详见下文「执行策略声明」。
+- 动作会话角色：`session`
+  类型为枚举字符串，取值 `open`、`use` 或 `close`，仅 `schemaVersion: 3` 可用，声明时有效 `execution` 必须为 `required`。详见下文「会话角色声明」。
 - 分类标签：`tags`
   类型为字符串数组。用于在 `ad info` 与 `ad list` 中进行分类筛选。
 - 协议注解元数据：`annotations`
@@ -213,11 +219,72 @@
 
 ---
 
+## 执行策略声明 (execution)
+
+源码包用 `execution` 声明动作对执行宿主的要求。技能作者声明运行要求，CLI 负责寻址，宿主负责授权、执行和资源回收。
+
+```json
+{
+  "schemaVersion": 3,
+  "id": "browser",
+  "name": "浏览器自动化",
+  "version": "1.1.0",
+  "execution": "required",
+  "actions": {
+    "open": { "entry": "actions/open.ts", "description": "创建浏览器会话" },
+    "parse-html": {
+      "entry": "actions/parse-html.ts",
+      "description": "解析已有 HTML",
+      "execution": "direct"
+    }
+  }
+}
+```
+
+- 有效值依次取动作声明、包声明、`direct`。读取、校验、目录快照、`ad describe --json`、执行与导出共享同一个求值函数。`ad describe` 展示 `Execution` 行，例如 `Execution: required (declared on package)` 或 `Execution: direct (default)`；`--json` 载荷携带 `execution` 与 `executionSource`（`action`、`package`、`default`）。查询不启动服务。
+- 取值语义：
+  - `direct`：本地 CLI 默认前台执行，动作仍可由已获授权的 HTTP 或 MCP 宿主执行。
+  - `prefer`：两条路径下权限、数据来源和业务结果一致时优先复用兼容的共享实例，确认没有实例才前台执行，不启动服务。依赖调用终端当前目录、临时环境变量或进程内状态的动作不适合该策略。
+  - `required`：必须由具备共享执行能力的宿主执行，任何调用入口都不能绕过。本机调用 `ad run <package-id>/<action>` 按策略自动复用或按需启动共享服务，可追加 `--async --request-id <id>` 异步提交；显式 `--shared` 同样可用。未登记时返回 `PACKAGE_NOT_FOUND` 并提示 `ad link`，自定义数据目录下启动前拒绝。
+  - `prefer` 的路由：自定义数据目录或未登记时前台执行；已登记时严格探测，实例在线且 `capabilities.sharedExecution` 恰为 `1` 才复用，确认缺席时前台执行且不启动服务，状态不明或拒绝访问时明确报错而不改投本地。
+- 校验规则：显式无效值、空值、错误类型，以及旧版或缺省版本清单携带 `execution`，均报 `MANIFEST_INVALID` 并定位字段路径，不静默回落 `direct`。`loadManifest`、`loadProjectConfig` 与 `validateManifest` 共用同一检查。
+- 宿主能力：持久宿主指能在当前调用结束后继续承载后续请求的服务。`ad serve` 常驻服务注入该能力；本地最终为前台的调用、独立 STDIO、Node 目录型入口与测试宿主为一次性宿主，在业务代码执行前以 `CAPABILITY_UNAVAILABLE` 拒绝 `required`，`details.reason` 为 `persistent-host-required`，`capability` 为 `sharedExecution`，并附 `callChain` 与修复指引。
+- 静态诊断：`ad validate` 对有效策略为 `direct` 或 `prefer` 的本包动作经 `uses` 静态到达的 `required` 子动作输出 warning，附最短调用链与修复方式，不改变退出码，不导入动作、不安装依赖、不启动服务。
+- 子调用：宿主内 `ctx.actions.invoke` 调用 `required` 子动作时遵循同一规则。一次性父动作应一并声明为 `required`，或为该依赖配置明确的远端绑定；显式绑定到远端的子调用继续经原绑定执行，由远端独立校验。父动作已产生的副作用不回滚也不重跑。
+- 交付：源码型导出、复合套件导出与 `ad pack` 原样保留第三版清单与 `execution`，旧版不升级、第三版不降级。`ad build` 与 `ad export skill --mode node`、`--standalone` 在创建任何产物前拒绝闭包内有效 `required` 的动作，错误码为 `CAPABILITY_UNAVAILABLE`，`details.phase` 为 `build`，`delivery` 标明交付形态，`actions` 列出动作、声明位置与调用链（每个动作最多 10 条，超出标记 `chainsTruncated`），CLI 原样透出该信封与修复指引。
+- 共享调用契约、按包加载、实例复用与升级说明见 [共享执行与任务追踪](../consumer/shared-execution.md)。
+
+---
+
+## 会话角色声明 (session)
+
+第三版清单的动作项可用 `session` 声明该动作在跨调用资源租约中的角色。清单角色用于选择会话入口，宿主必须支持受管进程租约。
+
+```json
+{
+  "schemaVersion": 3,
+  "id": "browser",
+  "execution": "required",
+  "actions": {
+    "open": { "entry": "actions/open.ts", "description": "创建浏览器会话", "session": "open" },
+    "click": { "entry": "actions/click.ts", "description": "操作指定会话", "session": "use" },
+    "close": { "entry": "actions/close.ts", "description": "关闭指定会话", "session": "close" }
+  }
+}
+```
+
+- 取值语义：`open` 创建会话，不接收会话引用；`use` 续用已有会话；`close` 关闭已有会话。声明 `session` 时有效 `execution` 必须为 `required`，否则报 `MANIFEST_INVALID`（如 `'actions.click.session' requires execution 'required' but the effective execution is 'prefer'`）。包级不声明 `session`。
+- 保留字段：`use` 与 `close` 的业务 `inputSchema` 不得在根 `properties` 或 `required` 中占用 `sessionId`，该名称作为 MCP 对外参数暴露，违反报 `MANIFEST_INVALID`。`open` 不做该检查。
+- 元数据与导出：`ad describe` 展示 `Session` 行并在 `--json` 载荷携带 `session`；源码导出、复合导出、裁剪与 `ad pack` 原样保留该字段。旧清单、内存注入动作与外部 `mcp.*` 虚拟包不带该字段。
+- 传输契约：REST `run` 与 `start` 的请求体顶层 `sessionId` 与 MCP flat、gateway 的 `sessionId` 参数只负责定位，不构成授权；客户端在发送前核对 `capabilities.sessionLeases` 恰为 `1`，缺失以 `PROTOCOL_UNSUPPORTED` 在控制阶段拒绝。完整说明见 [共享执行与任务追踪](../consumer/shared-execution.md#会话操作与资源租约)。
+
+---
+
 ## 清单校验与验证规则
 
 使用 `ad validate` 对 `actiondock.json` 执行静态合规性校验：
 
-- 结构完整性校验：校验根字段是否满足版本 `schemaVersion: 2` 的约束。
+- 结构完整性校验：校验根字段是否满足清单 `schemaVersion` 的约束，版本超界报 `UNSUPPORTED_MANIFEST_SCHEMA`，`execution` 声明非法报 `MANIFEST_INVALID`。
 - 路径可达性校验：校验所有 `entry` 指定的文件是否存在。
 - 模式有效性校验：校验 `inputSchema` 与 `outputSchema` 为合法的 JSON Schema 对象。
 - 引用闭包校验：校验 `playbooks` 与 `uses` 中引用的动作是否已在清单或锁文件中声明。

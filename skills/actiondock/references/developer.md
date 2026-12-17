@@ -20,7 +20,7 @@
 
 ## 清单契约定义 (`actiondock.json`)
 
-Action 包的元数据与契约在 `actiondock.json` 中声明。规范版本号为 2。该文件是包运行时的唯一事实源。
+Action 包的元数据与契约在 `actiondock.json` 中声明。规范版本号为 2；声明 `execution` 执行策略时使用版本 3，未使用声明的项目保持原版本，不批量改写。该文件是包运行时的唯一事实源。
 
 ```json
 {
@@ -119,6 +119,9 @@ Action 包的元数据与契约在 `actiondock.json` 中声明。规范版本号
   - 底层保存集成：配置管理端口统一解析清单并传递敏感声明。调用 `RuntimeStorage.setConfig(key, value, { declarations })` 时传入有效声明。未传声明的新键按普通配置保存。已加密键保留加密与保护。`SqliteRuntimeStorage` 支持可选 `configDeclarations` 供迁移使用。`createNodePlatform({ configKeyProvider })` 可注入密钥提供器。测试时注入固定 32 字节测试密钥，数据库与密钥文件均放临时目录。
 
 - 清单字段说明：
+  - `schemaVersion`：清单规范版本。读取入口共用同一校验：版本超界报 `UNSUPPORTED_MANIFEST_SCHEMA`；`execution` 声明非法或旧版与缺省版本携带该字段报 `MANIFEST_INVALID` 并定位字段路径。旧运行时读取第三版清单时拒绝且不导入动作，新运行时继续读取旧清单。
+  - `execution`：可选执行策略，取值 `direct`、`prefer` 或 `required`，仅第三版清单可用。包级声明作为包内动作的默认值，动作级声明覆盖包级，有效值依次取动作声明、包声明、`direct`。`direct` 为本地 CLI 前台执行，仍可由已获授权的 HTTP 或 MCP 宿主执行；`prefer` 适用于两条路径下权限、数据来源和业务结果一致的动作，确认没有兼容实例才前台执行；`required` 必须由具备共享执行能力的宿主执行，本机 `ad run` 按策略自动复用或按需启动共享服务（显式 `--shared` 同样可用），任何入口都不能绕过；`prefer` 已登记且存在合格共享实例时复用，确认缺席才前台执行。`ad describe` 展示 `Execution` 行与来源，`--json` 载荷携带 `execution` 与 `executionSource`。`ad validate` 对单次宿主可达 `required` 子动作的 `direct`/`prefer` 起点输出 warning，不改变退出码。一次性宿主在业务代码前以 `CAPABILITY_UNAVAILABLE` 拒绝 `required`（`details.reason` 为 `persistent-host-required`，`capability` 为 `sharedExecution`）；父动作通过 `ctx.actions.invoke` 调用 `required` 子动作时，应把父动作一并声明为 `required`，或为该依赖配置明确的远端绑定。`ad build` 与 `ad export skill --mode node` 在创建产物前拒绝承载 `required` 动作；源码型导出与 `ad pack` 原样保留声明。完整说明见 [shared-execution.md](shared-execution.md)。
+  - `session`：可选会话角色，取值 `open`、`use` 或 `close`，仅第三版清单动作项可用，声明时有效 `execution` 必须为 `required`，否则报 `MANIFEST_INVALID`。`use` 与 `close` 的业务 `inputSchema` 不得占用根 `sessionId`（MCP 对外参数），`open` 不接收会话引用。`ad describe` 展示 `Session` 行，导出与 `ad pack` 原样保留。该字段只描述清单角色，不承诺当前宿主具备会话能力；会话仅在持有它的宿主实例内有效。详见 [shared-execution.md](shared-execution.md#会话操作与资源租约)。
   - `actions`：声明 Action 标识符、源码入口、描述与契约。`inputSchema` 与 `outputSchema` 遵循标准 JSON Schema 规范。推荐添加 `examples` 示例数组以增强识别精度。
   - `annotations`：可选协议注解元数据。`"actiondock.cli": { "textField": "<field>" }` 指定普通 CLI 默认同步正文。它将结果的顶层字符串字段输出至 stdout，其余字段输出至 stderr。推荐在 `outputSchema` 中明确声明根对象和必填字符串字段。`ad describe` 展示选择方式。`ad validate` 拦截矛盾并报告警告。`--json` 保留完整结果。显式 `--text-field` 覆盖默认声明。目录型入口当前忽略该注解，保持原有输出规则。
   - `files`：声明需要随包构建与导出的本地源码或目录（如 `src`、`lib` 或辅助模块）。Action 相对路径引用包内公共模块时，必须在此字段声明。未声明的文件在 `ad validate` 与 `ad export skill` 时触发校验并阻断执行。
@@ -204,6 +207,10 @@ export default defineAction<Input, Output>(async (input, ctx) => {
 | `ctx.log` | `info / warn / error / debug(msg: string, data?: unknown): void` | 结构化诊断日志，CLI 强制定向至标准错误流；经由 MCP 调用时自动按会话 `logging/setLevel` 经 `ctx.mcpReq.log` 实时推送 |
 | `ctx.progress` | `report(current: number, total?: number, message?: string): void` | 汇报当前执行进度；经由 MCP 调用且客户端提供 `_meta.progressToken` 时自动实时转发为 `notifications/progress` |
 | `ctx.signal` | `signal: AbortSignal` | 协作式中断信号，用于长操作与耗时循环终止 |
+| `ctx.runtime`（可选） | `acquireLease({ processId, ttl }): Promise<LeaseView>` | 为本次调用经 `ctx.process.start` 创建的运行态进程取得租约，`leaseId` 作为业务会话标识返回。仅持久宿主装配，缺省时属性不存在 |
+| | `renewLease({ leaseId?, ttl }): Promise<LeaseRenewResult>` | 续期有效租约，不突破资源寿命硬上限；省略 `leaseId` 取当前会话 |
+| | `releaseLease({ leaseId, graceMs? }): Promise<LeaseReleaseResult>` | 释放租约并清理资源，重复释放只清理一次；`released` 为 `true` 表示资源已真实终止 |
+| | `readonly session?: LeaseSession` | `use` 与 `close` 调用续用的只读会话引用（`leaseId`、`processId`、`expiresAt`），`open` 没有该引用 |
 | `ctx.run` | `{ id: string; rootId: string; parentId?: string }` | 当前执行任务追踪标识与调用链路快照 |
 
 - 输入解析复用：核心 `resolveInput` 与 `resolveValueInput` 共用解码能力。这供 `run`、配置、状态及独立入口复用，不由各命令复制扁平规则。`set` 保留完整位置值的 JSON 或字符串解码。扁平赋值仅在 `--` 后生效。原始字段绑定保留全部文本，沿用管道大小上限与取消语义。已知模式冲突、赋值解析与路径错误在读取 stdin 或实际写入前以退出码 2 拒绝。
@@ -338,7 +345,8 @@ await ctx.actions.invoke("pricing/quote", input, { binding: "fallback" });
 
 - **开发期与分发期双模式触发**：
   - 开发调试时可使用 `ad serve -d <dir> --reload dev`（`-d` 可重复指定单包或工作区目录；仅需 MCP 协议面时可加 `--mcp-only` 关闭 `/api/v2/*`），对 `actiondock.json`、`actions/`、`playbooks/` 与 `package.json` 启用防抖监听（默认 300 毫秒），保存源码即触发目标包热换代，无需递增版本号。需要独立隔离的 STDIO 调试进程时使用 `ad mcp -d .` 或 `ad mcp --standalone`（不带目标参数的 `ad mcp` 默认桥接至 `local-shared`）。
-  - 分发运行期使用 `--reload version`（`local-shared` 默认），通过 `ad link <dir> --workspace` 登记源码型 Skill 或普通 Action 包工作区，仅在请求节流巡检（默认不小于 2 秒）检测到版本或清单摘要变动、目录增删或收到 `ad serve reload` 时换代，同时监听 `upstreams.json` 与 `upstream-snapshots/` 热更新 `mcp.*`。
+  - 分发运行期使用 `--reload version`（`local-shared` 默认），通过 `ad link <dir> --workspace` 登记源码型 Skill 或普通 Action 包工作区，仅在请求节流巡检（默认不小于 2 秒）检测到版本或清单摘要变动、目录增删或收到 `ad serve reload`（`-P, --package <package-id>` 只重载目标包）时换代，同时监听 `upstreams.json` 与 `upstream-snapshots/` 热更新 `mcp.*`。发布源码技能要提升包版本：仅修改实现文件而不变更清单时摘要不变。待换代期间带新清单摘要的共享请求不会命中旧实现，服务在受理前对目标包做一次串行刷新，仍不匹配时以 `ACTION_PACKAGE_VERSION_CONFLICT` 拒绝。
+  - `--shared` 服务按包懒加载：启动、目录查询与 MCP 工具发现只读清单元数据，不导入业务模块；首次获准执行时只加载目标包，并发首次调用同一目标包只初始化一个代次。`ad serve status --json` 的 `pendingPackages` 列出尚未首次加载的包。共享路径要求依赖已就绪，缺依赖时报 `DEPENDENCIES_NOT_READY`，不安装依赖、不修改源码目录。
   - 编程式挂载 HTTP MCP 统一使用 `@actiondock/core/server` 的 `startActionDockServer`（可配置 `mcpOnly: true`）配合 `@actiondock/mcp` 导出的 `createDualEraMcpHttpHandler`，单实例在根路径及 `/views/<view>` 下同时提供 `/mcp`、`/mcp/flat` 与 `/mcp/gateway` 并共享同一 `InMemoryServerEventBus`。
 - **单包零阻塞换代与故障隔离**：
   - 换代仅影响发生变化的包，监听端口、MCP 会话、外部 MCP 长连接池与其余健康包均不中断；新请求路由至新代次 `Worker`，旧代次 `Worker` 在排空在途慢任务后调用 `worker.terminate()` 释放 V8 与 ESM 内存，同时向 MCP 客户端推送工具、资源与提示词变更通知。
@@ -346,7 +354,7 @@ await ctx.actions.invoke("pricing/quote", input, { binding: "fallback" });
 - **Worker 线程编写约束**：
   - Node.js 在 `Worker` 内天然禁止 `process.chdir()`，Action 业务代码读写文件或调用 `ctx.process` 时必须使用显式路径与 `cwd`，不得依赖修改全局工作目录。
   - Action 代码误调 `process.exit()` 仅会终止该包的 `Worker` 线程而不会击垮主宿主，但应始终通过抛出结构化错误结束异常流程。
-  - `ctx.config` 在派发时由主线程传入只读内存快照（保持同步语义且 Worker 内零 SQLite 打开）；`ctx.state`、`ctx.actions.invoke`、`ctx.process`、`ctx.log`、`ctx.progress` 与 `ctx.signal` 均经单通道 `MessagePort` 自动桥接至主宿主。内存注入的编程式测试包（`options.actions`）继续在当前线程原地执行。
+  - `ctx.config` 在派发时由主线程传入只读内存快照（保持同步语义且 Worker 内零 SQLite 打开）；`ctx.state`、`ctx.actions.invoke`、`ctx.process`、`ctx.log`、`ctx.progress` 与 `ctx.signal` 均经单通道 `MessagePort` 自动桥接至主宿主；`ctx.runtime` 同样经 RPC 桥接，Worker 内只拿到冻结的只读 `session` 与三个租约方法，跨线程只传可序列化的标识与期限，自报归属或会话即 `INVALID_ARGUMENT`。内存注入的编程式测试包（`options.actions`）继续在当前线程原地执行。
 
 ---
 

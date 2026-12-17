@@ -69,6 +69,8 @@ export interface ActionContext {
   actions: ActionInvoker;
   /** 统一受管外部进程操作接口 */
   process: ProcessAPI;
+  /** 跨调用资源租约接口；仅持久宿主在验明身份后装配，缺省时属性不存在 */
+  runtime?: RuntimeAPI;
   /** 结构化日志接口，输出至标准错误流以实现通道隔离 */
   log: Logger;
   /** 执行进度报告接口 */
@@ -397,6 +399,112 @@ export default defineAction(async (input: { command: string }, ctx) => {
   return { output: decoder.decodeChunks(res.chunks) };
 });
 ```
+
+---
+
+### 跨调用资源租约接口 `RuntimeAPI`
+
+持久宿主（`ad serve` 常驻服务）在验明调用身份后为动作装配 `ctx.runtime`，用于把本次调用创建的受管进程固定为跨调用保持的会话资源。一次性宿主、独立 STDIO 与未注入能力的测试宿主不提供该属性，动作应先判断 `ctx.runtime` 是否存在。动作只能经此接口取得、续期与释放租约，归属与视图由宿主从已验明的调用上下文取，绝不来自输入。
+
+```ts
+export interface RuntimeAPI {
+  /** 当前调用续用的会话；创建会话的调用没有该引用 */
+  readonly session?: Readonly<LeaseSession>;
+  /** 为当前调用创建的运行态受管进程取得租约 */
+  acquireLease(input: { processId: string; ttl: string }): Promise<LeaseView>;
+  /** 续期有效租约，不突破资源寿命硬上限 */
+  renewLease(input: { leaseId?: string; ttl: string }): Promise<LeaseRenewResult>;
+  /** 释放租约并清理资源，重复释放只清理一次 */
+  releaseLease(input: { leaseId: string; graceMs?: number }): Promise<LeaseReleaseResult>;
+}
+
+export interface LeaseView {
+  leaseId: string;          // 不可预测的租约标识，由动作作为业务会话标识返回
+  processId: string;        // 租约绑定的受管进程标识
+  createdAt: string;        // UTC ISO 8601
+  expiresAt: string;        // 不晚于资源寿命硬上限
+  lifetimeDeadline?: string; // 资源寿命硬上限到期时间，无上限时缺省
+}
+
+export interface LeaseRenewResult extends LeaseView {
+  cappedByLifetime: boolean; // 续期被寿命硬上限截断
+}
+
+export interface LeaseReleaseResult {
+  leaseId: string;
+  reason: "released" | "expired" | "process-exited" | "process-failed" | "revoked" | "host-shutdown";
+  released: boolean;         // 资源真实到达终态才为 true，停止失败时诊断由宿主保留
+}
+
+export interface LeaseSession {
+  readonly leaseId: string;
+  readonly processId: string;
+  readonly expiresAt: string;
+}
+```
+
+使用规则：
+
+- 租约时长 `ttl` 使用 `parseDuration` 格式（`15m`、`30s`、`500ms` 或纯数字毫秒），必须为正的有限时长；超过宿主上限（默认 24 小时）直接拒绝而不截断。续期不能突破资源自身的寿命硬上限，过期后的续期不能复活资源。
+- `acquireLease` 只能为本次调用经 `ctx.process.start` 创建且处于运行态的进程取得租约。`open` 失败时宿主清理本次运行创建、尚未交付的进程与租约。`renewLease` 省略 `leaseId` 时取当前会话，两者皆无报 `INVALID_ARGUMENT`。
+- 操作按角色收口：`open` 只能取得、续期与释放本运行创建的租约；`use` 只能续期绑定的会话；`close` 只能释放绑定的会话。越权调用报 `ACCESS_DENIED` 或以 `NOT_FOUND` 同错防枚举。
+- 持有租约的进程不参与空闲回收；显式释放、到期、自然退出与宿主撤销共用一次清理，`released` 为 `false` 时不虚报已释放。
+- 找不到租约或归属不符时返回相同的 `NOT_FOUND`。过期、已释放或退役代次上的续用返回 `INVALID_STATE`。没有可验证身份时返回 `ACCESS_DENIED`。`details.reason` 给出原因，错误消息与详情不回显会话或租约标识。
+
+下例假定包内的 `worker.mjs` 能持续读取标准输入。把三个动作分别放入对应的入口文件，添加 `export default open`、`export default use` 或 `export default close`。在第三版清单中声明各自的 `session` 角色和 `required` 执行策略。
+
+```ts
+import { defineAction, encodeText } from "@actiondock/sdk";
+import { join } from "node:path";
+
+// actions/open.ts 中导出 open
+const open = defineAction({
+  id: "open",
+  async run(_input: unknown, ctx) {
+    const runtime = ctx.runtime;
+    if (!runtime) throw new Error("Session leases are not available in this host");
+    const started = await ctx.process.start({
+      requestId: `open-${ctx.run.id}`,
+      spec: {
+        executable: process.execPath,
+        args: [join(import.meta.dirname, "worker.mjs")],
+        io: { mode: "pipe" },
+      },
+      limits: { idleMs: 60_000, lifetimeMs: 5 * 60_000 },
+    });
+    const lease = await runtime.acquireLease({ processId: started.process.id, ttl: "3m" });
+    return { sessionId: lease.leaseId, expiresAt: lease.expiresAt };
+  },
+});
+
+// actions/use.ts 中导出 use
+const use = defineAction({
+  id: "use",
+  async run(input: { line: string }, ctx) {
+    const runtime = ctx.runtime;
+    if (!runtime?.session) throw new Error("Session is required");
+    const lease = await runtime.renewLease({ ttl: "3m" });
+    await ctx.process.write(lease.processId, {
+      requestId: `write-${ctx.run.id}`,
+      data: encodeText(`${input.line}\n`),
+    });
+    return { expiresAt: lease.expiresAt };
+  },
+});
+
+// actions/close.ts 中导出 close
+const close = defineAction({
+  id: "close",
+  async run(_input: unknown, ctx) {
+    const runtime = ctx.runtime;
+    if (!runtime?.session) throw new Error("Session is required");
+    const result = await runtime.releaseLease({ leaseId: runtime.session.leaseId });
+    return { released: result.released, reason: result.reason };
+  },
+});
+```
+
+调用方式、会话失效的恢复边界与运维说明见 [共享执行与任务追踪](../consumer/shared-execution.md#会话操作与资源租约)。
 
 ---
 

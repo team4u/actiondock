@@ -282,6 +282,10 @@ export async function exportCompositeImpl(
         ...(staged.manifest
           ? { execution: resolveExecutionPolicy(staged.manifest, actId).execution }
           : {}),
+        // 会话角色按子包自身清单原样投影，供说明书生成创建、续用与关闭指引
+        ...(staged.manifest?.actions?.[actId]?.session !== undefined
+          ? { session: staged.manifest.actions[actId].session }
+          : {}),
       }));
 
       packageInfos.push({

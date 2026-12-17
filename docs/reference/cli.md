@@ -103,6 +103,8 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
   ad describe <id> [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--data-dir <path>] [--json]
   ```
   查询指定 Action 的详情，提供四层指导：
+  - 执行策略：第三版清单声明 `execution` 时展示 `Execution` 行，例如 `Execution: required (declared on package)` 或 `Execution: direct (default)`；`--json` 载荷携带 `execution` 与 `executionSource`（`action`、`package`、`default`）。旧清单与外部虚拟包缺省为 `direct`。查询不启动共享服务，也不导入实现。
+  - 会话角色：第三版清单动作项声明 `session` 时展示 `Session` 行（`open (creates a session)`、`use (continues an existing session)`、`close (releases an existing session)`），`--json` 载荷携带 `session`。该行只描述清单角色，不承诺当前宿主具备会话能力；旧清单、内存注入动作与外部虚拟包不带该字段。
   - 输入模式字段明细：字段名、类型、是否必填与描述信息。
   - 扁平编码指引：字符串赋值格式（`path=value`）、JSON 赋值格式（`path:=json`）与数组赋值格式（`path.0=...`）。
   - 建议赋值样例展示：基于 `inputSchema` 字段属性展示无副作用的示例数据。不生成动态命令。
@@ -117,6 +119,17 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
   # ad run <id> [-i, --input <json> | -f, --input-file <path|->] [control-options]
   ```
   本地或远程执行指定 Action。支持 `--async` 异步启动（需远程服务支持）。
+  - 清单策略路由：本地目标按动作有效 `execution` 选择宿主，只读清单元数据与注册表，决策先于依赖安装、数据库写入与业务请求。`direct` 与旧清单前台执行且不探测共享服务；`prefer` 在自定义数据目录或未登记时前台执行，已登记时严格探测，实例在线且能力恰为 `1` 才复用（不对齐、不替换），确认缺席时前台执行且不启动，状态不明或拒绝访问时明确报错而不改投本地；`required` 在自定义数据目录下启动前以 `INVALID_ARGUMENT` 拒绝，未登记返回 `PACKAGE_NOT_FOUND` 并提示 `ad link`，已登记时复用、对齐或冷启动，并可直接追加 `--async --request-id <id>`。本地 `direct` 与 `prefer` 要异步提交须显式追加 `--shared`，即使共享实例在线也一样。隐式选中共享时，显式 `--token`、`--insecure` 或 `--allow-insecure-http` 会在业务提交前被拒绝。显式 `--shared` 优先于清单策略与默认 Profile。远端目标与 `mcp.*` 不读本机清单、不探测。
+  - 会话引用（`--session <id>`）用在 `use` 与 `close` 动作。把同一宿主的 `open` 成功结果 `data.sessionId` 传入，并沿用创建时的授权视图与凭据。`open` 与普通动作不接收该选项。CLI 能从本地清单确定角色时会提前拒绝缺失或多余的引用，远端由宿主校验。
+    - 会话续用只连接已在线的实例。`--session` 不启动、不对齐版本、不改投前台。实例缺席时返回 `UPSTREAM_UNAVAILABLE`，历史运行记录无法恢复会话。可以组合 `--async`，并照常使用原目标追踪任务。
+    - 引用允许 1 到 128 个字符，以 ASCII 字母或数字开头，其余可含 `.`、`_`、`:` 与 `-`。非法值在连接前以 `INVALID_ARGUMENT` 拒绝。服务必须发布 `capabilities.sessionLeases: 1`，否则客户端在派发前以 `PROTOCOL_UNSUPPORTED` 拒绝。
+  - 显式共享执行（`--shared`）：选择当前用户环境的 `local-shared`，只接受当前 `ACTIONDOCK_HOME` 下已登记的唯一源码包。同步调用保持现有输出与退出码；`--shared --async` 在受理后返回票据，`--json` 输出 `ok`、`runId`、`status` 与非敏感的 `target`（`name`、`instanceId`、`packageId`）。终端退出不取消任务。
+    - 互斥关系：与 `--profile`、`--server`、`--token`、`--insecure`、`--allow-insecure-http` 及 `--data-dir` 互斥，冲突在启动服务、安装依赖与发送业务请求前以退出码 2 拒绝。`--shared` 配合 `-P` 只接受已登记的包 ID，不接受路径。显式 `--shared` 优先于目标地址环境变量与当前默认 Profile，只使用共享实例的登记凭据。自定义数据目录需要独立服务，改用 `ad serve --data-dir <path>` 并以 `--profile` 或 `--server` 选择。
+    - 来源解析：引用必须能定位到包（`<packageId>/<actionId>` 或 `-P <package-id>`）。未登记返回 `PACKAGE_NOT_FOUND` 并提示 `ad link`，不把当前目录自动登记。当前工程与已登记包同 ID 不同源返回 `PACKAGE_ID_CONFLICT`。短名命中多个包时使用完整包 ID。`mcp.*` 虚拟包不是源码包，按既有连接器调用，去掉 `--shared`。
+    - 能力放行：`/health` 的 `capabilities.sharedExecution` 必须精确为 `1`。缺失或未知等级时在发送业务请求前以 `PROTOCOL_UNSUPPORTED` 拒绝，不改投本地。
+    - 时间预算：从解析共享目标起建立截止时间，等待启动锁、确认版本、来源核对、请求发送与同步等待共用剩余预算。预算在业务提交前耗尽返回 `ACTION_TIMEOUT`，`details.phase` 为 `control`。
+    - 追踪提示：错误引导使用 `ad runs watch --shared --request-id <id>`，不把动态端口或令牌写进可复制命令。错误详情区分 `details.phase` 为 `control`（业务请求尚未派发）、`load`（包加载或依赖准备失败）与业务阶段。
+    - 完整契约见 [共享执行与任务追踪](../consumer/shared-execution.md)。
   - 远端调用默认生成一次 `requestId`，可用 `--request-id` 指定。异步受理失败会保留服务端错误。若未取得票据而执行结果无法确认，`--async --json` 输出 `status: "unknown"` 与 `SERVICE_RESULT_UNKNOWN`。使用错误详情中的 `requestId` 在原服务或视图反查。
   - 协议边界：`--` 分隔符隔离控制平面与数据平面。选项如 `--text-field` 属于控制平面。Action 入参属于数据平面。
   - 原始文本输入：`--stdin-field <field>` 将标准输入完整正文原样绑定为指定顶层入参字段的字符串值。该选项适合管道传入 Markdown、CSV 或补丁等原始文本。示例如下：
@@ -129,7 +142,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
     - 安全边界：标准输入原始字节与最终入参序列化结果分别受默认 10MiB 上限约束。源字节超限报 `INPUT_LIMIT_EXCEEDED`。合并字段或转义后总大小超限报 `FLAT_INPUT_LIMIT_EXCEEDED`。UTF-8 校验失败报 `INPUT_FILE_READ_FAILED`。等待标准输入时可通过取消信号退出。`--text-field` 属于输出选择，可与本选项同时使用。
     - 管道非事务：Shell 管道不是事务。`pipefail` 只能反映失败，不能阻止下游已写入数据。高风险写入建议先完整生成并校验再写入。
   - 依赖按需准备与 `--no-install`：
-    - 前台零守护进程承诺：本地 `ad run` 绝不隐式拉起常驻后台守护进程。本地源码包始终在当前进程原地直跑；当目标动作或本地动作内部的 `ctx.actions.invoke` 指向 `mcp.*` 时，优先探测已在线的 `local-shared` 并顺路复用其热连接池，未在线则在当前进程直连外部上游并在退出时干净关闭。
+    - 本地 `direct` 与旧清单动作默认在前台执行。`prefer` 可以复用合格的在线实例，已登记的 `required` 或显式 `--shared` 调用可以按需启动实例。调用 `mcp.*` 时沿用上游连接器，复用现有共享连接或在前台直连并在退出时关闭。
     - 本地 `ad run` 默认按需准备依赖。主动作与快照中的本地子动作均在授权后、首次执行前按需准备依赖。
     - 若当前工程声明了正式 Action 包依赖，CLI 会先完成建图所需的首次准备，再固定宿主快照。这一步同样遵守禁装策略。仅普通 npm 依赖缺失时，未知动作不触发安装。
     - 未注入准备回调时，SDK、`ad serve` 与 `ad mcp` 不新增按需首装行为。既有事务崩溃恢复安装仍受 `allowInstall` 及 `ACTIONDOCK_AUTO_INSTALL` 环境变量控制。
@@ -180,6 +193,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
   - 输出契约校验：静态分析 `annotations["actiondock.cli"].textField` 与 `outputSchema` 的兼容性。该分析只读取元数据。`ad validate` 会加载动作定义、校验依赖并生成类型摘要，但不会调用业务 `run`。
   - 确定矛盾拦截：注解结构非法时报告错误。正文字段非有效字符串时报告错误。Schema 拒绝对象或目标字段未声明时，均以退出码 1 退出。
   - 风险透明诊断：根类型未限定对象、字段未标记为 `required` 或 Schema 缺失时，给出警告。`--json` 模式下的诊断结果包含 `warnings` 数组。
+  - 执行要求静态诊断（warning）：有效策略为 `direct` 或 `prefer` 的本包动作经 `uses` 静态到达 `required` 子动作时，在既有 `results[].warnings` 追加一条警告，人类输出沿用 `[OK] <id>: Valid (warnings: ...)`。警告写明运行时失败码 `CAPABILITY_UNAVAILABLE`、涉及的 `required` 动作与声明位置、最短调用链与三种修复：把起点动作声明为 `required`、为依赖绑定远端 Profile、或以 `ad run <id> --shared` 运行起点动作。`prefer` 起点注明仅在无共享实例时前台。`required` 起点与到达 `required` 之后的链路不提示；`ad validate <id>` 只报告该动作。可达不代表运行时必然执行，警告不改变退出码。诊断只读取清单与 `.actiondock/bindings.json`（闭包含 `required` 时），不导入动作、不安装依赖、不启动服务；旧版清单与无 `required` 的项目输出不变。
 
 - 自动生成 TypeScript 类型声明 (`ad generate types`)：
   ```bash
@@ -327,9 +341,11 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 ### 执行历史追溯
 
+`list`、`show`、`watch` 与 `cancel` 均支持 `--shared`：只连接当前用户环境已有的 `local-shared`，不触发启动、升级或重发。实例不在时返回 `UPSTREAM_UNAVAILABLE`；包已登记且使用默认数据目录时，持久化历史仍可用 `ad runs show <runId> --profile local -P <package-id>` 读取，取消只能发给持有任务的在线实例。排空或版本切换时在剩余预算内等待替换实例，超时返回 `SERVICE_CLOSED`。`-P` 在共享与远端目标下只作为查询的包过滤条件，不查本机包。
+
 - 列出执行历史 (`ad runs list`)：
   ```bash
-  ad runs list [patterns...] [-P, --package <id>] [-i, --intent <pattern>] [-a, --action <actionId>] [--channel <channel>] [--status <status>] [--offset <count>] [--with-total] [--since <time>] [--until <time>] [--root-run-id <id>] [--parent-run-id <id>] [--view <viewName>] [--request-id <id>] [-n, --limit <count>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--no-fallback] [--data-dir <path>] [--json]
+  ad runs list [patterns...] [-P, --package <id>] [-i, --intent <pattern>] [-a, --action <actionId>] [--channel <channel>] [--status <status>] [--offset <count>] [--with-total] [--since <time>] [--until <time>] [--root-run-id <id>] [--parent-run-id <id>] [--view <viewName>] [--request-id <id>] [-n, --limit <count>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--shared] [--no-fallback] [--data-dir <path>] [--json]
   ```
   - 按来源通道过滤：`--channel <channel>` 精确筛选服务入口通道（如 `http` 或 `mcp`）。
   - 按执行状态过滤：`--status <status>` 按生命周期终态或在途状态过滤。
@@ -339,13 +355,13 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 - 查看单次执行详情 (`ad runs show`)：
   ```bash
-  ad runs show <id> [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--data-dir <path>] [--json]
+  ad runs show <id> [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--shared] [--data-dir <path>] [--json]
   ```
   执行时携带 `--request-id` 的记录在详情中展示 `Request ID` 字段。
 
 - 阻塞等待执行终态 (`ad runs watch`)：
   ```bash
-  ad runs watch [ids...] [--request-id <id>] [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--resolve-timeout <duration>] [--follow] [--interval <duration>] [--timeout <duration>] [-q, --quiet] [--data-dir <path>] [--json]
+  ad runs watch [ids...] [--request-id <id>] [-P, --package <id>] [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--resolve-timeout <duration>] [--follow] [--interval <duration>] [--timeout <duration>] [--shared] [-q, --quiet] [--data-dir <path>] [--json]
   ```
   - `--follow` 订阅远端日志和进度并输出至 stderr。stdout 保留任务聚合结果。任务终态通过运行记录确认。中断观察只关闭订阅。
   阻塞等待一个或多个执行到达终态后聚合退出。
@@ -358,7 +374,7 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 - 取消正在执行的任务 (`ad runs cancel`)：
   ```bash
-  ad runs cancel <id> [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--reason <reason>]
+  ad runs cancel <id> [-p, --profile <name>] [-s, --server <url>] [-t, --token <token>] [--shared] [--reason <reason>]
   ```
 
 - 移除执行记录 (`ad runs clear`)：
@@ -482,7 +498,7 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
   ad mcp [-d, --dir <path>] [-P, --package <package-id>] [--all] [--standalone] [--exposure flat|gateway] [--timeout <duration>] [--data-dir <path>]
   ```
   `ad mcp` 是全仓唯一的 STDIO 入口命令，采用全仓统一目标选项并实施严格三分支分发：
-  - 默认本机共享桥接（未传入 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone`）：无论 `process.cwd()` 为何，始终作为瘦 STDIO 桥接自动发现或持异步锁按需拉起 `local-shared`，并在 STDIO 与 `/mcp`、`/mcp/flat` 或 `/mcp/gateway` 之间维持持久通知长流。多个 IDE 可在同一 `local-shared` 上并发使用 `flat` 与 `gateway` 暴露模式。按需拉起时活跃数归零经默认 60 秒宽限期自动退出（需要调整宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）。后端意外重启换端口时，仅对尚未发出的新请求重连、重放缓存握手并补发 `list_changed`；在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。
+  - 默认本机共享桥接（未传入 `-p`/`-s` 与 `-d`/`-P`/`--all`/`--standalone`）：无论 `process.cwd()` 为何，始终作为瘦 STDIO 桥接自动发现或持异步锁按需拉起 `local-shared`，并在 STDIO 与 `/mcp`、`/mcp/flat` 或 `/mcp/gateway` 之间维持持久通知长流。多个 IDE 可在同一 `local-shared` 上并发使用 `flat` 与 `gateway` 暴露模式。按需拉起时活跃数归零经默认 60 秒宽限期自动退出（需要调整宽限期时先手动执行 `ad serve --shared --auto-idle <duration>` 启动共享服务，桥接会直接复用已在线实例）。后端意外重启换端口时，仅对尚未发出的新请求重连、重放缓存握手并补发 `list_changed`；在途 `tools/call` 断链立即返回 `SERVICE_RESULT_UNKNOWN`，严禁重放。发现阶段区分记录缺失、确认原进程已失效与阻塞：前两者才允许按需拉起；注册记录损坏、非回环地址、进程存活但验活超时、实例不符或标记为不可复用时一律拒绝而不视为缺席，不覆盖记录、不启动第二个实例，按诊断执行 `ad serve ps`、`ad serve status` 与 `ad serve logs` 排查。
   - 远端服务桥接（传入 `-p, --profile` 或 `-s, --server`）：跳过本机运行态文件与启动锁，将任意远端 `ad serve`（含 `/views/<view>` 虚拟视图 URL）桥接为本机 STDIO。严禁与 `-d`/`-P`/`--all`/`--standalone`/`--data-dir` 混用；非回环明文 `http://` 默认抛出 `INSECURE_TRANSPORT`（仅 `--allow-insecure-http` 豁免）；支持 `-k, --insecure` 忽略内网自签名证书；若目标不支持 `/mcp/gateway` 返回 404，立即显式报错绝不静默降级至 `flat`；在途 `tools/call` 断链同样返回 `SERVICE_RESULT_UNKNOWN` 且绝不重放。
   - 本地独立隔离 STDIO（传入 `-d, --dir`、`-P, --package`、`--all` 或 `--standalone`）：启动生命周期与当前客户端绑定的独立隔离进程，不接入 `local-shared`。严禁与 `-p`/`-s`/`-t`/`-k`/`--allow-insecure-http` 混用。
   - 暴露模式（`--exposure flat|gateway`）：默认 `flat` 平铺全部授权工具；`gateway` 仅注册 `search_actions`（分页默认 20 / 上限 50）、`describe_action`、`run_action` 与 `read_playbook` 四个受策略约束的元工具。
@@ -510,10 +526,10 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
     - `--allow-insecure-no-auth`：允许在非回环地址下不启用令牌鉴权启动。
     - `--no-mcp`：禁用服务内嵌的 `/mcp*` 协议端点。
     - `--mcp-only`：纯 MCP 协议服务模式，仅保留 `/health`、`/ready`、`OPTIONS`、回环 `/_control/*` 与 `/mcp*` 路由，所有 `/api/v2/*` 路由返回 404。与 `--shared` 严格互斥（混用报参数错误）。
-    - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代（`dev` | `version` | `off`；`--shared` 默认 `version`，普通服务默认 `off`）。
-    - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。与 `--mcp-only` 严格互斥。
+    - `--reload <mode>`：控制单宿主 `node:worker_threads` 按包代次隔离热换代（`dev` | `version` | `off`；`--shared` 默认 `version`，普通服务默认 `off`）。待换代期间带新清单摘要的共享请求不会命中旧实现，服务在受理前对目标包做一次串行刷新，仍不匹配时以 `ACTION_PACKAGE_VERSION_CONFLICT` 拒绝；单包预检失败保留旧代次并记录诊断，其他包照常更新。
+    - `--shared`：以本机共享聚合模式启动 `local-shared`（默认绑定 `127.0.0.1:0`，自动生成高熵令牌，强制关闭查询参数令牌，写入 `0600` 权限 `~/.actiondock/servers/local-shared.json` 且标记 `reusable: true`）。普通 `ad serve` 默认标记 `reusable: false`。与 `--mcp-only` 严格互斥。共享服务按包懒加载：启动、`ad list`、`ad describe` 与 MCP 工具发现只读清单元数据，不导入业务模块；首次获准执行时只加载目标包，并发首次调用同一目标包只初始化一个代次。共享路径要求依赖已就绪，缺依赖或有未恢复事务时在业务代码运行前返回 `DEPENDENCIES_NOT_READY` 或 `PROJECT_RECOVERY_REQUIRED`（`details.phase` 为 `load`），不安装依赖、不修改源码目录。未指定 `--data-dir` 且热换代未关闭时，`/health` 发布 `capabilities.sharedExecution: 1`，显式 `ad run --shared` 与按策略进入共享实例的调用以该精确等级放行。宿主明确接线租约表后另发布 `capabilities.sessionLeases: 1`。
     - `--exposure <mode>`：配置 `/mcp` 与 `/views/<view>/mcp` 的默认暴露模式（`flat` | `gateway`，默认 `flat`）；显式路径 `/mcp/flat` 与 `/mcp/gateway`（及视图对应子路径）始终同时可用。
-    - `--auto-idle <duration>`：开启空闲自退。通知长流连接数与在途请求、运行任务数全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时。活动归零后重新计时；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
+    - `--auto-idle <duration>`：开启空闲自退。通知长流连接、在途请求、运行和准备中的任务、有效和清理中的租约全部归零后开始计时，业务请求或长流使计时取消。存活、就绪和本机状态查询不延长空闲计时。活动归零后重新计时；持续归零满宽限期后优雅退出并清理运行态文件。取值支持纯毫秒数或带单位时长（`500ms`、`30s`、`5m`、`1h`、`2d`），不带数值时使用默认 60 秒。手动执行 `ad serve --shared` 时默认不开启，服务常驻；`--auto-idle 0` 表示一归零立即退出而非关闭，关闭的方式是不传该参数。
     - `--shutdown-grace <duration>` 配置停机时允许在途调用自然完成的时长，默认 5 秒。排空期间拒绝新的根调用。
     - `--max-execution-time <duration>` 配置根调用执行时间上限。省略执行时限时采用该上限，显式请求超出上限时返回 `INVALID_ARGUMENT`。
     - `--max-concurrent-runs <count>` 与 `--max-concurrent-runs-per-package <count>` 分别配置宿主根调用及单包运行上限。单包默认上限为 32。
@@ -525,13 +541,14 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
   ```bash
   ad serve ps [--json]
   ad serve status [name] [--json]
-  ad serve reload [name]
+  # -P, --package 只重载目标包
+  ad serve reload [name] [-P, --package <package-id>]
   ad serve restart [name] [--timeout <duration>] [--json]
   ad serve stop [name]
   ad serve logs [name] [-n, --lines <count>]
   ```
-  - `ps` 显示已验活实例的服务版本。`status` 同时显示本机 CLI 版本，JSON 输出包含 `versionMismatch`。
-  - 安装新版 CLI 后，使用 `restart` 切换命名服务。旧实例验证自己安装目录中的 CLI 版本，再按启动时配置的停机宽限排空任务。替换进程沿用端口、启动参数、环境和数据目录，在后台运行。显式 `--log-file` 继续生效，未指定时使用服务的默认轮转日志。
+  - `ps` 显示已验活实例的服务版本。`status` 同时显示本机 CLI 版本，JSON 输出包含 `versionMismatch`。`status --json` 另含 `pendingPackages`（已登记但尚未首次加载的按需加载包）、`sharedExecution`（发布时的能力等级）与 `reloadFailures`（按包的换代诊断）。`pendingUpdates` 列出因租约暂缓换代的包和目标版本，`leases` 给出 `active`、`closing`、按包与代次计数及可用的 `suspension`、`lastCleanupFailure`。响应不含会话引用和凭据。
+  - 安装新版 CLI 后，使用 `restart` 切换命名服务。旧实例验证自己安装目录中的 CLI 版本，再按启动时配置的停机宽限排空任务。有有效或清理中的租约时，显式重启以 `STORAGE_BUSY` 拒绝，`affectedPackages` 列出阻塞包与计数。由会话持有者关闭资源或等待到期。自动升级也会等租约和在途工作结算。替换进程沿用端口、启动参数、环境和数据目录，在后台运行。显式 `--log-file` 继续生效，未指定时使用服务的默认轮转日志。
   - `--timeout` 默认 60 秒，只控制命令等待新版就绪的时间。若返回 `SERVICE_RESULT_UNKNOWN`，先检查 `ad serve ps` 和服务日志，再决定后续操作。
   - 新版 `ad mcp` 连接按需拉起的 `local-shared` 时，发现同主版本的旧稳定版即可申请切换。在途任务归零后启动新版。手动启动的常驻服务由用户执行 `restart`。当前服务缺少重启能力时，先停止旧服务，再由新版启动。
   `[name]` 默认为 `local-shared`。普通服务启动时传入 `--name <name>` 即可通过此名称管理。前台 `ad serve` 日志输出至 stdout 与 stderr；后台脱离终端的 `local-shared` 写入有界双文件轮转日志（单文件上限 5 MiB）。
