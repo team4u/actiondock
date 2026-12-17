@@ -328,7 +328,9 @@ export function registerExportCommand(program: Command, context?: CliContext): v
       try {
         await runSkillExport(roots, options, mode, context);
       } catch (err: any) {
-        // wrapAsExecutionError 保留原始错误码（含 UNSUPPORTED_BUILD_MODE）
+        // wrapAsExecutionError 保留原始错误码（含 UNSUPPORTED_BUILD_MODE）；核心错误模型原样透出，
+        // 单次执行交付（--mode node / --standalone）拒绝 required 动作的 CAPABILITY_UNAVAILABLE
+        // 连同交付形态 details 与修复指引一起进入 --json 信封
         throw wrapAsExecutionError(err, "Export failed: ");
       }
     });
