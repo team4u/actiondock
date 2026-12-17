@@ -1,3 +1,6 @@
+import { ActionDockError, INSECURE_TRANSPORT } from "../errors";
+import { sanitizeStringWithToken } from "../security/sanitize";
+import { type Clock, SystemClock } from "../storage/clock";
 import {
   applyTransportOptions,
   assertSecureTransport,
@@ -6,49 +9,33 @@ import {
   normalizeServerUrl,
   type RemoteClientRequestOptions,
 } from "./transport";
-import { type Clock, SystemClock } from "../storage/clock";
 
-/** 模块级默认时钟实例 */
 const defaultClock: Clock = new SystemClock();
 
-/**
- * 远端服务器健康探测与时延检测结果。
- */
 export interface RemoteHealthResult {
-  /** 服务端是否连通且鉴权成功 */
+  /** 健康检查及请求的动作清单检查是否通过 */
   ok: boolean;
-  /** 服务端状态标识（如 "ok"） */
+  /** 已收到有效且通过鉴权的健康响应 */
+  alive?: boolean;
   status?: string;
-  /** 远端 ActionDock 版本号 */
   version?: string;
-  /** 远端服务运行时间（秒） */
   uptime?: number;
-  /** 网络往返延迟（毫秒） */
+  /** 当前视图发布的协议能力，旧版服务可省略 */
+  capabilities?: { rest: boolean; mcp: boolean };
+  /** 当前视图可见动作数量，纯 MCP 返回 null，未检查时省略 */
+  actionCount?: number | null;
+  /** 健康端点往返延迟（毫秒） */
   latencyMs: number;
-  /** 探测失败时的错误信息 */
   error?: string;
 }
 
-/**
- * 远端健康探测控制选项。
- */
 export interface CheckRemoteHealthOptions extends RemoteClientRequestOptions {
-  /** 可选注入时钟抽象（缺省使用系统时钟） */
   clock?: Clock;
+  /** 同时确认当前视图的动作清单或已声明的纯 MCP 能力 */
+  checkActionAccess?: boolean;
 }
 
-/**
- * 远端健康检查域端点。
- */
-
-/**
- * 探测指定远端 ActionDock 服务的健康状态与网络延迟。
- *
- * @param serverUrl 目标服务端地址
- * @param token 鉴权 Token（可选）
- * @param timeoutMs 探测超时时间（默认 5000ms）
- * @param options 传输与安全控制选项
- */
+/** 在同一超时预算内探测服务存活，并按需校验当前视图的只读清单。 */
 export async function checkRemoteHealth(
   serverUrl: string,
   token?: string,
@@ -57,55 +44,92 @@ export async function checkRemoteHealth(
 ): Promise<RemoteHealthResult> {
   const clock = options?.clock ?? defaultClock;
   const startTime = clock.monotonic();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const elapsed = () => Math.round(clock.monotonic() - startTime);
+  let health: RemoteHealthResult | undefined;
+  let stage = "Health check";
+  const failure = (error: string): RemoteHealthResult => ({
+    ...health,
+    latencyMs: health?.latencyMs ?? elapsed(),
+    ok: false,
+    error,
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const signal = options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
 
   try {
-    assertSecureTransport(serverUrl, token, {
-      allowInsecureHttp: options?.allowInsecureHttp,
-      insecure: options?.insecure,
-    });
+    const url = URL.parse(normalizeServerUrl(serverUrl));
+    if (!url || url.username || url.password || url.search || url.hash) {
+      return failure("Use a valid server URL without embedded credentials, query parameters or fragments");
+    }
+    const base = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+    assertSecureTransport(base, token, options);
 
-    const controller = new AbortController();
-    timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    const fetchInit: RequestInit & { dispatcher?: any } = {
+    const fetchInit: RequestInit & { dispatcher?: unknown } = {
       method: "GET",
       headers: buildHeaders(token),
-      signal: controller.signal,
+      redirect: "manual",
+      signal,
     };
     applyTransportOptions(fetchInit, options);
-
-    const res = await fetchRemoteRoute(normalizeServerUrl(serverUrl), "/api/v2/health", fetchInit);
-
-    const latencyMs = Math.round(clock.monotonic() - startTime);
-
+    let res = await fetchRemoteRoute(base, "/health", fetchInit);
+    if (res.status === 404) {
+      // 旧的代理配置可能只暴露版本化健康端点。
+      await res.body?.cancel();
+      res = await fetchRemoteRoute(base, "/api/v2/health", fetchInit);
+    }
+    const latencyMs = elapsed();
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      return {
-        ok: false,
-        latencyMs,
-        error: `Server responded with status ${res.status}: ${text || res.statusText}`,
-      };
+      await res.body?.cancel();
+      return failure(`Health check failed (HTTP ${res.status}). Verify the profile URL, view and authentication.`);
     }
 
-    const data = (await res.json().catch(() => ({}))) as any;
-    return {
-      ok: true,
-      status: data.status || "healthy",
-      version: data.version,
-      uptime: data.uptime,
-      latencyMs,
-    };
-  } catch (err: any) {
-    const latencyMs = Math.round(clock.monotonic() - startTime);
-    return {
-      ok: false,
-      latencyMs,
-      error: err.name === "AbortError" ? "Connection timed out" : err.message,
-    };
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
+    const data = await res.json();
+    if (data?.ok !== true || (data.status !== "healthy" && data.status !== "ok")) {
+      return failure("Health check did not return a healthy ActionDock response. Verify the profile target.");
     }
+    health = {
+      ok: true,
+      alive: true,
+      status: data.status,
+      version: typeof data.version === "string" ? sanitizeStringWithToken(data.version, token?.trim()) : undefined,
+      uptime: typeof data.uptime === "number" && Number.isFinite(data.uptime) ? data.uptime : undefined,
+      latencyMs,
+    };
+    if (data.capabilities !== undefined) {
+      const { rest, mcp } = data.capabilities ?? {};
+      if (typeof rest !== "boolean" || typeof mcp !== "boolean") {
+        return failure("Health check returned invalid capability metadata. Verify the ActionDock server version.");
+      }
+      health.capabilities = { rest, mcp };
+    }
+    const capabilities = health.capabilities;
+    if (!options?.checkActionAccess) return health;
+    if (capabilities?.rest === false) {
+      return capabilities.mcp
+        ? { ...health, actionCount: null }
+        : failure("This view exposes neither REST nor MCP. Verify the view configuration.");
+    }
+
+    stage = "Action discovery";
+    // 清单端点使用同一 URL 前缀及凭据，由服务端执行视图授权过滤。
+    const list = await fetchRemoteRoute(base, "/api/v2/actions", fetchInit);
+    if (!list.ok) {
+      await list.body?.cancel();
+      return failure(`Action discovery failed (HTTP ${list.status}). Verify REST access for this view.`);
+    }
+    const actions: unknown = await list.json();
+    if (!Array.isArray(actions) || !actions.every((item) => typeof item?.id === "string" && item.id.trim())) {
+      return failure("Action discovery returned an invalid action list. Verify the ActionDock server version.");
+    }
+    return { ...health, actionCount: actions.length };
+  } catch (err) {
+    if (controller.signal.aborted) return failure(`${stage} timed out`);
+    if (signal.aborted) return failure(`${stage} was cancelled`);
+    if (err instanceof ActionDockError && err.code === INSECURE_TRANSPORT) return failure(err.message);
+    if (err instanceof SyntaxError) return failure(`${stage} returned invalid JSON. Verify the ActionDock server response.`);
+    return failure(`${stage} request failed. Verify the profile URL, network and TLS settings.`);
+  } finally {
+    clearTimeout(timer);
   }
 }

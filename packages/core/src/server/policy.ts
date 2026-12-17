@@ -11,6 +11,45 @@ export { extractBearerToken } from "./security";
 
 type PolicyAction = { actionId?: string; id?: string; packageId?: string } | string;
 
+/** 校验视图声明。环境变量的值由服务启动时读取。 */
+export function assertServerViewsValid(
+  views: unknown,
+  scope = "views"
+): asserts views is ServerOptions["views"] {
+  if (views === undefined) return;
+  if (!views || typeof views !== "object") {
+    throw new ActionDockError(INVALID_ARGUMENT, `Invalid ${scope}: expected an object or array`);
+  }
+  for (const [key, item] of Object.entries(views)) {
+    const path = `${scope}.${key}`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new ActionDockError(INVALID_ARGUMENT, `Invalid ${path}: expected a view object`);
+    }
+    if (item.name !== undefined && typeof item.name !== "string") {
+      throw new ActionDockError(INVALID_ARGUMENT, `Invalid ${path}.name: expected a string`);
+    }
+    if (item.token !== undefined && item.tokenEnv !== undefined) {
+      throw new ActionDockError(INVALID_ARGUMENT, `Invalid ${path}: token and tokenEnv are mutually exclusive`);
+    }
+    if (item.token !== undefined && (typeof item.token !== "string" || !item.token.trim())) {
+      throw new ActionDockError(INVALID_ARGUMENT, `Invalid ${path}.token: expected a non-empty string`);
+    }
+    if (item.tokenEnv !== undefined &&
+        (typeof item.tokenEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(item.tokenEnv))) {
+      throw new ActionDockError(INVALID_ARGUMENT, `Invalid ${path}.tokenEnv: expected an environment variable name`);
+    }
+  }
+}
+
+/** 同名视图按字段覆盖，凭据来源作为一个配置项替换。 */
+export function mergeServerViewOptions(base: ServerViewOptions, override: ServerViewOptions): ServerViewOptions {
+  const merged = { ...base };
+  if (override.token !== undefined) delete merged.tokenEnv;
+  if (override.tokenEnv !== undefined) delete merged.token;
+  const supplied = Object.fromEntries(Object.entries(override).filter(([, value]) => value !== undefined));
+  return { ...merged, ...supplied };
+}
+
 /** 校验两类白名单授权；省略或空数组不增加授权，包列表中的独立 * 显式授予全部权限。 */
 export function assertServerPolicyValid(
   item: { packageAllowlist?: unknown; actionAllowlist?: unknown },
@@ -104,11 +143,22 @@ export function matchViewByToken(
 
 function normalizeView(item: ServerViewOptions, name: string): NormalizedServerView {
   assertServerPolicyValid(item, `view '${name}'`);
+  let token = item.token;
+  if (item.tokenEnv !== undefined) {
+    const value = process.env[item.tokenEnv];
+    token = typeof value === "string" ? value.trim() : undefined;
+    if (!token) {
+      throw new ActionDockError(
+        INVALID_ARGUMENT,
+        `Invalid view '${name}'.tokenEnv: set environment variable '${item.tokenEnv}' to a non-empty token`
+      );
+    }
+  }
   return {
     name,
     policy: {
       viewName: name,
-      token: item.token,
+      token,
       packageAllowlist: item.packageAllowlist?.slice(),
       actionAllowlist: item.actionAllowlist?.map((entry) => {
         const ref = parseActionRef(entry);
@@ -127,7 +177,8 @@ export function normalizeServerViews(options: ServerOptions): {
   views: Map<string, NormalizedServerView>;
 } {
   assertServerPolicyValid(options);
-  const defaultRawOptions: ServerViewOptions = {
+  assertServerViewsValid(options.views);
+  let defaultRawOptions: ServerViewOptions = {
     name: "default",
     token: options.token,
     packageAllowlist: options.packageAllowlist,
@@ -145,7 +196,7 @@ export function normalizeServerViews(options: ServerOptions): {
     const name = item.name?.trim() || key.trim();
     if (!name || name === "." || name === "..") continue;
     if (name === "default") {
-      Object.assign(defaultRawOptions, item);
+      defaultRawOptions = mergeServerViewOptions(defaultRawOptions, item);
     } else {
       customViews.set(name, normalizeView(item, name));
     }

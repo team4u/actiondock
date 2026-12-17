@@ -1,9 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import {
-  parseDuration,
-} from "@actiondock/core/project";
-import type { ServerViewOptions } from "@actiondock/core/server";
+import { parseDuration } from "@actiondock/core/project";
+import { assertServerViewsValid, mergeServerViewOptions, type ServerViewOptions } from "@actiondock/core/server";
 import { ArgumentError } from "../errors";
 import { writeStderr, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
@@ -152,124 +150,85 @@ export function loadViewsFromFile(
   if (!existsSync(resolvedPath)) {
     throw new ArgumentError(`Views file not found: ${resolvedPath}`);
   }
-  let parsed: unknown;
+  let content: string;
   try {
-    const content = readFileSync(resolvedPath, "utf-8");
-    parsed = JSON.parse(content);
+    content = readFileSync(resolvedPath, "utf-8");
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new ArgumentError(`Failed to read views file: ${msg}`);
   }
-
-  if (!parsed || typeof parsed !== "object") {
-    throw new ArgumentError("Invalid views file: expected a JSON object or array");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    throw new ArgumentError(`Failed to read views file '${resolvedPath}': invalid JSON`);
   }
 
-  if (Array.isArray(parsed)) {
-    return parsed as ServerViewOptions[];
-  }
-
-  const obj = parsed as Record<string, unknown>;
-  if (obj.views && typeof obj.views === "object") {
-    return obj.views as Record<string, ServerViewOptions> | ServerViewOptions[];
-  }
-  if (obj.server && typeof obj.server === "object" && (obj.server as Record<string, unknown>).views) {
-    const srv = obj.server as Record<string, unknown>;
-    return srv.views as Record<string, ServerViewOptions> | ServerViewOptions[];
-  }
-
-  return parsed as Record<string, ServerViewOptions>;
-}
-
-/**
- * 同名视图按字段覆盖合并。
- * 覆盖侧（外部文件/命令行）显式提供的字段整项替换基础侧同名字段；
- * 未提供的字段保留基础侧取值。白名单数组若在覆盖侧显式提供则整项替换
- * （不做数组拼接或深度合并）；覆盖侧仅覆盖 Token 等字段时
- * 不得静默删除基础侧既有安全字段（packageAllowlist/actionAllowlist/enableManagement 等同理保留）。
- */
-function mergeViewOptions(
-  base: ServerViewOptions | undefined,
-  override: ServerViewOptions | undefined
-): ServerViewOptions | undefined {
-  if (!base) return override ? { ...override } : undefined;
-  if (!override) return { ...base };
-  const merged: Record<string, unknown> = { ...base };
-  for (const [key, value] of Object.entries(override)) {
-    if (value !== undefined) {
-      merged[key] = value;
+  let views = parsed;
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    if (obj.views && typeof obj.views === "object") {
+      views = obj.views;
+    } else if (obj.server && typeof obj.server === "object" && Object.hasOwn(obj.server, "views")) {
+      views = (obj.server as Record<string, unknown>).views;
     }
   }
-  return merged as ServerViewOptions;
-}
-
-/**
- * 解析视图的规范化实际名称。
- * 与 core normalizeServerViews 的命名规则单一事实源保持一致：
- * 显式 name（trim 后）优先，其次对象字典键（trim 后），最后回退键名原样。
- * 合并必须按规范化后的实际名称进行，否则 alias 键名声明 name 的视图
- * 会被字典键重复登记，normalize 后同名覆盖导致白名单等安全字段丢失。
- */
-function resolveCanonicalViewName(
-  item: ServerViewOptions | undefined,
-  fallbackKey: string
-): string {
-  const trimmedName = item?.name?.trim();
-  if (trimmedName) {
-    return trimmedName;
+  if (views === undefined) {
+    throw new ArgumentError("Invalid views file: expected a JSON object or array");
   }
-  return fallbackKey.trim() || fallbackKey;
+  assertServerViewsValid(views, "views file");
+  return views;
 }
 
 function forEachViewEntry(
   views: Record<string, ServerViewOptions> | ServerViewOptions[] | undefined,
-  visit: (item: ServerViewOptions, fallbackKey: string, isArray: boolean) => void
+  visit: (item: ServerViewOptions, fallbackKey: string) => void
 ): void {
   if (!views || typeof views !== "object") return;
   if (Array.isArray(views)) {
     for (let i = 0; i < views.length; i++) {
       const item = views[i];
-      if (item && typeof item === "object") visit(item, `view_${i}`, true);
+      if (item && typeof item === "object") visit(item, `view_${i}`);
     }
   } else {
     for (const [key, item] of Object.entries(views)) {
-      if (item && typeof item === "object") visit(item, key, false);
+      if (item && typeof item === "object") visit(item, key);
     }
   }
 }
 
 /**
  * 合并项目配置与独立配置文件中的虚拟视图定义。
- * 命令行 --views-file 优先级高于项目配置文件 actiondock.json 中的 server.views。
+ * 优先级由低到高为项目配置、--views-file、--views。
  * 所有形态（对象/对象、对象/数组、数组/对象、数组/数组）统一按规范化后的
  * 实际 View 名合并（显式 name trim 优先，其次字典键 trim），而非原字典键：
  * 键名与 name 不一致的 alias 视图与同实际名的视图合并为同一项，
  * 不产生重复登记，避免 normalize 后同名覆盖丢失白名单等安全字段。
- * 同名视图按字段覆盖（白名单数组显式提供时整项替换），不丢失基础侧安全字段。
+ * 同名视图按字段覆盖，白名单数组与凭据来源分别整项替换。
  *
- * @param configViews 项目配置中的 views
- * @param fileViews 独立配置文件中的 views
+ * @param baseViews 优先级较低的视图
+ * @param overrideViews 优先级较高的视图
  */
 export function mergeServerViews(
-  configViews?: Record<string, ServerViewOptions> | ServerViewOptions[],
-  fileViews?: Record<string, ServerViewOptions> | ServerViewOptions[]
+  baseViews?: Record<string, ServerViewOptions> | ServerViewOptions[],
+  overrideViews?: Record<string, ServerViewOptions> | ServerViewOptions[]
 ): Record<string, ServerViewOptions> | ServerViewOptions[] | undefined {
-  if (!configViews) return fileViews;
-  if (!fileViews) return configViews;
+  assertServerViewsValid(baseViews);
+  assertServerViewsValid(overrideViews);
+  if (!baseViews) return overrideViews;
+  if (!overrideViews) return baseViews;
 
-  const merged: Record<string, ServerViewOptions> = {};
-  const addEntry = (item: ServerViewOptions, fallbackKey: string, isArray: boolean): void => {
-    const canonicalName = resolveCanonicalViewName(item, isArray ? item.name || fallbackKey : fallbackKey);
-    const incoming: ServerViewOptions =
-      item.name === canonicalName ? item : { ...item, name: canonicalName };
-    merged[canonicalName] = merged[canonicalName]
-      ? (mergeViewOptions(merged[canonicalName], incoming) as ServerViewOptions)
-      : incoming;
+  const merged = new Map<string, ServerViewOptions>();
+  const addEntry = (item: ServerViewOptions, fallbackKey: string): void => {
+    const name = item.name?.trim() || fallbackKey.trim();
+    const incoming = { ...item, name };
+    const base = merged.get(name);
+    merged.set(name, base ? mergeServerViewOptions(base, incoming) : incoming);
   };
 
-  forEachViewEntry(configViews, addEntry);
-  forEachViewEntry(fileViews, addEntry);
-  return merged;
+  forEachViewEntry(baseViews, addEntry);
+  forEachViewEntry(overrideViews, addEntry);
+  return Object.fromEntries(merged);
 }
 
 /**

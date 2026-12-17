@@ -31,6 +31,8 @@ export interface ServerViewOptions {
   name?: string;
   /** 该视图独立的 Bearer Token 鉴权令牌 */
   token?: string;
+  /** 启动时读取 Bearer Token 的环境变量名，与 token 互斥 */
+  tokenEnv?: string;
   /** 整包授权列表，与动作授权取并集；空列表不授予权限，独立 * 显式授权全部 */
   packageAllowlist?: string[];
   /** 全限定 packageId/actionId 精确动作授权列表；空列表不授予权限 */

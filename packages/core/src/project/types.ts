@@ -122,7 +122,7 @@ export interface ActionDockManifest {
   playbooksDir?: string;
   /** 服务端高级配置（如虚拟投影视图 views 等） */
   server?: {
-    views?: Record<string, import("../server/types").ServerViewOptions> | import("../server/types").ServerViewOptions[];
+    views?: import("../server/types").ServerOptions["views"];
     [key: string]: unknown;
   };
 }
