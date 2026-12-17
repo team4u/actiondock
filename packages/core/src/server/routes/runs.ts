@@ -12,6 +12,7 @@ import {
   RUN_NOT_FOUND,
   RUNS_CLEAR_ERROR,
   RUNS_LIST_ERROR,
+  SERVER_ERROR,
 } from "../../errors";
 import { isTerminalRunStatus } from "../../storage/types";
 import type { ExecutionEvent, RunRecord } from "@actiondock/sdk";
@@ -459,133 +460,150 @@ async function handleRunsCleanExpired(ctx: RouteContext): Promise<Response> {
   }
 }
 
+const SSE_HEARTBEAT_MS = 15_000;
+
 /** Run Events SSE: GET /api/v2/runs/:runId/events (and stream alias) */
 async function handleRunEvents(ctx: RouteContext, runId: string): Promise<Response> {
   const { req, url, corsHeaders, service, activePolicy: policy } = ctx;
-  const run = await service.runs.get(runId);
+  const run = await service.runs.get(runId, { signal: req.signal });
   if (!run) {
     return errorResponse(RUN_NOT_FOUND, `Run '${runId}' not found`, 404, corsHeaders);
   }
   const denied = authorizeRunAccess(run, policy, corsHeaders);
   if (denied) return denied;
-
-  // 解析 Last-Event-ID 请求头或 query 参数 after 游标
-  const lastEventIdHeader =
-    req.headers.get("Last-Event-ID") ||
-    req.headers.get("last-event-id") ||
-    url.searchParams.get("after") ||
-    undefined;
-
-  let afterCursor: number | string | undefined = undefined;
-  if (lastEventIdHeader !== undefined && lastEventIdHeader.trim() !== "") {
-    const trimmed = lastEventIdHeader.trim();
-    afterCursor = /^-?\d+$/.test(trimmed) ? parseInt(trimmed, 10) : trimmed;
-  }
-
   if (!service.events) {
-    return errorResponse(CAPABILITY_UNAVAILABLE, "EventsPort is not supported by this ActionDock service", 501);
+    return errorResponse(CAPABILITY_UNAVAILABLE, "EventsPort is not supported by this ActionDock service", 501, corsHeaders);
   }
 
-  const eventStream = service.events.events(runId, { after: afterCursor, signal: req.signal });
-  const iterator = eventStream[Symbol.asyncIterator]();
+  const lastEventId = req.headers.get("Last-Event-ID") || undefined;
+  const queryAfter = url.searchParams.get("after")?.trim() || undefined;
+  const after = lastEventId ?? (queryAfter && /^-?\d+$/.test(queryAfter) ? Number(queryAfter) : queryAfter);
+  if (typeof after === "number" && !Number.isSafeInteger(after)) {
+    return errorResponse(INVALID_ARGUMENT, "Event sequence cursor must be a safe integer", 400, corsHeaders);
+  }
+
+  const replayOnly = isTerminalRunStatus(run.status);
+  const subscription = new AbortController();
+  const signal = AbortSignal.any([req.signal, subscription.signal]);
+  const ready = Promise.withResolvers<void>();
+  let hasFinish: boolean | undefined;
+  let iterator: AsyncIterator<ExecutionEvent>;
+
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(heartbeat);
+    ready.resolve();
+    subscription.abort();
+    req.signal.removeEventListener("abort", stop);
+    void Promise.resolve().then(() => iterator?.return?.()).catch((err: unknown) => {
+      console.warn(`[RunsRoute] Failed to release event subscription for run '${runId}'`, err);
+    });
+  };
+  req.signal.addEventListener("abort", stop, { once: true });
+
+  let firstPull: Promise<IteratorResult<ExecutionEvent>> | undefined;
+  try {
+    if (signal.aborted) throw createAbortError(signal.reason);
+    iterator = service.events.events(runId, {
+      after,
+      signal,
+      replayOnly,
+      onReady(history) {
+        hasFinish = history.hasFinish;
+        ready.resolve();
+      },
+    })[Symbol.asyncIterator]();
+    if (after !== undefined) {
+      // 即使游标位于活跃流末尾，也能在提交响应头前校验游标。
+      firstPull = Promise.resolve(iterator.next());
+      await Promise.race([firstPull, ready.promise]);
+      if (signal.aborted) throw createAbortError(signal.reason);
+    }
+  } catch (err) {
+    stop();
+    if (err && typeof err === "object" && "code" in err && err.code === EVENT_CURSOR_EXPIRED) {
+      return errorResponse(
+        EVENT_CURSOR_EXPIRED,
+        err instanceof Error ? err.message : "Event cursor has expired",
+        410,
+        corsHeaders,
+        { details: "details" in err ? err.details : undefined }
+      );
+    }
+    throw err;
+  }
 
   const encoder = new TextEncoder();
-  const encodeEvent = (evt: ExecutionEvent): Uint8Array => {
-    const eventType = evt.type || "message";
-    const idField = evt.eventId ? `id: ${evt.eventId}\n` : `id: ${evt.sequence}\n`;
-    return encoder.encode(`${idField}event: ${eventType}\ndata: ${JSON.stringify(evt)}\n\n`);
+  const encodeEvent = (event: ExecutionEvent): Uint8Array => {
+    const id = event.eventId && !/[\r\n\0]/.test(event.eventId) ? `id: ${event.eventId}\n` : "";
+    return encoder.encode(`${id}event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   };
-
-  // 游标过期检测：仅等待首事件一小段时间（过期错误通常在拉取瞬间抛出）；
-  // 超时后立即开流，保证响应头及时下发，不再等首事件到达
-  const CURSOR_PROBE_MS = 250;
-  let firstResult: IteratorResult<ExecutionEvent> | undefined;
-  let cursorExpired: any = null;
-  const firstPull = iterator.next();
-  try {
-    firstResult = await Promise.race([
-      firstPull,
-      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), CURSOR_PROBE_MS)),
-    ]);
-  } catch (err: any) {
-    cursorExpired = err;
-  }
-
-  if (cursorExpired?.code === EVENT_CURSOR_EXPIRED) {
-    return errorResponse(
-      EVENT_CURSOR_EXPIRED,
-      cursorExpired.message || "Event cursor has expired",
-      410,
-      corsHeaders,
-      { details: cursorExpired.details }
-    );
-  }
-
-  const stream = new ReadableStream({
-    async start(controller) {
-      let sawFinish = false;
-      const emitEvent = (evt: ExecutionEvent): boolean => {
-        if (evt.type === "finish") sawFinish = true;
-        controller.enqueue(encodeEvent(evt));
-        return evt.type === "error" && (evt as any).error?.code === EVENT_BACKPRESSURE_LIMIT;
-      };
-
+  let lastSequence = -1;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(": connected\n\n"));
+      heartbeat = setInterval(() => {
+        if ((controller.desiredSize ?? 0) > 0) controller.enqueue(encoder.encode(": heartbeat\n\n"));
+      }, SSE_HEARTBEAT_MS);
+      heartbeat.unref();
+    },
+    async pull(controller) {
       try {
-        // 先消费首个事件结果（探测期内未完成则继续等待）；若首条即背压终止则立即关闭通道
-        const first = firstResult ?? (await firstPull);
-        if (!first.done && emitEvent(first.value)) {
+        const next = await (firstPull ?? iterator.next());
+        firstPull = undefined;
+        if (stopped) {
+          controller.close();
           return;
         }
-
-        // 循环消费后续实时或队列事件
-        while (!req.signal.aborted) {
-          const nextResult = await iterator.next();
-          if (nextResult.done || emitEvent(nextResult.value)) break;
-        }
-
-        if (!sawFinish && run && isTerminalRunStatus(run.status)) {
-          const finishEvt = {
-            type: "finish",
-            runId,
-            timestamp: run.finishedAt || new Date().toISOString(),
-            result:
-              run.status === "success"
+        if (next.done) {
+          if (replayOnly && (hasFinish === false || (hasFinish === undefined && after === undefined))) {
+            controller.enqueue(encodeEvent({
+              type: "finish",
+              runId,
+              rootRunId: run.rootRunId,
+              sequence: lastSequence + 1,
+              timestamp: run.finishedAt || new Date().toISOString(),
+              ...(lastSequence < 0 ? { historyTruncated: {} } : {}),
+              result: run.status === "success"
                 ? { ok: true, runId, data: run.output ?? null }
                 : {
-                    ok: false,
-                    runId,
+                    ok: false, runId,
                     error: run.error || {
                       code: run.status === "interrupted" ? RUN_INTERRUPTED : EXECUTION_FAILED,
                       message: `Run finished with status ${run.status}`,
                     },
                   },
-          };
-          controller.enqueue(encoder.encode(`event: finish\ndata: ${JSON.stringify(finishEvt)}\n\n`));
+            }));
+          }
+        } else {
+          const event = next.value;
+          lastSequence = event.sequence;
+          controller.enqueue(encodeEvent(event));
+          if (event.type !== "finish" && !(event.type === "error" && event.error.code === EVENT_BACKPRESSURE_LIMIT)) {
+            return;
+          }
         }
+        controller.close();
       } catch (err) {
-        // 流中断不静默：保留诊断线索（客户端断连属正常路径，仅记录非预期异常）
-        if (!(err instanceof Error) || err.name !== "AbortError") {
-          console.warn(`[RunsRoute] SSE stream for run '${runId}' interrupted: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      } finally {
-        try {
-          controller.close();
-        } catch {}
+        if (stopped) return;
+        const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
+          ? err.code : SERVER_ERROR;
+        controller.enqueue(encodeEvent({
+          type: "error", runId, rootRunId: run.rootRunId,
+          sequence: lastSequence + 1, timestamp: new Date().toISOString(),
+          error: { code, message: err instanceof Error ? err.message : String(err) },
+        }));
+        controller.close();
       }
+      stop();
     },
-    cancel() {
-      // 客户端断开时释放底层事件迭代器，避免资源悬挂
-      try {
-        const ret = iterator.return?.() as unknown;
-        if (ret && typeof (ret as Promise<void>).catch === "function") {
-          (ret as Promise<void>).catch(() => {});
-        }
-      } catch {}
-    },
+    cancel: stop,
   });
 
   return new Response(stream, {
-    status: 200,
     headers: {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",

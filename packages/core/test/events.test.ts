@@ -327,6 +327,7 @@ describe("InMemoryEventSink", () => {
 
     assert.strictEqual(received.length, 1);
     assert.strictEqual(received[0].type, "finish");
+    assert.deepStrictEqual(received[0].historyTruncated, { droppedCount: 1 });
   });
 
   it("delivers finish event when subscription starts between terminal status and finish", async () => {
@@ -394,39 +395,27 @@ describe("InMemoryEventSink", () => {
     assert.strictEqual(received.length, 1);
   });
 
-  it("drops oldest events in subscriber queue when queue limit is exceeded", async () => {
-    const sink = new InMemoryEventSink({ maxSubscriberQueueSize: 2 });
+  it("ends an overflowing subscriber without disrupting another subscription or the replay cache", async () => {
+    const sink = new InMemoryEventSink();
     const runId = "run-subscriber-queue-limit";
-
-    const received: ExecutionEvent[] = [];
-    const consumer = (async () => {
-      for await (const evt of sink.subscribe(runId, { maxQueueSize: 2 })) {
-        received.push(evt);
-        await new Promise((r) => setTimeout(r, 40));
-      }
-    })();
-
-    // Emit event 0
+    const slow = sink.subscribe(runId, { maxQueueSize: 2 })[Symbol.asyncIterator]();
+    const first = slow.next();
+    const fast = Array.fromAsync(sink.subscribe(runId));
     sink.emit({ runId, rootRunId: runId, sequence: 0, timestamp: "t0", type: "status", status: "running" });
-    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual((await first).value?.sequence, 0);
 
-    // Emit events 1, 2, 3, 4 quickly while subscriber is slow
-    sink.emit({ runId, rootRunId: runId, sequence: 1, timestamp: "t1", type: "log", level: "info", message: "m1" });
-    sink.emit({ runId, rootRunId: runId, sequence: 2, timestamp: "t2", type: "log", level: "info", message: "m2" });
-    sink.emit({ runId, rootRunId: runId, sequence: 3, timestamp: "t3", type: "log", level: "info", message: "m3" });
-    sink.emit({
-      runId,
-      rootRunId: runId,
-      sequence: 4,
-      timestamp: "t4",
-      type: "finish",
-      result: { ok: true, runId, data: null },
-    });
+    for (let sequence = 1; sequence <= 3; sequence++) {
+      sink.emit({ runId, rootRunId: runId, sequence, timestamp: "t1", type: "progress", current: sequence });
+    }
+    sink.emit({ runId, rootRunId: runId, sequence: 4, timestamp: "t2", type: "finish", result: { ok: true, runId, data: null } });
 
-    await consumer;
-    assert.ok((received.length) < 5);
-    assert.strictEqual(received.some((e) => e.sequence === 0), true);
-    assert.strictEqual(received[received.length - 1].type, "finish");
+    const { value: overflow } = await slow.next();
+    assert.strictEqual(overflow.type, "error");
+    assert.strictEqual(overflow.error.code, "EVENT_BACKPRESSURE_LIMIT");
+    assert.strictEqual(overflow.eventId, undefined);
+    assert.strictEqual((await slow.next()).done, true);
+    assert.deepStrictEqual((await fast).map((event) => event.sequence), [0, 1, 2, 3, 4]);
+    assert.deepStrictEqual((await Array.fromAsync(sink.subscribe(runId, { after: 0 }))).map((event) => event.sequence), [1, 2, 3, 4]);
   });
 
   it("preserves finish error payload intact without tampering", async () => {
@@ -469,37 +458,6 @@ describe("InMemoryEventSink", () => {
         assert.strictEqual(finishEvt.result.error.message.includes("[TRUNCATED]"), false);
       }
     }
-  });
-
-  it("isolates errors so a throwing subscriber does not disrupt other subscribers or emit", async () => {
-    const sink = new InMemoryEventSink();
-    const runId = "run-error-isolation";
-
-    const received: ExecutionEvent[] = [];
-    const consumer = (async () => {
-      for await (const evt of sink.subscribe(runId)) {
-        received.push(evt);
-      }
-    })();
-
-    // Register a faulty listener that throws on receive
-    (sink as any).listeners.get(runId)?.add(() => {
-      throw new Error("Malicious listener error");
-    });
-
-    sink.emit({ runId, rootRunId: runId, sequence: 0, timestamp: "t0", type: "status", status: "running" });
-    sink.emit({
-      runId,
-      rootRunId: runId,
-      sequence: 1,
-      timestamp: "t1",
-      type: "finish",
-      result: { ok: true, runId, data: null },
-    });
-
-    await consumer;
-    assert.strictEqual(received.length, 2);
-    assert.deepStrictEqual(received.map((e) => e.sequence), [0, 1]);
   });
 
   it("filters events strictly by runId so subscribers only receive their own events", async () => {

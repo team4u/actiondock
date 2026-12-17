@@ -22,6 +22,7 @@ import type {
 } from "../execution/types";
 import type { ActionDockHostOptions } from "../host/types";
 import type { LocalPackagePreparer } from "../invocation/types";
+import type { EventSinkSubscribeOptions } from "../runtime/events";
 import type { RuntimePlatform } from "../platform/types";
 import type { StateEntry } from "../storage/types";
 import type { ActionBindings } from "../invocation/bindings";
@@ -212,14 +213,7 @@ export interface ExecutionPort {
 /**
  * 运行事件订阅控制选项。
  */
-export interface RunEventSubscriptionOptions {
-  /** 起始游标位置（序号或标识） */
-  after?: number | string;
-  /** 外部取消信号 */
-  signal?: AbortSignal;
-  /** 最大背压队列深度 */
-  maxQueueSize?: number;
-}
+export interface RunEventSubscriptionOptions extends EventSinkSubscribeOptions {}
 
 /**
  * 任务执行事件流服务端口。

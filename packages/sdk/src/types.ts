@@ -730,6 +730,8 @@ export interface RunRecord {
  */
 export type ExecutionEvent = {
   eventId?: string;
+  /** 首条回放事件上的历史截断提示。已知丢弃条数时提供 droppedCount。 */
+  historyTruncated?: { droppedCount?: number };
   runId: string;
   rootRunId: string;
   sequence: number;

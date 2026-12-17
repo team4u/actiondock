@@ -98,3 +98,15 @@ describe("SSE 流解析器单职责模块", () => {
     assert.strictEqual(messages[1].data, ' {"text": "  padded  "} ');
   });
 });
+
+it("cancels a silent underlying stream and releases the reader on abort", { timeout: 3000 }, async () => {
+  const abort = new AbortController();
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({ cancel: () => { cancelled = true; } });
+  const messages = parseSseMessages(stream, { signal: abort.signal });
+  const next = messages.next();
+  abort.abort();
+  assert.strictEqual((await next).done, true);
+  assert.strictEqual(cancelled, true);
+  assert.strictEqual(stream.locked, false);
+});

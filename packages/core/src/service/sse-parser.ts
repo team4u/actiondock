@@ -37,6 +37,14 @@ export async function* parseSseMessages(
   options?: { signal?: AbortSignal }
 ): AsyncGenerator<SseMessage> {
   const reader = body.getReader();
+  const signal = options?.signal;
+  let cancellation: Promise<void> | undefined;
+  const cancel = () => {
+    cancellation ??= reader.cancel().catch(() => {
+      // 已出错的流可能拒绝取消。读取错误由调用者处理。
+    });
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
   let buffer = "";
 
@@ -105,9 +113,9 @@ export async function* parseSseMessages(
   }
 
   try {
-    while (true) {
-      if (options?.signal?.aborted) break;
+    while (!signal?.aborted) {
       const { done, value } = await reader.read();
+      if (signal?.aborted) break;
       if (value) {
         buffer += decoder.decode(value, { stream: !done });
       } else if (done) {
@@ -115,7 +123,7 @@ export async function* parseSseMessages(
       }
 
       let pos = 0;
-      while (pos < buffer.length) {
+      while (pos < buffer.length && !signal?.aborted) {
         const cr = buffer.indexOf("\r", pos);
         const lf = buffer.indexOf("\n", pos);
 
@@ -154,7 +162,7 @@ export async function* parseSseMessages(
       }
       buffer = buffer.slice(pos);
 
-      if (done) {
+      if (done && !signal?.aborted) {
         if (buffer.length > 0) {
           const line = buffer;
           buffer = "";
@@ -163,19 +171,14 @@ export async function* parseSseMessages(
         }
         // 流读取完成时若有剩余待分发事件则进行分发
         const remainingEvt = dispatchCurrentEvent();
-        if (remainingEvt) yield remainingEvt;
+        if (remainingEvt && !signal?.aborted) yield remainingEvt;
         break;
       }
     }
   } finally {
-    // 防御性取消底层流：仅 releaseLock 会让连接保持挂起，造成连接泄漏
-    try {
-      await reader.cancel();
-    } catch {
-      // 流已自然结束或已被取消时忽略次级异常
-    }
-    try {
-      reader.releaseLock();
-    } catch {}
+    signal?.removeEventListener("abort", cancel);
+    cancel();
+    await cancellation;
+    reader.releaseLock();
   }
 }
