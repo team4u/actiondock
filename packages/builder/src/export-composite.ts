@@ -8,8 +8,14 @@ import {
   getPackageSlug,
   loadManifest,
   loadPlaybooks,
+  resolveExecutionPolicy,
 } from "@actiondock/core/project";
-import { generateCompositeSkillMd, RUNTIME_REFERENCE_REL_PATH, type CompositeSkillPackageInfo } from "./skill";
+import {
+  generateCompositeSkillMd,
+  RUNTIME_REFERENCE_REL_PATH,
+  summarizeExecutionPolicies,
+  type CompositeSkillPackageInfo,
+} from "./skill";
 import { writeRuntimeReferenceFile } from "./export-source";
 import { BuilderError } from "./errors";
 import { collectRelativeFiles, getInternalDependencyVersion, replaceDirAtomic } from "./fs-utils";
@@ -170,6 +176,7 @@ async function exportCompositeMdOnly(
       relinkStepLabel: "完成安装后重新链接复合技能",
       compositeLinkNote: true,
       invocationStyle: "global-ad",
+      executionPolicies: summarizeExecutionPolicies(packageInfos.flatMap((p) => p.actions)),
     });
   }
   await fsPromises.writeFile(targetFile, compositeSkillMd, "utf-8");
@@ -192,7 +199,8 @@ async function exportCompositeMdOnly(
 async function writeCompositeSkillMd(
   stagingDir: string,
   compositeSkillMd: string,
-  existingSkillPath: string | undefined
+  existingSkillPath: string | undefined,
+  executionPolicies: ReturnType<typeof summarizeExecutionPolicies>
 ): Promise<void> {
   if (existingSkillPath) {
     const destSkillMdPath = join(stagingDir, "SKILL.md");
@@ -209,6 +217,7 @@ async function writeCompositeSkillMd(
     relinkStepLabel: "完成安装后重新链接复合技能",
     compositeLinkNote: true,
     invocationStyle: "global-ad",
+    executionPolicies,
   });
 }
 
@@ -266,9 +275,13 @@ export async function exportCompositeImpl(
     for (const staged of stagedPackages) {
       const playbooks = loadPlaybooks(staged.projectRoot, staged.config.playbooksDir);
 
+      // 执行策略按各子包自身清单逐包求值，主包默认值不覆盖其他来源
       const actionEntries = staged.actionIds.map((actId) => ({
         id: actId,
         description: staged.manifest?.actions?.[actId]?.description,
+        ...(staged.manifest
+          ? { execution: resolveExecutionPolicy(staged.manifest, actId).execution }
+          : {}),
       }));
 
       packageInfos.push({
@@ -307,7 +320,12 @@ export async function exportCompositeImpl(
       return await exportCompositeMdOnly(options, compositeSkillMd, packageInfos, packageSummaries);
     }
 
-    await writeCompositeSkillMd(stagingDir!, compositeSkillMd, existingSkillPath);
+    await writeCompositeSkillMd(
+      stagingDir!,
+      compositeSkillMd,
+      existingSkillPath,
+      summarizeExecutionPolicies(packageInfos.flatMap((p) => p.actions))
+    );
 
     // 聚合所有子包依赖生成复合根目录 package.json
     await writeCompositePkgJson(stagingDir!, packagesDestDir!, packageInfos, bundleSlug, options);
