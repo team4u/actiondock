@@ -507,6 +507,54 @@ export default { async run() { return { id: "pkg.gate", v: "1.2.0" }; } };`
     }
   });
 
+  it("已加载包经共享受理定向刷新时，在途运行在旧代次上结算，新调用使用新代次", async () => {
+    const root = makeTempDir("ad-gate-drain-gen-");
+    const home = makeTempDir("ad-gate-drain-gen-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.swap", version: "1.0.0" });
+    writeFileSync(
+      join(pkg.dir, "actions", "run.ts"),
+      `export default { async run(_input, ctx) { await new Promise((r) => setTimeout(r, 400)); return { v: "1.0.0" }; } };`
+    );
+    await linkPackage(pkg.dir, home);
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+    });
+    const instanceId = "inst-swap";
+    try {
+      await reloader.start();
+      const first = targetFor(instanceId, pkg.dir);
+      const gate = reloader.createSharedExecutionGate(instanceId);
+      await gate.accept({ target: first, packageId: "pkg.swap", actionId: "run" }, async () => "loaded");
+      const gen1 = reloader.getGenerationId("pkg.swap");
+
+      // 旧代次上的长任务在途时发布新版本，并经共享受理触发定向刷新
+      const inFlight = registry.getRuntime("pkg.swap")!.runAction("run", {});
+      await new Promise((r) => setTimeout(r, 100));
+      bumpVersion(pkg.dir, "2.0.0");
+      writeFileSync(join(pkg.dir, "actions", "run.ts"), `export default { async run() { return { v: "2.0.0" }; } };`);
+      const fresh = targetFor(instanceId, pkg.dir);
+      const refreshed = await gate.accept({ target: fresh, packageId: "pkg.swap", actionId: "run" }, async (acceptance) => acceptance.generationId);
+      assert.notEqual(refreshed, gen1);
+
+      const settled = await inFlight;
+      assert.equal(settled.ok, true, JSON.stringify(settled));
+      assert.deepEqual((settled as any).data, { v: "1.0.0" }, "在途运行按原代次完成，不被刷新中止");
+      const next = await registry.getRuntime("pkg.swap")!.runAction("run", {});
+      assert.deepEqual((next as any).data, { v: "2.0.0" });
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
   it("不开启 lazyLoad 时保持启动即预检装载的既有行为", async () => {
     const root = makeTempDir("ad-eager-");
     const home = makeTempDir("ad-eager-home-");

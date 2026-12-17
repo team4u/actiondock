@@ -1044,7 +1044,7 @@ export class PackagesReloader {
       const removedRuntime = await this.registry.unregisterRuntimeAsync(pkgId);
       await this.workerExecutor.removePackage(pkgId, { graceMs: this.drainGraceMs });
       if (removedRuntime) {
-        void removedRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+        void removedRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
       }
       this.diagnostics.delete(pkgId);
       this.diagnostics.delete(prev.packageRoot);
@@ -1135,7 +1135,7 @@ export class PackagesReloader {
       const removedRuntime = await this.registry.unregisterRuntimeAsync(packageId);
       await this.workerExecutor.removePackage(packageId, { graceMs: this.drainGraceMs });
       if (removedRuntime) {
-        void removedRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+        void removedRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
       }
       summary.removed.push(packageId);
       if (prev.hasActions || prev.hasPlaybooks) {
@@ -1297,12 +1297,13 @@ export class PackagesReloader {
       return { ok: false, diagnostic: diag };
     }
 
-    // 注册表原子切换成功后才提交新代次并后台排水退役旧代次 Worker 与旧运行时
+    // 注册表原子切换成功后才提交新代次并后台排水退役旧代次 Worker 与旧运行时：
+    // 旧运行时按排水语义关闭（在途调用在宽限内结算），与旧代次 Worker 的排水保持一致，保留活跃旧代次
     this.workerExecutor.commitGeneration(nextGeneration, {
       drainGraceMs: this.drainGraceMs,
     });
     if (previousRuntime && previousRuntime !== nextRuntime) {
-      void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+      void previousRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
     }
 
     this.diagnostics.delete(pkg.packageId);
@@ -1381,7 +1382,7 @@ export class PackagesReloader {
       return { ok: false, diagnostic: diag };
     }
     if (previousRuntime && previousRuntime !== nextRuntime) {
-      void previousRuntime.close({ graceMs: this.drainGraceMs }).catch(() => {});
+      void previousRuntime.close({ graceMs: this.drainGraceMs, drain: true }).catch(() => {});
     }
 
     this.diagnostics.delete(pkg.packageId);
