@@ -20,6 +20,7 @@ import {
   createServerRegistryRecord,
   createServerRunOrigin,
   DEFAULT_SERVER_IDLE_GRACE_MS,
+  SHARED_EXECUTION_CAPABILITY,
   DefaultActionDockHost,
   filterActionsByPolicy,
   formatHostForUrl,
@@ -40,6 +41,9 @@ import {
   type EffectiveServerPolicy,
   type McpDelegateContext,
   type ReloadMode,
+  type SharedExecutionAcceptance,
+  type SharedExecutionGate,
+  type SharedExecutionRequest,
   type ServerOptions,
   type ServerTlsOptions,
   type ServerViewOptions,
@@ -910,12 +914,17 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         return shutdownPromise;
       };
 
+      // 共享执行首次准备（依赖检查与按包预检）发生在根任务计数之前：
+      // 纳入活跃计数，避免准备期间被空闲回收或自动升级打断。
+      let sharedPreparations = 0;
+      const sharedPreparationsActive = () => sharedPreparations > 0;
+
       const autoRestart = isShared && isDetachedAutoStart;
       const restarter = serverName && context?.processArgs ? createServerRestarter({
         name: serverName,
         customHome: context.customHome,
         auto: autoRestart,
-        activeRuns: () => hostInstance?.activeRunsCount ?? 0,
+        activeRuns: () => (hostInstance?.activeRunsCount ?? 0) + sharedPreparations,
         isStopping: () => Boolean(shutdownPromise),
         shutdown: () => shutdown("restart"),
         launchArgs: () => [...context.processArgs!],
@@ -952,8 +961,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         maxConcurrentRuns,
         maxActiveRunsPerPackage,
         onActiveRunsChange: (active: number) => {
-          idleTracker.setActiveRuns(active);
-          if (active === 0) restarter?.onRunsSettled();
+          idleTracker.setActiveRuns(active + sharedPreparations);
+          if (active === 0 && !sharedPreparationsActive()) restarter?.onRunsSettled();
         },
       };
 
@@ -1045,6 +1054,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             registry: hostInstance as any,
             workerExecutor,
             reloadMode,
+            // 本机共享服务：完整声明包启动与查询不导入模块，首次授权执行才按包加载
+            lazyLoad: isShared,
             watchUpstreams: true,
             onUpstreamsChanged: async () => {
               const res = await hostInstance!.reloadUpstreamsAsync();
@@ -1101,6 +1112,29 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           }
         } : undefined;
 
+        // 共享执行校验入口：仅回环本机共享服务、默认数据目录且具备换代器时装配；
+        // 自定义数据目录无法证明与调用方同源，不发布 sharedExecution 能力。
+        const sharedExecutionEnabled = Boolean(isShared && reloader && !effectiveDataDir);
+        let sharedExecution: SharedExecutionGate | undefined;
+        if (sharedExecutionEnabled && reloader) {
+          const gate = reloader.createSharedExecutionGate(instanceId);
+          sharedExecution = {
+            async accept<T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>): Promise<T> {
+              sharedPreparations += 1;
+              idleTracker.setActiveRuns((hostInstance?.activeRunsCount ?? 0) + sharedPreparations);
+              try {
+                return await gate.accept(request, dispatch);
+              } finally {
+                sharedPreparations -= 1;
+                idleTracker.setActiveRuns((hostInstance?.activeRunsCount ?? 0) + sharedPreparations);
+                if (sharedPreparations === 0 && (hostInstance?.activeRunsCount ?? 0) === 0) {
+                  restarter?.onRunsSettled();
+                }
+              }
+            },
+          };
+        }
+
         const policyOptions = {
           token, enableManagement, enableMcp, views: viewsConfig,
           packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
@@ -1142,6 +1176,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           autoRestart,
           idleTracker,
           beforeDispatch,
+          sharedExecution,
           onClose: closeAdapters,
           onRequestComplete: options.accessLog ? (entry) => logInfo(JSON.stringify({
             ...entry, durationMs: Math.round(entry.durationMs),
@@ -1153,6 +1188,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             return {
               name: serverName, packages, actions: actions.length, activeRuns, activeRequests, activeStreams,
               mcpSessions: dualEra?.sessionPool.size ?? 0, reloadMode, lastReloadAt,
+              pendingPackages: reloader?.listPendingPackageIds() ?? [],
+              sharedExecution: sharedExecution ? SHARED_EXECUTION_CAPABILITY : undefined,
               reloadFailures: [
                 ...diagnostics.map(({ packageId, message }) => ({ packageId, message })),
                 ...(versionCheckError ? [{ message: versionCheckError }] : []),

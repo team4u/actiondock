@@ -9,6 +9,7 @@ import {
   buildSharedExecutionTarget,
   computeSourceDigest,
   parseSharedExecutionTarget,
+  readSharedExecutionCapability,
   resolveManifestVersion,
   SHARED_EXECUTION_CAPABILITY,
 } from "../src/service/shared-target";
@@ -81,6 +82,15 @@ describe("共享执行目标单一事实源", () => {
     assert.equal(computeSourceDigest(dir), computeDigest({ realPath: dir }));
   });
 
+  it("能力读取只认精确等级 1：缺失、字符串、未知未来等级都返回 undefined", () => {
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: 1 } }), 1);
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: 2 } }), undefined);
+    assert.equal(readSharedExecutionCapability({ capabilities: { sharedExecution: "1" } }), undefined);
+    assert.equal(readSharedExecutionCapability({ capabilities: {} }), undefined);
+    assert.equal(readSharedExecutionCapability({}), undefined);
+    assert.equal(readSharedExecutionCapability(undefined), undefined);
+  });
+
   it("严格解析 sharedTarget：拒绝缺失、错类型、非法摘要与附加字段", () => {
     const valid = {
       instanceId: "inst-1",
@@ -107,6 +117,36 @@ describe("共享执行目标单一事实源", () => {
         (err: any) => err?.code === "INVALID_ARGUMENT" && String(err.message).includes(fragment),
         JSON.stringify(value)
       );
+    }
+  });
+});
+
+describe("本地宿主对 sharedTarget 的边界", () => {
+  it("本地执行无法核对来源，携带 sharedTarget 时显式拒绝而不静默忽略", async () => {
+    const host = await createMemoryHost([{ id: "pkg.shared", actions: { ping: defineAction({ run: () => ({ ok: true }) }) } }]);
+    try {
+      await assert.rejects(
+        () => host.execution.run("pkg.shared/ping", {}, { sharedTarget: {
+          instanceId: "inst-1",
+          packageId: "pkg.shared",
+          version: "1.0.0",
+          manifestDigest: `sha256-${"a".repeat(64)}`,
+          sourceDigest: `sha256-${"b".repeat(64)}`,
+        } }),
+        (err: any) => err?.code === "INVALID_ARGUMENT" && /only accepted by the remote shared service/.test(err.message)
+      );
+      await assert.rejects(
+        () => host.execution.start("pkg.shared/ping", {}, { sharedTarget: {
+          instanceId: "inst-1",
+          packageId: "pkg.shared",
+          version: "1.0.0",
+          manifestDigest: `sha256-${"a".repeat(64)}`,
+          sourceDigest: `sha256-${"b".repeat(64)}`,
+        } }),
+        (err: any) => err?.code === "INVALID_ARGUMENT"
+      );
+    } finally {
+      await host.close();
     }
   });
 });

@@ -8,10 +8,13 @@
  * - 严格解析请求中的 `sharedTarget` 对象：字段齐全、类型合法、拒绝附加字段。
  */
 import { ActionDockError, INVALID_ARGUMENT } from "../errors";
-import { computeDigest, computeManifestDigest } from "../project/digest";
 import type { ProjectConfig } from "../project/types";
+import { computeDigest, computeManifestDigest } from "../project/digest";
 import { assertValidPackageId } from "../utils";
 import type { SharedExecutionTarget } from "./types";
+
+/** `/health` 响应中共享执行能力等级的键名。 */
+export const SHARED_EXECUTION_CAPABILITY_KEY = "sharedExecution";
 
 /**
  * 共享执行能力标记首版值。
@@ -43,6 +46,17 @@ export function resolveManifestVersion(manifest: { version?: string }): string {
  */
 export function computeSourceDigest(realPath: string): string {
   return computeDigest({ realPath });
+}
+
+/**
+ * 读取健康体中的共享执行能力等级。
+ * 协议首版只支持精确值 1：缺失、类型不符或未知未来等级一律返回 undefined，
+ * 消费方必须在发送业务请求前据此拒绝，不得按大小推断协议支持。
+ */
+export function readSharedExecutionCapability(health: unknown): number | undefined {
+  if (!isPlainObject(health) || !isPlainObject(health.capabilities)) return undefined;
+  const level = health.capabilities[SHARED_EXECUTION_CAPABILITY_KEY];
+  return level === SHARED_EXECUTION_CAPABILITY ? SHARED_EXECUTION_CAPABILITY : undefined;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -124,4 +138,42 @@ export function parseSharedExecutionTarget(value: unknown): SharedExecutionTarge
     manifestDigest: value.manifestDigest as string,
     sourceDigest: value.sourceDigest as string,
   };
+}
+
+/**
+ * 共享执行受理请求：已通过令牌、视图与动作白名单鉴权后的目标校验入参。
+ */
+export interface SharedExecutionRequest {
+  /** 请求携带的共享目标 */
+  target: SharedExecutionTarget;
+  /** 按动作引用解析出的实际包标识 */
+  packageId: string;
+  /** 按动作引用解析出的实际动作标识 */
+  actionId: string;
+  /** 请求取消信号 */
+  signal?: AbortSignal;
+}
+
+/**
+ * 共享执行受理结果：本次执行固定使用的包代次与校验通过的版本、摘要。
+ */
+export interface SharedExecutionAcceptance {
+  generationId: string;
+  version: string;
+  manifestDigest: string;
+}
+
+/**
+ * 共享执行校验入口。
+ *
+ * 仅在回环本机共享服务、默认数据目录且能完成完整校验时装配；装配后
+ * `/health` 报告 `capabilities.sharedExecution`，REST `run` / `start` 受理 `sharedTarget`。
+ * 校验、必要时定向刷新、固定代次与受理执行必须在同一宿主调度中完成，
+ * `dispatch` 返回后旧代次按既有排水规则退役。
+ */
+export interface SharedExecutionGate {
+  accept<T>(
+    request: SharedExecutionRequest,
+    dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>
+  ): Promise<T>;
 }
