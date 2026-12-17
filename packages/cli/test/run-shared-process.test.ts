@@ -15,12 +15,8 @@ import {
 
 /**
  * 真实进程验证 `ad run --shared` 的冷启动、复用、一次性路径与任务追踪。
- *
- * 依赖共享服务端发布 `capabilities.sharedExecution: 1`（阶段一服务端接入 serve.ts）；
- * 接入前这些用例保持跳过，接入后在联合验证中启用。
+ * 依赖共享服务端在默认数据目录的 `ad serve --shared` 上发布 `capabilities.sharedExecution: 1`。
  */
-const PENDING_SERVER_CAPABILITY =
-  "等待 @shared-host 在 serve.ts 装配共享执行入口（capabilities.sharedExecution: 1）后启用";
 
 const CLI_PATH = resolve(import.meta.dirname, "../bin/ad.js");
 const ROOT_NODE_MODULES = resolve(import.meta.dirname, "../../../node_modules");
@@ -144,14 +140,14 @@ function json<T = any>(result: CliResult): T {
   return JSON.parse(result.stdout) as T;
 }
 
-test("ad run --shared 冷启动单一实例并在同一目标上查询、等待与复用", { skip: PENDING_SERVER_CAPABILITY, timeout: 90_000 }, async (t) => {
+test("ad run --shared 冷启动单一实例并在同一目标上查询、等待与复用", { timeout: 90_000 }, async (t) => {
   const { dir, home, pkg } = await fixture(t, "ad-run-shared-process-");
   assert.equal(await readServerRecord("local-shared", { customHome: home }), undefined);
 
   const first = json<any>(await runCli(["run", "demo.shared/echo", "--shared", "--json", "--request-id", "req-1", "--", "tag=first"], { cwd: dir, home }));
   assert.equal(first.ok, true);
   assert.equal(first.data.tag, "first");
-  assert.match(first.runId, /^run-/);
+  assert.match(first.runId, /^[a-f0-9-]{36}$/);
   assert.equal(lineCount(join(pkg, "executions.log")), 1);
 
   const record = await until(() => readServerRecord("local-shared", { customHome: home }));
@@ -194,13 +190,14 @@ test("ad run --shared 冷启动单一实例并在同一目标上查询、等待�
   }
 });
 
-test("ad run --shared --async 受理后 CLI 退出，任务由实例保留并可按请求标识等待与取消", { skip: PENDING_SERVER_CAPABILITY, timeout: 90_000 }, async (t) => {
+test("ad run --shared --async 受理后 CLI 退出，任务由实例保留并可按请求标识等待与取消", { timeout: 90_000 }, async (t) => {
+  // 标记路径在动作进程内按自身位置解析，避免测试模块的路径混入
   const slowSource = `
 import { appendFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 export default {
   async run(input, ctx) {
-    appendFileSync(${JSON.stringify(join(join(import.meta.dirname, ".."), "slow.log"))}, "started\\n");
+    appendFileSync(new URL("../slow.log", import.meta.url), "started\\n");
     while (!input.quick) {
       await delay(20, undefined, { signal: ctx.signal });
     }
@@ -216,7 +213,10 @@ export default {
   assert.deepEqual(ticket.target, { name: "local-shared", instanceId: ticket.target.instanceId, packageId: "demo.shared" });
   await until(() => (existsSync(join(pkg, "slow.log")) ? true : undefined));
 
-  const watched = json<any>(await runCli(["runs", "watch", "--shared", "--request-id", "job-1", "--json", "--timeout", "1s", "--interval", "100ms"], { cwd: dir, home }));
+  // 超时退出携带当前状态（退出码 1），不是任务取消
+  const timedOut = await runCli(["runs", "watch", "--shared", "--request-id", "job-1", "--json", "--timeout", "1s", "--interval", "100ms"], { cwd: dir, home });
+  assert.equal(timedOut.code, 1, timedOut.stderr);
+  const watched = JSON.parse(timedOut.stdout);
   assert.equal(watched.ok, false);
   assert.equal(watched.timedOut, true);
   assert.equal(watched.runs[0].runId, ticket.runId);
@@ -225,14 +225,17 @@ export default {
   const cancelled = await runCli(["runs", "cancel", ticket.runId, "--shared", "--json"], { cwd: dir, home });
   assert.equal(cancelled.code, 0, cancelled.stderr);
   assert.equal(json<any>(cancelled).outcome, "requested");
-  const final = json<any>(await runCli(["runs", "watch", "--shared", "--request-id", "job-1", "--json", "--timeout", "15s", "--interval", "100ms"], { cwd: dir, home }));
+  // 取消后的终态不是成功：聚合以失败退出码报告，但记录已可追踪且不再执行
+  const settled = await runCli(["runs", "watch", "--shared", "--request-id", "job-1", "--json", "--timeout", "15s", "--interval", "100ms"], { cwd: dir, home });
+  assert.equal(settled.code, 1, settled.stderr);
+  const final = JSON.parse(settled.stdout);
   assert.equal(final.runs[0].terminal, true);
   assert.notEqual(final.runs[0].status, "running");
   // 已终态的任务不会再次执行：取消与等待都没有产生第二次启动
   assert.equal(lineCount(join(pkg, "slow.log")), 1);
 });
 
-test("并发 ad run --shared 只产生一个实例且每个请求各执行一次", { skip: PENDING_SERVER_CAPABILITY, timeout: 90_000 }, async (t) => {
+test("并发 ad run --shared 只产生一个实例且每个请求各执行一次", { timeout: 90_000 }, async (t) => {
   const { dir, home, pkg } = await fixture(t, "ad-run-shared-concurrent-");
   const runs = await Promise.all([1, 2, 3].map((n) =>
     runCli(["run", "demo.shared/echo", "--shared", "--json", "--", `tag=c${n}`], { cwd: dir, home })
