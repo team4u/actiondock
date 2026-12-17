@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import type { ExecutionEvent } from "@actiondock/sdk";
 import {
   ActionDockError,
+  EXECUTION_CONCURRENCY_LIMIT,
   IDEMPOTENCY_CONFLICT,
   PACKAGE_ID_CONFLICT,
 } from "../src/errors";
@@ -129,12 +130,14 @@ describe("Wave 2B: Core Host & Server Wiring", () => {
       );
 
       const calls: UpstreamCallToolOptions[] = [];
+      const finishCall = Promise.withResolvers<void>();
       const connector: UpstreamMcpConnector = {
         async listTools() {
           throw new Error("listTools should not be called during discovery or execution");
         },
         async callTool(opts) {
           calls.push(opts);
+          await finishCall.promise;
           opts.onProgress?.({ progress: 1, total: 2, message: "creating PR" });
           opts.onLog?.({ level: "info", message: "PR created upstream" });
           return {
@@ -154,6 +157,7 @@ describe("Wave 2B: Core Host & Server Wiring", () => {
         scanLinkedPackages: false,
         inMemory: true,
         upstreamConnector: connector,
+        maxActiveRunsPerPackage: 1,
       });
 
       try {
@@ -175,6 +179,12 @@ describe("Wave 2B: Core Host & Server Wiring", () => {
           { title: "feat: wiring" },
           { requestId: "req-root-100" }
         );
+        assert.equal(host.activeRunsCount, 1);
+        await assert.rejects(host.execution.run("mcp.github/create_pr", { title: "over limit" }), {
+          code: EXECUTION_CONCURRENCY_LIMIT,
+          details: { scope: "package", limit: 1, active: 1, packageId: "mcp.github" },
+        });
+        finishCall.resolve();
         const events: ExecutionEvent[] = [];
         for await (const evt of host.events(ticket.runId)) {
           events.push(evt);
@@ -196,6 +206,7 @@ describe("Wave 2B: Core Host & Server Wiring", () => {
         assert.ok(events.some((e) => e.type === "progress" && e.message === "creating PR"));
         assert.ok(events.some((e) => e.type === "log" && e.message === "PR created upstream"));
       } finally {
+        finishCall.resolve();
         await host.close();
       }
     });

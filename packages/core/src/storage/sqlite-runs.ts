@@ -299,149 +299,89 @@ export class SqliteRunsStore {
     return record;
   }
 
-  listRuns(options: RunsQueryFilterOptions = {}): RunRecord[] {
-    const limit = options.limit || 50;
-    let sql = "SELECT * FROM runs WHERE package_id = ?";
-    const params: any[] = [this.packageId];
+  listRunActionIds(): string[] {
+    // 只读取索引中的历史动作标识，沿用调用方对非标准旧值的授权规则。
+    const stmt = this.getStatement("SELECT DISTINCT action_id FROM runs WHERE package_id = ?");
+    return stmt.all<{ action_id: string }>(this.packageId).map((row) => row.action_id);
+  }
+
+  private runQueryConditions(options: RunsQueryFilterOptions, params: (string | number)[]): string {
+    let sql = "";
     if (options.actionId) {
-      sql += " AND action_id = ?";
+      sql += " AND runs.action_id = ?";
       params.push(options.actionId);
     }
+    if (options.actionIds !== undefined) {
+      sql += " AND runs.action_id IN (SELECT value FROM json_each(?))";
+      params.push(JSON.stringify(options.actionIds));
+    }
     if (options.status) {
-      sql += " AND status = ?";
+      sql += " AND runs.status = ?";
       params.push(options.status);
     }
     if (options.channel) {
-      sql += " AND json_extract(origin_json, '$.channel') = ?";
+      sql += " AND json_extract(runs.origin_json, '$.channel') = ?";
       params.push(options.channel);
     }
     if (options.view) {
-      sql += " AND json_extract(origin_json, '$.viewName') = ?";
+      sql += " AND json_extract(runs.origin_json, '$.viewName') = ?";
       params.push(options.view);
     }
     if (options.since) {
-      sql += " AND started_at >= ?";
+      sql += " AND runs.started_at >= ?";
       params.push(options.since);
     }
     if (options.until) {
-      sql += " AND started_at <= ?";
+      sql += " AND runs.started_at <= ?";
       params.push(options.until);
     }
     if (options.rootRunId) {
-      sql += " AND root_run_id = ?";
+      sql += " AND runs.root_run_id = ?";
       params.push(options.rootRunId);
     }
     if (options.parentRunId) {
-      sql += " AND parent_run_id = ?";
+      sql += " AND runs.parent_run_id = ?";
       params.push(options.parentRunId);
     }
+    return sql;
+  }
+
+  listRuns(options: RunsQueryFilterOptions = {}): RunRecord[] {
+    const params: (string | number)[] = [this.packageId];
+    let sql = "SELECT * FROM runs WHERE package_id = ?";
+    sql += this.runQueryConditions(options, params);
     sql += " ORDER BY started_at DESC LIMIT ?";
-    params.push(limit);
+    params.push(options.limit || 50);
     if (typeof options.offset === "number" && options.offset > 0) {
       sql += " OFFSET ?";
       params.push(options.offset);
     }
     const stmt = this.getStatement(sql);
-    const rows = stmt.all<any>(...params);
-    return rows.map((r) => this.mapRunRecord(r));
+    return stmt.all<any>(...params).map((row) => this.mapRunRecord(row));
   }
 
-  /**
-   * 统计符合过滤条件的真实运行记录总数。
-   * 支持按 actionId、status 以及包含 requestIds 的反查场景统计总数。
-   */
-  countRuns(
-    options: RunsQueryFilterOptions = {},
-    isClosed = false
-  ): number {
+  /** 统计符合过滤条件的运行记录总数。 */
+  countRuns(options: RunsQueryFilterOptions = {}, isClosed = false): number {
     if (isClosed) return 0;
-    if (options.requestIds && options.requestIds.length > 0) {
+    let sql = "SELECT COUNT(*) as count FROM runs WHERE package_id = ?";
+    const params = [this.packageId];
+    if (options.requestIds?.length) {
       const uniqueIds = Array.from(
         new Set(options.requestIds.filter((id) => typeof id === "string" && id.length > 0))
       );
       if (uniqueIds.length === 0) return 0;
-      let sql = `
+      sql = `
         SELECT COUNT(DISTINCT runs.id) as count
         FROM runs
         INNER JOIN idempotency_keys AS ik ON ik.run_id = runs.id
         WHERE runs.package_id = ?
           AND ik.request_id IN (${SqliteRunsStore.placeholders(uniqueIds.length)})
       `;
-      const params: any[] = [this.packageId, ...uniqueIds];
-      if (options.actionId) {
-        sql += " AND runs.action_id = ?";
-        params.push(options.actionId);
-      }
-      if (options.status) {
-        sql += " AND runs.status = ?";
-        params.push(options.status);
-      }
-      if (options.channel) {
-        sql += " AND json_extract(runs.origin_json, '$.channel') = ?";
-        params.push(options.channel);
-      }
-      if (options.view) {
-        sql += " AND json_extract(runs.origin_json, '$.viewName') = ?";
-        params.push(options.view);
-      }
-      if (options.since) {
-        sql += " AND runs.started_at >= ?";
-        params.push(options.since);
-      }
-      if (options.until) {
-        sql += " AND runs.started_at <= ?";
-        params.push(options.until);
-      }
-      if (options.rootRunId) {
-        sql += " AND runs.root_run_id = ?";
-        params.push(options.rootRunId);
-      }
-      if (options.parentRunId) {
-        sql += " AND runs.parent_run_id = ?";
-        params.push(options.parentRunId);
-      }
-      const stmt = this.getStatement(sql);
-      const row = stmt.get<{ count: number }>(...params);
-      return row?.count ?? 0;
+      params.push(...uniqueIds);
     }
-
-    let sql = "SELECT COUNT(*) as count FROM runs WHERE package_id = ?";
-    const params: any[] = [this.packageId];
-    if (options.actionId) {
-      sql += " AND action_id = ?";
-      params.push(options.actionId);
-    }
-    if (options.status) {
-      sql += " AND status = ?";
-      params.push(options.status);
-    }
-    if (options.channel) {
-      sql += " AND json_extract(origin_json, '$.channel') = ?";
-      params.push(options.channel);
-    }
-    if (options.view) {
-      sql += " AND json_extract(origin_json, '$.viewName') = ?";
-      params.push(options.view);
-    }
-    if (options.since) {
-      sql += " AND started_at >= ?";
-      params.push(options.since);
-    }
-    if (options.until) {
-      sql += " AND started_at <= ?";
-      params.push(options.until);
-    }
-    if (options.rootRunId) {
-      sql += " AND root_run_id = ?";
-      params.push(options.rootRunId);
-    }
-    if (options.parentRunId) {
-      sql += " AND parent_run_id = ?";
-      params.push(options.parentRunId);
-    }
+    sql += this.runQueryConditions(options, params);
     const stmt = this.getStatement(sql);
-    const row = stmt.get<{ count: number }>(...params);
-    return row?.count ?? 0;
+    return stmt.get<{ count: number }>(...params)?.count ?? 0;
   }
 
   /**
@@ -485,39 +425,8 @@ export class SqliteRunsStore {
       WHERE runs.package_id = ?
         AND ik.request_id IN (${SqliteRunsStore.placeholders(uniqueIds.length)})
     `;
-    const params: any[] = [this.packageId, ...uniqueIds];
-    if (options.actionId) {
-      sql += " AND runs.action_id = ?";
-      params.push(options.actionId);
-    }
-    if (options.status) {
-      sql += " AND runs.status = ?";
-      params.push(options.status);
-    }
-    if (options.channel) {
-      sql += " AND json_extract(runs.origin_json, '$.channel') = ?";
-      params.push(options.channel);
-    }
-    if (options.view) {
-      sql += " AND json_extract(runs.origin_json, '$.viewName') = ?";
-      params.push(options.view);
-    }
-    if (options.since) {
-      sql += " AND runs.started_at >= ?";
-      params.push(options.since);
-    }
-    if (options.until) {
-      sql += " AND runs.started_at <= ?";
-      params.push(options.until);
-    }
-    if (options.rootRunId) {
-      sql += " AND runs.root_run_id = ?";
-      params.push(options.rootRunId);
-    }
-    if (options.parentRunId) {
-      sql += " AND runs.parent_run_id = ?";
-      params.push(options.parentRunId);
-    }
+    const params = [this.packageId, ...uniqueIds];
+    sql += this.runQueryConditions(options, params);
     sql += " ORDER BY runs.started_at DESC";
     const stmt = this.getStatement(sql);
     const rows = stmt.all<any>(...params);

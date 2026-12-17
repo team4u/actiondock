@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import type { ActionDockService } from "@actiondock/core";
+import { CAPABILITY_UNAVAILABLE, type ActionDockService } from "@actiondock/core";
 import {
   ArgumentError,
   ExecutionError,
@@ -200,11 +200,12 @@ async function assertWatchSourcesFound(
   sources: WatchRunSource[],
   normalizedPackageId: string | undefined,
   readSignal: AbortSignal | undefined,
-  whereDescription: string
+  whereDescription: string,
+  refresh: boolean
 ): Promise<void> {
   const notFound: string[] = [];
   for (const source of sources) {
-    if (!source.initialRecord) {
+    if (refresh || !source.initialRecord) {
       const record = await service.runs.get(source.runId, { signal: readSignal });
       if (record) {
         if (normalizedPackageId && record.packageId !== normalizedPackageId) {
@@ -299,6 +300,7 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
     .option("--resolve-timeout <duration>", "Budget for resolving --request-id to run IDs (e.g. 30s)", "30s")
     .option("--timeout <duration>", "Overall wait limit (e.g. 30s, 5m, 500ms); exits with current statuses on expiry")
     .option("--interval <duration>", "Polling interval (e.g. 500ms, 30s)", "2s")
+    .option("--follow", "Stream logs and progress to stderr for runs on a remote server")
     .option("-q, --quiet", "Suppress periodic waiting progress lines")
     .option("--data-dir <path>", "Custom database storage directory")
     .option("--json", "Output as JSON")
@@ -331,7 +333,16 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
       const overallDeadline = createWatchDeadline(timeoutMs, externalSignal);
 
       let localScope: ReturnType<typeof resolveLocalRunScope> | undefined;
-      const getLocalScope = () => (localScope ??= resolveLocalRunScope(options.package));
+      const getLocalScope = () => {
+        if (options.follow) {
+          throw new ArgumentError(
+            "Local one-shot runs have no live event source. Use --follow with --profile <name> or --server <url> for a server-hosted run.",
+            undefined,
+            CAPABILITY_UNAVAILABLE
+          );
+        }
+        return (localScope ??= resolveLocalRunScope(options.package));
+      };
 
       try {
         // 单一环境服务生命周期：一次 withService 包住标识解析和整个等待过程
@@ -370,7 +381,8 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
               sources,
               normalizedPackageId,
               overallDeadline.readSignal,
-              whereDescription
+              whereDescription,
+              options.follow === true
             );
 
             // 4. 等待结果
@@ -382,6 +394,7 @@ export function registerRunsWatchCommand(runsCmd: Command, context?: CliContext)
               signal: externalSignal,
               timeoutSignal: overallDeadline.timeoutController?.signal,
               quiet: options.quiet || options.json,
+              follow: options.follow,
               context,
             });
 

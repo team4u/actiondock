@@ -278,6 +278,10 @@ export class SqliteRuntimeStorage implements RuntimeStorage {
     return this.runsStore.getRun(id);
   }
 
+  listRunActionIds(): string[] {
+    return this.runsStore.listRunActionIds();
+  }
+
   listRuns(options: RunsQueryFilterOptions = {}): RunRecord[] {
     return this.runsStore.listRuns(options);
   }

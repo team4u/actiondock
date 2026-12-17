@@ -317,7 +317,7 @@ function registerProfileRemoveCommand(profileCmd: Command): void {
 function registerProfileTestCommand(profileCmd: Command): void {
   profileCmd
     .command("test [name]")
-    .description("Test connection latency and health of a profile")
+    .description("Test service health and action access for a profile")
     .option("-k, --insecure", "Allow insecure TLS connections (skip TLS certificate validation)")
     .option("--allow-insecure-http", "Allow insecure HTTP connections with auth token")
     .option("--json", "Output as JSON")
@@ -341,17 +341,26 @@ function registerProfileTestCommand(profileCmd: Command): void {
           return;
         }
 
-        const health = await checkRemoteHealth(target.serverUrl!, target.token, 5000, {
-          allowInsecureHttp: Boolean(options.allowInsecureHttp),
+        const serverUrl = target.serverUrl!;
+        const health = await checkRemoteHealth(serverUrl, target.token, 5000, {
+          allowInsecureHttp: target.allowInsecureHttp,
           insecure: target.insecure,
+          checkActionAccess: true,
         });
         renderResult(health, {
           json: options.json,
           humanFormatter: () => {
-            if (health.ok) {
-              return `[OK] Connected to ${target.serverUrl} (${health.latencyMs}ms) - Version: ${health.version}, Status: ${health.status}`;
+            const url = URL.parse(serverUrl);
+            const endpoint = url ? `${url.origin}${url.pathname === "/" ? "" : url.pathname}` : "profile endpoint";
+            if (!health.ok) {
+              const state = health.alive ? "Service is healthy" : "Connection check failed";
+              return `[FAIL] ${state} at ${endpoint} (${health.latencyMs}ms). ${health.error}`;
             }
-            return `[FAIL] Connection to ${target.serverUrl} failed (${health.latencyMs}ms): ${health.error}`;
+            const version = health.version ? `, Version: ${health.version}` : "";
+            const access = health.actionCount === null
+              ? "MCP only, accessible action count unavailable"
+              : `REST, ${health.actionCount} accessible action(s)`;
+            return `[OK] Connected to ${endpoint} (${health.latencyMs}ms)${version}, Status: ${health.status}. ${access}.`;
           },
         });
         if (!health.ok) {

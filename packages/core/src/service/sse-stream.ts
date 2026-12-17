@@ -1,39 +1,31 @@
 import type { ExecutionEvent } from "@actiondock/sdk";
-import { ActionDockError, EVENT_CURSOR_EXPIRED, REMOTE_STREAM_UNAVAILABLE } from "../errors";
+import { ActionDockError, EVENT_CURSOR_EXPIRED, INVALID_ARGUMENT, PROTOCOL_UNSUPPORTED, REMOTE_STREAM_UNAVAILABLE } from "../errors";
 import { assertSecureTransport } from "../client";
 import { normalizeServerUrl } from "../profile/manager";
 import { getInsecureDispatcher } from "../client/dispatcher";
 import { parseSseMessages, type SseMessage } from "./sse-parser";
+import type { RunEventSubscriptionOptions } from "./types";
 
-/**
- * 将 SSE 消息载荷解码为统一执行事件。
- *
- * 非 JSON 数据行直接忽略；finish 事件取 data.result 字段，其余事件字段展开合并。
- */
-export function decodeExecutionEvent(msg: SseMessage, runId: string): ExecutionEvent | undefined {
+/** 将 SSE 消息解码为执行事件，兼容旧服务端的裸 finish 结果。 */
+export function decodeExecutionEvent(msg: SseMessage, runId: string): ExecutionEvent {
+  let data: Record<string, unknown>;
   try {
-    const data = JSON.parse(msg.data);
-    if (msg.event === "finish") {
-      return {
-        eventId: msg.id ?? data.eventId,
-        type: "finish",
-        runId,
-        timestamp: new Date().toISOString(),
-        result: data.result || data,
-      } as ExecutionEvent;
-    } else {
-      return {
-        eventId: msg.id ?? data.eventId,
-        type: (msg.event || "message") as any,
-        runId,
-        timestamp: new Date().toISOString(),
-        ...data,
-      } as ExecutionEvent;
-    }
-  } catch {
-    // 忽略非 JSON 数据行
-    return undefined;
+    data = JSON.parse(msg.data);
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected a JSON object");
+  } catch (err) {
+    throw new ActionDockError(PROTOCOL_UNSUPPORTED, "Invalid JSON payload in execution event stream", {
+      runId, event: msg.event, reason: err instanceof Error ? err.message : String(err),
+    });
   }
+  const type = msg.event === "message" ? data.type ?? "message" : msg.event;
+  return {
+    runId,
+    timestamp: new Date().toISOString(),
+    ...data,
+    type,
+    eventId: msg.id ?? data.eventId,
+    ...(type === "finish" ? { result: data.result ?? data } : {}),
+  } as ExecutionEvent;
 }
 
 /**
@@ -48,10 +40,7 @@ export async function* streamRemoteEvents(
   serverUrl: string,
   runId: string,
   token?: string,
-  options?: {
-    after?: number | string;
-    signal?: AbortSignal;
-    maxQueueSize?: number;
+  options?: RunEventSubscriptionOptions & {
     allowInsecureHttp?: boolean;
     insecure?: boolean;
     dispatcher?: unknown;
@@ -64,9 +53,14 @@ export async function* streamRemoteEvents(
   const base = normalizeServerUrl(serverUrl);
   const runRoute = `runs/${encodeURIComponent(runId)}`;
   // 候选路由：v2 /events -> v2 /stream
+  const after = options?.after;
+  if (typeof after === "number" && !Number.isSafeInteger(after)) {
+    throw new ActionDockError(INVALID_ARGUMENT, "Event sequence cursor must be a safe integer");
+  }
+  const query = typeof after === "number" ? `?after=${after}` : "";
   const candidateUrls = [
-    `${base}/api/v2/${runRoute}/events`,
-    `${base}/api/v2/${runRoute}/stream`,
+    `${base}/api/v2/${runRoute}/events${query}`,
+    `${base}/api/v2/${runRoute}/stream${query}`,
   ];
   const headers: Record<string, string> = {
     Accept: "text/event-stream",
@@ -74,8 +68,8 @@ export async function* streamRemoteEvents(
   if (token && token.trim()) {
     headers.Authorization = `Bearer ${token.trim()}`;
   }
-  if (options?.after !== undefined) {
-    headers["Last-Event-ID"] = String(options.after);
+  if (typeof after === "string") {
+    headers["Last-Event-ID"] = after;
   }
 
   /**
@@ -105,18 +99,20 @@ export async function* streamRemoteEvents(
           throw new ActionDockError(
             errJson?.error?.code || EVENT_CURSOR_EXPIRED,
             errJson?.error?.message || "Event cursor has expired",
-            errJson?.error?.details
+            errJson?.error?.details,
+            410
           );
         }
-        if (resp.ok && resp.body) {
+        if (resp.ok && resp.body && resp.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
           return { ok: true, body: resp.body };
         }
         candidateFailures.push({
           url,
-          reason: `HTTP ${resp.status} ${resp.statusText || ""}`.trim(),
+          reason: resp.ok ? "Expected an SSE response body" : `HTTP ${resp.status} ${resp.statusText || ""}`.trim(),
         });
+        await resp.body?.cancel();
       } catch (err: any) {
-        if (err?.code === "EVENT_CURSOR_EXPIRED") {
+        if (options?.signal?.aborted || err?.status === 410) {
           throw err;
         }
         candidateFailures.push({
@@ -144,20 +140,21 @@ export async function* streamRemoteEvents(
     );
   }
 
-  const res = await resolveStreamCandidate();
-  if (!res.ok) {
-    throw buildStreamUnavailableError(res.candidateFailures);
-  }
-
   try {
+    const res = await resolveStreamCandidate();
+    if (!res.ok) throw buildStreamUnavailableError(res.candidateFailures);
+
+    try {
+      options?.onReady?.({});
+    } catch (err) {
+      await res.body.cancel();
+      throw err;
+    }
     for await (const msg of parseSseMessages(res.body, { signal: options?.signal })) {
-      const evt = decodeExecutionEvent(msg, runId);
-      if (evt) yield evt;
+      yield decodeExecutionEvent(msg, runId);
     }
-  } catch (err: any) {
-    if (err.name === "AbortError" || options?.signal?.aborted) {
-      return;
-    }
+  } catch (err) {
+    if (options?.signal?.aborted) return;
     throw err;
   }
 }

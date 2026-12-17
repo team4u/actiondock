@@ -43,6 +43,7 @@ import {
   ACTION_TIMEOUT,
   EXECUTION_FAILED,
   INVALID_ACTION_REF,
+  INVALID_ARGUMENT,
   PACKAGE_NOT_FOUND,
   SERVICE_CLOSED,
   UNDECLARED_ACTION_DEPENDENCY,
@@ -70,6 +71,7 @@ import {
   packageNotFoundMessage,
 } from "./routing";
 import type { ActionDockHost, ActionDockHostOptions, HostEventsPort, ReloadUpstreamsResult } from "./types";
+import { HostRootRuns } from "./root-runs";
 import { HostRuntimeRegistry } from "./runtime-registry";
 import { HostProjectLoader, isPackageRuntime } from "./project-loader";
 import { HostInvocationAuthorizer } from "./invocation-authorizer";
@@ -101,6 +103,7 @@ import type { RuntimeStorage, StateEntry } from "../storage/types";
 import type { ConfigItemDefinition } from "../project/types";
 import { filterByIntent } from "../utils/intent";
 import { isActionTimeoutReason } from "../utils/timeout-reason";
+import { scheduleDeadline } from "../utils/deadline-timer";
 import { resolveConfigDeclaration } from "../project/config-declarations";
 
 function hasProgrammaticActions(actions: unknown): boolean {
@@ -197,6 +200,9 @@ export class DefaultActionDockHost implements ActionDockHost {
   private maxSubRuns: number;
   private eventSink: EventSink;
   private isClosed = false;
+  private readonly rootRuns: HostRootRuns;
+  private readonly maxActiveRunsPerPackage?: number;
+  private readonly maxExecutionTimeMs?: number;
   private readonly prepareLocalPackage?: LocalPackagePreparer;
   private readonly closeController = new AbortController();
   private readonly activePreparations = new Set<Promise<void>>();
@@ -243,6 +249,15 @@ export class DefaultActionDockHost implements ActionDockHost {
       }
     }
 
+    for (const key of ["maxConcurrentRuns", "maxActiveRunsPerPackage", "maxExecutionTimeMs"] as const) {
+      const value = options[key];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
+        throw new ActionDockError(INVALID_ARGUMENT, `${key} must be a positive safe integer`, { option: key });
+      }
+    }
+    this.rootRuns = new HostRootRuns(options.maxConcurrentRuns, options.onActiveRunsChange);
+    this.maxActiveRunsPerPackage = options.maxActiveRunsPerPackage;
+    this.maxExecutionTimeMs = options.maxExecutionTimeMs;
     this.hostSessionId = randomUUID();
     this.options = options;
     this.allowInstall = options.allowInstall;
@@ -284,7 +299,15 @@ export class DefaultActionDockHost implements ActionDockHost {
     const ensureReady = () => this.ensureInitialized();
     this.discovery = createDiscoveryPort(this, ensureReady);
     this.execution = createExecutionPort(this, ensureReady);
-    this.runs = createRunsPort(this, ensureReady);
+    this.runs = createRunsPort(this, ensureReady, () => {
+      if (
+        this.listRuns === DefaultActionDockHost.prototype.listRuns &&
+        this.countRuns === DefaultActionDockHost.prototype.countRuns
+      ) {
+        return this.runQueryTarget();
+      }
+      return undefined;
+    });
     this.events = createEventsPort(ensureReady, (runId, opts) => this.subscribeEvents(runId, opts));
 
     if (options.enableManagement !== false) {
@@ -576,6 +599,7 @@ export class DefaultActionDockHost implements ActionDockHost {
       maxSubRuns: this.maxSubRuns,
       recoverOrphans: this.recoverOrphans,
       ...overrides,
+      ...(this.maxActiveRunsPerPackage !== undefined ? { maxActiveRuns: this.maxActiveRunsPerPackage } : {}),
       ...(resolvedProjectConfig ? { projectConfig: resolvedProjectConfig } : {}),
       ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
       ...(workerActionResolver ? { actionResolver: workerActionResolver } : {}),
@@ -602,6 +626,7 @@ export class DefaultActionDockHost implements ActionDockHost {
       maxCallDepth: this.maxCallDepth,
       maxSubRuns: this.maxSubRuns,
       recoverOrphans: this.recoverOrphans,
+      maxActiveRuns: this.maxActiveRunsPerPackage,
     };
   }
 
@@ -772,6 +797,8 @@ export class DefaultActionDockHost implements ActionDockHost {
           package: targetRuntime!.identity,
           signal: context.signal,
           timeoutMs: context.timeoutMs,
+          initialTimeoutMs: context.initialTimeoutMs,
+          deadline: context.deadline,
           config: context.config,
           requestId: context.requestId,
           tenantId: context.tenantId,
@@ -1102,6 +1129,14 @@ export class DefaultActionDockHost implements ActionDockHost {
     return describeVisiblePlaybook(this.listRuntimes(), id, this.registry.visibility());
   }
 
+  get activeRunsCount(): number {
+    return this.rootRuns.size;
+  }
+
+  beginDrain(): Promise<void> {
+    return this.rootRuns.beginDrain();
+  }
+
   async runAction(
     ref: ActionRef | string,
     input: JsonValue,
@@ -1109,7 +1144,9 @@ export class DefaultActionDockHost implements ActionDockHost {
   ): Promise<ExecutionResult> {
     const origin = snapshotRunOrigin(options.origin);
     const effectiveOptions = { ...options, origin };
+    this.rootRuns.assertAccepting();
     await this.ensureInitialized();
+    this.rootRuns.assertAccepting();
     const ticket = await this.startAction(ref, input, effectiveOptions);
     if (!ticket.result) {
       throw new ActionDockError(EXECUTION_FAILED, `Execution ticket for run '${ticket.runId}' has no result Promise`);
@@ -1124,9 +1161,21 @@ export class DefaultActionDockHost implements ActionDockHost {
   ): Promise<ExecutionTicket> {
     const origin = snapshotRunOrigin(options.origin);
     const effectiveOptions = { ...options, origin };
+    this.rootRuns.assertAccepting();
     await this.ensureInitialized();
+    this.rootRuns.assertAccepting();
     if (this.isClosed) {
       throw new ActionDockError(SERVICE_CLOSED, "ActionDockHost is closed: new tasks rejected");
+    }
+
+    const timeoutMs = effectiveOptions.timeoutMs;
+    const maxTimeoutMs = this.maxExecutionTimeMs;
+    if (maxTimeoutMs !== undefined && timeoutMs !== undefined &&
+        (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > maxTimeoutMs)) {
+      throw new ActionDockError(INVALID_ARGUMENT, `timeoutMs must be a positive safe integer at most ${maxTimeoutMs}`, {
+        option: "timeoutMs",
+        limit: maxTimeoutMs,
+      });
     }
 
     // - 统一基于纯领域 resolveAction 解析目标包与 Action 动作标识
@@ -1182,7 +1231,7 @@ export class DefaultActionDockHost implements ActionDockHost {
       targetPackage: targetRuntime.identity,
       callStack: [rootKey],
       signal: effectiveOptions.signal,
-      timeoutMs: effectiveOptions.timeoutMs,
+      timeoutMs: timeoutMs ?? maxTimeoutMs,
       config: effectiveOptions.config,
       requestId: effectiveOptions.requestId,
       hostSessionId: this.hostSessionId,
@@ -1192,12 +1241,12 @@ export class DefaultActionDockHost implements ActionDockHost {
     });
 
     // 调度目标包执行服务（经由本地分发中枢统一准备与复核）
-    return this.dispatchLocalInvocation(
+    return this.rootRuns.start(() => this.dispatchLocalInvocation(
       targetRuntime,
       targetActionId,
       input,
       rootContext
-    );
+    ));
   }
 
   /**
@@ -1236,22 +1285,19 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
 
     let timeoutController: AbortController | undefined;
-    let prepTimeoutTimer: NodeJS.Timeout | undefined;
+    let cancelPrepTimeout: (() => void) | undefined;
 
-    if (isRootCall && typeof context.timeoutMs === "number" && context.timeoutMs > 0) {
+    if (isRootCall && deadline !== undefined) {
       timeoutController = new AbortController();
-      const remaining = deadline ? Math.max(0, deadline - Date.now()) : context.timeoutMs;
       const timeoutReason = new ActionDockError(
         ACTION_TIMEOUT,
         `Action exceeded timeout of ${initialTimeoutMs ?? context.timeoutMs}ms`,
         { package: targetRuntime.packageId, action: targetActionId, phase: "preparation" }
       );
-      if (remaining <= 0) {
+      if (deadline <= Date.now()) {
         timeoutController.abort(timeoutReason);
       } else {
-        prepTimeoutTimer = setTimeout(() => {
-          timeoutController?.abort(timeoutReason);
-        }, remaining);
+        cancelPrepTimeout = scheduleDeadline(deadline, () => timeoutController?.abort(timeoutReason));
       }
     }
 
@@ -1262,8 +1308,9 @@ export class DefaultActionDockHost implements ActionDockHost {
     const mergedSignal = AbortSignal.any(signalSources);
 
     if (this.prepareLocalPackage && targetRuntime.packageRoot) {
-      const prepPromise = Promise.resolve().then(() =>
-        this.prepareLocalPackage!(
+      const prepPromise = Promise.resolve().then(() => {
+        mergedSignal.throwIfAborted();
+        return this.prepareLocalPackage!(
           {
             identity: targetRuntime.identity,
             packageRoot: targetRuntime.packageRoot!,
@@ -1272,17 +1319,14 @@ export class DefaultActionDockHost implements ActionDockHost {
             signal: mergedSignal,
             rootRunId: context.rootRunId,
           }
-        )
-      );
+        );
+      });
 
       this.activePreparations.add(prepPromise);
       try {
         await prepPromise;
       } catch (err: any) {
-        if (prepTimeoutTimer !== undefined) {
-          clearTimeout(prepTimeoutTimer);
-          prepTimeoutTimer = undefined;
-        }
+        cancelPrepTimeout?.();
 
         const { code, message } = classifyPrepareError({
           err,
@@ -1307,10 +1351,7 @@ export class DefaultActionDockHost implements ActionDockHost {
       }
     }
 
-    if (prepTimeoutTimer !== undefined) {
-      clearTimeout(prepTimeoutTimer);
-      prepTimeoutTimer = undefined;
-    }
+    cancelPrepTimeout?.();
 
     // 准备后再次复核取消与 Host 关闭状态
     if (this.isClosed || this.closeController.signal.aborted) {

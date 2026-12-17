@@ -53,6 +53,8 @@ export interface RunsRetentionPolicy {
 export interface RunsQueryFilterOptions {
   /** 目标动作标识筛选 */
   actionId?: string;
+  /** 当前包内允许的原始动作标识。空集合不匹配任何记录。 */
+  actionIds?: readonly string[];
   /** 运行生命周期状态筛选 */
   status?: string;
   /** 运行通道筛选（如 http、mcp） */
@@ -335,6 +337,8 @@ export interface RuntimeStorage {
   listStateEntries(options?: { namespace?: string; prefix?: string }): Promise<StateEntry[]>;
 
   // --- Runs 运行记录管理 ---
+  /** 枚举当前包历史动作标识。提供此方法的实现须在列表、反查和计数中支持 actionIds。 */
+  listRunActionIds?(): string[];
   createRun(record: RunRecord): void;
   updateRun(
     id: string,

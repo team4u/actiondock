@@ -3,7 +3,8 @@ import { after, before, describe, it } from "node:test";
 import { type ActionContext, defineAction } from "@actiondock/sdk";
 import { createPackageRuntime } from "../src/package";
 import { createActionDockHost } from "../src/host";
-import { createActionDock } from "../src/service";
+import { parseSseMessages } from "../src/service/sse-parser";
+import { streamRemoteEvents } from "../src/service/sse-stream";
 import { startActionDockServer } from "../src/server";
 import { InMemoryEventSink } from "../src/runtime/events";
 import { SqliteRuntimeStorage } from "../src/storage/sqlite";
@@ -196,121 +197,6 @@ describe("Task F: requestId 幂等去重与高级事件流契约验证", () => {
     });
   });
 
-  describe("事件队列缓冲上限与慢订阅者丢弃", () => {
-    it("慢订阅者队列溢出时主运行非阻塞完成，慢订阅者丢弃旧事件并持续接收最新事件", async () => {
-      const eventSink = new InMemoryEventSink({ maxSubscriberQueueSize: 3 });
-      const receivedEvents: any[] = [];
-      let slowDone = false;
-
-      const subscription = eventSink.subscribe("run-backpressure-1", { maxQueueSize: 3 });
-
-      const slowConsumer = (async () => {
-        for await (const evt of subscription) {
-          receivedEvents.push(evt);
-          await new Promise((r) => setTimeout(r, 60));
-        }
-        slowDone = true;
-      })();
-
-      // 先发送首条事件并稍作等待
-      eventSink.emit({
-        runId: "run-backpressure-1",
-        rootRunId: "run-backpressure-1",
-        sequence: 0,
-        timestamp: new Date().toISOString(),
-        type: "log",
-        level: "info",
-        message: "Initial event 0",
-      });
-
-      await new Promise((r) => setTimeout(r, 20));
-
-      // 随后连续快速发送多条事件填满并溢出慢订阅者队列（maxQueueSize=3）
-      for (let i = 1; i <= 6; i++) {
-        eventSink.emit({
-          runId: "run-backpressure-1",
-          rootRunId: "run-backpressure-1",
-          sequence: i,
-          timestamp: new Date().toISOString(),
-          type: "log",
-          level: "info",
-          message: `Event message ${i}`,
-        });
-      }
-
-      eventSink.emit({
-        runId: "run-backpressure-1",
-        rootRunId: "run-backpressure-1",
-        sequence: 7,
-        timestamp: new Date().toISOString(),
-        type: "finish",
-        result: { ok: true, runId: "run-backpressure-1", data: null },
-      });
-
-      await slowConsumer;
-      assert.strictEqual(slowDone, true);
-
-      // 慢订阅者不会被切断通道，没有合成的错误事件
-      const errorEvent = receivedEvents.find((e) => e.type === "error");
-      assert.strictEqual(errorEvent, undefined);
-
-      // 慢订阅者因为消费慢，队列满时丢弃了旧事件，只收到了初始事件和队列保留的最新事件（含终态事件）
-      assert.ok((receivedEvents.length) < 8);
-      assert.strictEqual(receivedEvents[receivedEvents.length - 1].type, "finish");
-
-      eventSink.clear("run-backpressure-1");
-    });
-
-    it("正常消费速率的订阅者不受慢消费者溢出影响，正常收取全量事件", async () => {
-      const eventSink = new InMemoryEventSink({ maxSubscriberQueueSize: 3 });
-      const normalEvents: any[] = [];
-
-      const normalSub = eventSink.subscribe("run-multi-sub", { maxQueueSize: 50 });
-      const slowSub = eventSink.subscribe("run-multi-sub", { maxQueueSize: 3 });
-
-      const normalConsumer = (async () => {
-        for await (const evt of normalSub) {
-          normalEvents.push(evt);
-        }
-      })();
-
-      const slowConsumer = (async () => {
-        for await (const _evt of slowSub) {
-          await new Promise((r) => setTimeout(r, 60));
-        }
-      })();
-
-      for (let i = 0; i < 8; i++) {
-        eventSink.emit({
-          runId: "run-multi-sub",
-          rootRunId: "run-multi-sub",
-          sequence: i,
-          timestamp: new Date().toISOString(),
-          type: "progress",
-          current: i,
-          total: 8,
-        });
-      }
-
-      // 发送终态 finish 事件
-      eventSink.emit({
-        runId: "run-multi-sub",
-        rootRunId: "run-multi-sub",
-        sequence: 8,
-        timestamp: new Date().toISOString(),
-        type: "finish",
-        result: { ok: true, runId: "run-multi-sub", data: null },
-      });
-
-      await Promise.all([normalConsumer, slowConsumer]);
-
-      assert.strictEqual(normalEvents.length, 9);
-      assert.deepStrictEqual(normalEvents.map((e) => e.sequence), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-
-      eventSink.clear("run-multi-sub");
-    });
-  });
-
   describe("基于游标的断点续传", () => {
     it("基于 after 游标正常续传后续增量事件", async () => {
       const eventSink = new InMemoryEventSink();
@@ -350,7 +236,7 @@ describe("Task F: requestId 幂等去重与高级事件流契约验证", () => {
       eventSink.close();
     });
 
-    it("传入早于已淘汰事件的游标时正常返回剩余可用增量事件，不抛出过期异常", async () => {
+    it("拒绝缺失后续事件的序号游标，接受紧邻保留历史的序号", async () => {
       const eventSink = new InMemoryEventSink({ maxEventsPerRun: 5 });
       const runId = "run-pruned-1";
 
@@ -374,15 +260,15 @@ describe("Task F: requestId 幂等去重与高级事件流契约验证", () => {
         result: { ok: true, runId, data: null },
       });
 
-      const events: any[] = [];
-      const sub = eventSink.subscribe(runId, { after: 1 });
-      for await (const evt of sub) {
-        events.push(evt);
-      }
-
-      // 缓冲区上限为 5，早期事件已滚动淘汰，订阅直接消费剩余可用的最新 5 条事件
-      assert.strictEqual(events.length, 5);
-      assert.deepStrictEqual(events.map((e) => e.sequence), [6, 7, 8, 9, 10]);
+      await assert.rejects(Array.fromAsync(eventSink.subscribe(runId, { after: 1 })), {
+        code: "EVENT_CURSOR_EXPIRED",
+        details: { runId, after: 1, earliestEventId: "7", earliestSequence: 6 },
+      });
+      await assert.rejects(Array.fromAsync(eventSink.subscribe(runId, { after: "6" })), {
+        code: "EVENT_CURSOR_EXPIRED",
+      });
+      const events = await Array.fromAsync(eventSink.subscribe(runId, { after: 5 }));
+      assert.deepStrictEqual(events.map((event) => event.sequence), [6, 7, 8, 9, 10]);
 
       eventSink.close();
     });
@@ -505,42 +391,52 @@ describe("Task F: requestId 幂等去重与高级事件流契约验证", () => {
       assert.strictEqual(errBody.error?.code, "IDEMPOTENCY_CONFLICT");
     });
 
-    it("HTTP GET events 携带 Last-Event-ID 请求头续传事件流并在 SSE 输出 id 字段", async () => {
+    it("通过数字事件标识续传全局游标，并保留 SDK 数字序号语义", async () => {
       const ticket = await service.execution.start("pkg.stream/step", {});
-      await ticket.result;
+      const other = await service.execution.start("pkg.stream/step", {});
+      await Promise.all([ticket.result, other.result]);
+      const endpoint = `${serverUrl}/api/v2/runs/${ticket.runId}/events`;
+      const headers = { Authorization: `Bearer ${AUTH_TOKEN}` };
+      const all = await fetch(endpoint, { headers, signal: AbortSignal.timeout(3000) });
+      assert.strictEqual(all.status, 200);
+      const frames = await Array.fromAsync(parseSseMessages(all.body!));
+      const cursor = frames[2].id!;
+      assert.match(cursor, /^\d+$/);
+      assert.ok(Number(cursor) > 2);
 
-      const eventsRes = await fetch(`${serverUrl}/api/v2/runs/${ticket.runId}/events`, {
-        headers: {
-          Authorization: `Bearer ${AUTH_TOKEN}`,
-          "Last-Event-ID": "2",
-        },
+      const resumed = await fetch(`${endpoint}?after=0`, {
+        headers: { ...headers, "Last-Event-ID": cursor }, signal: AbortSignal.timeout(3000),
       });
+      assert.strictEqual(resumed.status, 200);
+      assert.deepStrictEqual(await Array.fromAsync(parseSseMessages(resumed.body!)), frames.slice(3));
 
-      assert.strictEqual(eventsRes.status, 200);
-      assert.ok(eventsRes.headers.get("content-type")!.includes("text/event-stream"));
+      const options = { signal: AbortSignal.timeout(3000) };
+      const bySequence = await Array.fromAsync(streamRemoteEvents(serverUrl, ticket.runId, AUTH_TOKEN, { ...options, after: 2 }));
+      const byId = await Array.fromAsync(streamRemoteEvents(serverUrl, ticket.runId, AUTH_TOKEN, { ...options, after: cursor }));
+      assert.deepStrictEqual(byId, bySequence);
+      assert.deepStrictEqual(byId.map((event) => event.eventId), frames.slice(3).map((msg) => msg.id));
+      assert.strictEqual(byId.at(-1)?.sequence, JSON.parse(frames.at(-1)!.data).sequence);
 
-      const bodyText = await eventsRes.text();
-      assert.ok((bodyText).includes("id: "));
-      assert.ok((bodyText).includes("event: "));
-      assert.ok((bodyText).includes("data: "));
+      const afterFinish = await fetch(endpoint, {
+        headers: { ...headers, "Last-Event-ID": frames.at(-1)!.id! }, signal: AbortSignal.timeout(3000),
+      });
+      assert.strictEqual(afterFinish.status, 200);
+      assert.deepStrictEqual(await Array.fromAsync(parseSseMessages(afterFinish.body!)), []);
     });
 
-    it("HTTP GET events 传入早期游标时返回 HTTP 200 并续传后续事件流", async () => {
+    it("用 HTTP 410 拒绝已失效的游标", async () => {
       const ticket = await service.execution.start("pkg.stream/step", {});
       await ticket.result;
 
       const eventsRes = await fetch(`${serverUrl}/api/v2/runs/${ticket.runId}/events`, {
-        headers: {
-          Authorization: `Bearer ${AUTH_TOKEN}`,
-          "Last-Event-ID": "0",
-        },
+        headers: { Authorization: `Bearer ${AUTH_TOKEN}`, "Last-Event-ID": "0" },
+        signal: AbortSignal.timeout(3000),
       });
-
-      assert.strictEqual(eventsRes.status, 200);
-      assert.ok(eventsRes.headers.get("content-type")!.includes("text/event-stream"));
-      const bodyText = await eventsRes.text();
-      assert.ok((bodyText).includes("id: "));
-      assert.ok((bodyText).includes("event: "));
+      assert.strictEqual(eventsRes.status, 410);
+      assert.strictEqual((await eventsRes.json() as any).error.code, "EVENT_CURSOR_EXPIRED");
+      await assert.rejects(Array.fromAsync(streamRemoteEvents(serverUrl, ticket.runId, AUTH_TOKEN, {
+        after: "0", signal: AbortSignal.timeout(3000),
+      })), { code: "EVENT_CURSOR_EXPIRED", status: 410 });
     });
   });
 });

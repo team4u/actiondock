@@ -23,6 +23,7 @@ import type {
 } from "../service/types";
 import { createAbortError } from "../utils/abort-error";
 import type { ActionDockHost, HostEventsPort } from "./types";
+import { bindScopedRunsQuery, pageScopedRuns, type HostRunQueryTarget } from "./run-query";
 
 /** 包装端口委托方法：统一在调用可被子类覆写的宿主方法前完成就绪闸门。 */
 function withReady<Args extends unknown[], R>(
@@ -97,10 +98,11 @@ export function createExecutionPort(
 /** 构造运行记录端口（查询与统计先等待就绪再统一响应 AbortSignal）。 */
 export function createRunsPort(
   host: ActionDockHost,
-  ensureReady: () => Promise<void>
+  ensureReady: () => Promise<void>,
+  getScopedTarget: () => HostRunQueryTarget | undefined
 ): RunsPort {
   const ready = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => withReady(ensureReady, fn);
-  return {
+  const port: RunsPort = {
     async list(query?: ListRunsOptions, options?: RunReadOptions): Promise<RunRecord[]> {
       await ensureReady();
       const effectiveSignal = options?.signal ?? query?.signal;
@@ -123,6 +125,12 @@ export function createRunsPort(
     clear: ready((opts) => host.clearRuns(opts)),
     cleanExpired: ready((policy?: RunsRetentionPolicy): Promise<number> => host.cleanExpiredRuns(policy)),
   };
+  bindScopedRunsQuery(port, async (query, allows) => {
+    const target = getScopedTarget();
+    if (!target) return undefined;
+    return withAbortSignal(() => pageScopedRuns(target, query, allows), query.signal);
+  });
+  return port;
 }
 
 /** 构造事件端口（可调用函数与 .events 方法双形式，共享同一初始化等待与订阅实现）。 */

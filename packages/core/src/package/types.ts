@@ -17,7 +17,7 @@ import type { InvocationContext, RunOptions } from "../invocation/types";
 import type { ConfigItemDefinition, ProjectConfig } from "../project/types";
 import type { EventSink } from "../runtime/events";
 import type { RuntimePlatform, StorageFactory, StorageFactoryOptions } from "../platform/types";
-import type { RuntimeStorage, StateEntry } from "../storage/types";
+import type { RunsQueryFilterOptions, RuntimeStorage, StateEntry } from "../storage/types";
 import type { Clock } from "../storage/clock";
 import type { ConfigValueView, ListRunsOptions, StateScopeOptions } from "../service/types";
 
@@ -269,6 +269,8 @@ export interface PackageRuntimeInternalOptions extends PackageRuntimeOptions {
   hostSessionId?: string;
 }
 
+export type PackageRunQueryOptions = ListRunsOptions & Pick<RunsQueryFilterOptions, "actionIds">;
+
 /**
  * 单个 Action Package 的运行时领域契约（PackageRuntime）。
  *
@@ -330,11 +332,14 @@ export interface PackageRuntime {
     options?: RunOptions
   ): Promise<ExecutionTicket>;
 
+  /** 返回历史动作标识。undefined 表示存储无法下推 actionIds。 */
+  listRunActionIds?(signal?: AbortSignal): Promise<string[] | undefined>;
+
   /** 查询任务执行记录列表 */
-  listRuns(options?: ListRunsOptions): Promise<RunRecord[]>;
+  listRuns(options?: PackageRunQueryOptions): Promise<RunRecord[]>;
 
   /** 统计符合条件的任务执行记录总数 */
-  countRuns?(options?: ListRunsOptions): Promise<number>;
+  countRuns?(options?: PackageRunQueryOptions): Promise<number>;
 
   /** 查询指定运行标识的记录详情 */
   getRun(runId: string): Promise<RunRecord | undefined>;

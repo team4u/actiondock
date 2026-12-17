@@ -141,6 +141,9 @@ function parseProjectConfigContent(content: string, projectRoot: string): Projec
     if (err instanceof ActionDockError) {
       throw err;
     }
+    if (err instanceof SyntaxError) {
+      throw new ActionDockError(INVALID_JSON, `Failed to parse actiondock.json at ${projectRoot}: invalid JSON`);
+    }
     throw new ActionDockError(INVALID_JSON, `Failed to parse actiondock.json: ${err.message}`);
   }
 }

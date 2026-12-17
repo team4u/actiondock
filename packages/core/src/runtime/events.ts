@@ -1,20 +1,22 @@
 import type { ExecutionEvent } from "@actiondock/sdk";
+import { ActionDockError, EVENT_BACKPRESSURE_LIMIT, EVENT_CURSOR_EXPIRED, INVALID_ARGUMENT } from "../errors";
 
 export interface EventSinkSubscribeOptions {
-  /** 起始游标位置（序号或事件标识） */
+  /** 数字表示运行内序号，字符串表示完整事件标识。 */
   after?: number | string;
   /** 外部取消信号 */
   signal?: AbortSignal;
-  /** 订阅者事件队列上限（默认 1000） */
+  /** 最大实时事件队列深度 */
   maxQueueSize?: number;
+  /** @internal 服务端为已知终态的运行请求有限回放。 */
+  replayOnly?: boolean;
+  /** @internal 游标已校验、订阅已建立时调用。hasFinish 表示快照中是否包含 finish。 */
+  onReady?: (history: { hasFinish?: boolean }) => void;
 }
 
 export interface EventSink {
   emit(event: ExecutionEvent): void;
-  subscribe(
-    runId: string,
-    options?: EventSinkSubscribeOptions
-  ): AsyncIterable<ExecutionEvent>;
+  subscribe(runId: string, options?: EventSinkSubscribeOptions): AsyncIterable<ExecutionEvent>;
   clear(runId: string): void;
   close?(): void;
 }
@@ -24,7 +26,7 @@ export interface InMemoryEventSinkOptions {
   maxEventsPerRun?: number;
   /** 全局最大缓存运行数（默认 500） */
   maxRuns?: number;
-  /** 订阅者事件队列上限（默认 1000） */
+  /** 订阅者实时队列上限（默认 1000） */
   maxSubscriberQueueSize?: number;
 }
 
@@ -33,273 +35,180 @@ interface RunBuffer {
   lastAccessedAt: number;
   isTerminal: boolean;
   droppedCount: number;
+  lastDroppedSequence?: number;
 }
 
-/**
- * 订阅者通道：管理单个订阅者的事件缓冲队列与唤醒通知。
- * 队列满时丢弃最旧事件并累计计数，不阻塞主流程，不切断通道。
- */
 class SubscriberChannel {
-  readonly liveQueue: ExecutionEvent[] = [];
-  droppedCount = 0;
+  readonly queue: ExecutionEvent[] = [];
   done = false;
-  notify: (() => void) | null = null;
-  readonly maxQueueSize: number;
+  overflow?: ExecutionEvent;
+  notify?: () => void;
 
-  constructor(maxQueueSize: number) {
+  private readonly maxQueueSize: number;
+  private readonly afterSequence: number;
+
+  constructor(maxQueueSize: number, afterSequence: number) {
     this.maxQueueSize = maxQueueSize;
+    this.afterSequence = afterSequence;
   }
 
-  receive(evt: ExecutionEvent): void {
-    if (this.done) return;
-
-    if (this.liveQueue.length >= this.maxQueueSize) {
-      this.liveQueue.shift();
-      this.droppedCount++;
+  receive(event: ExecutionEvent): void {
+    if (this.done || event.sequence <= this.afterSequence) return;
+    if (this.queue.length === this.maxQueueSize) {
+      const { runId, rootRunId, sequence, timestamp } = event;
+      this.stop();
+      this.overflow = {
+        type: "error", runId, rootRunId, sequence, timestamp,
+        error: {
+          code: EVENT_BACKPRESSURE_LIMIT,
+          message: "Event subscriber could not keep up with the live stream",
+          details: { maxQueueSize: this.maxQueueSize },
+        },
+      };
+      return;
     }
-    this.liveQueue.push(evt);
-
-    if (this.notify) {
-      const cb = this.notify;
-      this.notify = null;
-      cb();
-    }
+    this.queue.push(event);
+    this.wake();
   }
 
-  terminate(): void {
+  stop(): void {
     this.done = true;
-    if (this.notify) {
-      const cb = this.notify;
-      this.notify = null;
-      cb();
-    }
+    this.queue.length = 0;
+    this.overflow = undefined;
+    this.wake();
+  }
+
+  private wake(): void {
+    const notify = this.notify;
+    this.notify = undefined;
+    notify?.();
   }
 }
 
-/**
- * 进程内轻量发布订阅事件广播器。
- * 遵循设计规范：
- * - 轻量发布订阅：保留订阅、退订、按 runId 过滤与事件分发。
- * - 纯净广播：事件原样广播，绝不进行字节估算，绝不篡改用户执行结果。
- * - 有界缓冲队列：简单条数上限（如 1000 条），队列满时丢弃最旧并计数，不切断通道。
- * - 全局有界回收：限制最大运行数（默认 500），溢出时优先淘汰已完成运行。
- * - 错误隔离保护：单个订阅者监听器异常不扩散，保障系统整体稳定性。
- */
+function positiveLimit(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new ActionDockError(INVALID_ARGUMENT, `${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+/** 保留有界历史，向每个订阅者独立分发实时事件。 */
 export class InMemoryEventSink implements EventSink {
-  private runs = new Map<string, RunBuffer>();
-  private listeners = new Map<string, Set<(evt: ExecutionEvent) => void>>();
-  private evictions = new Map<string, Set<() => void>>();
-  private evictedRuns = new Set<string>();
+  private readonly runs = new Map<string, RunBuffer>();
+  private readonly listeners = new Map<string, Set<SubscriberChannel>>();
+  private readonly evictedRuns = new Set<string>();
   private globalEventSeq = 0;
 
-  private maxEventsPerRun: number;
-  private maxRuns: number;
-  private maxSubscriberQueueSize: number;
+  private readonly maxEventsPerRun: number;
+  private readonly maxRuns: number;
+  private readonly maxSubscriberQueueSize: number;
 
   constructor(options: InMemoryEventSinkOptions = {}) {
-    this.maxEventsPerRun = options.maxEventsPerRun ?? 1000;
-    this.maxRuns = options.maxRuns ?? 500;
-    this.maxSubscriberQueueSize = options.maxSubscriberQueueSize ?? 1000;
+    this.maxEventsPerRun = positiveLimit(options.maxEventsPerRun ?? 1000, "maxEventsPerRun");
+    this.maxRuns = positiveLimit(options.maxRuns ?? 500, "maxRuns");
+    this.maxSubscriberQueueSize = positiveLimit(options.maxSubscriberQueueSize ?? 1000, "maxSubscriberQueueSize");
   }
 
   emit(event: ExecutionEvent): void {
     const runId = event.runId;
     const now = Date.now();
     let run = this.runs.get(runId);
-
-    let processedEvent = event;
-    if (!processedEvent.eventId) {
-      processedEvent = {
-        ...processedEvent,
-        eventId: String(++this.globalEventSeq),
-      };
-    }
-
     if (!run) {
-      if (this.runs.size >= this.maxRuns) {
-        this.evictOldestRun();
-      }
+      if (this.runs.size >= this.maxRuns) this.evictOldestRun();
+      const droppedCount = this.evictedRuns.delete(runId) ? Math.max(event.sequence, 0) : 0;
       run = {
-        entries: [],
-        lastAccessedAt: now,
-        isTerminal: false,
-        droppedCount: 0,
+        entries: [], lastAccessedAt: now, isTerminal: false, droppedCount,
+        lastDroppedSequence: droppedCount > 0 ? droppedCount - 1 : undefined,
       };
       this.runs.set(runId, run);
-      this.evictedRuns.delete(runId);
-    } else {
-      run.lastAccessedAt = now;
     }
+    if (run.isTerminal) return;
 
-    while (run.entries.length >= this.maxEventsPerRun) {
-      run.entries.shift();
+    const entry = event.eventId ? event : { ...event, eventId: String(++this.globalEventSeq) };
+    run.lastAccessedAt = now;
+    if (run.entries.length === this.maxEventsPerRun) {
+      run.lastDroppedSequence = run.entries.shift()!.sequence;
       run.droppedCount++;
     }
-    run.entries.push(processedEvent);
+    run.entries.push(entry);
+    run.isTerminal = entry.type === "finish";
 
-    if (processedEvent.type === "finish") {
-      run.isTerminal = true;
+    const subscribers = this.listeners.get(runId);
+    if (!subscribers) return;
+    for (const channel of subscribers) {
+      channel.receive(entry);
+      if (channel.done) subscribers.delete(channel);
     }
-
-    // 广播至当前活跃监听器，错误隔离保护
-    const subs = this.listeners.get(runId);
-    if (subs && subs.size > 0) {
-      for (const listener of Array.from(subs)) {
-        try {
-          listener(processedEvent);
-        } catch {
-          // 忽略单个监听器内部异常
-        }
-      }
-    }
+    if (subscribers.size === 0) this.listeners.delete(runId);
   }
 
-  async *subscribe(
-    runId: string,
-    options: EventSinkSubscribeOptions = {}
-  ): AsyncIterable<ExecutionEvent> {
-    if (options.signal?.aborted || this.evictedRuns.has(runId)) {
-      return;
-    }
+  async *subscribe(runId: string, options: EventSinkSubscribeOptions = {}): AsyncIterable<ExecutionEvent> {
+    if (options.signal?.aborted) return;
 
-    let afterSequence = -1;
-    let afterEventId: string | undefined;
-    if (options.after !== undefined) {
-      if (typeof options.after === "number") {
-        afterSequence = options.after;
-      } else {
-        const trimmed = String(options.after).trim();
-        if (/^-?\d+$/.test(trimmed)) {
-          afterSequence = parseInt(trimmed, 10);
-        } else {
-          afterEventId = trimmed;
-        }
+    const { after, onReady } = options;
+    const run = this.runs.get(runId);
+    const snapshot = run?.entries.slice() ?? [];
+    const cursorIndex = typeof after === "string"
+      ? snapshot.findIndex((event) => event.eventId === after)
+      : -1;
+    if (typeof after === "number" && !Number.isSafeInteger(after)) {
+      throw new ActionDockError(INVALID_ARGUMENT, "Event sequence cursor must be a safe integer");
+    }
+    if (
+      (typeof after === "string" && cursorIndex === -1) ||
+      (typeof after === "number" && (
+        (run?.lastDroppedSequence !== undefined && after < run.lastDroppedSequence) ||
+        (!run && (options.replayOnly || this.evictedRuns.has(runId)))
+      ))
+    ) {
+      throw new ActionDockError(EVENT_CURSOR_EXPIRED, "Event cursor is outside the retained history", {
+        runId, after, earliestEventId: snapshot[0]?.eventId, earliestSequence: snapshot[0]?.sequence,
+      }, 410);
+    }
+    if (run) run.lastAccessedAt = Date.now();
+
+    const afterSequence = typeof after === "number" ? after : (snapshot[cursorIndex]?.sequence ?? -1);
+    const follow = !options.replayOnly && !run?.isTerminal && !this.evictedRuns.has(runId);
+    const maxQueueSize = positiveLimit(options.maxQueueSize ?? this.maxSubscriberQueueSize, "maxQueueSize");
+    const channel = new SubscriberChannel(maxQueueSize, afterSequence);
+    let subscribers = this.listeners.get(runId);
+    if (follow) {
+      if (!subscribers) {
+        subscribers = new Set();
+        this.listeners.set(runId, subscribers);
       }
-    }
-
-    let lastYieldedSequence = afterSequence;
-    const maxQueueSize = options.maxQueueSize ?? this.maxSubscriberQueueSize;
-    const channel = new SubscriberChannel(maxQueueSize);
-    const listener = (evt: ExecutionEvent) => channel.receive(evt);
-
-    let subs = this.listeners.get(runId);
-    if (!subs) {
-      subs = new Set();
-      this.listeners.set(runId, subs);
-    }
-    subs.add(listener);
-
-    let evictSet = this.evictions.get(runId);
-    if (!evictSet) {
-      evictSet = new Set();
-      this.evictions.set(runId, evictSet);
-    }
-    const onEvict = () => channel.terminate();
-    evictSet.add(onEvict);
-
-    const onAbort = () => channel.terminate();
-    if (options.signal) {
-      options.signal.addEventListener("abort", onAbort, { once: true });
+      subscribers.add(channel);
     }
 
     const cleanup = () => {
-      subs?.delete(listener);
-      if (subs && subs.size === 0) {
-        this.listeners.delete(runId);
-      }
-      evictSet?.delete(onEvict);
-      if (evictSet && evictSet.size === 0) {
-        this.evictions.delete(runId);
-      }
-      if (options.signal) {
-        options.signal.removeEventListener("abort", onAbort);
-      }
+      channel.stop();
+      subscribers?.delete(channel);
+      if (subscribers?.size === 0 && this.listeners.get(runId) === subscribers) this.listeners.delete(runId);
+      options.signal?.removeEventListener("abort", cleanup);
     };
-
-    const isDeliverable = (evt: ExecutionEvent): boolean => {
-      if (afterEventId) {
-        if (evt.eventId === afterEventId) {
-          lastYieldedSequence = Math.max(lastYieldedSequence, evt.sequence);
-          afterEventId = undefined;
-        }
-        return false;
-      }
-      return evt.sequence > lastYieldedSequence;
-    };
+    options.signal?.addEventListener("abort", cleanup, { once: true });
 
     try {
-      // 1. 回放历史快照
-      const run = this.runs.get(runId);
-      if (run) {
-        run.lastAccessedAt = Date.now();
-        const snapshot = [...run.entries];
-        for (const evt of snapshot) {
-          if (options.signal?.aborted) return;
-          if (isDeliverable(evt)) {
-            lastYieldedSequence = evt.sequence;
-            yield evt;
-            if (evt.type === "finish") {
-              channel.done = true;
-              return;
-            }
-          }
-        }
-
-        // 若历史记录已终态，排空实时队列后直接结束
-        if (run.isTerminal) {
-          while (channel.liveQueue.length > 0) {
-            const evt = channel.liveQueue.shift()!;
-            if (isDeliverable(evt)) {
-              lastYieldedSequence = evt.sequence;
-              yield evt;
-              if (evt.type === "finish") {
-                channel.done = true;
-                return;
-              }
-            }
-          }
-          channel.done = true;
-          return;
-        }
+      onReady?.({ hasFinish: run?.isTerminal ?? false });
+      let droppedCount = after === undefined ? run?.droppedCount : undefined;
+      for (let index = cursorIndex + 1; index < snapshot.length && !channel.done; index++) {
+        const event = snapshot[index];
+        if (event.sequence <= afterSequence) continue;
+        yield droppedCount ? { ...event, historyTruncated: { droppedCount } } : event;
+        droppedCount = undefined;
+        if (event.type === "finish") return;
       }
 
-      // 2. 消费实时事件队列
-      while (!options.signal?.aborted) {
-        if (this.evictedRuns.has(runId)) {
-          break;
-        }
-
-        if (channel.liveQueue.length > 0) {
-          const evt = channel.liveQueue.shift()!;
-          if (isDeliverable(evt)) {
-            lastYieldedSequence = evt.sequence;
-            yield evt;
-            if (evt.type === "finish") {
-              channel.done = true;
-              return;
-            }
-          }
+      while (follow && !channel.done) {
+        const event = channel.queue.shift();
+        if (event) {
+          yield event;
+          if (event.type === "finish") return;
         } else {
-          if (channel.done) {
-            break;
-          }
-          await new Promise<void>((resolve) => {
-            channel.notify = resolve;
-          });
+          await new Promise<void>((resolve) => { channel.notify = resolve; });
         }
       }
-
-      // 3. 消费中止或完成瞬间积压的剩余事件
-      while (channel.liveQueue.length > 0) {
-        const evt = channel.liveQueue.shift()!;
-        if (isDeliverable(evt)) {
-          lastYieldedSequence = evt.sequence;
-          yield evt;
-          if (evt.type === "finish") {
-            return;
-          }
-        }
-      }
+      if (channel.overflow) yield channel.overflow;
     } finally {
       cleanup();
     }
@@ -308,34 +217,18 @@ export class InMemoryEventSink implements EventSink {
   clear(runId: string): void {
     this.evictedRuns.add(runId);
     if (this.evictedRuns.size > 2000) {
-      const first = this.evictedRuns.values().next().value;
-      if (first) {
-        this.evictedRuns.delete(first);
-      }
+      this.evictedRuns.delete(this.evictedRuns.values().next().value!);
     }
     this.runs.delete(runId);
+    const subscribers = this.listeners.get(runId);
     this.listeners.delete(runId);
-    const evictCbs = this.evictions.get(runId);
-    if (evictCbs) {
-      this.evictions.delete(runId);
-      for (const cb of Array.from(evictCbs)) {
-        try {
-          cb();
-        } catch {
-          // ignore
-        }
-      }
-    }
+    for (const channel of subscribers ?? []) channel.stop();
   }
 
   getRunStats(runId: string): { count: number; isTerminal: boolean; droppedCount: number } | undefined {
     const run = this.runs.get(runId);
     if (!run) return undefined;
-    return {
-      count: run.entries.length,
-      isTerminal: run.isTerminal,
-      droppedCount: run.droppedCount,
-    };
+    return { count: run.entries.length, isTerminal: run.isTerminal, droppedCount: run.droppedCount };
   }
 
   getRunCount(): number {
@@ -343,43 +236,21 @@ export class InMemoryEventSink implements EventSink {
   }
 
   private evictOldestRun(): void {
-    let candidateRunId: string | null = null;
-    let candidateAccess = Infinity;
-
-    for (const [id, buffer] of this.runs.entries()) {
-      if (buffer.isTerminal) {
-        if (buffer.lastAccessedAt < candidateAccess) {
-          candidateAccess = buffer.lastAccessedAt;
-          candidateRunId = id;
-        }
-      }
+    let candidate: [string, RunBuffer] | undefined;
+    for (const entry of this.runs) {
+      const [, run] = entry;
+      const current = candidate?.[1];
+      if (!current || (run.isTerminal && !current.isTerminal) || (
+        run.isTerminal === current.isTerminal && run.lastAccessedAt < current.lastAccessedAt
+      )) candidate = entry;
     }
-
-    if (!candidateRunId) {
-      for (const [id, buffer] of this.runs.entries()) {
-        if (buffer.lastAccessedAt < candidateAccess) {
-          candidateAccess = buffer.lastAccessedAt;
-          candidateRunId = id;
-        }
-      }
-    }
-
-    if (candidateRunId) {
-      this.clear(candidateRunId);
-    }
+    if (candidate) this.clear(candidate[0]);
   }
 
   close(): void {
-    for (const evictSet of this.evictions.values()) {
-      for (const onEvict of evictSet) {
-        try {
-          onEvict();
-        } catch {
-          // ignore
-        }
-      }
+    for (const subscribers of this.listeners.values()) {
+      for (const channel of subscribers) channel.stop();
     }
-    this.evictions.clear();
     this.listeners.clear();
   }
 }

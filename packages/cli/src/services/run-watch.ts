@@ -1,4 +1,5 @@
 import {
+  CAPABILITY_UNAVAILABLE,
   isRunHostDead,
   isTerminalRunStatus,
   type ActionDockService,
@@ -7,28 +8,7 @@ import {
 import { ExecutionError } from "../errors";
 import { writeStderr } from "../renderer";
 import type { CliContext } from "../types";
-
-/**
- * runs watch 轮询等待引擎。
- *
- * 职责单一：对指定执行环境服务的一组运行标识执行统一轮询循环，
- * 逐轮查询未终态记录直至全部终态、超时、外部中断或宿主丢失；聚合输出与退出判定由调用方消费。
- *
- * 架构决策与原则权衡（关于「事件驱动协作」）：
- * ActionDock 核心工程原则倡导事件驱动协作，但在 CLI 运行观察场景中采用只读轮询机制，
- * 是基于客观物理与系统边界约束推导的理性权衡：
- * - 进程边界与底层存储物理约束：CLI 作为独立的短暂只读旁观进程直接连接本地 SQLite 存储文件，
- *   任务宿主进程与 CLI 旁观进程分属完全独立的操作系统进程，SQLite 单文件存储层缺乏跨进程事件推送能力；
- * - 零守护进程哲学：ActionDock 坚持零守护进程（daemonless）本地轻量执行，不强制依赖常驻后台中继服务或事件服务器；
- * - 物理与架构最优解：在上述边界条件下，采用轻量只读、带瞬态错误容忍与自愈能力的定时轮询，
- *   是兼顾零常驻开销、环境免侵入与跨平台确定性的物理与架构最优解。
- *
- * 设计契约：
- * - 只读旁观：仅调用 service.runs.get，不取消任务、不收割运行记录、不写任何状态；
- * - 单一执行环境：一次 watch 绑定单一 Service 实例（本地或远端），不存在跨环境混合轮询；
- * - 瞬态容错：非中止查询异常在未达连续失败阈值前支持自愈，仅连续达到阈值时收敛为观察失败；
- * - 防御与透明：查询失败或宿主丢失不臆断任务到达终态，保留当前真实状态与观察错误，结束原因明确区分。
- */
+import { followRunEvents } from "./run-watch-events";
 
 /** 单个运行的归属解析结果。 */
 export interface WatchRunSource {
@@ -89,6 +69,8 @@ export interface WatchAggregation {
 export interface WatchPollContext {
   /** 目标执行环境服务端口实例（本地或远端） */
   service?: ActionDockService;
+  /** 同时跟随服务端的日志与进度事件。 */
+  follow?: boolean;
   /** 轮询间隔毫秒 */
   intervalMs: number;
   /** 相对超时毫秒（未指定为无限等待） */
@@ -393,29 +375,69 @@ function toOutcome(run: TrackedRun): WatchRunOutcome {
   return outcome;
 }
 
-/**
- * 执行统一轮询等待循环。
- *
- * @param sources 已完成归属解析的运行标识集合
- * @param poll 轮询依赖上下文
- * @returns 聚合结果（含逐运行终态、输出、错误及整体结束原因）
- */
+// 运行记录可能先于完成事件到达。给事件流短暂收尾机会，同时限制退出等待。
+const EVENT_DRAIN_MS = 500;
+
 export async function pollRunsUntilTerminal(
   sources: WatchRunSource[],
   poll: WatchPollContext
 ): Promise<WatchAggregation> {
+  const signals = [poll.signal, poll.timeoutSignal].filter((signal) => signal !== undefined);
+  const effectiveSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+  if (!poll.follow || sources.length === 0) {
+    return pollRuns(sources, poll, effectiveSignal);
+  }
+
+  const events = poll.service?.events;
+  if (!events) {
+    throw new ExecutionError("This service has no live run event source", undefined, CAPABILITY_UNAVAILABLE);
+  }
+
+  const close = new AbortController();
+  const streamSignal = AbortSignal.any([...signals, close.signal]);
+  const activeStreams = new Set<string>();
+  let wakePoll = new AbortController();
+
+  try {
+    const streams = sources.map(async ({ runId }) => {
+      activeStreams.add(runId);
+      try {
+        await followRunEvents(events, runId, streamSignal, () => wakePoll.abort(), poll.context);
+      } finally {
+        activeStreams.delete(runId);
+      }
+    });
+    const drained = Promise.all(streams);
+    const aggregation = await pollRuns(sources, poll, effectiveSignal, () => {
+      wakePoll = new AbortController();
+      return AbortSignal.any([...signals, wakePoll.signal]);
+    });
+    if (aggregation.reason === "all_terminal" && activeStreams.size > 0 && !streamSignal.aborted) {
+      await Promise.race([drained, defaultSleep(EVENT_DRAIN_MS, streamSignal)]);
+      if (activeStreams.size > 0 && !streamSignal.aborted) {
+        writeStderr(
+          `Warning: Event streams did not finish for ${[...activeStreams].join(", ")}. Recent logs or progress may be missing.`,
+          poll.context
+        );
+      }
+    }
+    return aggregation;
+  } finally {
+    close.abort();
+  }
+}
+
+/** 运行终态与聚合结果以运行记录为准。完成事件只唤醒查询。 */
+async function pollRuns(
+  sources: WatchRunSource[],
+  poll: WatchPollContext,
+  effectiveSignal?: AbortSignal,
+  nextWaitSignal?: () => AbortSignal
+): Promise<WatchAggregation> {
   const sleep = poll.sleep ?? defaultSleep;
   const now = poll.now ?? Date.now;
-  const progressIntervalMs =
-    poll.progressIntervalMs !== undefined
-      ? poll.progressIntervalMs
-      : DEFAULT_WATCH_PROGRESS_INTERVAL_MS;
-  const signal = poll.signal;
-  const timeoutSignal = poll.timeoutSignal;
-  const effectiveSignal =
-    signal && timeoutSignal
-      ? AbortSignal.any([signal, timeoutSignal])
-      : signal ?? timeoutSignal;
+  const progressIntervalMs = poll.progressIntervalMs ?? DEFAULT_WATCH_PROGRESS_INTERVAL_MS;
+  const { signal, timeoutSignal } = poll;
 
   // 空集合边界防护：杜绝空集合假成功
   if (sources.length === 0) {
@@ -452,6 +474,8 @@ export async function pollRunsUntilTerminal(
     const pending = tracked.filter((r) => !r.terminal && !r.queryError);
     if (pending.length === 0) break;
 
+    // 在查询前取得唤醒信号，避免漏掉查询期间抵达的完成事件。
+    const waitSignal = nextWaitSignal?.() ?? effectiveSignal;
     await Promise.all(pending.map((r) => pollOnce(r, poll)));
 
     // 优先识别取消来源
@@ -491,7 +515,7 @@ export async function pollRunsUntilTerminal(
       remainingToDeadline !== undefined
         ? Math.min(poll.intervalMs, Math.max(remainingToDeadline, 1))
         : poll.intervalMs;
-    await sleep(waitMs, effectiveSignal);
+    await sleep(waitMs, waitSignal);
 
     const currentAfterSleep = now();
     const isTimeoutAfterSleep =

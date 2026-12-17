@@ -5,11 +5,12 @@ import {
   ActionDockError,
   ACTION_CANCELLED,
   EXECUTION_FAILED,
+  INSECURE_TRANSPORT,
+  INVALID_ACTION_REF,
   INVALID_ARGUMENT,
   NETWORK_ERROR,
   SERVICE_CLOSED,
   SERVICE_RESULT_UNKNOWN,
-  TIMEOUT,
   type ErrorCode,
 } from "../errors";
 import { formatActionRef, parseActionRefLoose } from "../catalog/resolve-action";
@@ -267,10 +268,13 @@ function raceAbortable<T>(
 
 /** 等待必须响应调用方取消，不能依赖服务实现主动结束结果 Promise。 */
 function waitWithSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Invocation cancelled"));
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason ?? new Error("Invocation cancelled"));
-    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     operation.then(
       (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
       (error) => { signal.removeEventListener("abort", onAbort); reject(error); }
@@ -540,59 +544,53 @@ export class RemoteInvocationExecutor {
       signal: context.signal,
     };
 
-    let ticket: ExecutionTicket | undefined;
-    let startError: any;
-
+    let ticket: ExecutionTicket;
     try {
       ticket = await service.execution.start(ref, input, startOptions);
     } catch (err: any) {
-      startError = err;
+      if (
+        err?.code === INVALID_ARGUMENT || err?.code === INVALID_ACTION_REF ||
+        err?.code === INSECURE_TRANSPORT || err?.code === SERVICE_CLOSED
+      ) {
+        throw new ActionDockError(
+          err.code,
+          sanitizeErrorMessage(err.message, info.token),
+          info.makeDetails(false, undefined, { remoteError: sanitizeDetails(err.details, info.token) })
+        );
+      }
+      return { startError: err };
     }
 
-    // 检查 ticket 是否代表确定性拒绝（如鉴权失败、入参校验失败等）：
-    // execution.start 可能返回 { status: 'failed', runId: '', result: Promise.resolve({ ok: false, error: ... }) }
-    if (ticket && (ticket.status === "failed" || !ticket.runId)) {
-      if (ticket.result) {
-        try {
-          const res = await ticket.result;
-          if (res && !res.ok && res.error) {
-            const errCode = res.error.code;
-            const isTransportUnknown =
-              errCode === NETWORK_ERROR ||
-              errCode === "ACTION_TIMEOUT" ||
-              errCode === TIMEOUT ||
-              errCode === ACTION_CANCELLED;
-
-            if (!isTransportUnknown) {
-              const sanitizedErrMsg =
-                sanitizeErrorMessage(res.error.message, info.token) || "Remote execution rejected";
-              this.logWarn(
-                info,
-                "Remote start rejected deterministically",
-                `, code=${errCode}, error=${sanitizedErrMsg}`
-              );
-              throw new ActionDockError(
-                (errCode as ErrorCode) || EXECUTION_FAILED,
-                sanitizedErrMsg,
-                info.makeDetails(false, undefined, {
-                  remoteError: sanitizeDetails(res.error.details ?? res.error, info.token),
-                })
-              );
-            }
-          }
-        } catch (readErr: any) {
-          if (readErr instanceof ActionDockError) {
-            throw readErr;
-          }
-          startError = readErr;
-        }
-      }
-      if (!ticket.runId) {
-        ticket = undefined;
-      }
+    if (ticket.runId && ticket.status !== "failed") {
+      return { ticket };
     }
 
-    return { ticket, startError };
+    let result: ExecutionResult | undefined;
+    try {
+      result = await ticket.result;
+    } catch (err) {
+      return { startError: err };
+    }
+    if (!result || result.ok || !result.error) {
+      return { startError: new Error("Remote execution did not return a valid ticket") };
+    }
+
+    const { error } = result;
+    if (error.code === SERVICE_RESULT_UNKNOWN) {
+      if (result.runId) {
+        this.translateExecResult(result, info, result.runId);
+      }
+      return { startError: error };
+    }
+    const message = sanitizeErrorMessage(error.message, info.token) || "Remote execution rejected";
+    this.logWarn(info, "Remote start rejected deterministically", `, code=${error.code}, error=${message}`);
+    throw new ActionDockError(
+      (error.code as ErrorCode) || EXECUTION_FAILED,
+      message,
+      info.makeDetails(false, result.runId || undefined, {
+        remoteError: sanitizeDetails(error.details ?? error, info.token),
+      })
+    );
   }
 
   /**
@@ -694,8 +692,8 @@ export class RemoteInvocationExecutor {
     const remoteRunId = ticket.runId;
     this.logInfo(info, "Accepted", `, remoteRunId=${remoteRunId}`);
 
-    // 显式检查 ticket.result 是否存在，缺失应抛出 EXECUTION_FAILED 且不可触发 TypeError
-    if (!ticket.result) {
+    const result = ticket.result;
+    if (!result) {
       this.logError(info, "Missing ticket.result", `, remoteRunId=${remoteRunId}`);
       throw new ActionDockError(
         EXECUTION_FAILED,
@@ -703,9 +701,6 @@ export class RemoteInvocationExecutor {
         info.makeDetails(true, remoteRunId)
       );
     }
-
-    // 防止未处理的 Promise Rejection
-    ticket.result.catch(() => {});
 
     let cancelPromise: Promise<CancelExecutionResult> | undefined;
     const abortHandler = () => {
@@ -721,7 +716,7 @@ export class RemoteInvocationExecutor {
     try {
       let execResult: ExecutionResult;
       try {
-        execResult = await waitWithSignal(ticket.result, context.signal);
+        execResult = await waitWithSignal(result, context.signal);
       } catch (waitErr: any) {
         if (context.signal.aborted) {
           const cancelRes = await this.cancelAcceptedRun(service, info, remoteRunId, cancelPromise, cleanupTimeoutMs);
@@ -792,8 +787,7 @@ export class RemoteInvocationExecutor {
   }
 
   /**
-   * 结果失败分类翻译：网络类归 SERVICE_RESULT_UNKNOWN，服务关闭归
-   * SERVICE_CLOSED，确定业务失败保留原错误码，必然抛出。
+   * 通信层已区分未知结果与已确认的执行失败，保留两种语义。
    */
   private translateExecResult(
     execResult: Extract<ExecutionResult, { ok: false }>,
@@ -804,11 +798,11 @@ export class RemoteInvocationExecutor {
     const rawErrMsg = execResult.error?.message || "Remote action execution failed";
     const sanitizedErrMsg = sanitizeErrorMessage(rawErrMsg, info.token);
 
-    if (errCode === NETWORK_ERROR || errCode === TIMEOUT || errCode === SERVICE_RESULT_UNKNOWN) {
-      this.logError(info, "Network error during execution wait");
+    if (errCode === SERVICE_RESULT_UNKNOWN) {
+      this.logError(info, "Unconfirmed result during execution wait");
       throw new ActionDockError(
         SERVICE_RESULT_UNKNOWN,
-        `Network error while waiting for remote run '${remoteRunId}': ${sanitizedErrMsg}`,
+        sanitizedErrMsg,
         info.makeDetails(true, remoteRunId, {
           remoteError: sanitizeDetails(execResult.error, info.token),
         })

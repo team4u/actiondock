@@ -5,6 +5,7 @@ import type { ActionDockManifest } from "./types";
 import { writeJsonAtomicSync } from "../storage/atomic-json";
 import { assertValidConfigDeclarations, validateConfigDeclarations } from "./config-declarations";
 import { isPathOutsideBoundary, PACKAGE_ID_REGEX } from "../utils";
+import { assertServerViewsValid } from "../server/policy";
 import {
   ActionDockError,
   MANIFEST_CORRUPTED,
@@ -70,11 +71,8 @@ function parseManifestContent(raw: string, filePath: string, projectRoot: string
   let parsed: any;
   try {
     parsed = JSON.parse(raw);
-  } catch (err: any) {
-    throw new ActionDockError(
-      MANIFEST_CORRUPTED,
-      `Corrupted JSON in manifest at ${filePath}: ${err.message}`
-    );
+  } catch {
+    throw new ActionDockError(MANIFEST_CORRUPTED, `Corrupted JSON in manifest at ${filePath}`);
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -260,6 +258,13 @@ export function validateManifest(
     for (const err of configErrors) {
       errors.push(err);
     }
+  }
+
+  try {
+    assertServerViewsValid(m.server?.views, "server.views");
+  } catch (err) {
+    if (!(err instanceof ActionDockError)) throw err;
+    errors.push(err.message);
   }
 
   if (m.actions !== undefined) {

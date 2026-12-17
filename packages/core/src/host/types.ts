@@ -87,6 +87,14 @@ export interface ActionDockHostOptions {
   maxCallDepth?: number;
   /** 全局子任务数限制（默认 64） */
   maxSubRuns?: number;
+  /** 同时接纳的宿主根任务上限，包含执行前准备 */
+  maxConcurrentRuns?: number;
+  /** 宿主创建的包运行时各自拥有的并发上限 */
+  maxActiveRunsPerPackage?: number;
+  /** 根任务执行预算的默认值和上限，单位为毫秒 */
+  maxExecutionTimeMs?: number;
+  /** 宿主在途根任务数变化时调用 */
+  onActiveRunsChange?: (active: number) => void;
   /** 日志记录器 */
   logger?: Logger;
   /** 时钟源 */
@@ -131,6 +139,12 @@ export interface ActionDockHost extends ActionDockService {
 
   /** 是否允许依赖安装（主要控制启动与事务恢复） */
   readonly allowInstall?: boolean;
+
+  /** 正在准备或等待结果结算的根任务数 */
+  readonly activeRunsCount: number;
+
+  /** 立即停止接纳新根任务，等待已接纳的根任务结算 */
+  beginDrain(): Promise<void>;
 
   /** 统一事件订阅端口（兼作原生订阅函数与事件服务端口） */
   readonly events: HostEventsPort;

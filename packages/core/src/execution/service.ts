@@ -297,7 +297,8 @@ export class DefaultExecutionService implements ExecutionService {
     if (currentTotal >= this.maxActiveRuns) {
       throw new ActionDockError(
         EXECUTION_CONCURRENCY_LIMIT,
-        `Concurrency limit reached: ${currentTotal}/${this.maxActiveRuns} active runs`
+        `Concurrency limit reached: ${currentTotal}/${this.maxActiveRuns} active runs`,
+        { scope: "package", limit: this.maxActiveRuns, active: currentTotal, packageId: this.packageId }
       );
     }
 
@@ -326,21 +327,20 @@ export class DefaultExecutionService implements ExecutionService {
 
       const context = this.normalizeContext(contextOrOptions);
 
-      // requestId 幂等检查与去重处理
-      const gateResult = await this.checkIdempotencyGate(
-        input as JsonValue,
-        context,
-        actionRef,
-        effectiveClock
-      );
-      if (gateResult.ticket) {
-        return gateResult.ticket as ExecutionTicket & ExecutionHandle;
-      }
-      const designatedRunId = gateResult.designatedRunId;
-
       const target = targetActionDef
         ? { action: targetActionDef }
         : await this.resolveExecutionTarget(targetPackageId, targetActionId);
+
+      if (this.isClosing) {
+        throw new ActionDockError(SERVICE_CLOSED, "ExecutionService is closing: new tasks rejected");
+      }
+
+      // 幂等登记与运行记录创建之间不能让出执行权，否则并发调用可能重建同一登记。
+      const gateResult = this.checkIdempotencyGate(input as JsonValue, context, actionRef, effectiveClock);
+      if (gateResult.ticket) {
+        return gateResult.ticket;
+      }
+      const designatedRunId = gateResult.designatedRunId;
 
       if (!target.action) {
         return this.failTicketForMissingAction({
@@ -355,10 +355,6 @@ export class DefaultExecutionService implements ExecutionService {
       }
 
       const currentAction = target.action;
-
-      if (this.isClosing) {
-        throw new ActionDockError(SERVICE_CLOSED, "ExecutionService is closing: new tasks rejected");
-      }
 
       const runId = designatedRunId || context.runId || crypto.randomUUID();
       const rootRunId = context.rootRunId || context.parentRunId || runId;
@@ -603,7 +599,7 @@ export class DefaultExecutionService implements ExecutionService {
       }
     }
 
-    if (typeof context.timeoutMs === "number" && context.timeoutMs > 0) {
+    if (!controller.signal.aborted) {
       if (context.deadline !== undefined) {
         const remainingMs = Math.max(0, context.deadline - Date.now());
         if (remainingMs <= 0) {
@@ -617,7 +613,7 @@ export class DefaultExecutionService implements ExecutionService {
         } else {
           finalizer.startTimeout(controller, remainingMs, context.initialTimeoutMs ?? context.timeoutMs);
         }
-      } else {
+      } else if (typeof context.timeoutMs === "number" && context.timeoutMs > 0) {
         finalizer.startTimeout(controller, context.timeoutMs, context.initialTimeoutMs);
       }
     }
@@ -683,7 +679,10 @@ export class DefaultExecutionService implements ExecutionService {
 
     try {
       const rawOutput = await Promise.race([
-        Promise.resolve().then(() => currentAction.run(input, actionCtx)),
+        Promise.resolve().then(() => {
+          controller.signal.throwIfAborted();
+          return currentAction.run(input, actionCtx);
+        }),
         abortPromise,
       ]);
 
@@ -849,12 +848,12 @@ export class DefaultExecutionService implements ExecutionService {
     return await invoker(childAction, childInput, invocationContext, options);
   }
 
-  private async checkIdempotencyGate(
+  private checkIdempotencyGate(
     input: JsonValue,
     context: InvocationContext,
     actionRef: string,
     effectiveClock?: Clock
-  ): Promise<{ ticket?: ExecutionTicket; designatedRunId?: string }> {
+  ): { ticket?: ExecutionTicket & ExecutionHandle; designatedRunId?: string } {
     // 幂等去重仅适用于顶层根调用；嵌套子调用携带根 requestId 仅用于跨链路关联（如外部 MCP 反向请求桥接），
     // 禁止对同一次根调用内多次发起的子调用误触发 IDEMPOTENCY_CONFLICT 或错误复用前次子调用结果。
     if (!context.requestId || context.caller) {
@@ -867,7 +866,7 @@ export class DefaultExecutionService implements ExecutionService {
       timeoutMs: context.initialTimeoutMs ?? context.timeoutMs,
     };
     const inputDigest = computeDigest(digestPayload);
-    const provisionalRunId = crypto.randomUUID();
+    const provisionalRunId = context.runId || crypto.randomUUID();
 
     if (!this.storage.checkAndRecordIdempotency) {
       return {};
@@ -903,7 +902,7 @@ export class DefaultExecutionService implements ExecutionService {
           ticket: active.ticket,
         };
       }
-      const record = await this.get(existingRunId);
+      const record = this.storage.getRun(existingRunId);
       if (record) {
         const execRes: ExecutionResult =
           record.status === "success"

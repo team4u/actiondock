@@ -1,5 +1,5 @@
 import type { RunRecord } from "@actiondock/sdk";
-import type { ListRunsOptions } from "../service/types";
+import type { PackageRunQueryOptions } from "../package/types";
 import type { RunsQueryFilterOptions } from "../storage/types";
 
 export type { RunsQueryFilterOptions };
@@ -17,6 +17,10 @@ export function applyRunFilters<T extends RunRecord>(
 ): T[] {
   let filtered = records;
   if (query.actionId) filtered = filtered.filter((r) => r.actionId === query.actionId);
+  if (query.actionIds !== undefined) {
+    const allowedActionIds = new Set(query.actionIds);
+    filtered = filtered.filter((r) => allowedActionIds.has(r.actionId));
+  }
   if (query.status) filtered = filtered.filter((r) => r.status === query.status);
   if (query.channel) filtered = filtered.filter((r) => r.origin?.channel === query.channel);
   if (query.view) filtered = filtered.filter((r) => r.origin?.viewName === query.view);
@@ -40,15 +44,16 @@ export function compareRunsByStartedAtDesc(a: RunRecord, b: RunRecord): number {
 export async function fetchRunsBatch(
   runtime: {
     packageId: string;
-    listRuns(query?: ListRunsOptions): Promise<RunRecord[]>;
+    listRuns(query?: PackageRunQueryOptions): Promise<RunRecord[]>;
   },
-  query: ListRunsOptions,
+  query: PackageRunQueryOptions,
   batchOffset: number,
   batchSize: number,
   signal?: AbortSignal
 ): Promise<{ records: RunRecord[]; rawCount: number; done: boolean }> {
   const batch = await runtime.listRuns({
     actionId: query.actionId,
+    actionIds: query.actionIds,
     status: query.status,
     channel: query.channel,
     view: query.view,

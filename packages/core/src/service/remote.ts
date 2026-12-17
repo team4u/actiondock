@@ -1,20 +1,16 @@
-import type {
-  ExecutionResult,
-  RunRecord,
-} from "@actiondock/sdk";
+import type { ExecutionResult } from "@actiondock/sdk";
 import type { PackageInfo } from "../package/types";
-import { ActionDockError, ACTION_CANCELLED, INVALID_ARGUMENT, SERVICE_CLOSED, TIMEOUT } from "../errors";
-import type { RunOptions } from "../invocation/types";
-import { formatTerminalRunResult, pollRunCompletion } from "./remote-polling";
+import { ActionDockError, INVALID_ARGUMENT, SERVICE_CLOSED, SERVICE_RESULT_UNKNOWN, TIMEOUT } from "../errors";
+import { isRemoteTerminalResult } from "../client/actions";
+import { sanitizeStringWithToken } from "../security/sanitize";
+import { pollRunCompletion } from "./remote-polling";
 import { type Clock, SystemClock } from "../storage/clock";
-import { isTerminalRunStatus } from "../storage/types";
 import {
   type ConnectActionDockOptions,
   type ConfigPort,
   type DiscoveryPort,
   type EventsPort,
   type ExecutionPort,
-  type ListRunsOptions,
   type RemoteServiceOptions,
   type RunsPort,
   type StatePort,
@@ -52,7 +48,7 @@ export class RemoteActionDockService implements ActionDockService {
     insecure?: boolean;
     dispatcher?: unknown;
   };
-  private isClosed = false;
+  private readonly closeController = new AbortController();
 
   public readonly discovery: DiscoveryPort;
   public readonly execution: ExecutionPort;
@@ -88,11 +84,10 @@ export class RemoteActionDockService implements ActionDockService {
       serverUrl: this.serverUrl,
       token: this.token,
       timeoutMs: this.timeoutMs,
-      baseTimeoutMs: this.baseTimeoutMs,
       transportOptions: () => this.transportOptions(),
       assertNotClosed: () => this.assertNotClosed(),
-      waitForRunCompletion: (runId, signal, timeoutMs) =>
-        this.waitForRunCompletion(runId, signal, timeoutMs),
+      waitForRunCompletion: (runId, signal, timeoutMs, requestId) =>
+        this.waitForRunCompletion(runId, signal, timeoutMs, requestId),
     };
     this.discovery = createRemoteDiscovery(core);
     this.execution = createRemoteExecution(core);
@@ -107,7 +102,7 @@ export class RemoteActionDockService implements ActionDockService {
   }
 
   private assertNotClosed(): void {
-    if (this.isClosed) {
+    if (this.closeController.signal.aborted) {
       throw new ActionDockError(
         SERVICE_CLOSED,
         "RemoteActionDockService is closed"
@@ -122,134 +117,60 @@ export class RemoteActionDockService implements ActionDockService {
   private async waitForRunCompletion(
     runId: string,
     signal?: AbortSignal,
-    timeoutMs?: number
+    timeoutMs?: number,
+    requestId?: string
   ): Promise<ExecutionResult> {
-    const startTime = this.clock.monotonic();
     const maxWaitMs = Math.max(this.baseTimeoutMs, timeoutMs ?? 0);
-
-    // 服务已关闭时的统一失败结果
-    const closedResult = () => ({
-      ok: false as const,
-      runId,
-      error: {
-        code: SERVICE_CLOSED,
-        message: "RemoteActionDockService is closed",
-      },
-    });
-
-    // 外部取消信号已触发时的统一取消结果
-    const cancelledResult = () => ({
-      ok: false as const,
-      runId,
-      error: {
-        code: ACTION_CANCELLED,
-        message: "Action execution was cancelled",
-      },
-    });
-
-    if (signal?.aborted) {
-      return cancelledResult();
-    }
-
-    if (this.isClosed) {
-      return closedResult();
-    }
-
-    const internalController = new AbortController();
-    let sseTimedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    if (maxWaitMs > 0 && maxWaitMs !== Infinity) {
-      timer = setTimeout(() => {
-        sseTimedOut = true;
-        internalController.abort();
-      }, maxWaitMs);
-    }
-
-    const onAbort = () => {
-      internalController.abort();
-    };
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    const deadline = new AbortController();
+    const waitSignal = AbortSignal.any([
+      this.closeController.signal,
+      deadline.signal,
+      ...(signal ? [signal] : []),
+    ]);
+    const timer = maxWaitMs > 0 && Number.isFinite(maxWaitMs) ? setTimeout(() => {
+      deadline.abort(new ActionDockError(TIMEOUT, `Timed out waiting for run '${runId}' after ${maxWaitMs}ms`));
+    }, maxWaitMs) : undefined;
+    const expiresAt = this.clock.monotonic() + (maxWaitMs > 0 ? maxWaitMs : Infinity);
+    const describeError = (err: unknown) => sanitizeStringWithToken(
+      err instanceof Error ? err.message : String(err), this.token
+    );
 
     try {
-      for await (const evt of this.events.events(runId, { signal: internalController.signal })) {
-        if (evt.type === "finish") {
-          const res = (evt as any).result || (evt as any).data || evt;
-          if (typeof res?.ok === "boolean") {
-            return res;
+      waitSignal.throwIfAborted();
+      try {
+        for await (const evt of this.events.events(runId, { signal: waitSignal })) {
+          if (evt.type === "finish") {
+            if (isRemoteTerminalResult(evt.result, runId)) {
+              return evt.result;
+            }
+            throw new Error(`Invalid terminal event for run '${runId}'`);
           }
         }
-      }
-    } catch (err: any) {
-      if (err?.code === SERVICE_CLOSED || this.isClosed) {
-        return closedResult();
-      }
-      if (!signal?.aborted && !sseTimedOut) {
+      } catch (err) {
+        waitSignal.throwIfAborted();
         console.warn(
-          `[ActionDock] SSE event stream unavailable for run '${runId}', falling back to polling: ${err?.message || String(err)}`
+          `[ActionDock] SSE event stream unavailable for run '${runId}', falling back to polling: ${describeError(err)}`
         );
       }
-    } finally {
-      if (timer) {
-        clearTimeout(timer);
-      }
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
-      }
-    }
 
-    if (signal?.aborted) {
-      return cancelledResult();
-    }
-
-    const remainingWaitMs = Math.max(0, maxWaitMs - (this.clock.monotonic() - startTime));
-    if (remainingWaitMs <= 0) {
-      if (this.isClosed) {
-        return closedResult();
-      }
-      try {
-        const run = await this.runs.get(runId);
-        if (run && isTerminalRunStatus(run.status)) {
-          return formatTerminalRunResult(run, runId);
-        }
-      } catch (err: any) {
-        if (err?.code === SERVICE_CLOSED || this.isClosed) {
-          return closedResult();
-        }
-        throw err;
-      }
-      const waitedMs = Math.round(this.clock.monotonic() - startTime);
+      return await pollRunCompletion(this.runs, this.clock, runId, waitSignal, expiresAt);
+    } catch (err) {
       return {
         ok: false,
         runId,
         error: {
-          code: TIMEOUT,
-          message: `Timed out waiting for run '${runId}' completion after ${waitedMs}ms`,
+          code: SERVICE_RESULT_UNKNOWN,
+          message: `Could not confirm the result for remote run '${runId}': ${describeError(err)}`,
+          details: { requestId, resultUnknown: true },
         },
       };
+    } finally {
+      clearTimeout(timer);
+      deadline.abort();
     }
-
-    return pollRunCompletion(
-      {
-        baseTimeoutMs: this.baseTimeoutMs,
-        isClosed: () => this.isClosed,
-        getRun: (id) => this.runs.get(id),
-        clock: this.clock,
-      },
-      runId,
-      signal,
-      remainingWaitMs,
-      startTime,
-      maxWaitMs
-    );
   }
 
   async close(_options?: { timeoutMs?: number; graceMs?: number }): Promise<void> {
-    if (this.isClosed) {
-      return;
-    }
-    this.isClosed = true;
+    this.closeController.abort(new ActionDockError(SERVICE_CLOSED, "RemoteActionDockService is closed"));
   }
 }
