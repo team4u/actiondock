@@ -28,6 +28,7 @@ import { type Clock, SystemClock } from "../storage/clock";
 import {
   ActionDockError,
   ACTION_CANCELLED,
+  ACTION_LOAD_FAILED,
   ACTION_NOT_FOUND,
   ACTION_PACKAGE_VERSION_CONFLICT,
   INVALID_ARGUMENT,
@@ -1499,7 +1500,7 @@ export class PackagesReloader {
         packageId,
         path: state.packageRoot,
         stage: "load",
-        code: (err as any)?.code || "PACKAGE_LOAD_FAILED",
+        code: (err as any)?.code || ACTION_LOAD_FAILED,
         message: (err as any)?.message || String(err),
         timestamp: this.clock.now().toISOString(),
       };
@@ -1650,6 +1651,14 @@ export class PackagesReloader {
     // 首次执行触发按包加载（依赖就绪检查 + 预检 + 发布代次），与受理在同一调度内完成；
     // 受理后 dispatch 内解析到的运行时即当前登记运行时，其动作解析器绑定到刚发布的 Worker 代次
     await this.loadPendingPackage(packageId, signal);
+    // 预检不可取消：准备期间客户端断开时在派发前拒绝，保证业务请求尚未提交
+    if (signal?.aborted) {
+      throw new ActionDockError(ACTION_CANCELLED, "Shared execution was cancelled before dispatch", {
+        phase: "control",
+        packageId,
+        actionId,
+      });
+    }
     return dispatch({
       generationId: state.generationId,
       version: state.version,
@@ -1712,11 +1721,8 @@ export class PackagesReloader {
         "Check 'ad doctor' for conflicting sources of this package ID."
       );
     }
-    const result = await this.activateAndSwapPackage(pkg, state);
-    if (!result.ok) {
-      // 刷新失败：已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝
-      return this.managed.get(packageId) ?? state;
-    }
+    // 刷新失败时已加载的旧代次继续服务；随后按版本摘要比对决定是否拒绝本次执行
+    await this.activateAndSwapPackage(pkg, state);
     return this.managed.get(packageId) ?? state;
   }
 

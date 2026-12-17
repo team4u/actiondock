@@ -619,6 +619,53 @@ export default { async run() { return { id: "pkg.gate", v: "1.2.0" }; } };`
     }
   });
 
+  it("首次准备期间客户端取消：加载完成后在派发前以 ACTION_CANCELLED 拒绝，业务不执行", async () => {
+    const root = makeTempDir("ad-gate-cancel-");
+    const home = makeTempDir("ad-gate-cancel-home-");
+    const pkg = createMarkerPackage(root, { id: "pkg.cancelgate", version: "1.0.0" });
+    await linkPackage(pkg.dir, home);
+    const controller = new AbortController();
+    const registry = createTestRegistry();
+    const workerExecutor = new WorkerPackageExecutor();
+    const reloader = new PackagesReloader({
+      scanLinkedPackages: true,
+      customHome: home,
+      registry,
+      workerExecutor,
+      reloadMode: "version",
+      lazyLoad: true,
+      inMemory: true,
+      checkPackageReadiness: async () => {
+        // 模拟准备期间客户端断开：预检不可取消，加载继续完成
+        controller.abort();
+      },
+    });
+    const gate = reloader.createSharedExecutionGate("inst-cancel");
+    let dispatched = 0;
+    try {
+      await reloader.start();
+      const target = targetFor("inst-cancel", pkg.dir);
+      const rejected = await expectRejection(
+        gate.accept(
+          { target, packageId: "pkg.cancelgate", actionId: "run", signal: controller.signal },
+          async () => {
+            dispatched += 1;
+            return "done";
+          }
+        )
+      );
+      assert.equal(rejected.code, "ACTION_CANCELLED");
+      assert.equal(rejected.details.phase, "control");
+      assert.equal(dispatched, 0);
+      assert.equal(existsSync(pkg.marker), true, "预检已完成加载，但业务动作未执行");
+      assert.equal(readFileSync(pkg.marker, "utf-8"), "imported");
+      assert.deepEqual(reloader.listPendingPackageIds(), []);
+    } finally {
+      await reloader.close();
+      await workerExecutor.close();
+    }
+  });
+
   it("不开启 lazyLoad 时保持启动即预检装载的既有行为", async () => {
     const root = makeTempDir("ad-eager-");
     const home = makeTempDir("ad-eager-home-");
