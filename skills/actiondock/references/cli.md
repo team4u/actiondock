@@ -481,7 +481,7 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
   # 查看后台共享实例的有界轮转日志（默认 local-shared）
   ad serve logs [name] [-n, --lines <count>]
   ```
-  - `ps` 显示已验活实例的服务版本。`status` 同时显示本机 CLI 版本，JSON 输出包含 `versionMismatch`。`status --json` 另含 `pendingPackages`（已登记但尚未首次加载的按需加载包）、`sharedExecution`（发布时的能力等级）与 `reloadFailures`（按包的换代诊断）。`pendingUpdates` 列出因租约暂缓换代的包和目标版本，`leases` 给出 `active`、`closing`、按包与代次计数及可用的 `suspension`、`lastCleanupFailure`。响应不含会话引用和凭据。
+  - `ps` 显示已验活实例的服务版本。`status` 同时显示本机 CLI 版本，JSON 输出包含 `versionMismatch`。`status --json` 另含 `pendingPackages`（尚待装载的包 ID）与 `idleReleasedPackages`（启用闲置回收时列出线程已释放但目录仍可查询的包 ID）、`sharedExecution`（发布时的能力等级）与 `reloadFailures`（按包的换代诊断）。`pendingUpdates` 列出因租约暂缓换代的包和目标版本，`leases` 给出 `active`、`closing`、按包与代次计数及可用的 `suspension`、`lastCleanupFailure`。响应不含会话引用和凭据。
   - 安装新版 CLI 后，使用 `restart` 切换命名服务。旧实例验证自己安装目录中的 CLI 版本，再按启动时配置的停机宽限排空任务。有有效或清理中的租约时，显式重启以 `STORAGE_BUSY` 拒绝，`affectedPackages` 列出阻塞包与计数。由会话持有者关闭资源或等待到期。自动升级也会等租约和在途工作结算。替换进程沿用端口、启动参数、环境和数据目录，在后台运行。显式 `--log-file` 继续生效，未指定时使用服务的默认轮转日志。
   - `--timeout` 默认 60 秒，只控制命令等待新版就绪的时间。若返回 `SERVICE_RESULT_UNKNOWN`，先检查 `ad serve ps` 和服务日志，再决定后续操作。
   - 新版 `ad mcp` 连接按需拉起的 `local-shared` 时，发现同主版本的旧稳定版即可申请切换。在途任务归零后启动新版。手动启动的常驻服务由用户执行 `restart`。当前服务缺少重启能力时，先停止旧服务，再由新版启动。

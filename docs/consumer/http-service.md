@@ -72,6 +72,8 @@ ad serve logs [name] [-n, --lines <count>]
 
 显式停止会排空并清理租约与受管进程。重新启动后仍可在同一数据目录查询持久化运行记录。需要使用受管进程时重新创建会话，并先核实上次操作是否产生了副作用。详见 [会话操作与资源租约](shared-execution.md#会话操作与资源租约)。
 
+共享实例启用 `--auto-idle` 和包换代后，空闲宽限也用于释放闲置包的 Worker。服务仍可保持连接并查询这些包。`ad serve status --json` 的 `idleReleasedPackages` 用于查看已释放线程的包。核对启用条件、保留条件和再次装载行为见 [闲置包的 Worker 释放](shared-execution.md#闲置包的-worker-释放)。
+
 ### 包与动作访问白名单
 
 若需向外部暴露特定 Package 或特定动作，可配置授权白名单。
