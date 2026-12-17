@@ -49,6 +49,8 @@ export interface LocalExecutionDecisionArgs {
   onNotice?: (message: string) => void;
   /** 路由上下文已知时回传（包、动作、策略来源），供调用方为控制阶段超时补齐诊断 */
   onRoutingContext?: (context: Record<string, unknown>) => void;
+  /** 续用已有会话：只连接已有实例，不触发冷启动或版本对齐 */
+  sessionId?: string;
 }
 
 const DIRECT: EffectiveExecutionPolicy = { execution: "direct", source: "default" };
@@ -189,8 +191,9 @@ export async function resolveLocalExecutionDecision(
     args.onRoutingContext?.({ ...routingContext });
 
     if (policy.execution === "required") {
+      // 会话续用只连接已有实例：缺席由 connect 报告，不冷启动也不对齐
       const connection = await resolveSharedRunTarget({
-        mode: "ensure",
+        mode: args.sessionId ? "connect" : "ensure",
         customHome: args.customHome,
         signal: args.signal,
         deadline: args.deadline,

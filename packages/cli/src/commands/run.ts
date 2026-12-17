@@ -12,6 +12,8 @@ import type { ResolvedTarget } from "@actiondock/core/profile";
 import {
   discoverReusableServer,
   LOCAL_SHARED_SERVER_NAME,
+  parseSessionId,
+  readSessionLeaseCapability,
   type InvocationControl,
   type SharedExecutionTarget,
 } from "@actiondock/core/server";
@@ -33,6 +35,7 @@ import {
   ACTION_NOT_FOUND,
   ACTION_TIMEOUT,
   ActionDockError,
+  PROTOCOL_UNSUPPORTED,
   NOT_FOUND,
   connectActionDock,
   findProjectRoot,
@@ -484,6 +487,11 @@ function validateRunOptions(id: string, options: any, context?: CliContext): voi
   // 显式 --shared 与其他目标、传输与数据目录选项互斥，失败时尚未占用任何资源
   assertSharedTargetOptions(options, context);
 
+  // 会话引用在解析目标与冷启动之前校验；非法值不触发任何控制流程，也不在诊断中回显
+  if (options.session !== undefined) {
+    parseSessionId(options.session);
+  }
+
   if (options.textField !== undefined) {
     if (typeof options.textField !== "string" || options.textField.trim() === "") {
       throw new ArgumentError("The --text-field option requires a non-empty field name.");
@@ -550,6 +558,8 @@ async function renderExecutionOutcome(args: {
   tracking?: RunTracking;
   /** 共享执行身份：随业务请求一并提交，由服务端核对来源与目标代次 */
   sharedTarget?: SharedExecutionTarget;
+  /** 续用已有会话的引用：随请求顶层传输，由传输层核对租约能力、宿主校验角色与代次 */
+  sessionId?: string;
   isSigintCancellation: boolean;
 }): Promise<void> {
   const {
@@ -563,6 +573,7 @@ async function renderExecutionOutcome(args: {
     configOverrides,
     tracking,
     sharedTarget,
+    sessionId,
     isSigintCancellation,
   } = args;
   const isMachine = Boolean(options.json);
@@ -577,6 +588,7 @@ async function renderExecutionOutcome(args: {
     config: configOverrides,
     requestId,
     ...(sharedTarget ? { sharedTarget } : {}),
+    ...(sessionId ? { sessionId } : {}),
   };
   let effectiveTextField: string | undefined = options.textField;
   let result: ExecutionResult;
@@ -699,6 +711,7 @@ export async function executeAction(
           configOverrides,
           effectiveSignal,
           deadline,
+          sessionId: options.session,
           isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
         });
       } finally {
@@ -721,6 +734,7 @@ export async function executeAction(
           hasCustomDataDir: Boolean(options.dataDir || context?.dataDir),
           signal: deadline.signal,
           deadline: deadline.deadline,
+          sessionId: options.session,
           onRoutingContext: (routingContext) => {
             Object.assign(routingDetails, routingContext);
           },
@@ -751,12 +765,22 @@ export async function executeAction(
             deadline,
             connection: decision.connection,
             identity: decision.identity,
+            sessionId: options.session,
             isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
           });
         } finally {
           deadline.dispose();
         }
         return;
+      }
+      // 会话只能续用已有实例：前台一次性进程不能承接，也不因此启动实例
+      if (options.session !== undefined) {
+        throw new ArgumentError(
+          "--session requires an existing persistent host, but this call would run in a one-shot local process. Start or select an instance with --shared, --profile, or --server, or use an action that requires one.",
+          { phase: "control", targetRef },
+          "INVALID_ARGUMENT",
+          "Session continuation never starts or upgrades an instance; run the session's open action on the target first."
+        );
       }
       // 最终目标为前台一次性进程：异步提交需要显式选择常驻目标
       if (options.async) {
@@ -849,6 +873,7 @@ export async function executeAction(
             timeoutMs,
             configOverrides,
             tracking: resolved.type === "remote" ? { kind: "remote", target: resolved } : undefined,
+            sessionId: resolved.type === "remote" ? options.session : undefined,
             isSigintCancellation: effectiveControl?.cancellationSource === "sigint",
           });
         },
@@ -885,6 +910,20 @@ export async function executeAction(
   }
 }
 
+/** 会话续用要求实例独立发布租约能力（恰为 1），缺失或未知等级在发送前拒绝，不由 sharedExecution 推断。 */
+function assertSessionLeaseCapability(shared: ResolvedSharedTarget): void {
+  if (readSessionLeaseCapability(shared.shared.health) === 1) {
+    return;
+  }
+  throw new ActionDockError(
+    PROTOCOL_UNSUPPORTED,
+    `Shared instance '${shared.shared.name}' (${shared.shared.version || "unknown version"}) does not support session leases (capabilities.sessionLeases must be 1). No action was submitted.`,
+    { phase: "control", name: shared.shared.name, instanceId: shared.shared.instanceId, reason: "session_leases_unsupported" },
+    undefined,
+    `Upgrade ActionDock and switch the instance with 'ad serve restart ${shared.shared.name}', or stop it with 'ad serve stop ${shared.shared.name}' and let it start again with the installed CLI and the default data directory.`
+  );
+}
+
 /**
  * 共享执行：复用或冷启动当前用户环境的 `local-shared`，核对来源身份后提交一次业务请求。
  *
@@ -906,9 +945,11 @@ async function executeSharedAction(args: {
   connection?: SharedServerConnection;
   /** 清单策略路由已解析的包身份；缺省按引用在注册表中解析 */
   identity?: SharedPackageIdentity;
+  /** 续用已有会话：只连接已有实例，不触发冷启动或版本对齐 */
+  sessionId?: string;
   isSigintCancellation: boolean;
 }): Promise<void> {
-  const { options, context, targetRef, deadline } = args;
+  const { options, context, targetRef, deadline, sessionId } = args;
   let identity = args.identity;
   let shared: ResolvedSharedTarget | undefined;
   try {
@@ -919,7 +960,7 @@ async function executeSharedAction(args: {
     });
     shared = args.connection
       ? toResolvedSharedTarget(args.connection)
-      : await resolveSharedTargetFromOptions(options, context, "ensure", {
+      : await resolveSharedTargetFromOptions(options, context, sessionId ? "connect" : "ensure", {
           signal: deadline.signal,
           deadline: deadline.deadline,
           onNotice: (message) => {
@@ -934,6 +975,10 @@ async function executeSharedAction(args: {
       reused: !shared.shared.started,
       aligned: shared.shared.aligned,
     });
+    if (sessionId) {
+      // 租约能力独立于 sharedExecution 协商：用已核对的健康体提前拒绝，不向缺能力的实例发送会话请求
+      assertSessionLeaseCapability(shared);
+    }
     const sharedTarget = toSharedExecutionTarget(identity, {
       record: shared.shared.record,
       health: shared.shared.health,
@@ -969,6 +1014,7 @@ async function executeSharedAction(args: {
             packageId: identity!.packageId,
           },
           sharedTarget,
+          sessionId,
           isSigintCancellation: args.isSigintCancellation,
         });
       },
@@ -1060,6 +1106,7 @@ export function registerRunCommand(program: Command, context?: CliContext): void
     .option("--request-id <id>", "Idempotency request ID for deduplication (generated by default for remote or shared runs)")
     .option("--async", "Execute asynchronously in background (requires remote server, profile, --shared, or an action that requires a persistent host)")
     .option("--shared", "Execute on the local shared instance 'local-shared' of the current user environment (starts it when absent)")
+    .option("--session <id>", "Continue an existing session on the same host (never starts or upgrades an instance)")
     .option("--data-dir <path>", "Custom database directory")
     .option("--json", "Output as JSON")
     .option("--text-field <field>", "Extract and output a specific top-level string field as raw text")
