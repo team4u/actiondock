@@ -393,7 +393,7 @@ export class SelectionPlanner {
    *
    * 三路解析：本地清单/配置 → 包图 resolveAction → 外部包清单与配置声明合并；
    * 外部包配置损坏时回退为最小可用声明（loadExternalConfigLoose 语义）。
-   * 返回命中条目、条目根目录、目标包标识与解析错误；命中外部包时同步展开其传递 uses。
+   * 返回命中条目、条目根目录、目标包标识、命中动作短标识与解析错误；命中外部包时同步展开其传递 uses。
    */
   private resolveExternalEntry(args: {
     currentId: string;
@@ -407,6 +407,8 @@ export class SelectionPlanner {
     entry?: ActionManifestEntry;
     entryRoot: string;
     targetPkgId?: string;
+    /** 解析命中的动作短标识，用于把命中引用归一到闭包内的规范标识（本包短标识或外部完全限定标识） */
+    resolvedActionId?: string;
     packagePolicy?: { schemaVersion?: number; execution?: ActionExecutionPolicy };
     resolveError: any;
   } {
@@ -414,6 +416,7 @@ export class SelectionPlanner {
     let entry: ActionManifestEntry | undefined;
     let entryRoot = "";
     let targetPkgId: string | undefined;
+    let resolvedActionId: string | undefined;
     let packagePolicy: { schemaVersion?: number; execution?: ActionExecutionPolicy } | undefined;
     let resolveError: any = null;
 
@@ -430,7 +433,7 @@ export class SelectionPlanner {
 
     if (localResolved) {
       const resolvedPkgId = localResolved.package.id;
-      const resolvedActionId = localResolved.ref.actionId;
+      const hitActionId = localResolved.ref.actionId;
 
       const extNode = graph.packages.get(resolvedPkgId);
       if (extNode && existsSync(extNode.root)) {
@@ -439,17 +442,18 @@ export class SelectionPlanner {
         const extConfig = loadExternalConfigLoose(extRoot, resolvedPkgId);
         const externalManifest = loadManifest(extRoot);
         const externalEntry =
-          externalManifest?.actions?.[resolvedActionId] ||
-          extConfig?.actions?.[resolvedActionId];
+          externalManifest?.actions?.[hitActionId] ||
+          extConfig?.actions?.[hitActionId];
         if (!externalEntry) {
           resolveError = new ActionDockError(
             UNDECLARED_ACTION_DEPENDENCY,
-            `UNDECLARED_ACTION_DEPENDENCY: Action '${resolvedActionId}' is not declared in package '${resolvedPkgId}' manifest`
+            `UNDECLARED_ACTION_DEPENDENCY: Action '${hitActionId}' is not declared in package '${resolvedPkgId}' manifest`
           );
         } else {
           entry = externalEntry;
           entryRoot = extRoot;
           targetPkgId = resolvedPkgId;
+          resolvedActionId = hitActionId;
           // 外部动作的有效策略按其所属包的清单版本与包级声明求值，不继承当前包默认值
           const policySource = externalManifest || extConfig;
           packagePolicy = {
@@ -471,7 +475,7 @@ export class SelectionPlanner {
       }
     }
 
-    return { entry, entryRoot, targetPkgId, packagePolicy, resolveError };
+    return { entry, entryRoot, targetPkgId, resolvedActionId, packagePolicy, resolveError };
   }
 
   /**
@@ -520,7 +524,7 @@ export class SelectionPlanner {
 
     while (queue.length > 0) {
       const currentItem = queue.shift()!;
-      const currentId = currentItem.ref;
+      let currentId = currentItem.ref;
       const currentCallerRoot = currentItem.callerRoot;
       const currentCallerPkgId = currentItem.callerPkgId;
       const currentEdgeKey = `${currentCallerRoot}:::${currentId}`;
@@ -552,6 +556,19 @@ export class SelectionPlanner {
           entryRoot = externalResolved.entryRoot;
           targetPkgId = externalResolved.targetPkgId;
           externalPackagePolicy = externalResolved.packagePolicy;
+          const hitActionId = externalResolved.resolvedActionId;
+          if (hitActionId && targetPkgId) {
+            if (targetPkgId === config?.id && entryRoot === root) {
+              // 本包动作以完全限定引用出现在 uses 时按同包目标解析：归一到动作短标识后
+              // 与短引用走同一条本地路径，不登记为外部动作，也不继承外部包策略
+              currentId = hitActionId;
+              externalPackagePolicy = undefined;
+            } else {
+              // 外部包的短引用按调用方所属包解析后归一到完全限定标识，
+              // 避免与同名本包动作或其他包的同名动作在闭包内互相覆盖
+              currentId = `${targetPkgId}/${hitActionId}`;
+            }
+          }
         }
         const resolveError = externalResolved.resolveError;
 
