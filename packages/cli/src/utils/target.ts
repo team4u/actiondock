@@ -231,7 +231,7 @@ export async function resolveSharedTargetFromOptions(
   options: TargetResolutionOptions,
   context: CliContext | undefined,
   mode: Exclude<SharedServerMode, "probe">,
-  args: { signal?: AbortSignal; deadline?: number; onNotice?: (message: string) => void } = {}
+  args: { signal?: AbortSignal; deadline?: number; onNotice?: (message: string) => void; sessionId?: string } = {}
 ): Promise<ResolvedSharedTarget> {
   assertSharedTargetOptions(options, context);
   const connection = await resolveSharedRunTarget({
@@ -240,6 +240,7 @@ export async function resolveSharedTargetFromOptions(
     signal: args.signal,
     deadline: args.deadline,
     onNotice: args.onNotice,
+    sessionId: args.sessionId,
   });
   return toResolvedSharedTarget(connection);
 }

@@ -56,10 +56,50 @@ function controlDetails(extra: Record<string, unknown>): Record<string, unknown>
   return { phase: "control", ...extra };
 }
 
+/**
+ * 按已解析清单中的会话角色核对 `--session`：use/close 必须带会话引用，open 与未声明角色的动作
+ * 不得携带。只在本地清单可读时提前报告，避免先启动实例再失败；动态解析的未声明动作交由宿主最终校验。
+ */
+export function assertSessionRoleCompatible(args: {
+  manifest: ProjectConfig;
+  actionId: string;
+  sessionId: string | undefined;
+}): void {
+  const entry = args.manifest.actions?.[args.actionId];
+  const role = entry && typeof entry === "object" ? entry.session : undefined;
+  if (role === undefined) {
+    return;
+  }
+  const ref = `${args.manifest.id}/${args.actionId}`;
+  if ((role === "use" || role === "close") && !args.sessionId) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Action '${ref}' continues an existing session (session: ${role}) and requires --session <id>. Pass the session ID returned by the package's open action.`,
+      controlDetails({ packageId: args.manifest.id, actionId: args.actionId, sessionRole: role }),
+      undefined,
+      "Run the open action first and pass its sessionId with --session; sessions are never resumed implicitly."
+    );
+  }
+  if (role === "open" && args.sessionId) {
+    throw new ActionDockError(
+      INVALID_ARGUMENT,
+      `Action '${ref}' creates a session (session: open) and cannot be called with --session.`,
+      controlDetails({ packageId: args.manifest.id, actionId: args.actionId, sessionRole: role }),
+      undefined,
+      "Run the open action without --session and keep the sessionId it returns for later use and close calls."
+    );
+  }
+}
+
 /** 仅连接模式的缺实例提示：持久化历史仍可按本地 Profile 读取，取消只能发给在线实例。 */
 const OFFLINE_INSTANCE_HINT =
   "Persisted run records of a registered package on the default data directory can still be read with " +
   "'ad runs show <runId> --profile local -P <package-id>'; cancellation must be sent to the online instance holding the run.";
+
+/** 会话续用的缺实例提示：会话不跨实例重启或替换存活，只能重新打开，没有可反查的持久化记录。 */
+const OFFLINE_SESSION_HINT =
+  "Session continuation requires the online instance that holds the session; sessions do not survive an instance restart or replacement. " +
+  "Start the instance (for example 'ad serve --shared') and open a new session before continuing.";
 
 /**
  * 解析显式共享目标：`ensure` 允许版本对齐与冷启动（仅 `ad run --shared`），
@@ -75,6 +115,8 @@ export async function resolveSharedRunTarget(args: {
   /** 所有等待共用的截止时间（epoch 毫秒） */
   deadline?: number;
   onNotice?: (message: string) => void;
+  /** 续用会话时缺席提示改为重新打开会话，不引导反查持久化运行记录 */
+  sessionId?: string;
 }): Promise<SharedServerConnection> {
   try {
     return await resolveSharedServer({
@@ -96,7 +138,7 @@ export async function resolveSharedRunTarget(args: {
         original.message,
         original.details,
         undefined,
-        `${original.hint || "This command only connects to an existing instance."} ${OFFLINE_INSTANCE_HINT}`
+        `${original.hint || "This command only connects to an existing instance."} ${args.sessionId ? OFFLINE_SESSION_HINT : OFFLINE_INSTANCE_HINT}`
       );
     }
     throw err;

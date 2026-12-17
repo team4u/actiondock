@@ -50,6 +50,7 @@ import { ArgumentError, ExecutionError, SigintError, packageNotFoundError } from
 import { createDeadline, toControlPhaseTimeout, type CommandDeadline } from "./runs/shared";
 import { resolveLocalExecutionDecision } from "../services/execution-routing";
 import {
+  assertSessionRoleCompatible,
   assertSharedExecutionCapability,
   resolveSharedPackageIdentity,
   toSharedExecutionTarget,
@@ -737,6 +738,7 @@ export async function executeAction(
           deadline: deadline.deadline,
           sessionId: options.session,
           asyncSubmission: Boolean(options.async),
+          actionId: targetRef.includes("/") ? targetRef.slice(targetRef.lastIndexOf("/") + 1) : targetRef,
           assertImplicitSharedSelection: () => assertSharedCredentialOptions(options, "implicit"),
           onRoutingContext: (routingContext) => {
             Object.assign(routingDetails, routingContext);
@@ -957,15 +959,20 @@ async function executeSharedAction(args: {
   let shared: ResolvedSharedTarget | undefined;
   try {
     // 已登记来源先于实例解析：未注册或同 ID 异源时不冷启动服务
-    identity ??= await resolveSharedPackageIdentity({
-      ref: targetRef,
-      customHome: context?.customHome,
-    });
+    if (!identity) {
+      identity = await resolveSharedPackageIdentity({
+        ref: targetRef,
+        customHome: context?.customHome,
+      });
+      const actionId = targetRef.includes("/") ? targetRef.slice(targetRef.lastIndexOf("/") + 1) : targetRef;
+      assertSessionRoleCompatible({ manifest: identity.manifest, actionId, sessionId });
+    }
     shared = args.connection
       ? toResolvedSharedTarget(args.connection)
       : await resolveSharedTargetFromOptions(options, context, sessionId ? "connect" : "ensure", {
           signal: deadline.signal,
           deadline: deadline.deadline,
+          sessionId,
           onNotice: (message) => {
             if (!options.json) {
               writeStderr(message, context);
