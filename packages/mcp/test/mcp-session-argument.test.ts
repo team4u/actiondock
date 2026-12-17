@@ -731,7 +731,7 @@ describe("经 connectActionDock 的真实 HTTP 远端", () => {
     return sessionIds;
   }
 
-  it("接线会话租约的服务：flat 工具合并必填 sessionId，调用把顶层 sessionId 经传输层送到宿主且业务 input 不含该引用", async () => {
+  it("接线会话租约的服务：flat 工具合并必填 sessionId，调用把顶层 sessionId 经传输层送到宿主执行入口", async () => {
     const received: { click?: unknown } = {};
     const host = await createActionDockHost({
       packages: [await createBrowserRuntime(received)],
@@ -762,15 +762,23 @@ describe("经 connectActionDock 的真实 HTTP 远端", () => {
       assert.deepStrictEqual(byName.get("open"), { type: "object" });
       assert.deepStrictEqual(byName.get("parse-html"), CLICK_SCHEMA);
 
-      const clicked = (
-        await request("tools/call", { name: "click", arguments: { selector: "#x", sessionId: "lease-http-1" } })
-      ).result;
-      assert.notStrictEqual(clicked.isError, true);
-      assert.deepStrictEqual(received.click, { selector: "#x" });
+      // 该宿主持久但未装配租约表：会话动作在业务执行前由宿主以 CAPABILITY_UNAVAILABLE 拒绝，
+      // 拒绝原因只能来自收到会话引用的宿主入口，证明适配器拆出的 sessionId 经传输层顶层完整到达；
+      // 真实租约表下的续用由 mcp-session-acceptance.test.ts 覆盖
+      const clicked = parseToolResult(
+        (await request("tools/call", { name: "click", arguments: { selector: "#x", sessionId: "lease-http-1" } })).result
+      );
+      assert.strictEqual(clicked.error.code, "CAPABILITY_UNAVAILABLE");
+      assert.strictEqual(clicked.error.details.reason, "session-leases-unavailable");
+      assert.strictEqual(clicked.error.details.sessionRole, "use");
       assert.deepStrictEqual(sessionIds, ["lease-http-1"]);
+      assert.strictEqual(received.click, undefined, "宿主拒绝在业务之前，动作未执行");
 
-      const closed = (await request("tools/call", { name: "close", arguments: { sessionId: "lease-http-1" } })).result;
-      assert.notStrictEqual(closed.isError, true);
+      const closed = parseToolResult(
+        (await request("tools/call", { name: "close", arguments: { sessionId: "lease-http-1" } })).result
+      );
+      assert.strictEqual(closed.error.code, "CAPABILITY_UNAVAILABLE");
+      assert.strictEqual(closed.error.details.sessionRole, "close");
       assert.deepStrictEqual(sessionIds, ["lease-http-1", "lease-http-1"]);
     } finally {
       await mcp.close();
