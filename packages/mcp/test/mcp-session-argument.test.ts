@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer, type Server } from "node:http";
 import { after, describe, it } from "node:test";
-import type { ActionDockService, RunOptions } from "@actiondock/core";
+import { connectActionDock, type ActionDockService, type RunOptions } from "@actiondock/core";
 import { createPackageRuntime } from "@actiondock/core/package";
-import { createActionDockHost } from "@actiondock/core/server";
-import { defineAction, type ExecutionResult, type JsonSchema } from "@actiondock/sdk";
+import { createActionDockHost, startActionDockServer } from "@actiondock/core/server";
+import { defineAction, type ActionRef, type ExecutionResult, type JsonSchema, type JsonValue } from "@actiondock/sdk";
 import { createActionDockMcpServer } from "../src/adapter";
 import { RESERVED_SESSION_INPUT_FIELD as SESSION_ID_ARGUMENT } from "@actiondock/core/project";
 import {
@@ -673,6 +675,200 @@ describe("gateway 模式会话参数", () => {
     assert.deepStrictEqual(JSON.parse(result.content[0].text), expired);
     assert.strictEqual(calls.length, 1);
     expectDispatch(calls[0], { via: "run", ref: "click", input: { selector: "#x" }, sessionId: "lease-1" });
+  });
+});
+
+describe("经 connectActionDock 的真实 HTTP 远端", () => {
+  const servers: Server[] = [];
+  after(async () => {
+    for (const server of servers) {
+      const closed = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    }
+  });
+
+  /** 第三版清单声明的浏览器包：open 创建会话，click 与 close 续用与释放，parse-html 不参与会话 */
+  async function createBrowserRuntime(received: { click?: unknown }) {
+    return createPackageRuntime({
+      projectConfig: {
+        schemaVersion: 3,
+        id: "browser.pkg",
+        name: "browser",
+        version: "1.1.0",
+        execution: "required",
+        actions: {
+          open: { entry: "", description: "opens a browser session", session: "open" },
+          click: { entry: "", description: "clicks in a session", session: "use", inputSchema: CLICK_SCHEMA },
+          close: { entry: "", description: "closes a session", session: "close" },
+          "parse-html": { entry: "", description: "parses html", execution: "direct", inputSchema: CLICK_SCHEMA },
+        },
+      },
+      actions: {
+        open: defineAction({ run: () => ({ sessionId: "lease-http-1" }) }),
+        click: defineAction({
+          run(input) {
+            received.click = input;
+            return { clicked: input };
+          },
+        }),
+        close: defineAction({ run: () => ({ closed: true }) }),
+        "parse-html": defineAction({ run: () => ({ parsed: true }) }),
+      },
+      inMemory: true,
+    });
+  }
+
+  /** 在宿主执行入口记录执行选项中的会话引用，验证适配器拆出的值经传输层完整到达 */
+  function captureHostSessionIds(host: Awaited<ReturnType<typeof createActionDockHost>>) {
+    const sessionIds: Array<string | undefined> = [];
+    const originalRun = host.runAction.bind(host);
+    host.runAction = async (ref: ActionRef | string, input: JsonValue, options?: RunOptions) => {
+      sessionIds.push(options?.sessionId);
+      return originalRun(ref, input, options);
+    };
+    return sessionIds;
+  }
+
+  it("接线会话租约的服务：flat 工具合并必填 sessionId，调用把顶层 sessionId 经传输层送到宿主且业务 input 不含该引用", async () => {
+    const received: { click?: unknown } = {};
+    const host = await createActionDockHost({
+      packages: [await createBrowserRuntime(received)],
+      autoLoadCurrentProject: false,
+      inMemory: true,
+      persistentHost: true,
+    });
+    const sessionIds = captureHostSessionIds(host);
+    const server = await startActionDockServer({
+      service: host,
+      hostname: "127.0.0.1",
+      port: 0,
+      packageAllowlist: ["*"],
+      sessionLeases: true,
+    });
+    const remote = await connectActionDock(server.url);
+    const mcp = await createActionDockMcpServer({ service: remote, packageAllowlist: ["*"] });
+    try {
+      const { request } = await connectMcpInMemory(mcp, { clientName: "session-test", clientVersion: "1.0" });
+      const byName = new Map(
+        ((await request("tools/list")).result.tools as ListedTool[]).map((tool) => [tool.name, tool.inputSchema])
+      );
+      // 远端摘要携带 session 角色，适配层据此合并保留参数；旧字段缺省的 parse-html 保持原 Schema
+      assert.deepStrictEqual(byName.get("click")!.required, ["selector", "sessionId"]);
+      assert.strictEqual(byName.get("click")!.additionalProperties, false);
+      expectSessionProperty({ name: "click", inputSchema: byName.get("click")! });
+      assert.deepStrictEqual(byName.get("close")!.required, ["sessionId"]);
+      assert.deepStrictEqual(byName.get("open"), { type: "object" });
+      assert.deepStrictEqual(byName.get("parse-html"), CLICK_SCHEMA);
+
+      const clicked = (
+        await request("tools/call", { name: "click", arguments: { selector: "#x", sessionId: "lease-http-1" } })
+      ).result;
+      assert.notStrictEqual(clicked.isError, true);
+      assert.deepStrictEqual(received.click, { selector: "#x" });
+      assert.deepStrictEqual(sessionIds, ["lease-http-1"]);
+
+      const closed = (await request("tools/call", { name: "close", arguments: { sessionId: "lease-http-1" } })).result;
+      assert.notStrictEqual(closed.isError, true);
+      assert.deepStrictEqual(sessionIds, ["lease-http-1", "lease-http-1"]);
+    } finally {
+      await mcp.close();
+      await remote.close();
+      await server.stop();
+      await host.close();
+    }
+  });
+
+  it("未接线会话租约的服务：客户端在派发前以 PROTOCOL_UNSUPPORTED 拒绝并原样透传，宿主未执行且不重发", async () => {
+    const received: { click?: unknown } = {};
+    const host = await createActionDockHost({
+      packages: [await createBrowserRuntime(received)],
+      autoLoadCurrentProject: false,
+      inMemory: true,
+      persistentHost: true,
+    });
+    const sessionIds = captureHostSessionIds(host);
+    const server = await startActionDockServer({ service: host, hostname: "127.0.0.1", port: 0, packageAllowlist: ["*"] });
+    const remote = await connectActionDock(server.url);
+    const mcp = await createActionDockMcpServer({ service: remote, packageAllowlist: ["*"] });
+    try {
+      const { request } = await connectMcpInMemory(mcp, { clientName: "session-test", clientVersion: "1.0" });
+      const result = parseToolResult(
+        (await request("tools/call", { name: "click", arguments: { selector: "#x", sessionId: "lease-http-1" } })).result
+      );
+      assert.strictEqual(result.error.code, "PROTOCOL_UNSUPPORTED");
+      assert.strictEqual(result.error.details.phase, "control");
+      assert.strictEqual(result.error.details.reason, "session_leases_unsupported");
+      assert.strictEqual(received.click, undefined);
+      assert.deepStrictEqual(sessionIds, []);
+    } finally {
+      await mcp.close();
+      await remote.close();
+      await server.stop();
+      await host.close();
+    }
+  });
+
+  it("旧远端摘要不带 session：flat 按普通动作暴露，gateway 的 run_action 拒绝 sessionId 且不发业务请求", async () => {
+    const posts: string[] = [];
+    const server = createServer(async (req, res) => {
+      const path = req.url ?? "";
+      const json = (status: number, payload: unknown) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method === "GET" && path === "/api/v2/info") {
+        return json(200, { protocolVersion: "2.0", packages: [{ id: "browser", name: "browser", version: "1.0.0" }] });
+      }
+      if (req.method === "GET" && path === "/api/v2/actions") {
+        return json(200, [{ id: "click", packageId: "browser", description: "clicks", inputSchema: CLICK_SCHEMA }]);
+      }
+      if (req.method === "GET" && path === "/api/v2/actions/click") {
+        return json(200, { id: "click", packageId: "browser", description: "clicks", inputSchema: CLICK_SCHEMA });
+      }
+      if (req.method === "GET" && path === "/api/v2/playbooks") {
+        return json(200, []);
+      }
+      if (req.method === "POST") {
+        posts.push(path);
+        return json(200, { ok: true, runId: "run-old-1", data: { clicked: true } });
+      }
+      return json(500, { ok: false });
+    });
+    servers.push(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const url = `http://127.0.0.1:${address.port}`;
+
+    const remote = await connectActionDock(url);
+    const flat = await createActionDockMcpServer({ service: remote, packageAllowlist: ["*"] });
+    const gateway = await createActionDockMcpServer({ service: remote, exposure: "gateway", packageAllowlist: ["*"] });
+    try {
+      const flatClient = await connectMcpInMemory(flat, { clientName: "session-test", clientVersion: "1.0" });
+      const tool = ((await flatClient.request("tools/list")).result.tools as ListedTool[]).find((item) => item.name === "click");
+      assert.deepStrictEqual(tool!.inputSchema, CLICK_SCHEMA);
+      assert.deepStrictEqual(
+        (await flatClient.request("tools/call", { name: "click", arguments: { selector: "#x" } })).result.isError,
+        undefined
+      );
+
+      const gatewayClient = await connectMcpInMemory(gateway, { clientName: "session-test", clientVersion: "1.0" });
+      const rejected = parseToolResult(
+        (await gatewayClient.request("tools/call", { name: "run_action", arguments: { action: "click", sessionId: "lease-1" } })).result
+      );
+      assert.strictEqual(rejected.error.code, "INVALID_ARGUMENT");
+      assert.strictEqual(rejected.error.details.reason, "session-argument-not-accepted");
+      assert.strictEqual("sessionRole" in rejected.error.details, false);
+      // 普通动作的一次调用是唯一的业务请求；带会话引用的调用在派发前被拒
+      assert.deepStrictEqual(posts, ["/api/v2/actions/click/run"]);
+    } finally {
+      await flat.close();
+      await gateway.close();
+      await remote.close();
+    }
   });
 });
 
