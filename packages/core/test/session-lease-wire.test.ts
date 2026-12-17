@@ -9,6 +9,7 @@ import type { ActionDockHost } from "../src/host/types";
 import { executeRemoteAction } from "../src/client/actions";
 import { createRemoteExecution, type RemoteServiceCore } from "../src/service/remote-ports";
 import type { ActionDockService } from "../src/service/types";
+import type { SharedExecutionAcceptance, SharedExecutionGate, SharedExecutionRequest } from "../src/server";
 import {
   parseSessionId,
   readSessionLeaseCapability,
@@ -71,6 +72,12 @@ async function stop(server: Server) {
 /** 嵌入非法会话标识的独有标记：任何错误消息与细节都不得出现它 */
 const LEAK = "LEAK-MARKER-7f3a";
 
+/**
+ * 选项形态：与远端端口一致，总是携带 configOverrides 等选项键。
+ * 只含 sessionId 的对象会被旧的位置形态当作业务配置，不作为会话引用发送。
+ */
+const session = (sessionId: unknown, extra: Record<string, unknown> = {}) => ({ configOverrides: undefined, sessionId, ...extra });
+
 const RUN_RESULT = { ok: true, runId: "run-1", data: { ok: true } };
 const START_RESULT = { ok: true, runId: "run-2", status: "running" };
 
@@ -102,13 +109,13 @@ describe("会话引用传输：客户端前置核对能力", () => {
     const { url, seen } = await fakeService({ leases: true });
     const action = encodeURIComponent("pkg.browser/click");
 
-    const sync = await executeRemoteAction(url, "pkg.browser/click", { selector: "#a" }, { sessionId: "lease-abc123" });
+    const sync = await executeRemoteAction(url, "pkg.browser/click", { selector: "#a" }, session("lease-abc123"));
     assert.equal(sync.ok, true);
     assert.deepEqual(seen.map((s) => `${s.method} ${s.path}`), [`GET /health`, `POST /api/v2/actions/${action}/run`]);
     assert.deepEqual(seen[1].body, { input: { selector: "#a" }, sessionId: "lease-abc123" });
 
     seen.length = 0;
-    const async = await executeRemoteAction(url, "pkg.browser/click", {}, { sessionId: "lease-abc123", async: true });
+    const async = await executeRemoteAction(url, "pkg.browser/click", {}, session("lease-abc123", { async: true }));
     assert.equal(async.ok, true);
     assert.equal(seen[0].path, "/health");
     assert.equal((seen[1].body as any).execution.mode, "async");
@@ -117,7 +124,7 @@ describe("会话引用传输：客户端前置核对能力", () => {
 
   it("旧服务：能力缺失时在派发前以 PROTOCOL_UNSUPPORTED 拒绝，业务请求不会发出", async () => {
     const { url, seen } = await fakeService({ leases: false });
-    const result = await executeRemoteAction(url, "pkg.browser/close", {}, { sessionId: "lease-abc123" });
+    const result = await executeRemoteAction(url, "pkg.browser/close", {}, session("lease-abc123"));
     assert.equal(result.ok, false);
     if (result.ok) return;
     assert.equal(result.error.code, "PROTOCOL_UNSUPPORTED");
@@ -132,7 +139,7 @@ describe("会话引用传输：客户端前置核对能力", () => {
       ok: true, status: "healthy", capabilities: { rest: true, mcp: false, sessionLeases: 2 },
     }));
     servers.push(server);
-    const result = await executeRemoteAction(url, "pkg.browser/close", {}, { sessionId: "lease-abc123" });
+    const result = await executeRemoteAction(url, "pkg.browser/close", {}, session("lease-abc123"));
     assert.equal(result.ok, false);
     if (!result.ok) assert.equal(result.error.code, "PROTOCOL_UNSUPPORTED");
   });
@@ -156,7 +163,7 @@ describe("会话引用传输：客户端前置核对能力", () => {
       `tab\t${LEAK}`,
     ];
     for (const value of cases) {
-      const result = await executeRemoteAction(url, "pkg.browser/click", {}, { sessionId: value as string });
+      const result = await executeRemoteAction(url, "pkg.browser/click", {}, session(value));
       assert.equal(result.ok, false, String(value));
       if (result.ok) continue;
       assert.equal(result.error.code, "INVALID_ARGUMENT");
@@ -168,7 +175,7 @@ describe("会话引用传输：客户端前置核对能力", () => {
 
   it("健康检查失败按控制阶段错误拒绝，不派发业务请求", async () => {
     const { url, seen } = await fakeService({ leases: true, healthStatus: 500 });
-    const result = await executeRemoteAction(url, "pkg.browser/close", {}, { sessionId: "lease-abc123" });
+    const result = await executeRemoteAction(url, "pkg.browser/close", {}, session("lease-abc123"));
     assert.equal(result.ok, false);
     if (result.ok) return;
     assert.equal(result.error.code, "NETWORK_ERROR");
@@ -179,13 +186,75 @@ describe("会话引用传输：客户端前置核对能力", () => {
 
   it("仅暴露版本化健康端点的旧代理回退到 /api/v2/health", async () => {
     const { url, seen } = await fakeService({ leases: true, versionedHealthOnly: true });
-    const result = await executeRemoteAction(url, "pkg.browser/click", {}, { sessionId: "lease-abc123" });
+    const result = await executeRemoteAction(url, "pkg.browser/click", {}, session("lease-abc123"));
     assert.equal(result.ok, true);
     assert.deepEqual(seen.map((s) => `${s.method} ${s.path}`), [
       "GET /health",
       "GET /api/v2/health",
       "POST /api/v2/actions/pkg.browser%2Fclick/run",
     ]);
+  });
+
+  it("健康预检不跟随重定向：指向声称支持能力的外部目标也不放行", async () => {
+    const externalSeen: string[] = [];
+    const external = await listen((req, res) => {
+      externalSeen.push(req.url ?? "");
+      json(res, 200, healthy(true));
+    });
+    servers.push(external.server);
+    const { url, seen } = await fakeService({ leases: true });
+    // 把假服务的健康端点改为重定向到外部目标
+    const redirecting = await listen((req, res) => {
+      seen.push({ method: req.method!, path: req.url!, body: undefined });
+      if (req.url === "/health" || req.url === "/api/v2/health") {
+        res.writeHead(307, { Location: `${external.url}${req.url}` }).end();
+        return;
+      }
+      json(res, 200, RUN_RESULT);
+    });
+    servers.push(redirecting.server);
+
+    const result = await executeRemoteAction(redirecting.url, "pkg.browser/click", {}, session("lease-abc123"));
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, "NETWORK_ERROR");
+    assert.equal((result.error.details as any).reason, "capability_check_failed");
+    // 307 不是端点缺失，不回退到版本化端点，也不跟随到外部目标
+    assert.deepEqual(seen.map((s) => `${s.method} ${s.path}`), ["GET /health"]);
+    assert.deepEqual(externalSeen, []);
+    assert.ok(url.length > 0);
+  });
+
+  it("健康预检返回 401 时按未授权拒绝，不派发业务请求", async () => {
+    const seen: SeenRequest[] = [];
+    const { server, url } = await listen((req, res) => {
+      seen.push({ method: req.method!, path: req.url!, body: undefined });
+      json(res, 401, { ok: false });
+    });
+    servers.push(server);
+    const result = await executeRemoteAction(url, "pkg.browser/click", {}, { sessionId: "lease-abc123", token: "t" });
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, "UNAUTHORIZED");
+    assert.equal((result.error.details as any).reason, "capability_check_failed");
+    assert.deepEqual(seen.map((s) => `${s.method} ${s.path}`), ["GET /health"]);
+  });
+
+  it("旧的位置形态配置对象里的同名键仍是业务配置，只有选项形态才把 sessionId 当控制参数", async () => {
+    const { url, seen } = await fakeService({ leases: true });
+    const legacy = await executeRemoteAction(url, "pkg.browser/click", {}, { sessionId: "config-value" });
+    assert.equal(legacy.ok, true);
+    assert.deepEqual(seen.map((s) => `${s.method} ${s.path}`), ["POST /api/v2/actions/pkg.browser%2Fclick/run"]);
+    assert.deepEqual(seen[0].body, { input: {}, config: { sessionId: "config-value" } });
+
+    seen.length = 0;
+    const options = await executeRemoteAction(url, "pkg.browser/click", {}, {
+      configOverrides: { sessionId: "config-value" },
+      sessionId: "lease-abc123",
+    });
+    assert.equal(options.ok, true);
+    assert.equal(seen[0].path, "/health");
+    assert.deepEqual(seen[1].body, { input: {}, config: { sessionId: "config-value" }, sessionId: "lease-abc123" });
   });
 
   it("远端执行端口原样透传 RunOptions.sessionId", async () => {
@@ -210,7 +279,7 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
   let sessionIds: Array<string | undefined>;
   let server: ActionDockServerInstance | undefined;
 
-  async function boot(options: { sessionLeases?: boolean } = {}) {
+  async function boot(options: { sessionLeases?: boolean; sharedExecution?: SharedExecutionGate } = {}) {
     executions = 0;
     sessionIds = [];
     host = await createMemoryHost([
@@ -262,6 +331,36 @@ describe("会话引用受理：服务端只在明确接线后透传", () => {
       const start = await post(url, "/api/v2/actions/pkg.browser/click/start", { input: {}, sessionId: "lease-abc123" });
       assert.equal(start.status, 202);
       assert.deepEqual(sessionIds, ["lease-abc123", "lease-abc123"]);
+    } finally {
+      await shutdown();
+    }
+  });
+
+  it("共享 gate 收到的请求只在实际携带时附带 sessionId，未携带时无该键", async () => {
+    const gateCalls: SharedExecutionRequest[] = [];
+    const gate: SharedExecutionGate = {
+      async accept<T>(request: SharedExecutionRequest, dispatch: (acceptance: SharedExecutionAcceptance) => Promise<T>) {
+        gateCalls.push(request);
+        return dispatch({ generationId: "gen-test", version: request.target.version, manifestDigest: request.target.manifestDigest });
+      },
+    };
+    const sharedUrl = await boot({ sessionLeases: true, sharedExecution: gate });
+    const target = {
+      instanceId: "inst-server",
+      packageId: "pkg.browser",
+      version: "1.0.0",
+      manifestDigest: `sha256-${"a".repeat(64)}`,
+      sourceDigest: `sha256-${"b".repeat(64)}`,
+    };
+    try {
+      const withSession = await post(sharedUrl, "/api/v2/actions/pkg.browser/click/run", { input: {}, sharedTarget: target, sessionId: "lease-abc123" });
+      assert.equal(withSession.status, 200);
+      const plain = await post(sharedUrl, "/api/v2/actions/pkg.browser/click/run", { input: {}, sharedTarget: target });
+      assert.equal(plain.status, 200);
+      assert.equal(gateCalls.length, 2);
+      assert.equal(gateCalls[0].sessionId, "lease-abc123");
+      assert.ok(!("sessionId" in gateCalls[1]));
+      assert.deepEqual(sessionIds, ["lease-abc123", undefined]);
     } finally {
       await shutdown();
     }

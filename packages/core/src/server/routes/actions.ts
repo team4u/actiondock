@@ -363,8 +363,26 @@ async function handleActionExecution(
     return invalid("execution.timeoutMs must be a positive safe integer");
   }
 
+  // 会话引用：服务端只在宿主明确接线租约能力时受理，否则按协议不支持拒绝；
+  // 校验失败只回字段与原因，不回显会话标识；宿主自行按已保存的租约与代次校验，不信任客户端声称的代次
+  let sessionId: string | undefined;
+  if (body.sessionId !== undefined) {
+    try {
+      sessionId = parseSessionId(body.sessionId);
+    } catch (err) {
+      return executionErrorResponse(ctx, err, ACTION_START_FAILED);
+    }
+    if (!options.sessionLeases) {
+      return executionErrorResponse(ctx, new ActionDockError(
+        PROTOCOL_UNSUPPORTED,
+        "This service does not support session leases; upgrade the service or run the action without a session reference",
+        { phase: "control", ...(pkgId ? { packageId: pkgId } : {}) }
+      ), ACTION_START_FAILED);
+    }
+  }
+
   // 共享执行目标：仅在服务装配了完整校验入口、请求来自回环连接且包标识与动作引用一致时受理；
-  // 请求对象不能改变包来源、执行策略或授权。
+  // 请求对象不能改变包来源、执行策略或授权。会话引用只随请求附带，入口仍照常核对实例与来源。
   let sharedRequest: SharedExecutionRequest | undefined;
   if (body.sharedTarget !== undefined) {
     let target;
@@ -391,25 +409,13 @@ async function handleActionExecution(
     if (target.packageId !== pkgId) {
       return invalid(`sharedTarget.packageId '${target.packageId}' does not match the requested action '${actionRef}'`);
     }
-    sharedRequest = { target, packageId: pkgId!, actionId: actId!, signal: req.signal };
-  }
-
-  // 会话引用：服务端只在宿主明确接线租约能力时受理，否则按协议不支持拒绝；
-  // 校验失败只回字段与原因，不回显会话标识；宿主自行按已保存的租约与代次校验，不信任客户端声称的代次
-  let sessionId: string | undefined;
-  if (body.sessionId !== undefined) {
-    try {
-      sessionId = parseSessionId(body.sessionId);
-    } catch (err) {
-      return executionErrorResponse(ctx, err, ACTION_START_FAILED);
-    }
-    if (!options.sessionLeases) {
-      return executionErrorResponse(ctx, new ActionDockError(
-        PROTOCOL_UNSUPPORTED,
-        "This service does not support session leases; upgrade the service or run the action without a session reference",
-        { phase: "control", ...(pkgId ? { packageId: pkgId } : {}) }
-      ), ACTION_START_FAILED);
-    }
+    sharedRequest = {
+      target,
+      packageId: pkgId!,
+      actionId: actId!,
+      signal: req.signal,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    };
   }
 
   const input = "input" in body ? body.input : {};
