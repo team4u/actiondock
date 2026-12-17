@@ -259,7 +259,12 @@ export function createServerRestarter(owner: RestartOwner) {
     } catch (err) {
       pending = undefined;
       if (child && child.exitCode === null && child.signalCode === null) child.kill();
-      await log(`Server restart failed: ${err instanceof Error ? err.message : String(err)}`);
+      // 停机前才发现租约：切换安全取消，未停止任何进程，精确记录原因
+      const cancelledBeforeShutdown = !stopped && err instanceof ActionDockError && err.code === STORAGE_BUSY &&
+        Array.isArray(err.details?.affectedPackages);
+      await log(cancelledBeforeShutdown
+        ? `Server restart cancelled before shutdown: ${err.message}`
+        : `Server restart failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       try {
         await lock?.release();
