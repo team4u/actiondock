@@ -5,7 +5,9 @@ import { ActionDockError, renderExecutionFailure, resolveExecutionHint } from "@
 /**
  * 共享调用与持久宿主要求相关的自愈指引：
  * - 宿主因 `required` 拒绝执行（details 标注 capability: sharedExecution）时给出共享执行入口与子调用修复方式；
- * - 协议不支持、包身份冲突、包版本冲突与目标忙分别给出排查入口，且不覆盖错误自带的更具体 hint；
+ * - 协议不支持、包身份冲突、包版本冲突与目标忙只在共享控制阶段（details.phase = control）补全排查入口，
+ *   且不覆盖错误自带的更具体 hint；同一错误码的旧服务错误保持原有显示；
+ * - SERVICE_CLOSED 只在共享控制阶段（details.phase = control）保留抛出方的结构化提示，旧服务错误维持固定提示；
  * - 指引只引用命令与标识，不拼入令牌等凭据。
  */
 describe("共享调用与持久宿主要求的自愈指引", () => {
@@ -46,39 +48,66 @@ describe("共享调用与持久宿主要求的自愈指引", () => {
     assert.strictEqual(resolveExecutionHint("pkg/open", detailsHint), "From details");
   });
 
-  it("协议不支持、包身份冲突、包版本冲突与目标忙分别给出排查入口且不覆盖自带 hint", () => {
-    const protocol = resolveExecutionHint("pkg/a", { code: "PROTOCOL_UNSUPPORTED" })!;
+  it("共享控制阶段的协议不支持、包身份冲突、包版本冲突与目标忙分别给出排查入口且不覆盖自带 hint", () => {
+    const control = { phase: "control" };
+    const protocol = resolveExecutionHint("pkg/a", { code: "PROTOCOL_UNSUPPORTED", details: { ...control, reason: "capability_missing" } })!;
     assert.ok(protocol.includes("does not support the shared execution protocol"));
     assert.ok(protocol.includes("ad serve status") && protocol.includes("ad profile test <profile>"));
 
-    const identity = resolveExecutionHint("pkg/a", { code: "PACKAGE_ID_CONFLICT" })!;
+    const identity = resolveExecutionHint("pkg/a", { code: "PACKAGE_ID_CONFLICT", details: control })!;
     assert.ok(identity.includes("ad doctor") && identity.includes("ad unlink <path>'") && identity.includes("ad link <path>'"));
 
-    const version = resolveExecutionHint("pkg/a", { code: "ACTION_PACKAGE_VERSION_CONFLICT" })!;
+    const version = resolveExecutionHint("pkg/a", { code: "ACTION_PACKAGE_VERSION_CONFLICT", details: control })!;
     assert.ok(version.includes("Bump the package version") && version.includes("ad serve reload --package <package-id>"));
 
-    const busy = resolveExecutionHint("pkg/a", { code: "STORAGE_BUSY" })!;
+    const busy = resolveExecutionHint("pkg/a", { code: "STORAGE_BUSY", details: control })!;
     assert.ok(busy.includes("ad serve status") && busy.includes("do not replay side-effecting calls"));
 
-    assert.strictEqual(resolveExecutionHint("pkg/a", { code: "STORAGE_BUSY", hint: "Wait for the restart" }), "Wait for the restart");
-    assert.strictEqual(resolveExecutionHint("pkg/a", { code: "PROTOCOL_UNSUPPORTED", details: { hint: "Upgrade first" } }), "Upgrade first");
+    assert.strictEqual(resolveExecutionHint("pkg/a", { code: "STORAGE_BUSY", details: control, hint: "Wait for the restart" }), "Wait for the restart");
+    assert.strictEqual(resolveExecutionHint("pkg/a", { code: "PROTOCOL_UNSUPPORTED", details: { ...control, hint: "Upgrade first" } }), "Upgrade first");
   });
 
-  it("SERVICE_CLOSED 保留抛出方更具体的排空指引", () => {
+  it("同一错误码的旧服务错误保持原有显示：无控制阶段标记时不补全指引，自带 hint 照旧透出", () => {
+    for (const code of ["PROTOCOL_UNSUPPORTED", "PACKAGE_ID_CONFLICT", "ACTION_PACKAGE_VERSION_CONFLICT", "STORAGE_BUSY"]) {
+      assert.strictEqual(resolveExecutionHint("pkg/a", { code }), undefined, code);
+      assert.strictEqual(resolveExecutionHint("pkg/a", { code, details: { phase: "load" } }), undefined, code);
+      assert.strictEqual(resolveExecutionHint("pkg/a", { code, hint: "Legacy hint" }), "Legacy hint", code);
+    }
+  });
+
+  it("SERVICE_CLOSED 只在共享控制阶段保留抛出方的结构化提示，旧服务错误维持固定提示", () => {
+    // 实例已被替换：任务未提交，服务端附带的结构化提示不得被通用提示覆盖
+    const replaced = resolveExecutionHint("pkg/a", {
+      code: "SERVICE_CLOSED",
+      details: { phase: "control", instanceId: "inst-new", requestedInstanceId: "inst-old", packageId: "pkg" },
+      hint: "The task was not submitted. Check 'ad serve ps' and retry against the current instance; do not replay writes blindly.",
+    });
     assert.strictEqual(
-      resolveExecutionHint("pkg/a", { code: "SERVICE_CLOSED", hint: "Check 'ad serve ps'; in-flight requests are not replayed" }),
-      "Check 'ad serve ps'; in-flight requests are not replayed"
+      replaced,
+      "The task was not submitted. Check 'ad serve ps' and retry against the current instance; do not replay writes blindly."
     );
-    assert.ok(resolveExecutionHint("pkg/a", { code: "SERVICE_CLOSED" })!.includes("ad serve status"));
+    // 控制阶段但没有自带提示时回落到通用提示
+    const draining = resolveExecutionHint("pkg/a", {
+      code: "SERVICE_CLOSED",
+      details: { phase: "control", reason: "draining" },
+    })!;
+    assert.ok(draining.includes("ad serve status"));
+    // 旧服务错误（宿主关闭、排空）即便带有 hint 也保持原有固定提示，不改变显示优先级
+    const legacy = resolveExecutionHint("pkg/a", { code: "SERVICE_CLOSED", hint: "Legacy hint" })!;
+    assert.strictEqual(
+      legacy,
+      "Tip: Check the local instance with 'ad serve status' or the remote target with 'ad profile test'."
+    );
   });
 
   it("共享调用指引只引用命令与标识，不拼入令牌", () => {
+    const control = { phase: "control" };
     const hints = [
       resolveExecutionHint("browser/open", sharedRequirement),
-      resolveExecutionHint("pkg/a", { code: "PROTOCOL_UNSUPPORTED" }),
-      resolveExecutionHint("pkg/a", { code: "PACKAGE_ID_CONFLICT" }),
-      resolveExecutionHint("pkg/a", { code: "ACTION_PACKAGE_VERSION_CONFLICT" }),
-      resolveExecutionHint("pkg/a", { code: "STORAGE_BUSY" }),
+      resolveExecutionHint("pkg/a", { code: "PROTOCOL_UNSUPPORTED", details: control }),
+      resolveExecutionHint("pkg/a", { code: "PACKAGE_ID_CONFLICT", details: control }),
+      resolveExecutionHint("pkg/a", { code: "ACTION_PACKAGE_VERSION_CONFLICT", details: control }),
+      resolveExecutionHint("pkg/a", { code: "STORAGE_BUSY", details: control }),
     ];
     for (const hint of hints) {
       assert.ok(hint && hint.startsWith("Tip: "));

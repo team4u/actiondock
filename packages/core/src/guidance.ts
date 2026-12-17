@@ -50,6 +50,18 @@ function requiresSharedExecution(details: unknown): boolean {
 }
 
 /**
+ * 判断错误详情是否属于共享控制阶段（启动、对齐、实例替换、排空）。
+ * 控制阶段的拒绝尚未派发业务请求，抛出方会附带结构化提示（如任务未提交、禁止重放）。
+ */
+function isSharedControlPhase(details: unknown): boolean {
+  return (
+    !!details &&
+    typeof details === "object" &&
+    (details as { phase?: unknown }).phase === "control"
+  );
+}
+
+/**
  * Action 加载失败的上下文信息。
  */
 export interface ActionLoadFailureContext {
@@ -100,8 +112,9 @@ export function describeActionLoadFailure(
  * 根据 Action 执行失败错误解析自愈指引提示文案。
  *
  * 作为 CLI 与独立分发器（StandaloneDispatcher）执行失败时提示解析的单一事实源。
- * 共享调用相关错误码（能力缺失、协议不支持、包身份与版本冲突、目标忙）给出对应的排查入口；
- * 这类指引与错误自带的 hint 二选一时以抛出方为准，提示中不得拼入令牌等凭据。
+ * 共享调用相关错误码（能力缺失、协议不支持、包身份与版本冲突、目标忙）给出对应的排查入口，
+ * 既有错误码只对共享控制阶段（details.phase = control，尚未派发业务请求）的拒绝补全；
+ * 这类指引与错误自带的 hint 二选一时以抛出方为准，旧服务错误的显示保持不变，提示中不得拼入令牌等凭据。
  *
  * @param targetRef 目标 Action 引用标识（如 "greet" 或 "pkg/greet"）
  * @param error 执行失败错误对象
@@ -121,12 +134,13 @@ export function resolveExecutionHint(
     return "Tip: Check active runs with 'ad runs list' and submit when a slot becomes available.";
   }
   if (error.code === SERVICE_CLOSED) {
-    // 共享实例排空等场景由抛出方给出更具体的指引（含不重放说明），错误自带 hint 优先
-    return (
-      error.hint ||
-      (error.details as any)?.hint ||
-      "Tip: Check the local instance with 'ad serve status' or the remote target with 'ad profile test'."
-    );
+    // 共享控制阶段（实例已替换、排空等）任务尚未提交，抛出方的结构化提示（含不重放说明）优先于通用提示；
+    // 旧服务错误保持原有固定提示，不改变其显示优先级
+    const generic = "Tip: Check the local instance with 'ad serve status' or the remote target with 'ad profile test'.";
+    if (isSharedControlPhase(error.details)) {
+      return error.hint || (error.details as any)?.hint || generic;
+    }
+    return generic;
   }
   if (error.code === ACTION_TIMEOUT) {
     return "Tip: Increase timeout via '--timeout <duration>', or run in background via '--async' and track with 'ad runs show <runId>'.";
@@ -179,41 +193,40 @@ export function resolveExecutionHint(
       "Tip: The call was already dispatched before disconnection or timeout, so the remote outcome is unknown. Verify remote state before retrying manually; never auto-retry side-effecting calls."
     );
   }
-  // 共享执行与持久宿主要求：仅当抛出方未自带 hint 时代为补全指引，不覆盖更具体的诊断
+  // 共享执行与持久宿主要求：仅当抛出方未自带 hint 时代为补全指引，不覆盖更具体的诊断；
+  // 既有错误码只对共享控制阶段（尚未派发业务请求）的拒绝补全，旧服务错误保持原有显示
+  const ownHint = error.hint || (error.details as any)?.hint;
   if (error.code === CAPABILITY_UNAVAILABLE && requiresSharedExecution(error.details)) {
     return (
-      error.hint ||
-      (error.details as any)?.hint ||
+      ownHint ||
       `Tip: '${targetRef}' requires a host with shared execution capability. Run it on a shared-capable host with 'ad run ${targetRef} --shared' (register the package with 'ad link <path>' first if it is not registered). If a 'required' dependency is reached from an action running on a single-execution host, declare that calling action as 'required' or bind the dependency to an explicit remote profile; the caller may already have side effects, do not re-run it blindly.`
     );
   }
-  if (error.code === PROTOCOL_UNSUPPORTED) {
-    return (
-      error.hint ||
-      (error.details as any)?.hint ||
-      "Tip: The target service does not support the shared execution protocol. Check its version and capabilities with 'ad serve status' (or 'ad profile test <profile>' for a remote target), upgrade the host CLI and restart the instance, then retry."
-    );
-  }
-  if (error.code === PACKAGE_ID_CONFLICT) {
-    return (
-      error.hint ||
-      (error.details as any)?.hint ||
-      "Tip: A registered package with the same ID resolves to a different source. Run 'ad doctor' to inspect registered sources, remove the stale registration with 'ad unlink <path>', then 'ad link <path>' the intended one."
-    );
-  }
-  if (error.code === ACTION_PACKAGE_VERSION_CONFLICT) {
-    return (
-      error.hint ||
-      (error.details as any)?.hint ||
-      "Tip: The loaded package version differs from the requested one. Bump the package version after changing its sources, then reload the target package with 'ad serve reload --package <package-id>' or restart the target service before retrying."
-    );
-  }
-  if (error.code === STORAGE_BUSY) {
-    return (
-      error.hint ||
-      (error.details as any)?.hint ||
-      "Tip: The target is busy with in-flight work, a version switch, or a pending transaction. Check 'ad serve status' and retry once it settles; do not replay side-effecting calls while the previous result is unknown."
-    );
+  if (isSharedControlPhase(error.details)) {
+    if (error.code === PROTOCOL_UNSUPPORTED) {
+      return (
+        ownHint ||
+        "Tip: The target service does not support the shared execution protocol. Check its version and capabilities with 'ad serve status' (or 'ad profile test <profile>' for a remote target), upgrade the host CLI and restart the instance, then retry."
+      );
+    }
+    if (error.code === PACKAGE_ID_CONFLICT) {
+      return (
+        ownHint ||
+        "Tip: A registered package with the same ID resolves to a different source. Run 'ad doctor' to inspect registered sources, remove the stale registration with 'ad unlink <path>', then 'ad link <path>' the intended one."
+      );
+    }
+    if (error.code === ACTION_PACKAGE_VERSION_CONFLICT) {
+      return (
+        ownHint ||
+        "Tip: The loaded package version differs from the requested one. Bump the package version after changing its sources, then reload the target package with 'ad serve reload --package <package-id>' or restart the target service before retrying."
+      );
+    }
+    if (error.code === STORAGE_BUSY) {
+      return (
+        ownHint ||
+        "Tip: The target is busy with in-flight work, a version switch, or a pending transaction. Check 'ad serve status' and retry once it settles; do not replay side-effecting calls while the previous result is unknown."
+      );
+    }
   }
   if (error.hint && typeof error.hint === "string") {
     return error.hint;
