@@ -21,6 +21,7 @@ import {
   ProcessError,
   SERVICE_CLOSED,
   isConfigEncryptionError,
+  type ErrorCode,
 } from "../errors";
 import { isConfigTemplate } from "../project/config-declarations";
 import { loadProjectConfigAsync } from "../project/loader";
@@ -65,6 +66,12 @@ export interface WorkerGenerationOptions {
   snapshotConfig?: (ctx: ActionContext) => WorkerConfigSnapshot;
   /** Worker 异常崩溃回调（供宿主记录诊断与观测日志） */
   onWorkerCrash?: (info: WorkerCrashInfo) => void;
+  /**
+   * 闲置回收后再次使用前的守卫（可选）：休眠代次收到调用时先经此复核再唤醒线程。
+   * 由宿主在重新加载链内核对真实路径与实际磁盘清单，清单已变化时走换代替换并抛出，
+   * 保证未发布的清单变更绝不落在旧登记身份下。未提供守卫的代次不允许闲置回收。
+   */
+  beforeReactivate?: () => Promise<void>;
 }
 
 /** Worker 异常崩溃诊断信息。 */
@@ -383,6 +390,7 @@ export class WorkerGenerationRunner {
   private readonly defaultDrainGraceMs: number;
   private readonly snapshotConfig?: (ctx: ActionContext) => WorkerConfigSnapshot;
   private readonly onWorkerCrash?: (info: WorkerCrashInfo) => void;
+  private readonly beforeReactivate?: () => Promise<void>;
 
   private worker?: Worker;
   private port?: MessagePort;
@@ -395,6 +403,17 @@ export class WorkerGenerationRunner {
   private consecutiveCrashes = 0;
   private circuitBroken = false;
   private lastCrashReason?: string;
+  /** 最近一次有意释放的线程：其 exit 事件不按崩溃处理 */
+  private lastReleasedWorker?: Worker;
+
+  /** 自上次在途调用与预检归零起的闲置起点；有线程且无在途工作时才有值 */
+  private idleSinceMs?: number;
+  /** 闲置回收进行中：线程正在有意释放，新调用不再投向旧线程 */
+  private hibernating = false;
+  /** 已闲置回收：线程已释放，代次对象与登记身份保留，再次使用前必须经守卫重新激活 */
+  private hibernated = false;
+  private hibernatePromise?: Promise<void>;
+  private wakePromise?: Promise<void>;
 
   private drainPromise?: Promise<void>;
   private resolveDrain?: () => void;
@@ -412,6 +431,7 @@ export class WorkerGenerationRunner {
     this.defaultDrainGraceMs = options.drainGraceMs ?? DEFAULT_WORKER_DRAIN_GRACE_MS;
     this.snapshotConfig = options.snapshotConfig;
     this.onWorkerCrash = options.onWorkerCrash;
+    this.beforeReactivate = options.beforeReactivate;
   }
 
   get activeCallsCount(): number {
@@ -442,10 +462,83 @@ export class WorkerGenerationRunner {
     return this.lastCrashReason;
   }
 
+  /** 闲置起点（毫秒时间戳）；线程存活且无在途调用与预检时才有值，忙碌、排水或休眠期间为 undefined */
+  get idleSince(): number | undefined {
+    return this.idleSinceMs;
+  }
+
+  /** 是否处于闲置状态：线程存活且无在途调用与预检 */
+  get isIdle(): boolean {
+    return this.idleSinceMs !== undefined;
+  }
+
+  /** 是否已被闲置回收（线程已释放，代次对象与登记身份保留） */
+  get isHibernated(): boolean {
+    return this.hibernated;
+  }
+
+  /**
+   * 闲置回收：线程存活且无在途调用与预检时立即释放 Worker 线程，保留代次对象、登记身份与静态目录。
+   * 与新受理互斥：标记后到达的调用不再投向旧线程，而是等待重新激活；已登记的在途调用不会被中断。
+   * 只有提供重新激活守卫的代次才允许回收，保证唤醒前必经宿主的来源与清单复核。
+   * 返回是否处于已回收状态；忙碌、排水、已终止或缺少守卫时返回 false 且不改变任何状态。
+   */
+  async hibernate(): Promise<boolean> {
+    if (this.hibernated) {
+      return true;
+    }
+    if (
+      this.terminated ||
+      this.draining ||
+      this.hibernating ||
+      this.worker === undefined ||
+      this.activeCalls.size > 0 ||
+      this.pendingPreflights.size > 0 ||
+      this.beforeReactivate === undefined
+    ) {
+      return false;
+    }
+    this.hibernating = true;
+    this.idleSinceMs = undefined;
+    this.consecutiveCrashes = 0;
+    this.hibernatePromise = this.releaseWorkerThread()
+      .catch(() => {})
+      .finally(() => {
+        this.hibernating = false;
+        this.hibernated = !this.terminated;
+        this.hibernatePromise = undefined;
+      });
+    await this.hibernatePromise;
+    return this.hibernated;
+  }
+
+  /**
+   * 显式重新激活已回收的代次：调用方已在重新加载链内完成来源与清单复核，
+   * 这里直接唤醒线程并按配置预检；预检失败时重新释放线程回到已回收状态并透传加载错误。
+   * 并发调用合并到同一在途唤醒；已唤醒时为空操作；排水或已终止时拒绝。
+   */
+  async reactivate(options?: { preflight?: boolean }): Promise<void> {
+    await this.wakeInternal(options);
+  }
+
   /**
    * 在隔离 Worker 内预检加载当前代次的全部 Action 入口，验证语法与导出合法性。
+   * 已回收的代次必须先经重新加载链显式重新激活，不允许绕过守卫直接拉起线程。
    */
   async preflight(): Promise<WorkerPreflightResult> {
+    if (this.hibernated || this.hibernating) {
+      return {
+        ok: false,
+        error: {
+          code: SERVICE_CLOSED,
+          message: `Worker generation '${this.generationId}' for package '${this.packageId}' is hibernated; reactivate it through the host reload chain before preflight`,
+        },
+      };
+    }
+    return this.runPreflight();
+  }
+
+  private async runPreflight(): Promise<WorkerPreflightResult> {
     if (this.terminated || this.draining) {
       return {
         ok: false,
@@ -473,6 +566,7 @@ export class WorkerGenerationRunner {
 
     const port = this.ensureWorker();
     const callId = `preflight-${randomUUID()}`;
+    this.markBusy();
 
     return new Promise<WorkerPreflightResult>((resolve) => {
       this.pendingPreflights.set(callId, { callId, resolve });
@@ -485,6 +579,7 @@ export class WorkerGenerationRunner {
 
   /**
    * 在当前代次 Worker 线程中执行指定 Action。
+   * 已回收的代次先经守卫重新激活：守卫由宿主复核来源与清单，清单已变化时抛出而不在旧身份下加载实现。
    */
   async execute(actionId: string, input: unknown, ctx: ActionContext): Promise<unknown> {
     if (this.terminated || this.draining) {
@@ -492,6 +587,15 @@ export class WorkerGenerationRunner {
         SERVICE_CLOSED,
         `Worker generation '${this.generationId}' for package '${this.packageId}' is no longer accepting new calls`
       );
+    }
+    if (this.hibernated || this.hibernating || this.wakePromise) {
+      await this.reactivateImplicitly();
+      if (this.terminated || this.draining) {
+        throw new ActionDockError(
+          SERVICE_CLOSED,
+          `Worker generation '${this.generationId}' for package '${this.packageId}' is no longer accepting new calls`
+        );
+      }
     }
     if (this.circuitBroken) {
       throw new ActionDockError(
@@ -546,6 +650,7 @@ export class WorkerGenerationRunner {
       }
 
       this.activeCalls.set(callId, activeCall);
+      this.markBusy();
 
       postMainSafe(port, {
         type: "execute",
@@ -782,7 +887,8 @@ export class WorkerGenerationRunner {
         this.port = undefined;
       }
 
-      if (this.intentionalTerminate || this.terminated) {
+      // 有意释放（退役或闲置回收）的线程退出不按崩溃处理，即使释放标记已复位
+      if (this.intentionalTerminate || this.terminated || this.lastReleasedWorker === worker) {
         return;
       }
       if (crashHandled) {
@@ -848,6 +954,7 @@ export class WorkerGenerationRunner {
           },
         });
       }
+      this.maybeMarkIdle();
       this.maybeFinishDrain();
       return;
     }
@@ -865,6 +972,7 @@ export class WorkerGenerationRunner {
       } else {
         call.reject(deserializeMainError(msg.error));
       }
+      this.maybeMarkIdle();
       this.maybeFinishDrain();
       return;
     }
@@ -1033,6 +1141,7 @@ export class WorkerGenerationRunner {
         },
       });
     }
+    this.maybeMarkIdle();
   }
 
   private clearDrainTimer(): void {
@@ -1060,10 +1169,22 @@ export class WorkerGenerationRunner {
   private async terminateWorkerNow(): Promise<void> {
     this.terminated = true;
     this.intentionalTerminate = true;
+    this.idleSinceMs = undefined;
+    // 已终止的代次不再保留可唤醒状态，即使此前处于闲置回收
+    this.hibernated = false;
+    await this.releaseWorkerThread();
+  }
+
+  /** 有意释放当前线程（退役或闲置回收共用）：关闭端口、终止线程，退出不按崩溃处理。 */
+  private async releaseWorkerThread(): Promise<void> {
     const worker = this.worker;
     const port = this.port;
     this.worker = undefined;
     this.port = undefined;
+    this.intentionalTerminate = true;
+    if (worker) {
+      this.lastReleasedWorker = worker;
+    }
     if (port) {
       try {
         port.close();
@@ -1074,6 +1195,83 @@ export class WorkerGenerationRunner {
         await worker.terminate();
       } catch {}
     }
+    this.intentionalTerminate = false;
+  }
+
+  /** 登记新调用或预检时清除闲置起点。 */
+  private markBusy(): void {
+    this.idleSinceMs = undefined;
+  }
+
+  /** 在途调用与预检归零后记录闲置起点；无线程、排水或休眠期间不记。 */
+  private maybeMarkIdle(): void {
+    if (this.idleSinceMs !== undefined) return;
+    if (this.terminated || this.draining || this.hibernating || this.hibernated) return;
+    if (!this.worker || this.activeCalls.size > 0 || this.pendingPreflights.size > 0) return;
+    this.idleSinceMs = Date.now();
+  }
+
+  /**
+   * 隐式重新激活：已回收代次收到调用时先经守卫（每个调用方各自复核，宿主负责合并），
+   * 再合并到同一在途唤醒。守卫抛出时保持已回收状态，调用以守卫错误失败。
+   */
+  private async reactivateImplicitly(): Promise<void> {
+    if (!this.wakePromise && this.beforeReactivate) {
+      await this.beforeReactivate();
+    }
+    await this.wakeInternal();
+  }
+
+  /**
+   * 唤醒已回收的代次：等待在途释放完成后拉起新线程并按配置预检；并发唤醒合并到首个发起方的在途任务与预检配置。
+   * 预检失败时重新释放线程回到已回收状态并透传加载错误，下次调用可重试。
+   */
+  private wakeInternal(options?: { preflight?: boolean }): Promise<void> {
+    if (this.terminated || this.draining) {
+      return Promise.reject(
+        new ActionDockError(
+          SERVICE_CLOSED,
+          `Worker generation '${this.generationId}' for package '${this.packageId}' is closed`
+        )
+      );
+    }
+    if (!this.hibernating && !this.hibernated) {
+      return Promise.resolve();
+    }
+    if (this.wakePromise) {
+      return this.wakePromise;
+    }
+    this.wakePromise = (async () => {
+      if (this.hibernatePromise) {
+        await this.hibernatePromise;
+      }
+      if (this.terminated || this.draining) {
+        throw new ActionDockError(
+          SERVICE_CLOSED,
+          `Worker generation '${this.generationId}' for package '${this.packageId}' is closed`
+        );
+      }
+      // 拉起失败时保持已回收状态，下次调用可重试
+      this.ensureWorker();
+      this.hibernated = false;
+      if (options?.preflight === false) {
+        this.maybeMarkIdle();
+        return;
+      }
+      const check = await this.runPreflight();
+      if (!check.ok) {
+        await this.releaseWorkerThread();
+        this.hibernated = true;
+        throw new ActionDockError(
+          check.error.code as ErrorCode,
+          check.error.message,
+          check.error.details
+        );
+      }
+    })().finally(() => {
+      this.wakePromise = undefined;
+    });
+    return this.wakePromise;
   }
 }
 
