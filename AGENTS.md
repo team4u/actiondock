@@ -50,6 +50,7 @@
 - **前台执行与测试卫生**：
   - 长耗时构建与测试一律前台运行，严禁丢进后台后通过 `sleep` 轮询；并行分支迭代优先跑目标包测试，全量 `npm test` 留到集成合入阶段统一跑一次避免并发踩踏。
   - 禁止无理由跳过测试，禁止用长 `sleep` 替代事件或状态等待，禁止保留已删功能的墓碑测试。
+  - 测试文件子进程没有文件级超时：用例拉起的子进程必须在同一个 `after` 钩子里关闭 stdin 并等待退出（共享实例还要等记录中的 PID 真正退出后再删临时目录），优先复用 `packages/cli/test/helpers/serve-harness.ts` 的 `cleanupSharedFixture`、`stopSharedServer`、`terminateChildTree`；遗留句柄导致进程不退出时，`scripts/test-preload.ts` 的退出看门狗会转储活动资源并以非零码结束该文件，而不是无限挂起。
 - **进程清理红线**：清理测试或调试进程时，只终止自己启动且持有 PID 或句柄的子进程（POSIX 使用 `kill(-pid)`，Windows 使用 `taskkill /PID <pid> /T /F`）；**严禁按名称批量误杀或猜测进程号**（禁用 `pkill -f`、`pgrep | xargs kill`、`taskkill /IM`）。
 
 ## 联动同步与文档输出规范

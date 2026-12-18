@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -8,7 +8,6 @@ import { test, type TestContext } from "node:test";
 import { linkPackage } from "@actiondock/core/registry";
 import {
   acquireServerStartupLock,
-  discoverReusableServer,
   listServerRecords,
   LOCAL_SHARED_SERVER_NAME,
   probeSharedServer,
@@ -18,6 +17,7 @@ import {
   SHARED_EXECUTION_CAPABILITY,
   type ServerRegistryRecord,
 } from "@actiondock/core/server";
+import { cleanupSharedFixture, stopSharedServer } from "./helpers/serve-harness";
 
 /**
  * 阶段一合流的交叉验收：在独立 ACTIONDOCK_HOME 下用真实进程并发 `ad run --shared` 与默认 `ad mcp`，
@@ -31,6 +31,7 @@ const SIGINT_EXIT_CODE = 130;
 
 interface CliResult {
   code: number | null;
+  signal: string | null;
   stdout: string;
   stderr: string;
 }
@@ -71,7 +72,7 @@ function spawnCli(args: string[], options: { cwd: string; home: string; env?: Re
   child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
   const exited = new Promise<CliResult>((resolveExit, reject) => {
     child.once("error", reject);
-    child.once("close", (code) => resolveExit({ code, stdout, stderr }));
+    child.once("close", (code, signal) => resolveExit({ code, signal, stdout, stderr }));
   });
   return { child, exited, stdout: () => stdout, stderr: () => stderr };
 }
@@ -89,6 +90,19 @@ function errorEnvelope(result: CliResult): { code: string; message: string; deta
   const envelope = JSON.parse(result.stdout);
   assert.equal(envelope.ok, false, result.stderr || result.stdout);
   return { code: envelope.error.code, message: envelope.error.message, details: envelope.error.details ?? {}, hint: envelope.hint };
+}
+
+/**
+ * Ctrl-C 取消的退出契约：POSIX 上由 CLI 的 SIGINT 处理器以 130 退出；
+ * Windows 不投递信号，kill("SIGINT") 是硬终止（退出码 null，signal 记为 SIGINT），
+ * 只能验证“及时退出且未提交业务请求”。
+ */
+function assertCancelledBySigint(result: CliResult): void {
+  assert.ok(
+    result.code === SIGINT_EXIT_CODE || result.signal === "SIGINT",
+    `expected SIGINT exit, got code=${result.code} signal=${result.signal}; stderr=${result.stderr}`
+  );
+  assert.ok(!result.stdout.includes("runId"), result.stdout);
 }
 
 interface Bridge {
@@ -228,38 +242,13 @@ async function fixture(t: TestContext, prefix: string): Promise<Fixture> {
   writePackage(pkg);
   await linkPackage(pkg, home);
   const children: ChildProcess[] = [];
-  t.after(async () => {
-    for (const child of children) {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-    }
-    await stopShared(home);
-    await rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-  });
+  t.after(() => cleanupSharedFixture(dir, home, children));
   return { dir, home, pkg, track: (child: ChildProcess) => children.push(child) };
 }
 
-/** 只停止本测试拉起的 local-shared：按注册记录的实例与 PID 停机，不按名称扫杀。 */
-async function stopShared(home: string): Promise<void> {
-  const record = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
-  if (!record) return;
-  const live = await discoverReusableServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
-  if (live.alive) {
-    await fetch(`${live.record.url}/_control/stop`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${live.record.token}` },
-      body: "{}",
-      signal: AbortSignal.timeout(5_000),
-    }).catch(() => {});
-  }
-  try {
-    await until(async () => (!await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }) ? true : undefined), 10_000);
-    return;
-  } catch {
-    try {
-      process.kill(record.pid, "SIGTERM");
-    } catch {}
-    await rmSync(join(home, ".actiondock", "servers"), { recursive: true, force: true });
-  }
+/** 停止本测试拉起的 local-shared 并等待其进程退出（见 stopSharedServer）。 */
+function stopShared(home: string): Promise<void> {
+  return stopSharedServer({ customHome: home });
 }
 
 async function healthOf(record: ServerRegistryRecord): Promise<Record<string, any>> {
@@ -371,8 +360,7 @@ test("冷启动持锁的等待者被 Ctrl-C 取消后不提交业务请求，实
 
   holder.child.kill("SIGINT");
   const cancelled = await holder.exited;
-  assert.equal(cancelled.code, SIGINT_EXIT_CODE, cancelled.stderr);
-  assert.ok(!cancelled.stdout.includes("runId"), cancelled.stdout);
+  assertCancelledBySigint(cancelled);
 
   const [keeperResult, init] = await Promise.all([keeper.exited, bridge.initialize(1)]);
   assert.equal(init.error, undefined, init.error?.message);
@@ -415,8 +403,7 @@ test("等待启动锁的调用者被 Ctrl-C 取消后及时退出，不伤锁与
   // 持锁期间被取消的等待者必须已经退出：等锁退避可取消，不残留计时器，也不等待获取超时
   cancelledProc.child.kill("SIGINT");
   const cancelled = await withTimeout(cancelledProc.exited, 8_000, "cancelled lock waiter did not exit while the startup lock was still held");
-  assert.equal(cancelled.code, SIGINT_EXIT_CODE, cancelled.stderr);
-  assert.ok(!cancelled.stdout.includes("runId"), cancelled.stdout);
+  assertCancelledBySigint(cancelled);
   assert.equal(existsSync(lockPath), true, "取消没有破坏其他进程持有的锁");
   assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "取消的等待者没有拉起实例");
 

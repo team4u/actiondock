@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,6 +12,7 @@ import {
   writeServerRecord,
   type ServerRegistryRecord,
 } from "@actiondock/core/server";
+import { cleanupSharedFixture } from "./helpers/serve-harness";
 
 /**
  * 真实进程验证 `ad run --shared` 的冷启动、复用、一次性路径与任务追踪。
@@ -109,30 +110,6 @@ async function until<T>(read: () => Promise<T | undefined> | T | undefined, time
   throw new Error("Timed out waiting for condition");
 }
 
-/** 只停止本测试拉起的 local-shared：按注册记录的实例与 PID 停机，不按名称扫杀。 */
-async function stopShared(home: string): Promise<void> {
-  const record = await readServerRecord("local-shared", { customHome: home });
-  if (!record) return;
-  const live = await discoverReusableServer("local-shared", { customHome: home });
-  if (live.alive) {
-    await fetch(`${live.record.url}/_control/stop`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${live.record.token}` },
-      body: "{}",
-      signal: AbortSignal.timeout(5_000),
-    }).catch(() => {});
-  }
-  try {
-    await until(async () => (!await readServerRecord("local-shared", { customHome: home }) ? true : undefined), 10_000);
-    return;
-  } catch {
-    // 记录仍在：按已知 PID 终止本测试拉起的实例后移除记录
-    try {
-      process.kill(record.pid, "SIGTERM");
-    } catch {}
-    await rmSync(join(home, ".actiondock", "servers"), { recursive: true, force: true });
-  }
-}
 
 async function fixture(
   t: TestContext,
@@ -145,11 +122,9 @@ async function fixture(
   mkdirSync(home, { recursive: true });
   writeSharedPackage(pkg, { id: "demo.shared", extraActions: options.extraActions, execution: options.execution });
   await linkPackage(pkg, home);
-  t.after(async () => {
-    await stopShared(home);
-    await rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-  });
-  return { dir, home, pkg };
+  const children: ChildProcess[] = [];
+  t.after(() => cleanupSharedFixture(dir, home, children));
+  return { dir, home, pkg, track: (child: ChildProcess) => children.push(child) };
 }
 
 function json<T = any>(result: CliResult): T {
@@ -315,24 +290,17 @@ test("清单声明 prefer 的动作在实例缺席时前台执行且不启动，
 });
 
 test("ad mcp 与 ad run --shared 混合冷启动只产生一个实例", { timeout: 90_000 }, async (t) => {
-  const { dir, home } = await fixture(t, "ad-run-shared-mixed-");
+  const { dir, home, track } = await fixture(t, "ad-run-shared-mixed-");
   const mcp = spawn(process.execPath, [CLI_PATH, "mcp"], {
     cwd: dir,
     env: { ...process.env, ACTIONDOCK_HOME: home },
     stdio: ["pipe", "pipe", "pipe"],
   });
+  track(mcp);
   let mcpOut = "";
   let mcpErr = "";
   mcp.stdout.setEncoding("utf8").on("data", (chunk: string) => { mcpOut += chunk; });
   mcp.stderr.setEncoding("utf8").on("data", (chunk: string) => { mcpErr += chunk; });
-  t.after(async () => {
-    mcp.stdin?.end();
-    await new Promise<void>((resolveExit) => {
-      if (mcp.exitCode !== null || mcp.signalCode !== null) return resolveExit();
-      const timer = setTimeout(resolveExit, 3000);
-      mcp.once("exit", () => { clearTimeout(timer); resolveExit(); });
-    });
-  });
   mcp.stdin.write(JSON.stringify({
     jsonrpc: "2.0", id: 1, method: "initialize",
     params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "mixed-test", version: "1.0.0" } },

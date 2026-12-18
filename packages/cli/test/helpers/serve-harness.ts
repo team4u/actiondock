@@ -1,9 +1,16 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { linkPackage } from "@actiondock/core/registry";
+import {
+  discoverReusableServer,
+  LOCAL_SHARED_SERVER_NAME,
+  readServerRecord,
+  removeServerRecord,
+} from "@actiondock/core/server";
 
 export const CLI_PATH = resolve(import.meta.dirname, "../../bin/ad.js");
 const ROOT_NODE_MODULES = resolve(import.meta.dirname, "../../../../node_modules");
@@ -108,6 +115,169 @@ export async function stopChildProcess(proc?: ChildProcess, killAfterMs = 500): 
       finalTimer = setTimeout(finish, 1000);
     }, killAfterMs);
   });
+}
+/** 基于 process.kill(pid, 0) 的存活探测：仅 ESRCH 视为已退出，权限不足等异常保守视为存活。 */
+export function isPidAlive(pid: number | undefined): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code !== "ESRCH";
+  }
+}
+
+/** 有界轮询直到条件成立：超时返回 false，不抛错，由调用方决定后续处置。 */
+export async function waitUntil(read: () => boolean | Promise<boolean>, timeoutMs: number, intervalMs = 50): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (await read()) return true;
+    if (Date.now() >= deadline) return false;
+    await delay(intervalMs);
+  }
+}
+
+/** 有界等待进程退出：超时返回 false，不抛错。 */
+export async function waitForProcessExit(pid: number | undefined, timeoutMs: number): Promise<boolean> {
+  return waitUntil(() => !isPidAlive(pid), timeoutMs);
+}
+
+/**
+ * 等待已知 PID 的进程退出；超时后只按该 PID 终止并再等待，仍存活则如实抛错。
+ * 仅用于本测试已经确认过身份的进程（刚停掉的实例、登记过的子进程）。
+ */
+export async function ensureProcessExited(pid: number, timeoutMs: number): Promise<void> {
+  if (await waitForProcessExit(pid, timeoutMs)) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {}
+  if (!(await waitForProcessExit(pid, 3_000))) {
+    throw new Error(`Process ${pid} did not exit within ${timeoutMs + 3_000}ms`);
+  }
+}
+
+/**
+ * 停止本测试拉起的共享实例并确认其进程真正退出。
+ *
+ * 注册记录移除只代表实例停止服务；Windows 上进程随后的退出仍需时间，期间它继续持有
+ * 从调用方工作目录继承来的 cwd 与数据目录内已打开的文件，此时删除临时目录会报 EPERM/EBUSY。
+ * 等待超时后只按记录中的 PID 终止（仅在已确认该实例存活的情况下），绝不按名称扫杀。
+ */
+export async function stopSharedServer(options: { name?: string; customHome?: string; timeoutMs?: number } = {}): Promise<void> {
+  const name = options.name ?? LOCAL_SHARED_SERVER_NAME;
+  const customHome = options.customHome;
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const record = await readServerRecord(name, { customHome });
+  if (!record) return;
+
+  const live = await discoverReusableServer(name, { customHome });
+  if (live.alive) {
+    await fetch(`${live.record.url}/_control/stop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${live.record.token}` },
+      body: "{}",
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => {});
+
+    await waitUntil(async () => !(await readServerRecord(name, { customHome })), timeoutMs);
+    await ensureProcessExited(record.pid, timeoutMs);
+  }
+  await removeServerRecord(name, { customHome, expectedInstanceId: record.instanceId }).catch(() => {});
+}
+
+/** 按 PID 终止整棵进程树：Windows 的 process.kill 不会传递给孙进程，只能借助 taskkill /T。 */
+function killProcessTree(proc: ChildProcess): void {
+  if (process.platform === "win32") {
+    if (proc.pid) spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
+    return;
+  }
+  try {
+    proc.kill("SIGKILL");
+  } catch {}
+}
+
+function childExitPromise(proc: ChildProcess): Promise<void> {
+  return new Promise((resolveExit) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return resolveExit();
+    proc.once("exit", () => resolveExit());
+    proc.once("error", () => resolveExit());
+  });
+}
+
+/**
+ * 终止本测试拉起的子进程：先关闭 stdin 让 STDIO 桥接器按协议自行退出，
+ * 宽限期内未退出再按 PID 回收进程树，最后有界等待退出。
+ * 未关闭的子进程管道会让测试文件进程永不退出，进而拖死整个测试运行器。
+ */
+export async function terminateChildTree(proc: ChildProcess | undefined, options: { graceMs?: number } = {}): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = childExitPromise(proc);
+  if (proc.stdin && !proc.stdin.destroyed) {
+    try {
+      proc.stdin.end();
+    } catch {}
+  }
+  if (await Promise.race([exited.then(() => true), delay(options.graceMs ?? 3_000).then(() => false)])) return;
+  killProcessTree(proc);
+  await Promise.race([exited, delay(5_000)]);
+}
+
+/** 延后回收队列：进程退出时再试一次 */
+const deferredCleanupDirs = new Set<string>();
+process.on("exit", flushDeferredCleanup);
+
+function flushDeferredCleanup(): void {
+  for (const dir of deferredCleanupDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {}
+  }
+  deferredCleanupDirs.clear();
+}
+
+/**
+ * 递归删除临时目录：Windows 上句柄释放有延迟，退出中的进程、杀毒与索引等过滤驱动都会短暂占用目录或文件。
+ * 调用方已确认相关进程退出后，按 EBUSY/EPERM/ENOTEMPTY 有界重试约 10 秒；仍被占用时输出警告并登记为
+ * 进程退出时再试，不让环境性占用把用例判为失败（与 temp-workspace 的延后回收口径一致，但保留可见告警）。
+ */
+export function removeDirWithRetry(targetDir: string): void {
+  if (!existsSync(targetDir)) return;
+  try {
+    rmSync(targetDir, { recursive: true, force: true, maxRetries: 50, retryDelay: 200 });
+    return;
+  } catch (err: any) {
+    console.warn(`[serve-harness] 目录暂时无法删除（${err?.code ?? err}），已登记为进程退出时重试：${targetDir}`);
+    deferredCleanupDirs.add(targetDir);
+  }
+}
+
+/**
+ * 回收共享实例测试夹具：先回收桥接子进程，再停共享实例并等待其进程退出，最后删除临时目录。
+ * 各步互不阻断，失败聚合抛出。node:test 的 after 钩子在首个失败处中断后续钩子，
+ * 若把桥接器回收放在单独钩子里，一旦目录清理失败就会跳过 stdin 关闭，
+ * 残留的 ad mcp 管道会让测试文件进程永不退出，进而拖死整个测试运行器。
+ */
+export async function cleanupSharedFixture(dir: string, home: string, children: ChildProcess[]): Promise<void> {
+  const errors: unknown[] = [];
+  for (const child of children) {
+    try {
+      await terminateChildTree(child);
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  try {
+    await stopSharedServer({ customHome: home });
+  } catch (err) {
+    errors.push(err);
+  }
+  try {
+    removeDirWithRetry(dir);
+  } catch (err) {
+    errors.push(err);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "fixture cleanup failed");
 }
 
 export async function startServeProcess(options: StartServeOptions): Promise<ServeHandle> {

@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+// 等待子进程响应的预算：Windows 上 supervisor 与 worker 的冷启动（含实时扫描）远慢于 Linux
+const RESPONSE_TIMEOUT_MS = 15_000;
+
 /**
  * 终止 ad mcp 子进程并等待其退出。
  *
@@ -126,11 +129,11 @@ export default defineAction({
   after(() => {
     if (tempDir && existsSync(tempDir)) {
       // Windows 兼容：ad mcp 子进程退出与句柄释放存在竞态，EPERM/EBUSY 需重试
-      rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      rmSync(tempDir, { recursive: true, force: true, maxRetries: 50, retryDelay: 200 });
     }
   });
 
-  it("physically isolates child process stdout and protects MCP JSON-RPC protocol framing", { timeout: 10000 }, async () => {
+  it("physically isolates child process stdout and protects MCP JSON-RPC protocol framing", { timeout: 30000 }, async () => {
     const cliScript = resolve(import.meta.dirname, "../../cli/dist/index.js");
 
     const child = spawn(process.execPath, [cliScript, "mcp", "-d", tempDir], {
@@ -158,56 +161,59 @@ export default defineAction({
       }
     });
 
-    // 1. 初始化 MCP 握手 (initialize)
-    const initReq = {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "test-client", version: "1.0.0" },
-      },
-    };
-    child.stdin.write(JSON.stringify(initReq) + "\n");
+    try {
+      // 1. 初始化 MCP 握手 (initialize)
+      const initReq = {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "test-client", version: "1.0.0" },
+        },
+      };
+      child.stdin.write(JSON.stringify(initReq) + "\n");
 
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timeout waiting for init response")), 5000);
-      const check = setInterval(() => {
-        if (receivedLines.some((l) => l.includes(`"id":1`))) {
-          clearTimeout(timeout);
-          clearInterval(check);
-          resolve();
-        }
-      }, 50);
-    });
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Timeout waiting for init response")), RESPONSE_TIMEOUT_MS);
+        const check = setInterval(() => {
+          if (receivedLines.some((l) => l.includes(`"id":1`))) {
+            clearTimeout(timeout);
+            clearInterval(check);
+            resolve();
+          }
+        }, 50);
+      });
 
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
-    // 2. 执行包含大量 console.log 输出的 noisy.greet 工具
-    const callReq = {
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: {
-        name: "noisy.greet",
-        arguments: { name: "World" },
-      },
-    };
-    child.stdin.write(JSON.stringify(callReq) + "\n");
+      // 2. 执行包含大量 console.log 输出的 noisy.greet 工具
+      const callReq = {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "noisy.greet",
+          arguments: { name: "World" },
+        },
+      };
+      child.stdin.write(JSON.stringify(callReq) + "\n");
 
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timeout waiting for call response")), 5000);
-      const check = setInterval(() => {
-        if (receivedLines.some((l) => l.includes(`"id":2`))) {
-          clearTimeout(timeout);
-          clearInterval(check);
-          resolve();
-        }
-      }, 50);
-    });
-
-    await killMcpChild(child);
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Timeout waiting for call response")), RESPONSE_TIMEOUT_MS);
+        const check = setInterval(() => {
+          if (receivedLines.some((l) => l.includes(`"id":2`))) {
+            clearTimeout(timeout);
+            clearInterval(check);
+            resolve();
+          }
+        }, 50);
+      });
+    } finally {
+      // 等待响应超时等中途失败也必须回收子进程，否则其 stdio 管道会让测试文件进程永不退出
+      await killMcpChild(child);
+    }
 
     assert.ok((receivedLines.length) >= 2);
     for (const line of receivedLines) {
@@ -226,7 +232,7 @@ export default defineAction({
     assert.ok((fullStderr).includes("UNFORMATTED_RAW_STREAM_DATA"));
   });
 
-  it("converts child process sudden exit into structured JSON-RPC error without corrupting transport framing", { timeout: 10000 }, async () => {
+  it("converts child process sudden exit into structured JSON-RPC error without corrupting transport framing", { timeout: 30000 }, async () => {
     const cliScript = resolve(import.meta.dirname, "../../cli/dist/index.js");
 
     const child = spawn(process.execPath, [cliScript, "mcp", "-d", tempDir], {
@@ -249,59 +255,62 @@ export default defineAction({
       }
     });
 
-    // 1. 初始化 MCP 握手
-    child.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 10,
-        method: "initialize",
-        params: {
-          protocolVersion: "2024-11-05",
-          capabilities: {},
-          clientInfo: { name: "crash-test", version: "1.0.0" },
-        },
-      }) + "\n"
-    );
+    try {
+      // 1. 初始化 MCP 握手
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "crash-test", version: "1.0.0" },
+          },
+        }) + "\n"
+      );
 
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timeout waiting for init response")), 5000);
-      const check = setInterval(() => {
-        if (receivedLines.some((l) => l.includes(`"id":10`))) {
-          clearTimeout(timeout);
-          clearInterval(check);
-          resolve();
-        }
-      }, 50);
-    });
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Timeout waiting for init response")), RESPONSE_TIMEOUT_MS);
+        const check = setInterval(() => {
+          if (receivedLines.some((l) => l.includes(`"id":10`))) {
+            clearTimeout(timeout);
+            clearInterval(check);
+            resolve();
+          }
+        }, 50);
+      });
 
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
-    // 2. 调用会故意导致进程退出的 fatal.crash 工具
-    child.stdin.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 20,
-        method: "tools/call",
-        params: {
-          name: "fatal.crash",
-          arguments: {},
-        },
-      }) + "\n"
-    );
+      // 2. 调用会故意导致进程退出的 fatal.crash 工具
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 20,
+          method: "tools/call",
+          params: {
+            name: "fatal.crash",
+            arguments: {},
+          },
+        }) + "\n"
+      );
 
-    // 等待响应返回
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timeout waiting for crash tool response")), 5000);
-      const check = setInterval(() => {
-        if (receivedLines.some((l) => l.includes(`"id":20`))) {
-          clearTimeout(timeout);
-          clearInterval(check);
-          resolve();
-        }
-      }, 50);
-    });
-
-    await killMcpChild(child);
+      // 等待响应返回
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Timeout waiting for crash tool response")), RESPONSE_TIMEOUT_MS);
+        const check = setInterval(() => {
+          if (receivedLines.some((l) => l.includes(`"id":20`))) {
+            clearTimeout(timeout);
+            clearInterval(check);
+            resolve();
+          }
+        }, 50);
+      });
+    } finally {
+      // 等待响应超时等中途失败也必须回收子进程，否则其 stdio 管道会让测试文件进程永不退出
+      await killMcpChild(child);
+    }
 
     // 校验：即使子进程崩溃，监督进程仍返回标准的 JSON-RPC 错误，未破坏通信协议
     const crashRespLine = receivedLines.find((l) => l.includes(`"id":20`));
@@ -318,7 +327,7 @@ export default defineAction({
     }
   });
 
-  it("exits the supervisor process after the MCP client closes stdin instead of hanging forever", { timeout: 15000 }, async () => {
+  it("exits the supervisor process after the MCP client closes stdin instead of hanging forever", { timeout: 30000 }, async () => {
     const cliScript = resolve(import.meta.dirname, "../../cli/dist/index.js");
 
     const child = spawn(process.execPath, [cliScript, "mcp", "-d", tempDir], {
@@ -356,7 +365,7 @@ export default defineAction({
     );
 
     await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timeout waiting for init response")), 5000);
+      const timeout = setTimeout(() => reject(new Error("Timeout waiting for init response")), RESPONSE_TIMEOUT_MS);
       const check = setInterval(() => {
         if (receivedLines.some((l) => l.includes(`"id":30`))) {
           clearTimeout(timeout);
@@ -382,7 +391,7 @@ export default defineAction({
     assert.strictEqual(exitInfo.code, 0);
   });
 
-  it("supports ad mcp --standalone inside a project root without touching local-shared", { timeout: 15000 }, async () => {
+  it("supports ad mcp --standalone inside a project root without touching local-shared", { timeout: 30000 }, async () => {
     const cliScript = resolve(import.meta.dirname, "../../cli/dist/index.js");
     const fakeHome = mkdtempSync(join(tmpdir(), "mcp-stdio-standalone-home-"));
 
@@ -427,7 +436,7 @@ export default defineAction({
       await new Promise<void>((resolveWait, rejectWait) => {
         const timeout = setTimeout(
           () => rejectWait(new Error(`Timeout waiting for init response; stderr=${stderrChunks.join("")}`)),
-          5000
+          RESPONSE_TIMEOUT_MS
         );
         const check = setInterval(() => {
           if (receivedLines.some((l) => l.includes(`"id":40`))) {
@@ -451,7 +460,7 @@ export default defineAction({
       await new Promise<void>((resolveWait, rejectWait) => {
         const timeout = setTimeout(
           () => rejectWait(new Error(`Timeout waiting for call response; stderr=${stderrChunks.join("")}`)),
-          5000
+          RESPONSE_TIMEOUT_MS
         );
         const check = setInterval(() => {
           if (receivedLines.some((l) => l.includes(`"id":41`))) {
