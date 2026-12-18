@@ -34,7 +34,9 @@ jobs:
 
       - name: Run Monorepo Tests
         run: npm test
-        timeout-minutes: 20
+        # 真实耗时 2~4 分钟；测试文件子进程不退出已由 scripts/test-preload.ts 的退出看门狗兜底，
+        # 过长的步骤超时只会把挂死拖成 20 分钟空白日志
+        timeout-minutes: 10
 
   pack-smoke:
     name: Pack Smoke Test (Node 24, ${{ matrix.os }})
