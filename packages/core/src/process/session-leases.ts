@@ -169,6 +169,7 @@ export interface LeaseSummary {
 export interface LeaseFilter {
   tenantId?: string;
   principalId?: string;
+  matchesPrincipal?: (principalId: string) => boolean;
   packageInstanceId?: string;
   generationId?: string;
   viewName?: string;
@@ -1322,6 +1323,7 @@ function matchesFilter(lease: LeaseRecord, filter: LeaseFilter): boolean {
   return (
     (filter.tenantId === undefined || lease.owner.tenantId === filter.tenantId) &&
     (filter.principalId === undefined || lease.owner.principalId === filter.principalId) &&
+    (filter.matchesPrincipal === undefined || filter.matchesPrincipal(lease.owner.principalId)) &&
     (filter.packageInstanceId === undefined ||
       lease.owner.packageInstanceId === filter.packageInstanceId) &&
     (filter.generationId === undefined || lease.owner.generationId === filter.generationId) &&

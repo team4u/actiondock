@@ -23,7 +23,7 @@ import type {
 } from "../project/types";
 import type { EventSink } from "../runtime/events";
 import type { RuntimePlatform, StorageFactory, StorageFactoryOptions } from "../platform/types";
-import type { RunsQueryFilterOptions, RuntimeStorage, StateEntry } from "../storage/types";
+import type { RunsClearOptions, RunsQueryFilterOptions, RunsRetentionPolicy, RuntimeStorage, ScopedRunCleanup, StateEntry } from "../storage/types";
 import type { Clock } from "../storage/clock";
 import type { ConfigValueView, ListRunsOptions, StateScopeOptions } from "../service/types";
 
@@ -386,7 +386,9 @@ export interface PackageRuntime {
   }): Promise<number>;
 
   /** 按保留策略清理过期及超额的终态运行记录（基于时间与数量策略） */
-  cleanExpiredRuns?(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number>;
+  cleanExpiredRuns?(policy?: RunsRetentionPolicy): Promise<number>;
+  clearScopedRuns?(options: RunsClearOptions, scope: ScopedRunCleanup): Promise<number>;
+  cleanExpiredScopedRuns?(policy: RunsRetentionPolicy, scope: ScopedRunCleanup): Promise<number>;
 
   /** 订阅指定运行的事件流 */
   events(

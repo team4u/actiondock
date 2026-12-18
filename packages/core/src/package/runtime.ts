@@ -30,11 +30,12 @@ import {
   validateConfigValue,
 } from "../project/config-declarations";
 import { decodeStateKeyLoose } from "../storage/sqlite";
-import type { RuntimeStorage } from "../storage/types";
+import type { RunsClearOptions, RunsRetentionPolicy, RuntimeStorage, ScopedRunCleanup } from "../storage/types";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import {
   ACTION_NOT_FOUND,
   ActionDockError,
+  ACCESS_DENIED,
   CAPABILITY_UNAVAILABLE,
   INVALID_ARGUMENT,
   INVOCATION_UNSUPPORTED,
@@ -1193,6 +1194,11 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       status: options?.status,
       channel: options?.channel,
       view: options?.view,
+      serviceId: options?.serviceId,
+      tokenId: options?.tokenId,
+      viewId: options?.viewId,
+      includeUnowned: options?.includeUnowned,
+      unownedOnly: options?.unownedOnly,
       since: options?.since,
       until: options?.until,
       rootRunId: options?.rootRunId,
@@ -1221,6 +1227,11 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
         status: options?.status,
         channel: options?.channel,
         view: options?.view,
+        serviceId: options?.serviceId,
+        tokenId: options?.tokenId,
+        viewId: options?.viewId,
+        includeUnowned: options?.includeUnowned,
+        unownedOnly: options?.unownedOnly,
         since: options?.since,
         until: options?.until,
         rootRunId: options?.rootRunId,
@@ -1240,6 +1251,11 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
       status: options?.status,
       channel: options?.channel,
       view: options?.view,
+      serviceId: options?.serviceId,
+      tokenId: options?.tokenId,
+      viewId: options?.viewId,
+      includeUnowned: options?.includeUnowned,
+      unownedOnly: options?.unownedOnly,
       since: options?.since,
       until: options?.until,
       rootRunId: options?.rootRunId,
@@ -1264,7 +1280,23 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     });
   }
 
-  async cleanExpiredRuns(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number> {
+  async clearScopedRuns(options: RunsClearOptions, scope: ScopedRunCleanup): Promise<number> {
+    this.assertOpen();
+    const storage = await this.prepareStorageAsync();
+    if (!storage.clearScopedRuns) throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Storage cannot clear runs by origin");
+    if (scope.isAccessCurrent && !scope.isAccessCurrent()) throw new ActionDockError(ACCESS_DENIED, "Managed run access has changed");
+    return storage.clearScopedRuns(options, scope.filter);
+  }
+
+  async cleanExpiredScopedRuns(policy: RunsRetentionPolicy, scope: ScopedRunCleanup): Promise<number> {
+    this.assertOpen();
+    const storage = await this.prepareStorageAsync();
+    if (!storage.cleanExpiredScopedRuns) throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Storage cannot clean expired runs by origin");
+    if (scope.isAccessCurrent && !scope.isAccessCurrent()) throw new ActionDockError(ACCESS_DENIED, "Managed run access has changed");
+    return storage.cleanExpiredScopedRuns(policy, scope.filter);
+  }
+
+  async cleanExpiredRuns(policy?: RunsRetentionPolicy): Promise<number> {
     this.assertOpen();
     const storage = await this.prepareStorageAsync();
     return storage.cleanExpiredRuns?.(policy) ?? 0;

@@ -24,6 +24,13 @@ export function applyRunFilters<T extends RunRecord>(
   if (query.status) filtered = filtered.filter((r) => r.status === query.status);
   if (query.channel) filtered = filtered.filter((r) => r.origin?.channel === query.channel);
   if (query.view) filtered = filtered.filter((r) => r.origin?.viewName === query.view);
+  if (query.unownedOnly) filtered = filtered.filter((r) => r.origin?.serviceId === undefined);
+  if (query.serviceId !== undefined) {
+    filtered = filtered.filter((r) => r.origin?.serviceId === query.serviceId ||
+      (query.includeUnowned && r.origin?.serviceId === undefined));
+  }
+  if (query.tokenId !== undefined) filtered = filtered.filter((r) => r.origin?.tokenId === query.tokenId);
+  if (query.viewId !== undefined) filtered = filtered.filter((r) => r.origin?.viewId === query.viewId);
   if (query.since) filtered = filtered.filter((r) => r.startedAt >= query.since!);
   if (query.until) filtered = filtered.filter((r) => r.startedAt <= query.until!);
   if (query.rootRunId) filtered = filtered.filter((r) => r.rootRunId === query.rootRunId);
@@ -57,6 +64,11 @@ export async function fetchRunsBatch(
     status: query.status,
     channel: query.channel,
     view: query.view,
+    serviceId: query.serviceId,
+    tokenId: query.tokenId,
+    viewId: query.viewId,
+    includeUnowned: query.includeUnowned,
+    unownedOnly: query.unownedOnly,
     since: query.since,
     until: query.until,
     rootRunId: query.rootRunId,

@@ -6,7 +6,7 @@ import type {
   RunRecord,
 } from "@actiondock/sdk";
 import { parseActionRef } from "../catalog/resolve-action";
-import { ActionDockError, INVALID_ARGUMENT } from "../errors";
+import { ActionDockError, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT } from "../errors";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import type { CancelResult, ExecutionTicket } from "../execution/types";
 import type { RunOptions } from "../invocation/types";
@@ -25,7 +25,7 @@ import type {
 } from "../service/types";
 import { createAbortError } from "../utils/abort-error";
 import type { ActionDockHost, HostEventsPort } from "./types";
-import { bindScopedRunsQuery, pageScopedRuns, type HostRunQueryTarget } from "./run-query";
+import { bindScopedRunsQuery, cleanupScopedRuns, pageScopedRuns, type HostRunQueryTarget } from "./run-query";
 
 /** 包装端口委托方法：统一在调用可被子类覆写的宿主方法前完成就绪闸门。 */
 function withReady<Args extends unknown[], R>(
@@ -82,6 +82,7 @@ async function prepareExecution(
     requestId: opts?.requestId,
     sessionId,
     origin,
+    isAccessCurrent: opts?.isAccessCurrent,
   };
   return [actionRef, (input ?? {}) as JsonValue, cleanOpts];
 }
@@ -139,6 +140,16 @@ export function createRunsPort(
     cancel: ready((runId: string, reason?: string): Promise<CancelResult> => host.cancelRun(runId, reason)),
     clear: ready((opts) => host.clearRuns(opts)),
     cleanExpired: ready((policy?: RunsRetentionPolicy): Promise<number> => host.cleanExpiredRuns(policy)),
+  };
+  port.clearScoped = (options, scope) => {
+    const target = getScopedTarget();
+    if (!target) throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Host cannot clear runs by owner");
+    return cleanupScopedRuns(target, scope, { kind: "clear", options });
+  };
+  port.cleanExpiredScoped = (policy, scope) => {
+    const target = getScopedTarget();
+    if (!target) throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Host cannot clean expired runs by owner");
+    return cleanupScopedRuns(target, scope, { kind: "expired", policy });
   };
   bindScopedRunsQuery(port, async (query, allows) => {
     const target = getScopedTarget();

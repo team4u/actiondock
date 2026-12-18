@@ -1,3 +1,5 @@
+import { ActionDockError, CAPABILITY_UNAVAILABLE } from "../errors";
+import { assertRunOriginFilter, type RunsClearOptions, type RunsRetentionPolicy, type ScopedRunCleanup } from "../storage/types";
 import type { RunRecord } from "@actiondock/sdk";
 import type { CancelResult } from "../execution/types";
 import type { ListRunsOptions, RunsPort } from "../service/types";
@@ -121,6 +123,7 @@ export async function listRuns(
   signal?: AbortSignal
 ): Promise<RunRecord[]> {
   await self.ensureInitialized();
+  assertRunOriginFilter(query);
   const effectiveSignal = signal ?? query?.signal;
   assertNotAborted(effectiveSignal);
   const runtimes = resolveQueryRuntimes(self, query);
@@ -183,6 +186,7 @@ export async function countRuns(
   signal?: AbortSignal
 ): Promise<number> {
   await self.ensureInitialized();
+  assertRunOriginFilter(query);
   const effectiveSignal = signal ?? query?.signal;
   assertNotAborted(effectiveSignal);
   const runtimes = resolveQueryRuntimes(self, query);
@@ -206,6 +210,11 @@ export async function countRuns(
         status: query?.status,
         channel: query?.channel,
         view: query?.view,
+        serviceId: query?.serviceId,
+        tokenId: query?.tokenId,
+        viewId: query?.viewId,
+        includeUnowned: query?.includeUnowned,
+        unownedOnly: query?.unownedOnly,
         since: query?.since,
         until: query?.until,
         rootRunId: query?.rootRunId,
@@ -228,6 +237,7 @@ export async function pageScopedRuns(
   allows: RunScopePredicate
 ): Promise<ScopedRunsPage> {
   await self.ensureInitialized();
+  assertRunOriginFilter(query);
   const { signal, offset = 0, limit = 50 } = query;
   assertNotAborted(signal);
   const runtimes = resolveQueryRuntimes(self, query);
@@ -272,7 +282,7 @@ export async function pageScopedRuns(
         assertNotAborted(signal);
         for (const raw of batch) {
           const run = normalizeRunRecord(runtime, raw);
-          if (!allows(run)) continue;
+          if (!allows(run) || applyRunFilters([run], filters).length === 0) continue;
           if (matched < fetchLimit) runs.push(run);
           matched++;
         }
@@ -285,6 +295,28 @@ export async function pageScopedRuns(
 
   if (query.intent || runtimes.length > 1) runs.sort(compareRunsByStartedAtDesc);
   return { runs: runs.slice(offset, fetchLimit), total };
+}
+
+/** 仅使用支持归属隔离的端口执行受管清理。 */
+export async function cleanupScopedRuns(
+  self: HostRunQueryTarget,
+  scope: ScopedRunCleanup,
+  operation: { kind: "clear"; options: RunsClearOptions & { packageId?: string } }
+    | { kind: "expired"; policy: RunsRetentionPolicy },
+): Promise<number> {
+  await self.ensureInitialized();
+  const targets = resolveQueryRuntimes(self, operation.kind === "clear" ? operation.options : undefined);
+  let total = 0;
+  for (const runtime of targets) {
+    if (operation.kind === "clear" && runtime.clearScopedRuns) {
+      total += await runtime.clearScopedRuns(operation.options, scope);
+    } else if (operation.kind === "expired" && runtime.cleanExpiredScopedRuns) {
+      total += await runtime.cleanExpiredScopedRuns(operation.policy, scope);
+    } else {
+      throw new ActionDockError(CAPABILITY_UNAVAILABLE, "Package runtime cannot clean runs by owner");
+    }
+  }
+  return total;
 }
 
 /** 按条件清空历史运行记录（可选包范围）。 */

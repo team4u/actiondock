@@ -14,6 +14,8 @@ import {
 import { type Clock, SystemClock } from "./clock";
 import { NodeSqliteDriver } from "./sqlite-driver";
 import {
+  type RunCleanupFilter,
+  type RunsClearOptions,
   type ConfigSnapshot,
   type ConfigWriteOptions,
   type IdempotencyCheckResult,
@@ -292,6 +294,14 @@ export class SqliteRuntimeStorage implements RuntimeStorage {
 
   clearRuns(options: { actionId?: string; status?: string; olderThanMs?: number; keep?: number } = {}): number {
     return this.runsStore.clearRuns(options);
+  }
+
+  clearScopedRuns(options: RunsClearOptions, filter: RunCleanupFilter): number {
+    return this.runsStore.clearRuns(options, filter);
+  }
+
+  cleanExpiredScopedRuns(policy: RunsRetentionPolicy, filter: RunCleanupFilter): number {
+    return this.runsStore.cleanExpiredRuns(this.isClosed, policy, filter);
   }
 
   cleanExpiredRuns(policy?: RunsRetentionPolicy): number {

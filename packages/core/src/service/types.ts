@@ -24,7 +24,7 @@ import type { ActionDockHostOptions } from "../host/types";
 import type { LocalPackagePreparer } from "../invocation/types";
 import type { EventSinkSubscribeOptions } from "../runtime/events";
 import type { RuntimePlatform } from "../platform/types";
-import type { StateEntry } from "../storage/types";
+import type { RunOriginFilter, RunsClearOptions, RunsRetentionPolicy, ScopedRunCleanup, StateEntry } from "../storage/types";
 import type { ActionBindings } from "../invocation/bindings";
 import {
   PROTOCOL_UNSUPPORTED,
@@ -67,6 +67,8 @@ export interface RunOptions {
   requestId?: string;
   /** 运行来源追踪快照 */
   origin?: RunOrigin;
+  /** 受信任的入口在入队前核对访问版本，执行中仅用于新的租约操作。 */
+  isAccessCurrent?: () => boolean;
   /**
    * 共享执行目标校验结构。仅由远端连接端口随请求发送给回环共享服务的 REST 入口，
    * 本地宿主执行不消费该字段；普通调用保持原行为。
@@ -142,7 +144,7 @@ export interface StateScopeOptions {
 /**
  * 任务运行记录列表查询选项。
  */
-export interface ListRunsOptions {
+export interface ListRunsOptions extends RunOriginFilter {
   /** 目标包唯一标识 */
   packageId?: string;
   /** Action 动作唯一标识 */
@@ -275,7 +277,10 @@ export interface RunsPort {
     keep?: number;
   }): Promise<number>;
   /** 按保留策略清理过期及超额的终态运行记录（基于时间与数量策略） */
-  cleanExpired?(policy?: import("../storage/types").RunsRetentionPolicy): Promise<number>;
+  cleanExpired?(policy?: RunsRetentionPolicy): Promise<number>;
+  /** 网络服务清理必须通过能在存储层核对归属的端口。 */
+  clearScoped?(options: RunsClearOptions & { packageId?: string }, scope: ScopedRunCleanup): Promise<number>;
+  cleanExpiredScoped?(policy: RunsRetentionPolicy, scope: ScopedRunCleanup): Promise<number>;
 }
 
 /**
