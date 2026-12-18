@@ -112,7 +112,7 @@ describe("浏览器敏感配置输入底层服务与启动器测试", () => {
   });
 
   describe("HTTP Helper 回环服务与生命周期测试", () => {
-    it("GET 请求正常返回静态 HTML 与严格安全防护响应头 (包含 Nonce CSP)", async (t) => {
+    it("静态入口不包含录入上下文，持有票据的页面可读取上下文", async (t) => {
       const ready = createDeferred<string>();
       const controller = new AbortController();
       t.after(() => controller.abort());
@@ -138,17 +138,21 @@ describe("浏览器敏感配置输入底层服务与启动器测试", () => {
       assert.ok(String(res.headers["content-type"]).includes("text/html"));
       const csp = String(res.headers["content-security-policy"]);
       assert.ok(csp.includes("default-src 'none'"));
-      assert.ok(csp.includes("nonce-"));
+      assert.ok(csp.includes("script-src 'self'"));
       assert.ok(!csp.includes("unsafe-inline"));
       assert.ok(String(res.headers["cache-control"]).includes("no-store"));
       assert.strictEqual(res.headers["x-frame-options"], "DENY");
       assert.strictEqual(res.headers["x-content-type-options"], "nosniff");
       assert.strictEqual(res.headers["referrer-policy"], "no-referrer");
 
-      assert.ok(res.text.includes("保存范围："));
-      assert.ok(res.text.includes("&lt;test-pkg&gt;&amp;id"));
-      assert.ok(res.text.includes("GITHUB_&lt;TOKEN&gt;"));
-      assert.ok(!res.text.includes("<test-pkg>&id"));
+      assert.ok(res.text.includes('type="module"'));
+      assert.ok(!res.text.includes("GITHUB_"));
+      const deniedContext = await makeRawHttpRequest(port, "/context", { Host: host });
+      assert.strictEqual(deniedContext.status, 403);
+      const allowedContext = await makeRawHttpRequest(port, "/context", { Host: host, Authorization: `Bearer ${ticket}` });
+      assert.strictEqual(allowedContext.status, 200);
+      assert.deepEqual(JSON.parse(allowedContext.text), { targetLabel: "<test-pkg>&id", key: "GITHUB_<TOKEN>" });
+      assert.strictEqual((await makeRawHttpRequest(port, "/console.html", { Host: host })).status, 404);
 
       // 正常取消退出
       await makeRawHttpRequest(

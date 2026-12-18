@@ -8,6 +8,8 @@
 
 ### 新增
 
+- `ad serve` 内置 Web 控制台，`ad console` 可按需打开本机共享实例。`ad serve --managed <name>` 支持角色、独立 Token、批量授权、接入配置复制及操作审计。`ad config set --browser` 共用前端样式和构建，继续由当前 CLI 进程处理录入。
+
 - `@actiondock/sdk` 新增公开导出 `decodeStateKeyLoose(fullKey, onAmbiguous?)`：宽松解析复合状态键。解码失败（多冒号歧义）时不抛错，回退为整串裸键处理；可选 `onAmbiguous` 回调供调用方注入告警通道。属于向后兼容的新增，包运行时、独立命令与 CLI 状态命令的「失败按裸键处理」回退已统一收敛至该函数。
 
 ### 破坏性变更

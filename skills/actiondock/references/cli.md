@@ -442,6 +442,10 @@ ActionDock 将外部 Streamable HTTP 与本机 STDIO MCP 服务纳管为一等�
 
 ### 远程微服务与协议适配 (`ad serve`, `ad mcp`, `ad profile`)
 
+- `ad serve --managed <name>` 启用持久化角色与令牌管理。管理员可在 `/console/` 创建视图，批量签发与停用个人令牌，并查看操作日志。受管模式使用 `-d` 选择服务目录，禁止混用静态视图、根令牌和启动授权参数。使用方以服务根地址创建 Profile，角色调整后无需修改连接地址。
+- `ad console [name]` 打开服务控制台，缺省按需连接或启动 `local-shared`。`ad console --server <url>` 打开显式地址的控制台。`--no-console` 和 `--mcp-only` 关闭控制台与管理接口。回环以外的管理访问需 `--console-remote`、原生 HTTPS、`--public-url` 及独立的 `ACTIONDOCK_CONSOLE_TOKEN`。普通业务令牌无法登录控制台。
+- 分发前在 `ad serve` 设置 `--public-url <url>`，由控制台生成 Profile 与 MCP 接入配置。将凭据通过可信渠道单独交付，并在目标环境设置对应变量，再运行 `ad profile test <name>` 和 `ad list -p <name>`。断链后先读取业务状态确认修改结果，避免自动重复签发或重置。
+
 - 启动 HTTP/HTTPS 微服务 (`ad serve`)：
   ```bash
   ad serve [-p, --port <port>] [-H, --host <host>] [-t, --token <token>] [-P, --package <package-id>] [-A, --action <action-ref>] [--views-file <path>] [--https] [--tls-cert <path>] [--tls-key <path>] [--tls-ca <path>] [--tls-passphrase <passphrase>] [--allow-insecure-no-auth] [--cors-origin <origin>] [--max-body <size>] [--no-mcp] [--mcp-only] [--reload dev|version|off] [--shared] [--exposure flat|gateway] [--auto-idle <duration>] [--shutdown-grace <duration>] [--max-execution-time <duration>] [--max-concurrent-runs <count>] [--max-concurrent-runs-per-package <count>] [--access-log] [-d, --dir <path>] [--data-dir <path>]

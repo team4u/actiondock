@@ -24,6 +24,23 @@ ad serve --host 0.0.0.0 --port 5177 --token "sk-actiondock-secret" -P '*'
 ad serve --port 5177 --token "sk-actiondock-secret" -P '*'
 ```
 
+### 内置管理控制台
+
+`ad serve` 在同一端口提供 `/console/`。声明式服务和本机共享服务提供只读的管理视图，受管服务提供角色和凭据写入。本机运行 `ad console --server http://127.0.0.1:5177` 打开当前服务并登录。`ad console` 打开或按需启动本机共享服务。已登记的受管服务也可通过 `ad console <name>` 打开。控制台默认只接受回环连接。`--no-console` 和 `--mcp-only` 会关闭页面及其管理接口。
+
+```bash
+ad serve --managed team --public-url http://127.0.0.1:5177
+ad console team
+```
+
+在「角色与视图」配置一次权限，再在「Token 管理」粘贴名单批量签发。每人使用一枚独立令牌，客户端通过服务根地址接入。角色变更无需更新 Profile，旧会话可能需要重新建立。整包授权会覆盖今后新增动作。控制台可再次获取令牌并提供 Profile、MCP 和智能体接入配置，提示词默认引用凭据环境变量。通过可信渠道交付令牌后，在使用方环境中设置对应变量。
+
+- **部署**采用 `--managed <name>` 和独立管理库。服务重启后保留角色、凭据和审计。受管授权来自管理库。请移除 `server.views`、`--views-file`、`--views`、`-P`、`-A`、`--management`、`--token` 和 `ACTIONDOCK_TOKEN` 等静态授权来源，使用 `-d` 选择服务装载的目录。管理库默认位于 `~/.actiondock/services/<name>/management.db`，指定 `--data-dir` 时使用该目录下的 `management.db`。迁移时在控制台预览并导入具名视图的授权，默认视图跳过，凭据须按使用者重新签发。
+- **远程管理**需设定独立的 `ACTIONDOCK_CONSOLE_TOKEN`，使用 `--https`（或显式 TLS 证书）、`--console-remote` 和准确的 HTTPS `--public-url`。管理接口校验本机来源或该 HTTPS 来源。业务令牌与配置、状态管理权限均无法签发凭据。
+- **审计**记录角色与令牌变更、凭据发放和查看。调用记录复用原有运行历史，受管客户端仅能访问该服务下自己凭据产生且当前角色允许的运行。管理员可以查看该服务的运行元数据。本机控制台可以额外显示缺少服务归属的历史记录。受管凭据停用、过期或重置后，后续请求拒绝访问。
+- **备份与回退**应在停机时备份管理库，并单独备份对应密钥。使用外部密钥时应保存 `ACTIONDOCK_ENCRYPTION_KEY` 的原值。旧版服务只读取声明式配置，受管令牌无法用于旧版。回退时可恢复备份的声明式授权和凭据，原管理库留待恢复受管服务。
+- **本机敏感配置**继续使用 `ad config set <key> --browser`。该命令通过进程内临时回环页面接收写入，无需预先启动任何 `ad serve`。
+
 ### 本机共享聚合服务、热换代与运维控制
 
 ActionDock 区分「默认隔离的公网或临时服务」与「本机共享聚合服务 `local-shared`」：

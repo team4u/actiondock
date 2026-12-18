@@ -222,6 +222,13 @@ const COMMAND_DECLARATIONS: CommandDeclaration[] = [
     registerFn: "registerProfileCommands",
   },
   {
+    name: "console",
+    spec: "console [name]",
+    description: "Open an ActionDock management console",
+    loader: "./console",
+    registerFn: "registerConsoleCommand",
+  },
+  {
     name: "serve",
     spec: "serve",
     description: "Start the ActionDock lightweight HTTP Runner server for remote execution",

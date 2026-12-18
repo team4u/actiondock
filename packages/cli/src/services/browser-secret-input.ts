@@ -2,11 +2,11 @@ import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { CONFIG_VALUE_INVALID } from "@actiondock/core";
+import { CAPABILITY_UNAVAILABLE, CONFIG_VALUE_INVALID } from "@actiondock/core";
 import { ExecutionError, SigintError } from "../errors";
 import { writeStderr } from "../renderer";
 import type { CliContext } from "../types";
-import { renderBrowserSecretPage } from "./browser-secret-page";
+import { readWebAsset, WEB_SECURITY_HEADERS } from "./web-assets";
 
 export interface PromptBrowserSecretOptions {
   targetLabel: string;
@@ -37,8 +37,8 @@ export function launchSystemBrowser(
         command = "open";
         args = [url];
       } else if (process.platform === "win32") {
-        command = "cmd.exe";
-        args = ["/c", "start", '""', url];
+        command = "rundll32.exe";
+        args = ["url.dll,FileProtocolHandler", url];
       } else {
         command = "xdg-open";
         args = [url];
@@ -125,9 +125,9 @@ function finalizeResponse(
 interface SecretInputSession {
   state: "WAITING" | "SAVING" | "DONE" | "FAILED" | "CANCELLED" | "TIMED_OUT";
   ticket: string;
-  nonce: string;
   targetLabel: string;
   key: string;
+  page: Buffer;
   deadline: number;
   timeoutMessage: string;
   signal?: AbortSignal;
@@ -414,17 +414,12 @@ async function handleSecretInputRequest(
   const port = address.port;
   const exactHost = `127.0.0.1:${port}`;
   const exactOrigin = `http://127.0.0.1:${port}`;
-  const { nonce, targetLabel, key, ticket } = session;
-
-  const securityHeaders: Record<string, string> = {
-    "Cache-Control": "no-store, no-cache, must-revalidate",
-    Pragma: "no-cache",
-    Expires: "0",
-    "Content-Security-Policy":
-      `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
-    "X-Frame-Options": "DENY",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+  const { targetLabel, key, ticket } = session;
+  const securityHeaders = WEB_SECURITY_HEADERS;
+  const matchesTicket = (value: string): boolean => {
+    const bytes = Buffer.from(value);
+    const expected = Buffer.from(ticket);
+    return bytes.length === expected.length && crypto.timingSafeEqual(bytes, expected);
   };
 
   // 仅允许回环地址 127.0.0.1 该端口的精确 Host
@@ -436,14 +431,37 @@ async function handleSecretInputRequest(
 
   const urlPath = req.url?.split("?")[0] || "";
 
-  if (req.method === "GET" && (urlPath === "/" || urlPath === "")) {
-    const html = renderBrowserSecretPage({ targetLabel, key, nonce });
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
-      ...securityHeaders,
-    });
-    res.end(html);
+  if (req.method === "GET" && urlPath === "/context") {
+    const authorization = req.headers.authorization;
+    if (!authorization?.startsWith("Bearer ") || !matchesTicket(authorization.slice(7)) ||
+        (req.headers.origin !== undefined && req.headers.origin !== exactOrigin)) {
+      res.writeHead(403, { "Content-Type": "text/plain", ...securityHeaders });
+      res.end("Forbidden");
+      return;
+    }
+    if (session.state !== "WAITING" || Date.now() >= session.deadline) {
+      res.writeHead(410, { "Content-Type": "text/plain", ...securityHeaders });
+      res.end("Input session is no longer active");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json", ...securityHeaders });
+    res.end(JSON.stringify({ targetLabel, key }));
     return;
+  }
+
+  if (req.method === "GET" && (urlPath === "/" || urlPath === "")) {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...securityHeaders });
+    res.end(session.page);
+    return;
+  }
+
+  if (req.method === "GET") {
+    const asset = await readWebAsset("secret", urlPath);
+    if (asset) {
+      res.writeHead(200, { "Content-Type": asset.contentType, ...securityHeaders });
+      res.end(asset.content);
+      return;
+    }
   }
 
   if (req.method === "POST" && (urlPath === "/submit" || urlPath === "/cancel")) {
@@ -482,7 +500,7 @@ async function handleSecretInputRequest(
         res.end(JSON.stringify({ error: "Invalid payload shape for cancel" }));
         return;
       }
-      if (body.ticket !== ticket) {
+      if (!matchesTicket(body.ticket)) {
         res.writeHead(403, { "Content-Type": "application/json", ...securityHeaders });
         res.end(JSON.stringify({ error: "Invalid security ticket" }));
         return;
@@ -509,7 +527,7 @@ async function handleSecretInputRequest(
       return;
     }
 
-    if (body.ticket !== ticket) {
+    if (!matchesTicket(body.ticket)) {
       res.writeHead(403, { "Content-Type": "application/json", ...securityHeaders });
       res.end(JSON.stringify({ error: "Invalid security ticket" }));
       return;
@@ -577,8 +595,13 @@ export async function promptBrowserSecret(options: PromptBrowserSecretOptions): 
     throw new SigintError("Operation cancelled by user");
   }
 
+  const entry = await readWebAsset("secret", "/").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    throw new ExecutionError("Browser input assets are unavailable. Rebuild or reinstall ActionDock.", undefined, CAPABILITY_UNAVAILABLE);
+  });
+  if (signal?.aborted) throw new SigintError("Operation cancelled by user");
+  if (!entry) throw new ExecutionError("Browser input entry is unavailable", undefined, CAPABILITY_UNAVAILABLE);
   const ticket = crypto.randomBytes(32).toString("hex");
-  const nonce = crypto.randomBytes(16).toString("base64");
   const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
   const timeoutMessage = "Browser secret input timed out after 5 minutes.";
 
@@ -586,9 +609,9 @@ export async function promptBrowserSecret(options: PromptBrowserSecretOptions): 
     const session: SecretInputSession = {
       state: "WAITING",
       ticket,
-      nonce,
       targetLabel,
       key,
+      page: entry.content,
       deadline: Date.now() + timeoutMs,
       timeoutMessage,
       signal,

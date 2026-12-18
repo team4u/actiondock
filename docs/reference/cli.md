@@ -555,6 +555,19 @@ ActionDock 通过声明式配置 `~/.actiondock/upstreams.json`（兼容 `mcpSer
 
 ---
 
+### 内置控制台
+
+| 命令或参数 | 用途 |
+| --- | --- |
+| `ad console [name]` | 打开指定服务的管理控制台，省略名称时按需启动或复用 `local-shared` |
+| `ad console --server <url>` | 使用服务地址打开 `/console/`，本机实例通过短期票据登录 |
+| `ad serve --managed <name>` | 启动受管服务，角色和令牌以服务管理库为准 |
+| `ad serve --no-console` | 关闭控制台页面与管理接口 |
+| `ad serve --console-remote --https --public-url <url>` | 用独立 `ACTIONDOCK_CONSOLE_TOKEN` 开启指定 HTTPS 来源的管理员访问 |
+| `ad serve --public-url <url>` | 指定生成 Profile 或 MCP 接入配置时使用的客户端地址 |
+
+部署和授权操作参见 [内置管理控制台](../consumer/http-service.md#内置管理控制台)。
+
 ## 标准机器输出格式
 
 使用 `--json` 选项执行 Action 或发生错误时，标准输出提供一致的信封包装：

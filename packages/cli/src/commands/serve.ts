@@ -7,9 +7,11 @@ import {
   createNodePlatform,
   findProjectRoot,
   loadProjectConfig,
+  openManagedAccess,
   parseDuration,
   startActionDockServer,
   type RunOrigin,
+  type ManagedAccessChange,
   type LocalPackagePreparer,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
@@ -62,6 +64,10 @@ import { ArgumentError, ExecutionError, packageNotFoundError } from "../errors";
 import { writeStderr, writeStdout } from "../renderer";
 import type { CliContext } from "../types";
 import { createServerRestarter, takeRestartHandoff } from "../services/server-restart";
+import { createConsoleAuth, type ConsoleAuth } from "../services/console-auth";
+import { createConsoleWeb } from "../services/console-web";
+import { createManagedProtocol } from "../services/managed-protocol";
+import { assertManagedServeOptions, createManagedAccessResolver, resolveConsoleDeployment } from "../services/serve-console";
 import { CLI_VERSION } from "./index";
 import {
   ensureSelfSignedCertificate,
@@ -538,6 +544,7 @@ function printServeReadyBanner(args: {
   reloadMode: ReloadMode;
   exposure: McpExposureMode;
   isShared: boolean;
+  managedName?: string;
   serverName?: string;
   context?: CliContext;
 }): void {
@@ -564,6 +571,7 @@ function printServeReadyBanner(args: {
     reloadMode,
     exposure,
     isShared,
+    managedName,
     serverName,
     context,
   } = args;
@@ -586,6 +594,8 @@ function printServeReadyBanner(args: {
   );
   if (isShared) {
     writeStdout(`  * Mode:            Shared Local Aggregator (${serverName || LOCAL_SHARED_SERVER_NAME}, reusable=true)`, context);
+  } else if (managedName) {
+    writeStdout(`  * Mode:            Managed (${managedName}${mcpOnly ? ", MCP only" : ""})`, context);
   } else if (mcpOnly) {
     writeStdout(`  * Mode:            MCP Only (/api/v2/* REST disabled)`, context);
   }
@@ -612,7 +622,9 @@ function printServeReadyBanner(args: {
   for (const [name, count] of catalog.allowed) {
     writeStdout(`  * Allowed Actions: ${name} (${count})`, context);
   }
-  if (catalog.allowed[0]?.[1] === 0) {
+  if (managedName) {
+    writeStdout("  * Access:          Manage roles and tokens in the console.", context);
+  } else if (catalog.allowed[0]?.[1] === 0) {
     writeStderr("The default view allows zero actions. Select an authorized named view, or set --action <packageId/actionId> or --package <packageId> for the default view.", context);
   } else if (!mcpOnly) {
     const connectionHint = token || tls
@@ -704,6 +716,10 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     )
     .option("--views-file <path>", "Path to JSON file configuring virtual projection views")
     .option("--views <json>", "JSON string configuring virtual projection views")
+    .option("--managed <name>", "Use persistent role and token management for a named service")
+    .option("--no-console", "Disable the built-in console and its management API")
+    .option("--console-remote", "Allow administrator sign-in at the configured HTTPS origin")
+    .option("--public-url <url>", "Client-facing ActionDock address used for connection setup")
     .option("--reload <mode>", "Hot reload mode: dev, version, or off (default: version when --shared, else off)")
     .option("--shared", "Run as local reusable shared aggregator server (127.0.0.1, ephemeral port, high-entropy token, reusable=true)")
     .option("--name <name>", "Server registry instance name (default: local-shared when --shared)")
@@ -719,11 +735,15 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
     .action(async (rawOptions: any, cmd: any) => {
       const options = getEffectiveOptions(rawOptions, cmd);
       const isShared = Boolean(options.shared);
+      const managedName = options.managed === undefined ? undefined : assertValidServerName(String(options.managed));
       const serverName = options.name
         ? assertValidServerName(String(options.name).trim())
         : isShared
           ? LOCAL_SHARED_SERVER_NAME
-          : undefined;
+          : managedName;
+      if (managedName && serverName !== managedName) {
+        throw new ArgumentError("--name must match the managed service name");
+      }
 
       const host = resolveServerHost(options.host);
       if (isShared && !isLoopbackHost(host)) {
@@ -744,9 +764,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         : defaultPort);
 
       const resolvedToken = resolveServerToken(options.token);
-      const token = isShared && !resolvedToken
-        ? randomBytes(32).toString("hex")
-        : resolvedToken;
+      const token = managedName || (isShared && !resolvedToken) ? randomBytes(32).toString("hex") : resolvedToken;
 
       const allowInsecureNoAuth = Boolean(options.allowInsecureNoAuth);
       const allowQueryToken = isShared ? false : Boolean(options.allowQueryToken);
@@ -802,11 +820,16 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       };
 
       const tls = await resolveServeTls(options, host);
+      const consoleDeployment = resolveConsoleDeployment(options, Boolean(tls));
+      if (managedName && !isLoopbackHost(host) && !tls) {
+        throw new ArgumentError("Managed services require HTTPS when binding to a non-loopback address");
+      }
       const maxBodyBytes = resolveMaxBodyBytes(options.maxBody);
 
       const { explicitDirs, projectRoot, projectConfig, projectName } =
         await resolveServeDirectoriesAndProject(options, isShared, context);
-      const viewsConfig = resolveServeViews(options, projectConfig);
+      assertManagedServeOptions(options, projectConfig?.server?.views);
+      const viewsConfig = managedName ? undefined : resolveServeViews(options, projectConfig);
       const allowlists = resolveServeAllowlists(
         options,
         projectRoot,
@@ -857,21 +880,36 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
       let hostInstance: ActionDockHost | undefined;
       let reloader: PackagesReloader | undefined;
       let dualEra: ReturnType<typeof createDualEraMcpHttpHandler> | undefined;
+      let managedProtocol: ReturnType<typeof createManagedProtocol> | undefined;
+      let managedAccess: Awaited<ReturnType<typeof openManagedAccess>> | undefined;
+      let managedResolver: ReturnType<typeof createManagedAccessResolver> | undefined;
+      let consoleAuth: ConsoleAuth | undefined;
       let serverInstance: ActionDockServerInstance | undefined;
       let lastReloadAt: string | undefined;
       let versionCheckError: string | undefined;
 
       const notifyCatalogChange = (event: CatalogChangeFlags): void => {
         if (event.tools || event.resources || event.prompts) lastReloadAt = new Date().toISOString();
-        if (event.tools) dualEra?.notify.toolsChanged();
-        if (event.resources) dualEra?.notify.resourcesChanged();
-        if (event.prompts) dualEra?.notify.promptsChanged();
+        const notify = (managedProtocol ?? dualEra)?.notify;
+        if (event.tools) notify?.toolsChanged();
+        if (event.resources) notify?.resourcesChanged();
+        if (event.prompts) notify?.promptsChanged();
+      };
+
+      const retireManagedAccess = (change: ManagedAccessChange): void => {
+        managedResolver?.forget(change);
+        serverInstance?.revokeManagedAccess?.(change);
+        void managedProtocol?.revoke(change).catch(() => logErr("Failed to clean up retired access leases"));
       };
 
       const closeAdapters = async (): Promise<void> => {
-        const results = await Promise.allSettled([reloader?.close(), dualEra?.close()]);
+        managedResolver?.close();
+        const results = await Promise.allSettled([
+          reloader?.close(), dualEra?.close(), managedProtocol?.close(),
+          consoleAuth?.close(), Promise.resolve().then(() => managedAccess?.close()),
+        ]);
         const errors = results.flatMap((res) => res.status === "rejected" ? [res.reason] : []);
-        if (errors.length) throw new AggregateError(errors, "Failed to close package reloader or MCP handler");
+        if (errors.length) throw new AggregateError(errors, "Failed to close server adapters");
       };
 
       let registryWritten = false;
@@ -1022,6 +1060,11 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         packageAllowlist: allowlists.packageAllowlist, actionAllowlist: allowlists.actionAllowlist,
       };
       const effectiveViews = normalizeServerViews(policyOptions);
+      if (consoleDeployment.remoteToken && [...effectiveViews.views.values()].some(
+        ({ policy }) => policy.token?.trim() === consoleDeployment.remoteToken,
+      )) {
+        throw new ArgumentError("The console and service must use independent credentials");
+      }
       const viewPrincipals = new Map<string, string>();
       for (const [viewName, view] of effectiveViews.views) {
         if (view.policy.token) viewPrincipals.set(viewName, randomUUID());
@@ -1103,7 +1146,14 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
 
         const viewPolicies = new Map<string, EffectiveServerPolicy>();
 
-        if (enableMcp) {
+        if (managedName) {
+          managedProtocol = createManagedProtocol({ service: hostInstance, defaultExposure: exposure, leaseRegistry,
+            onerror: (err) => logErr(`[MCP HTTP Error] ${err?.message || String(err)}`) });
+          managedAccess = await openManagedAccess({ name: managedName, customHome: context?.customHome, dataDir: effectiveDataDir,
+            onChange: retireManagedAccess,
+          });
+          managedResolver = createManagedAccessResolver(managedAccess, retireManagedAccess);
+        } else if (enableMcp) {
           const eventBus = new InMemoryServerEventBus((err) => {
             logErr(`[MCP Bus Error] ${err?.message || String(err)}`);
           });
@@ -1183,7 +1233,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
         }
 
         const mcpHandlerFactory =
-          enableMcp && dualEra
+          enableMcp && managedProtocol ? managedProtocol.mcpHandlerFactory : enableMcp && dualEra
             ? (view: EffectiveServerPolicy) => {
                 const viewName = view.viewName ?? "default";
                 viewPolicies.set(viewName, view);
@@ -1246,6 +1296,16 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             [name, filterActionsByPolicy(bootCatalog.actions, view.policy).length]),
         };
 
+        if (consoleDeployment.enabled) {
+          consoleAuth = createConsoleAuth(instanceId, context?.customHome, consoleDeployment.remoteToken);
+        }
+        const webHandler = consoleAuth ? createConsoleWeb({
+          auth: consoleAuth, instanceId, store: managedAccess, service: hostInstance, views: effectiveViews.views,
+          name: serverName, mode: managedName ? "managed" : isShared ? "shared" : "declarative", version: CLI_VERSION,
+          publicUrl: consoleDeployment.publicUrl, localEndpoint: isLoopbackHost(host), remote: consoleDeployment.remote,
+          rest: !mcpOnly, mcp: enableMcp, maxBodyBytes, draining: () => Boolean(shutdownPromise), reportError: logErr,
+        }) : undefined;
+
         const serverOptions: ServerOptions = {
           ...policyOptions,
           port,
@@ -1257,6 +1317,8 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           exposeDebugInfo,
           mcpOnly,
           mcpHandlerFactory,
+          webHandler,
+          managedAccess: managedResolver?.access,
           tls,
           projectRoot: projectRoot || undefined,
           customHome: context?.customHome,
@@ -1345,6 +1407,10 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           },
         };
         serverInstance = await startActionDockServer(serverOptions);
+        const localConsoleUrl = new URL(serverInstance.url);
+        if (localConsoleUrl.hostname === "[::]") localConsoleUrl.hostname = "[::1]";
+        const consoleAddress = isLoopbackHost(localConsoleUrl.hostname) ? localConsoleUrl.origin : undefined;
+        if (consoleAuth && consoleAddress) await consoleAuth.publish(consoleAddress);
 
         if (serverName) {
           const record = createServerRegistryRecord({
@@ -1389,9 +1455,19 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             reloadMode,
             exposure,
             isShared,
+            managedName,
             serverName,
             context,
           });
+        }
+
+        if (consoleAuth && !rotatingLogWriter) {
+          if (consoleAddress) {
+            writeStdout(`Console: ${consoleAddress}/console/ (sign in with 'ad console --server ${consoleAddress}')`, context);
+          }
+          if (consoleDeployment.remote) {
+            writeStdout(`Remote console: ${consoleDeployment.publicUrl!.origin}/console/`, context);
+          }
         }
 
         process.once("SIGINT", () => {

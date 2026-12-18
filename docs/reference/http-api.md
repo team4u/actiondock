@@ -64,6 +64,12 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 ---
 
+### 受管服务令牌
+
+`ad serve --managed <name>` 要求所有业务 HTTP 和 MCP 请求携带 `Authorization: Bearer <token>`。服务通过有效令牌确定角色，根路径无需指定视图。使用 `/views/<viewName>` 时，服务还校验令牌所属视图。无效、停用、过期或已重置的令牌返回 401。受管请求只能读取和控制该服务内本令牌创建且当前权限仍覆盖的运行记录。根 `/health` 可匿名获取基础实例状态。
+
+`/console/` 与 `/console/api/*` 使用独立的管理员会话。浏览器写请求须来自同源，带会话对应的 `X-CSRF-Token`。本机登录使用 `ad console` 申请的一次性票据，显式开启的远程管理使用独立管理员令牌。业务配置与状态管理接口继续使用各视图的 `enableManagement` 门禁。
+
 ## 系统与运维端点
 
 ### 系统健康探针 (`GET /api/v2/health`)

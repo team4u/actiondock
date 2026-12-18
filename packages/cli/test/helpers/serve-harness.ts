@@ -15,6 +15,7 @@ export interface StartServeOptions {
   host?: string;
   port?: number;
   healthToken?: string;
+  healthPath?: string;
   readyWhen?: (stdout: string, stderr: string) => boolean;
   timeoutMs?: number;
 }
@@ -174,7 +175,7 @@ export async function startServeProcess(options: StartServeOptions): Promise<Ser
     let healthStatus = 0;
     try {
       const remaining = Math.max(500, deadline - Date.now());
-      const res = await fetch(`${url}/api/v2/health`, {
+      const res = await fetch(`${url}${options.healthPath ?? "/api/v2/health"}`, {
         headers,
         signal: AbortSignal.timeout(Math.min(2000, remaining)),
       });
