@@ -29,6 +29,7 @@ interface ConsoleWebOptions {
   mcp: boolean;
   rest: boolean;
   maxBodyBytes?: number;
+  runtime(): { activeRuns: number; activeRequests: number; activeStreams: number; mcpSessions: number };
   draining(): boolean;
   reportError(message: string): void;
 }
@@ -192,9 +193,11 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
 
     if (method === "GET" && path === "/overview") {
       const [packages, actions] = await catalog(req.signal);
+      const localDefault = options.localEndpoint ? url.origin : undefined;
+      const publicUrl = options.publicUrl?.href ?? store?.getSettings().publicUrl ?? localDefault;
       return success({ name: options.name, mode: options.mode, version: options.version,
-        publicUrl: options.publicUrl?.href.replace(/\/$/, "") ?? (options.localEndpoint ? url.origin : undefined),
-        packages: packages.length, actions: actions.length, mcp: options.mcp, rest: options.rest });
+        publicUrl: publicUrl?.replace(/\/$/, ""), uptime: Math.floor(process.uptime()),
+        packages: packages.length, actions: actions.length, mcp: options.mcp, rest: options.rest, ...options.runtime() });
     }
     if (method === "GET" && path === "/catalog") {
       const [packages, actions] = await catalog(req.signal);
@@ -235,6 +238,14 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
       return success(store?.listAudit(limit, offset, filters) ?? { items: [], hasMore: false });
     }
     if (!store) return failure(403, "CAPABILITY_UNAVAILABLE", "Start with --managed <name> to edit access policies");
+    if (path === "/settings" && method === "GET") {
+      return success({ ...store.getSettings(), publicUrlFromLaunch: options.publicUrl?.href });
+    }
+    if (path === "/settings" && method === "PUT") {
+      const input = await body(req);
+      if (options.publicUrl && Object.hasOwn(input, "publicUrl")) invalid("The public URL is set by --public-url");
+      return success({ ...store.updateSettings(input), publicUrlFromLaunch: options.publicUrl?.href });
+    }
 
     if (method === "POST" && path === "/views/import") {
       const input = await body(req);
@@ -291,8 +302,15 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
     const tokenMatch = /^\/tokens\/([\w-]+)(?:\/(reset|reveal))?$/.exec(path);
     if (tokenMatch) {
       const [, id, action] = tokenMatch;
-      if (method === "POST" && action === "reveal") return success(store.revealToken(id));
-      if (method === "POST" && action === "reset") return success(store.resetToken(id));
+      if (method === "POST" && action === "reveal") {
+        const input = req.headers.has("content-type") ? await body(req) : undefined;
+        if (input && (input.purpose !== "agent-prompt" || Object.keys(input).length !== 1)) invalid("Invalid credential export purpose");
+        return success(store.revealToken(id, input ? "agent-prompt" : undefined));
+      }
+      if (method === "POST" && action === "reset") {
+        const { token: _secret, ...entry } = store.resetToken(id);
+        return success(entry);
+      }
       if (method === "PUT" && !action) return success(store.updateToken(id, await body(req)));
       if (method === "DELETE" && !action) {
         store.deleteToken(id);

@@ -1304,6 +1304,11 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
           name: serverName, mode: managedName ? "managed" : isShared ? "shared" : "declarative", version: CLI_VERSION,
           publicUrl: consoleDeployment.publicUrl, localEndpoint: isLoopbackHost(host), remote: consoleDeployment.remote,
           rest: !mcpOnly, mcp: enableMcp, maxBodyBytes, draining: () => Boolean(shutdownPromise), reportError: logErr,
+          runtime: () => {
+            const { activeRuns, activeRequests, activeStreams } = idleTracker.getSnapshot();
+            return { activeRuns, activeRequests, activeStreams,
+              mcpSessions: managedProtocol?.sessionCount ?? dualEra?.sessionPool.size ?? 0 };
+          },
         }) : undefined;
 
         const serverOptions: ServerOptions = {
