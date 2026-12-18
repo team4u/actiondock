@@ -154,6 +154,7 @@ try {
   const testScriptContent = `
 import { defineAction } from "@actiondock/sdk";
 import { createActionDock, connectActionDock, ACTIONDOCK_VERSION, createNodePlatform, startActionDockServer } from "@actiondock/core";
+import { readServerRecord } from "@actiondock/core/server";
 import { createActionDockMcpServer, toMcpResult } from "@actiondock/mcp";
 import { SelectionPlanner, SkillExporter, buildProject, exportSkill } from "@actiondock/builder";
 import { main, createCliProgram, formatError, runStandaloneCli } from "@actiondock/cli";
@@ -253,7 +254,62 @@ if (!execResult.ok || execResult.data?.result !== "node-execution-success") {
 }
 await service.close();
 console.log("[OK] Core createActionDock executed and verified");
-process.exit(0);
+
+async function verifyWebEntry(url) {
+  const response = await fetch(url);
+  const html = await response.text();
+  if (!response.ok || !html.includes('type="module"')) throw new Error("Web entry was not served: " + response.status);
+  const resources = Array.from(html.matchAll(/(?:src|href)="(\\.\\/assets\\/[^"]+)"/g), (match) => match[1]);
+  if (resources.length < 2) throw new Error("Web entry does not reference bundled assets");
+  for (const resource of resources) {
+    const asset = await fetch(new URL(resource, url));
+    if (!asset.ok) throw new Error("Bundled asset unavailable: " + resource + " (" + asset.status + ")");
+    await asset.arrayBuffer();
+  }
+}
+
+const privateCliModule = new URL("services/browser-secret-input.js", import.meta.resolve("@actiondock/cli"));
+const { promptBrowserSecret } = await import(privateCliModule.href);
+let entered;
+let verifyBrowser;
+await promptBrowserSecret({
+  targetLabel: "Pack smoke test", key: "DEMO", timeoutMs: 5000,
+  onSubmit: async (value) => { entered = value; },
+  openBrowser(url) {
+    verifyBrowser = (async () => {
+      const page = new URL(url);
+      const ticket = new URLSearchParams(page.hash.slice(1)).get("ticket");
+      page.hash = "";
+      await verifyWebEntry(page);
+      const response = await fetch(new URL("submit", page), {
+        method: "POST", headers: { Origin: page.origin, "Content-Type": "application/json" },
+        body: JSON.stringify({ ticket, value: "smoke-fixture" }),
+      });
+      if (!response.ok) throw new Error("Browser input submit failed: " + response.status);
+      await response.text();
+    })();
+    void verifyBrowser.catch(() => {});
+    return true;
+  },
+}).catch(async (error) => { if (verifyBrowser) await verifyBrowser; throw error; });
+await verifyBrowser;
+if (entered !== "smoke-fixture") throw new Error("Browser input did not reach the installed CLI");
+
+const customHome = process.cwd();
+const exit = await main(["serve", "--name", "pack-smoke", "--port", "0"], undefined, { customHome });
+if (exit !== 0) throw new Error("Installed CLI could not start with Web console");
+const record = await readServerRecord("pack-smoke", { customHome });
+try {
+  await verifyWebEntry(new URL("/console/", record.url));
+  console.log("[OK] Both installed Web entry points served local assets and accepted requests");
+} catch (error) {
+  console.error(error);
+  process.exit(1);
+}
+const stopped = await fetch(record.url + "/_control/stop", {
+  method: "POST", headers: record.token ? { Authorization: "Bearer " + record.token } : {},
+});
+if (!stopped.ok) throw new Error("Packed CLI could not stop its smoke-test service");
 `;
 
   writeFileSync(join(testDir, "test-runtime.mjs"), testScriptContent);

@@ -68,6 +68,12 @@ test("内置受管控制台批量配置同角色的凭据并在重启后保留�
   assert.equal((await api("/views", "POST", draft, "https://elsewhere.invalid")).status, 403);
   assert.deepEqual((await expectData(await api("/preview", "POST", draft))).actions, [{ id: "console.example/query" }]);
   const view = await expectData(await api("/views", "POST", draft));
+  const importInput = { default: { packageAllowlist: ["*"] }, imported: { actionAllowlist: ["console.example/query"] } };
+  const importedPreview = await expectData(await api("/views/import", "POST", { views: importInput, preview: true }));
+  assert.equal(importedPreview.skippedDefault, true);
+  assert.equal((await expectData(await api("/views"))).length, 1);
+  const imported = await expectData(await api("/views/import", "POST", { views: importInput, preview: false }));
+  assert.deepEqual(imported.views.map(({ name }: { name: string }) => name), ["imported"]);
   await expectData(await api("/tokens", "POST", { names: Array.from({ length: 100 }, (_, i) => `成员${i}`), viewId: view.id }));
   const tokens = await expectData(await api("/tokens"));
   assert.equal(tokens.length, 100);
@@ -93,6 +99,10 @@ test("内置受管控制台批量配置同角色的凭据并在重启后保留�
   assert.equal((await expectData(await api(`/runs?tokenId=${first.id}`))).items.length, 1);
   assert.equal((await expectData(await api(`/runs?tokenId=${second.id}`))).items.length, 0);
 
+  const changed = await expectData(await api(`/views/${view.id}`, "PUT", { ...draft, enableMcp: false, revision: view.revision }));
+  assert.equal(changed.enableMcp, false);
+  assert.equal((await api(`/views/${view.id}`, "PUT", { ...draft, revision: view.revision })).status, 409);
+  assert.equal((await api(`/views/${view.id}`, "DELETE")).status, 409);
   await expectData(await api(`/tokens/${first.id}`, "PUT", { enabled: false }));
   assert.equal((await business(a.token)).status, 401);
   assert.equal((await business(b.token)).status, 200);
