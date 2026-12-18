@@ -6,16 +6,18 @@ import Modal from '../ui/Modal.vue';
 import { errorText, useApi, type Catalog, type View, type ViewDraft } from './api';
 import { matches } from './format';
 
-const props = defineProps<{ view?: View; managed: boolean }>();
+const props = defineProps<{ view?: View; template?: View; managed: boolean }>();
 const emit = defineEmits<{ close: []; changed: [message: string] }>();
 const api = useApi();
+const source = props.view ?? props.template;
 const draft = reactive<ViewDraft>({
-  name: props.view?.name ?? '', description: props.view?.description ?? '',
-  packageAllowlist: [...(props.view?.packageAllowlist ?? [])],
-  actionAllowlist: [...(props.view?.actionAllowlist ?? [])],
-  enableMcp: props.view?.enableMcp ?? true, enableManagement: props.view?.enableManagement ?? false,
-  enabled: props.view?.enabled !== false,
+  name: props.view?.name ?? '', description: source?.description ?? '',
+  packageAllowlist: [...(source?.packageAllowlist ?? [])],
+  actionAllowlist: [...(source?.actionAllowlist ?? [])],
+  enableMcp: source?.enableMcp ?? true, enableManagement: source?.enableManagement ?? false,
+  enabled: source?.enabled !== false,
 });
+const title = props.view ? (props.managed ? '编辑角色视图' : '查看角色视图') : props.template ? '复制角色视图' : '新建角色视图';
 const catalog = ref<Catalog>();
 const error = ref('');
 const catalogError = ref('');
@@ -105,7 +107,7 @@ onMounted(() => { if (props.managed) void loadCatalog(); });
 </script>
 
 <template>
-  <Modal :title="view ? (managed ? '编辑角色视图' : '查看角色视图') : '新建角色视图'" :busy="busy" wide @close="emit('close')">
+  <Modal :title="title" :busy="busy" wide @close="emit('close')">
     <form class="grid gap-5" @submit.prevent="submit('save')">
       <fieldset class="grid gap-4" :disabled="busy || !managed || confirmation">
         <div class="grid gap-4 sm:grid-cols-2">

@@ -1347,7 +1347,7 @@ export function registerServeCommand(program: Command, context?: CliContext): vo
             const diagnostics = reloader?.getDiagnostics() ?? [];
             return {
               name: serverName, packages, actions: actions.length, activeRuns, activeRequests, activeStreams,
-              mcpSessions: dualEra?.sessionPool.size ?? 0, reloadMode, lastReloadAt,
+              mcpSessions: managedProtocol?.sessionCount ?? dualEra?.sessionPool.size ?? 0, reloadMode, lastReloadAt,
               pendingPackages: reloader?.listPendingPackageIds() ?? [],
               ...(workerIdle && reloader ? { idleReleasedPackages: reloader.listIdleReleasedPackageIds() } : {}),
               // 因租约延期换代的包与待生效版本；不含租约标识与凭据

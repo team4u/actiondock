@@ -6,11 +6,13 @@ import { ManagedCredentials, matchesDigest, redactCredentials, tokenIdFromCreden
 import { openManagedDatabase } from "./database";
 import {
   type ManagedAuditFilters,
+  type ManagedSettings,
   type ManagedViewInput,
   invalidArgument,
   parseAuditFilters,
   parseManagedId,
   parseManagedView,
+  parseSettingsUpdate,
   parseText,
   parseTokenBatchUpdate,
   parseTokenCreation,
@@ -53,6 +55,7 @@ export interface ManagedAuthentication {
   view: ManagedView;
   tokenId: string;
   credentialVersion: number;
+  expiresAt: string | null;
 }
 
 /** 精确标识已经失效的会话版本。每项变更在事务提交后单独通知。 */
@@ -83,7 +86,9 @@ export interface ManagedAccessStore {
   updateToken(id: string, input: unknown): ManagedToken;
   deleteToken(id: string): void;
   resetToken(id: string): IssuedManagedToken;
-  revealToken(id: string): { token: string };
+  revealToken(id: string, purpose?: "agent-prompt"): { token: string };
+  getSettings(): ManagedSettings;
+  updateSettings(input: unknown): ManagedSettings;
   listAudit(limit: number, offset: number, filters?: ManagedAuditFilters): { items: ManagedAuditEntry[]; hasMore: boolean };
   recordAudit(operation: string, target: string, result: string, detail?: string): void;
 }
@@ -174,7 +179,7 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     if (row.lastUsedAt === null || now.getTime() - Date.parse(row.lastUsedAt) >= LAST_USED_INTERVAL_MS) {
       this.statements.get("UPDATE managed_tokens SET last_used_at = ? WHERE id = ?").run(at, id);
     }
-    return { view, tokenId: id, credentialVersion: row.credentialVersion };
+    return { view, tokenId: id, credentialVersion: row.credentialVersion, expiresAt: row.expiresAt };
   }
 
   listViews(): ManagedView[] {
@@ -309,13 +314,34 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     return issued;
   }
 
-  revealToken(id: string): { token: string } {
+  revealToken(id: string, purpose?: "agent-prompt"): { token: string } {
     parseManagedId(id, "id");
+    if (purpose !== undefined && purpose !== "agent-prompt") invalidArgument("purpose", "unsupported credential export purpose");
     return this.driver.transaction(() => {
       const row = this.requireToken(id);
       const token = this.credentials.reveal(row.id, row.ciphertext, row.digest);
-      this.writeAudit("token.reveal", id, "success", JSON.stringify(tokenAuditDetail(row)));
+      this.writeAudit(purpose === "agent-prompt" ? "token.exportPrompt" : "token.reveal", id, "success", JSON.stringify(tokenAuditDetail(row)));
       return { token };
+    }, "immediate");
+  }
+
+  getSettings(): ManagedSettings {
+    const row = this.statements.get(`SELECT public_url AS publicUrl, audit_retention_days AS auditRetentionDays
+      FROM management_settings WHERE singleton = 1`).get<ManagedSettings>();
+    if (!row) throw new ActionDockError(SERVER_ERROR, "Management settings are missing");
+    return row;
+  }
+
+  updateSettings(input: unknown): ManagedSettings {
+    const patch = parseSettingsUpdate(input);
+    return this.driver.transaction(() => {
+      const current = this.getSettings();
+      const next = { ...current, ...patch };
+      if (next.publicUrl === current.publicUrl && next.auditRetentionDays === current.auditRetentionDays) return current;
+      this.statements.get("UPDATE management_settings SET public_url = ?, audit_retention_days = ? WHERE singleton = 1")
+        .run(next.publicUrl, next.auditRetentionDays);
+      this.writeAudit("settings.update", this.serviceId, "success", JSON.stringify({ previous: current, current: next }));
+      return next;
     }, "immediate");
   }
 
@@ -323,15 +349,17 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) invalidArgument("limit", "expected an integer from 1 to 1000");
     if (!Number.isSafeInteger(offset) || offset < 0) invalidArgument("offset", "expected a non-negative integer");
     const { operation = null, target = null, result = null, since = null, until = null } = parseAuditFilters(filters);
+    const cutoff = this.auditCutoff();
     const rows = this.statements.get(`
       SELECT * FROM management_audit
-      WHERE ($operation IS NULL OR operation = $operation)
+      WHERE ($cutoff IS NULL OR at >= $cutoff)
+        AND ($operation IS NULL OR operation = $operation)
         AND ($target IS NULL OR target = $target)
         AND ($result IS NULL OR result = $result)
         AND ($since IS NULL OR at >= $since)
         AND ($until IS NULL OR at <= $until)
       ORDER BY id DESC LIMIT $limit OFFSET $offset
-    `).all<AuditRow>({ operation, target, result, since, until, limit: limit + 1, offset });
+    `).all<AuditRow>({ cutoff, operation, target, result, since, until, limit: limit + 1, offset });
     return {
       items: rows.slice(0, limit).map(({ detail, ...row }) => detail === null ? row : { ...row, detail }),
       hasMore: rows.length > limit,
@@ -413,6 +441,13 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     );
     if (changes !== 1) throw new ActionDockError(SERVER_ERROR, "Management audit record was not written");
     this.statements.get("DELETE FROM management_audit WHERE id <= last_insert_rowid() - ?").run(AUDIT_RETENTION);
+    const cutoff = this.auditCutoff();
+    if (cutoff) this.statements.get("DELETE FROM management_audit WHERE at < ?").run(cutoff);
+  }
+
+  private auditCutoff(): string | null {
+    const { auditRetentionDays } = this.getSettings();
+    return auditRetentionDays === null ? null : new Date(Date.now() - auditRetentionDays * 86_400_000).toISOString();
   }
 
   private notifyTokenChange(row: TokenRow): void {

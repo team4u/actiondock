@@ -7,9 +7,9 @@ defineEmits<{ refreshOverview: [] }>();
 </script>
 
 <template>
-  <header>
+  <header class="flex flex-wrap items-center justify-between gap-3">
     <h1>服务概览</h1>
-    <p class="muted mt-2">当前实例及其对外开放的能力。</p>
+    <Button v-if="overview && !overviewError" variant="outline" @click="$emit('refreshOverview')">刷新概览</Button>
   </header>
   <div v-if="overviewError" class="flex items-center gap-3">
     <p class="notice error" role="alert">{{ overviewError }}</p>
@@ -25,6 +25,15 @@ defineEmits<{ refreshOverview: [] }>();
       <dl class="grid grid-cols-2 gap-x-8 gap-y-2 self-center lg:min-w-52">
         <div><dt class="text-xs">运行模式</dt><dd class="mt-1 font-medium">{{ overview.mode }}</dd></div>
         <div><dt class="text-xs">版本</dt><dd class="mt-1 font-mono font-medium">{{ overview.version }}</dd></div>
+      </dl>
+    </section>
+    <section class="panel panel-body" aria-label="运行状态">
+      <dl class="grid grid-cols-2 gap-4 sm:grid-cols-5">
+        <div><dt>运行时间</dt><dd class="mt-1 font-mono">{{ overview.uptime }} 秒</dd></div>
+        <div><dt>活跃任务</dt><dd class="mt-1 font-mono">{{ overview.activeRuns }}</dd></div>
+        <div><dt>活跃请求</dt><dd class="mt-1 font-mono">{{ overview.activeRequests }}</dd></div>
+        <div><dt>活跃事件流</dt><dd class="mt-1 font-mono">{{ overview.activeStreams }}</dd></div>
+        <div><dt>有状态 MCP 会话</dt><dd class="mt-1 font-mono">{{ overview.mcpSessions }}</dd></div>
       </dl>
     </section>
     <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

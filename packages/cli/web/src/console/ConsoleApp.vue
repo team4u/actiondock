@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, provide, ref } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onUnmounted, provide, ref } from 'vue';
 import { takeFragmentTicket } from '../ticket';
 import Button from '../ui/Button.vue';
 import Input from '../ui/Input.vue';
 import ThemeButton from '../ui/ThemeButton.vue';
 import { apiKey, createApi, errorText, type Overview, type Session } from './api';
-import HistoryPage from './HistoryPage.vue';
 import OverviewPage from './OverviewPage.vue';
-import TokensPage from './TokensPage.vue';
-import ViewsPage from './ViewsPage.vue';
+
+const HistoryPage = defineAsyncComponent(() => import('./HistoryPage.vue'));
+const SettingsPage = defineAsyncComponent(() => import('./SettingsPage.vue'));
+const TokensPage = defineAsyncComponent(() => import('./TokensPage.vue'));
+const ViewsPage = defineAsyncComponent(() => import('./ViewsPage.vue'));
 
 let initialTicket = takeFragmentTicket();
 const pages = {
@@ -17,6 +19,7 @@ const pages = {
   tokens: '访问令牌',
   runs: '运行记录',
   audit: '操作审计',
+  settings: '服务设置',
 } as const;
 type Route = keyof typeof pages;
 const routes = Object.keys(pages) as Route[];
@@ -28,7 +31,7 @@ const busy = ref(true);
 const error = ref('');
 const sessionWarning = ref('');
 const hash = ref(location.hash.slice(1));
-const allowedRoutes = computed(() => session.value?.managed ? routes : routes.filter((item) => item !== 'tokens' && item !== 'audit'));
+const allowedRoutes = computed(() => session.value?.managed ? routes : routes.filter((item) => item !== 'tokens' && item !== 'audit' && item !== 'settings'));
 const route = computed<Route>(() => allowedRoutes.value.find((item) => item === hash.value) ?? 'overview');
 let sessionCheck: Promise<void> | undefined;
 let sessionGeneration = 0;
@@ -205,6 +208,7 @@ onUnmounted(() => {
         <OverviewPage v-if="route === 'overview'" :overview="overview" :overview-error="overviewError" @refresh-overview="loadOverview" />
         <ViewsPage v-else-if="route === 'views'" :managed="session.managed" />
         <TokensPage v-else-if="route === 'tokens'" :overview="overview" />
+        <SettingsPage v-else-if="route === 'settings'" @changed="loadOverview" />
         <HistoryPage v-else :key="route" :route="route" :managed="session.managed" :local="session.local" />
       </main>
     </div>

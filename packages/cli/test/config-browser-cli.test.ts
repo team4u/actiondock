@@ -73,7 +73,7 @@ function makeRawHttpRequest(
 function createInjectableConfigRunner(tempHome: string, injectValue: string) {
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
-  let pageHtml = "";
+  let pageContext: { targetLabel: string; key: string } | undefined;
 
   const context: CliContext = {
     customHome: tempHome,
@@ -92,8 +92,9 @@ function createInjectableConfigRunner(tempHome: string, injectValue: string) {
         const port = Number(host.split(":")[1]);
         const ticket = new URLSearchParams(hash).get("ticket") || "";
 
-        const getRes = await makeRawHttpRequest(port, "/", { Host: host });
-        pageHtml = getRes.text;
+        const contextRes = await makeRawHttpRequest(port, "/context", { Host: host, Authorization: `Bearer ${ticket}` });
+        assert.equal(contextRes.status, 200);
+        pageContext = JSON.parse(contextRes.text);
 
         const res = await makeRawHttpRequest(
           port,
@@ -111,7 +112,7 @@ function createInjectableConfigRunner(tempHome: string, injectValue: string) {
   };
 
   const execute = async (argv: string[], cwd?: string) => {
-    pageHtml = "";
+    pageContext = undefined;
     stdoutChunks.length = 0;
     stderrChunks.length = 0;
     const origCwd = process.cwd();
@@ -126,7 +127,7 @@ function createInjectableConfigRunner(tempHome: string, injectValue: string) {
         exitCode: 0,
         stdout: stdoutChunks.join("\n"),
         stderr: stderrChunks.join("\n"),
-        pageHtml,
+        pageContext,
       };
     } finally {
       if (cwd) process.chdir(origCwd);
@@ -272,9 +273,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
     assert.strictEqual(res.exitCode, 0);
     assert.ok(res.stdout.includes("[OK] Configuration 'GITHUB_TOKEN' updated for global scope"));
     assert.ok(res.stderr.includes("Open the following URL in your browser"));
-    assert.ok(res.pageHtml.includes("保存范围："));
-    assert.ok(res.pageHtml.includes("全局配置（可能影响多个包，同名包级配置优先）"));
-    assert.ok(res.pageHtml.includes("GITHUB_TOKEN"));
+    assert.deepEqual(res.pageContext, { targetLabel: "全局配置（可能影响多个包，同名包级配置优先）", key: "GITHUB_TOKEN" });
 
     // 查验全局数据库 global.db
     const globalDbPath = join(tempHome, ".actiondock", "global.db");
@@ -438,7 +437,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
         tempDir
       );
       assert.strictEqual(packageResult.exitCode, 0);
-      assert.ok(packageResult.pageHtml.includes("包：test.browser.pkg"));
+      assert.deepEqual(packageResult.pageContext, { targetLabel: "包：test.browser.pkg", key: "GITHUB_TOKEN" });
       assert.ok(packageResult.stdout.includes("updated for package 'test.browser.pkg'"));
 
       // 验证跨包敏感标记合并（包 1 secret: true + 包 2 secret 未声明，且两包均为 string）：允许录入

@@ -15,7 +15,7 @@ const error = ref('');
 const announcement = ref('');
 const query = ref('');
 const status = ref('');
-const editor = ref<{ view?: View }>();
+const editor = ref<{ view?: View; template?: View }>();
 const importing = ref(false);
 const filtered = computed(() => views.value.filter((view) =>
   matches(query.value, view.name, view.description, view.id) &&
@@ -80,12 +80,15 @@ onMounted(load);
             <td class="whitespace-nowrap">{{ [view.enableMcp ? 'MCP' : '', view.enableManagement ? '管理 API' : ''].filter(Boolean).join('、') || '无' }}</td>
             <td class="tabular-nums">{{ view.tokenCount }}</td>
             <td><span class="badge" :class="view.enabled !== false ? 'good' : 'neutral'">{{ view.enabled !== false ? '已启用' : '已停用' }}</span></td>
-            <td><Button variant="outline" size="sm" @click="editor = { view }">{{ managed ? '编辑' : '查看' }}</Button></td>
+            <td><div class="flex gap-2">
+              <Button variant="outline" size="sm" @click="editor = { view }">{{ managed ? '编辑' : '查看' }}</Button>
+              <Button v-if="managed" variant="ghost" size="sm" @click="editor = { template: view }">复制</Button>
+            </div></td>
           </tr>
         </tbody>
       </table>
     </div>
   </section>
-  <ViewEditor v-if="editor" :view="editor.view" :managed="managed" @close="editor = undefined" @changed="changed" />
+  <ViewEditor v-if="editor" :view="editor.view" :template="editor.template" :managed="managed" @close="editor = undefined" @changed="changed" />
   <ViewImport v-if="importing && managed" @close="importing = false" @changed="changed" />
 </template>

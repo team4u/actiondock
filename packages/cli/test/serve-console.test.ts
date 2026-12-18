@@ -84,7 +84,7 @@ test("内置受管控制台批量配置同角色的凭据并在重启后保留�
   assert.equal(tokens.length, 100);
   assert.ok(tokens.every((token: Record<string, unknown>) => !Object.keys(token).some((key) => /secret|token$/i.test(key))));
   const [first, second] = tokens;
-  const a = await expectData(await api(`/tokens/${first.id}/reveal`, "POST"));
+  const a = await expectData(await api(`/tokens/${first.id}/reveal`, "POST", { purpose: "agent-prompt" }));
   const b = await expectData(await api(`/tokens/${second.id}/reveal`, "POST"));
   assert.notEqual(a.token, b.token);
   assert.equal((await fetch(`${server.url}/console/api/tokens`, { headers: { Authorization: `Bearer ${a.token}` } })).status, 401);
@@ -109,6 +109,9 @@ test("内置受管控制台批量配置同角色的凭据并在重启后保留�
   assert.equal((await api(`/views/${view.id}`, "PUT", { ...draft, revision: view.revision })).status, 409);
   assert.equal((await api(`/views/${view.id}`, "DELETE")).status, 409);
   await expectData(await api(`/tokens/${first.id}`, "PUT", { enabled: false }));
+  assert.equal((await api("/settings", "PUT", { publicUrl: "http://example.invalid" })).status, 400);
+  const config = await expectData(await api("/settings", "PUT", { publicUrl: "https://actiondock.example.invalid", auditRetentionDays: 30 }));
+  assert.equal(config.auditRetentionDays, 30);
   assert.equal((await business(a.token)).status, 401);
   assert.equal((await business(b.token)).status, 200);
   await server.stop();
@@ -117,8 +120,11 @@ test("内置受管控制台批量配置同角色的凭据并在重启后保留�
   assert.equal((await business(a.token)).status, 401);
   assert.equal((await business(b.token)).status, 200);
   assert.equal((await expectData(await afterRestart(`/tokens/${second.id}/reveal`, "POST"))).token, b.token);
+  assert.equal((await expectData(await afterRestart("/overview"))).publicUrl, "https://actiondock.example.invalid");
   const audit = await expectData(await afterRestart("/audit"));
   assert.ok(audit.items.length >= 5);
+  const exports = await expectData(await afterRestart("/audit?operation=token.exportPrompt"));
+  assert.equal(exports.items[0].target, first.id);
   assert.ok(!JSON.stringify(audit).includes(b.token));
 });
 

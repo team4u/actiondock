@@ -101,7 +101,7 @@ async function send(action: 'submit' | 'cancel') {
             <textarea id="secret-value" v-model="value" class="control font-mono" rows="6" required
               :class="masked ? (canMask ? 'secret-mask' : 'secret-mask-fallback') : ''"
               autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="secret-help" />
-            <p id="secret-help" class="muted mt-2 text-xs">支持多行，换行按 LF 保存。请在终端会话结束前提交。</p>
+            <p id="secret-help" class="muted mt-2 text-xs">敏感配置会加密保存。支持多行，换行按 LF 保存。</p>
           </div>
           <div class="flex flex-wrap gap-2">
             <Button type="submit">{{ phase === 'saving' ? '正在保存…' : '保存配置' }}</Button>

@@ -3,6 +3,7 @@ import { ActionDockError, INVALID_ARGUMENT } from "../errors";
 import { ACTION_ID_REGEX } from "../project/manifest";
 import { assertServerPolicyValid } from "../server/policy";
 import { assertValidServerName } from "../server/registry";
+import { isLoopbackHost } from "../utils";
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DATE_TIME = /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?)(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
@@ -24,6 +25,37 @@ export interface ManagedAuditFilters {
   result?: string;
   since?: string;
   until?: string;
+}
+
+export interface ManagedSettings {
+  publicUrl: string | null;
+  auditRetentionDays: number | null;
+}
+
+export function parseSettingsUpdate(input: unknown): Partial<ManagedSettings> {
+  const values = fields(input, ["publicUrl", "auditRetentionDays"]);
+  if (!Object.keys(values).length) invalidArgument("settings", "expected at least one setting");
+  const patch: Partial<ManagedSettings> = {};
+  if (values.publicUrl !== undefined) {
+    if (values.publicUrl === null) patch.publicUrl = null;
+    else {
+      const text = parseText(values.publicUrl, "publicUrl", 2048);
+      const url = URL.parse(text);
+      if (!url || url.username || url.password || url.search || url.hash ||
+          !(url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname)))) {
+        invalidArgument("publicUrl", "expected an HTTPS URL or a loopback HTTP URL without credentials, query or fragment");
+      }
+      patch.publicUrl = url.href;
+    }
+  }
+  if (values.auditRetentionDays !== undefined) {
+    const days = values.auditRetentionDays;
+    if (days !== null && (typeof days !== "number" || !Number.isSafeInteger(days) || days < 1 || days > 3650)) {
+      invalidArgument("auditRetentionDays", "expected null or an integer from 1 to 3650");
+    }
+    patch.auditRetentionDays = days;
+  }
+  return patch;
 }
 
 type ViewPatch = Partial<Omit<ManagedViewInput, "name" | "description">> & { description?: string | null };

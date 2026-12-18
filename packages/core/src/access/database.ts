@@ -38,6 +38,13 @@ const SCHEMA = `
     key_id TEXT NOT NULL
   ) STRICT;
 
+  CREATE TABLE management_settings (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    public_url TEXT,
+    audit_retention_days INTEGER CHECK (audit_retention_days > 0)
+  ) STRICT;
+  INSERT INTO management_settings VALUES (1, NULL, NULL);
+
   CREATE TABLE managed_views (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,

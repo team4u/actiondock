@@ -16,6 +16,17 @@ export interface Overview {
   rest: boolean;
   packages: number;
   actions: number;
+  uptime: number;
+  activeRuns: number;
+  activeRequests: number;
+  activeStreams: number;
+  mcpSessions: number;
+}
+
+export interface Settings {
+  publicUrl: string | null;
+  auditRetentionDays: number | null;
+  publicUrlFromLaunch?: string;
 }
 
 export interface Catalog {
@@ -92,6 +103,7 @@ export function createApi(getCsrf: () => string | undefined, expire: () => void)
       const csrf = getCsrf();
       if (!csrf) throw new ApiError('MISSING_CSRF', '会话缺少操作凭据。请刷新页面并重新登录。');
       headers.set('X-CSRF-Token', csrf);
+      headers.set('X-Request-Id', crypto.randomUUID());
     }
 
     const response = await fetch(`/console/api${path}`, {

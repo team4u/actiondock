@@ -14,7 +14,7 @@
   "scripts": {
     "test": "node ./scripts/run-tests.ts",
     "test:pack": "node ./scripts/pack-smoke-test.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && npm -w @actiondock/cli run typecheck:web",
     "build": "node ./scripts/build.ts",
     "bump": "node ./scripts/bump-version.ts",
     "release": "node ./scripts/release.ts",
