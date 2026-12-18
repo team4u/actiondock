@@ -30,6 +30,7 @@ import type {
 } from "@actiondock/sdk";
 import type { ProjectConfig } from "../project/types";
 import type { RuntimeStorage } from "../storage/types";
+import type { WorkerRunStart } from "./side-effect-run";
 
 /**
  * 传输至 Worker 线程的只读配置快照。
@@ -82,6 +83,7 @@ export type MainToWorkerMessage =
       actionId: string;
       input: unknown;
       configSnapshot: WorkerConfigSnapshot;
+      workerStart?: WorkerRunStart;
       runInfo: {
         id: string;
         rootId: string;
@@ -280,6 +282,7 @@ interface BootstrapDeps {
   ProcessError: typeof import("../errors").ProcessError;
   ACTION_NOT_FOUND: typeof import("../errors").ACTION_NOT_FOUND;
   describeActionLoadFailure: typeof import("../errors").describeActionLoadFailure;
+  enterWorkerRun: typeof import("./side-effect-run").enterWorkerRun;
 }
 
 function serializeWorkerError(err: unknown, deps: BootstrapDeps): SerializedWorkerError {
@@ -386,11 +389,12 @@ if (bootstrapData && bootstrapData.port) {
   let ready = false;
 
   const initPromise = (async (): Promise<BootstrapDeps> => {
-    const [contextMod, loaderMod, moduleLoaderMod, errorsMod] = await Promise.all([
+    const [contextMod, loaderMod, moduleLoaderMod, errorsMod, sideEffectRunMod] = await Promise.all([
       import("../runtime/context"),
       import("../project/loader"),
       import("../platform/module-loader"),
       import("../errors"),
+      import("./side-effect-run"),
     ]);
     return {
       RuntimeConfig: contextMod.RuntimeConfig,
@@ -401,6 +405,7 @@ if (bootstrapData && bootstrapData.port) {
       ProcessError: errorsMod.ProcessError,
       ACTION_NOT_FOUND: errorsMod.ACTION_NOT_FOUND,
       describeActionLoadFailure: errorsMod.describeActionLoadFailure,
+      enterWorkerRun: sideEffectRunMod.enterWorkerRun,
     };
   })();
 
@@ -708,6 +713,12 @@ if (bootstrapData && bootstrapData.port) {
             : {}),
         };
 
+        if (msg.workerStart) {
+          controller.signal.throwIfAborted();
+          if (!currentDeps.enterWorkerRun(msg.workerStart)) {
+            throw new Error("Action execution was stopped before entering run");
+          }
+        }
         const value = await action.run(msg.input, ctx);
         postSafe(port, {
           type: "execute_result",
