@@ -92,5 +92,6 @@ export type {
   SqliteDriver,
   StateEntry,
   ConfigWriteOptions,
+  ConfigWriteEntry,
   ConfigSnapshot,
 } from "../storage/types";

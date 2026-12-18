@@ -1,7 +1,8 @@
 import type { JsonValue } from "@actiondock/sdk";
 import type { ConfigValueView } from "../service/types";
 import type { StateScopeOptions } from "../service/types";
-import type { RuntimeStorage, StateEntry } from "../storage/types";
+import type { ConfigWriteOptions, RuntimeStorage, StateEntry } from "../storage/types";
+import { prepareConfigBatch, writeConfigBatch } from "../runtime/config-writes";
 import type { ConfigItemDefinition } from "../project/types";
 import type { PackageRuntime } from "../package/types";
 import {
@@ -62,6 +63,13 @@ export async function getConfig(
   return self.protectGlobalConfigView(await self.requireRuntime(packageId).getConfig(key));
 }
 
+function globalConfigWriteOptions(self: HostConfigStateTarget, key: string, value: JsonValue): ConfigWriteOptions | undefined {
+  const items = self.findAllDeclaredConfigItems(key);
+  for (const item of items) validateConfigValue(key, value, item);
+  // 存储使用各包有效声明的并集判定加密和历史保护。
+  return items.length > 0 ? { declarations: items } : undefined;
+}
+
 /** 写入指定包（或全局库）的配置项。 */
 export async function setConfig(
   self: HostConfigStateTarget,
@@ -72,20 +80,30 @@ export async function setConfig(
   await self.ensureInitialized();
   assertConcreteConfigKey(key);
   if (packageId === "global") {
-    const items = self.findAllDeclaredConfigItems(key);
-    for (const item of items) {
-      validateConfigValue(key, value, item);
-    }
-    // 传递全部已加载包各自解析出的有效声明并集（各包内具体键优先于模板），
-    // 由存储统一判定整键加密并合并历史保护
-    await self.getGlobalStorage().setConfig(
-      key,
-      value,
-      items.length > 0 ? { declarations: items } : undefined
-    );
+    const options = globalConfigWriteOptions(self, key, value);
+    await self.getGlobalStorage().setConfig(key, value, options);
     return;
   }
   await self.requireRuntime(packageId).setConfig(key, value);
+}
+
+/** 原子写入指定包（或全局库）的多个配置项。 */
+export async function setConfigs(
+  self: HostConfigStateTarget,
+  packageId: string,
+  entries: Record<string, JsonValue>
+): Promise<void> {
+  await self.ensureInitialized();
+  if (packageId === "global") {
+    const writes = prepareConfigBatch(entries, (key, value) => globalConfigWriteOptions(self, key, value));
+    await writeConfigBatch(self.getGlobalStorage(), writes);
+    return;
+  }
+  const runtime = self.requireRuntime(packageId);
+  if (!runtime.setConfigs) {
+    throw new ActionDockError(CAPABILITY_UNAVAILABLE, "The package runtime does not support atomic configuration writes");
+  }
+  await runtime.setConfigs(entries);
 }
 
 /** 删除指定包（或全局库）的配置项。 */
