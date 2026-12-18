@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import * as RadixSelect from '@radix-ui/react-select'
+import { getNonce } from 'get-nonce'
 import { HelmxIcon } from '../icons.js'
 import { useUiTranslator } from '../ui-locale-context.js'
 import { uiCopy } from '../ui-copy.js'
@@ -166,7 +167,7 @@ function SingleSelectInner<T extends string = string>(props: SingleSelectProps<T
               className={joinClass('helmx-select-popover', popoverClassName)}
               style={s.layeredPopoverStyle}
             >
-              <RadixSelect.Viewport className="helmx-select-viewport">
+              <RadixSelect.Viewport className="helmx-select-viewport" nonce={getNonce()}>
                 {options.map((opt) => (
                   <RadixSelect.Item
                     key={opt.value}

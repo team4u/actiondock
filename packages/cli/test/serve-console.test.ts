@@ -56,8 +56,16 @@ test("内置受管控制台批量配置同角色的凭据并在重启后保留�
   server = await start();
   const page = await fetch(`${server.url}/console/`);
   assert.equal(page.status, 200, await page.clone().text());
-  assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
-  assert.match(await page.text(), /type="module"/);
+  const csp = page.headers.get("content-security-policy") ?? "";
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.doesNotMatch(csp, /unsafe-inline/);
+  const nonce = /style-src 'self' 'nonce-([^']+)'/.exec(csp)?.[1];
+  assert.ok(nonce);
+  const html = await page.text();
+  assert.match(html, /type="module"/);
+  assert.ok(html.includes(`name="actiondock-style-nonce" content="${nonce}"`));
+  const nextPage = await fetch(`${server.url}/console/`, { method: "HEAD" });
+  assert.notEqual(nextPage.headers.get("content-security-policy"), csp);
 
   const api = await signIn(server.url, home);
   const control = await readServerRecord("team", { customHome: home });

@@ -49,10 +49,10 @@ function dateRange(since: string, until: string, params: URLSearchParams) {
 }
 
 function TimeFilter({ since, until, onSince, onUntil }: { since: string; until: string; onSince: (value: string) => void; onUntil: (value: string) => void }) {
-  return <>
-    <Input size="sm" type="datetime-local" aria-label="开始时间" title="开始时间" value={since} onChange={(event) => onSince(event.target.value)} />
-    <Input size="sm" type="datetime-local" aria-label="结束时间" title="结束时间" value={until} onChange={(event) => onUntil(event.target.value)} />
-  </>;
+  return <div className="ad-row ad-time-filter" role="group" aria-label="时间范围">
+    <label className="ad-row ad-small"><span>从</span><Input size="sm" type="datetime-local" aria-label="开始时间" value={since} onChange={(event) => onSince(event.target.value)} /></label>
+    <label className="ad-row ad-small"><span>到</span><Input size="sm" type="datetime-local" aria-label="结束时间" value={until} onChange={(event) => onUntil(event.target.value)} /></label>
+  </div>;
 }
 
 function Pager({ page, move, loading, offset }: { page?: Page<unknown>; move: (offset: number) => void; loading: boolean; offset: number }) {
@@ -124,10 +124,10 @@ function RunsPage({ session, topbarEnd }: { session: Session; topbarEnd: ReactNo
     history.apply(params);
   }
 
-  return <Screen title="运行记录" icon="history" topbarEnd={topbarEnd}
+  return <Screen topbar title="运行记录" icon="history" topbarEnd={topbarEnd}
     actions={<Button size="sm" pending={history.loading} onClick={history.refresh}>刷新记录</Button>}
     toolbar={<form className="ad-filter-form" onSubmit={apply}><ScreenToolbar label="运行筛选"
-      actions={<div className="ad-row"><SearchBox variant="toolbar" size="sm" value={action} onChange={setAction} placeholder="按动作 ID 查询" />
+      actions={<div className="ad-row ad-search-apply"><SearchBox variant="toolbar" size="sm" value={action} onChange={setAction} placeholder="按动作 ID 查询" />
         <Button size="sm" type="submit" disabled={history.loading}>应用筛选</Button></div>}>
       <SelectValue size="sm" value={view} onChange={setView} label="调用时的角色" options={[{ value: '', label: '全部角色' }, ...[...scopes].sort().map((name) => ({ value: name, label: name }))]} />
       {managed && <SelectValue size="sm" value={tokenId} onChange={(value) => { setToken(value); if (value) setIncludeUnowned(false); }} label="调用令牌" options={tokenOptions} />}
@@ -220,21 +220,23 @@ function AuditPage({ topbarEnd }: { topbarEnd: ReactNode }) {
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<Audit>();
   const [target, setTarget] = useState<{ id: string; label: string }>();
+  const [sessionId, setSessionId] = useState('');
   const page = history.data?.page;
 
-  function apply(event?: FormEvent<HTMLFormElement>, nextTarget = target) {
+  function apply(event?: FormEvent<HTMLFormElement>, nextTarget = target, nextSessionId = sessionId) {
     event?.preventDefault();
     const params = new URLSearchParams();
     if (operation) params.set('operation', operation);
     if (actor) params.set('actorKind', actor);
     if (result) params.set('result', result);
     if (nextTarget?.id) params.set('target', nextTarget.id);
+    if (nextSessionId) params.set('sessionId', nextSessionId);
     if (!dateRange(since, until, params)) { setError('开始时间必须早于或等于结束时间。'); return; }
     setError('');
     history.apply(params);
   }
 
-  return <Screen title="操作审计" icon="list" topbarEnd={topbarEnd}
+  return <Screen topbar title="操作审计" icon="list" topbarEnd={topbarEnd}
     actions={<Button size="sm" pending={history.loading} onClick={history.refresh}>刷新记录</Button>}
     toolbar={<form className="ad-filter-form" onSubmit={apply}><ScreenToolbar label="审计筛选" actions={<Button size="sm" type="submit" disabled={history.loading}>应用筛选</Button>}>
       <SelectValue size="sm" value={operation} onChange={setOperation} label="操作类型" options={selectOptions('全部操作', operations)} />
@@ -242,6 +244,7 @@ function AuditPage({ topbarEnd }: { topbarEnd: ReactNode }) {
       <SelectValue size="sm" value={result} onChange={setResult} label="操作结果" options={selectOptions('全部结果', auditResults)} />
       <TimeFilter since={since} until={until} onSince={setSince} onUntil={setUntil} />
       {target && <Button size="sm" onClick={() => { setTarget(undefined); apply(undefined, { id: '', label: '' }); }}>清除目标筛选 · {target.label}</Button>}
+      {sessionId && <Button size="sm" onClick={() => { setSessionId(''); apply(undefined, target, ''); }}>清除会话筛选</Button>}
     </ScreenToolbar></form>}>
     {(error || history.error) && <Callout tone="err">{error || history.error}</Callout>}
     {!page && history.loading && <LoadingState />}
@@ -265,10 +268,16 @@ function AuditPage({ topbarEnd }: { topbarEnd: ReactNode }) {
           ['目标', auditTarget(selected)], ['结果', auditResults[selected.result] ?? selected.result],
           ...(selected.target && selected.target !== 'console' ? [['目标 ID', <MonoId value={selected.target} />] as const] : []),
         ]} />
-        {selected.target && <div><Button size="sm" onClick={() => {
-          const next = { id: selected.target, label: auditTarget(selected) };
-          setTarget(next); setSelected(undefined); apply(undefined, next);
-        }}>仅看此目标</Button></div>}
+        <div className="ad-row">
+          {selected.target && <Button size="sm" onClick={() => {
+            const next = { id: selected.target, label: auditTarget(selected) };
+            setTarget(next); setSelected(undefined); apply(undefined, next);
+          }}>仅看此目标</Button>}
+          {selected.actor && <Button size="sm" onClick={() => {
+            const next = selected.actor!.sessionId;
+            setSessionId(next); setSelected(undefined); apply(undefined, target, next);
+          }}>仅看此会话</Button>}
+        </div>
         <section className="ad-tight"><h2 className="ad-section-title">变更详情</h2><JsonPreview value={selected.detail} /></section>
       </div>
     </DetailDrawer>}

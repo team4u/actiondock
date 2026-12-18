@@ -32,7 +32,7 @@ export default function ViewsPage({ managed, topbarEnd }: { managed: boolean; to
     setNotice(message);
     void views.refresh();
   }
-  return <Screen title="角色视图" icon="shield" topbarEnd={topbarEnd}
+  return <Screen topbar title="角色视图" icon="shield" topbarEnd={topbarEnd}
     actions={<div className="ad-row">
       <Button size="sm" pending={views.loading} onClick={views.refresh}>刷新</Button>
       {managed && <><Button size="sm" onClick={() => setImporting(true)}>导入视图</Button>

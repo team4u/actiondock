@@ -42,7 +42,7 @@ export default function TokensPage({ overview, refreshOverview, topbarEnd }: { o
     setNotice(message);
     void records.refresh();
   }
-  return <Screen title="访问令牌" icon="key" topbarEnd={topbarEnd}
+  return <Screen topbar title="访问令牌" icon="key" topbarEnd={topbarEnd}
     actions={<div className="ad-row">
       <Button size="sm" pending={records.loading} onClick={records.refresh}>刷新</Button>
       <Button size="sm" variant="primary" disabled={!views.length || records.loading} onClick={() => setEditor({ type: 'create' })}>创建令牌</Button>

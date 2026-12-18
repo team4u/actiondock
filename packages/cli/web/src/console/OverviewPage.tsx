@@ -12,7 +12,7 @@ export function OverviewPage({ overview, topbarEnd }: { overview: ReturnType<typ
     ['运行时间', `${data.uptime} 秒`], ['活跃任务', data.activeRuns], ['活跃请求', data.activeRequests],
     ['活跃事件流', data.activeStreams], ['有状态 MCP 会话', data.mcpSessions],
   ];
-  return <Screen title="服务概览" icon="gauge" topbarEnd={topbarEnd}
+  return <Screen topbar title="服务概览" icon="gauge" topbarEnd={topbarEnd}
     actions={<Button size="sm" pending={overview.loading} onClick={() => void overview.refresh()}>刷新概览</Button>}>
     {overview.error && <Callout tone="err">{overview.error}</Callout>}
     {!data && overview.loading && <LoadingState />}

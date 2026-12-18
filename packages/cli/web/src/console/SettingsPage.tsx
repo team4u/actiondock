@@ -6,7 +6,7 @@ import { useMutation, useResource } from './use-resource';
 export default function SettingsPage({ changed, topbarEnd }: { changed: () => void; topbarEnd: ReactNode }) {
   const api = useApi();
   const settings = useResource(useCallback(() => api.get<Settings>('/settings'), [api]));
-  return <Screen title="服务设置" icon="settings" topbarEnd={topbarEnd}>
+  return <Screen topbar title="服务设置" icon="settings" topbarEnd={topbarEnd}>
     {settings.error && <Callout tone="err">{settings.error} <Button size="xs" onClick={settings.refresh}>重新读取</Button></Callout>}
     {!settings.data && settings.loading && <LoadingState />}
     {settings.data && <SettingsForm initial={settings.data} changed={changed} />}

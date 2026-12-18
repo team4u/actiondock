@@ -27,7 +27,7 @@ export function SelectValue({ value, options, onChange, label, disabled, size }:
 export function FormActions({ busy, submitLabel = '保存', submit, cancel, danger }: {
   busy: boolean; submitLabel?: string; submit?: () => void; cancel: () => void; danger?: ReactNode;
 }) {
-  return <div className="ad-row">
+  return <div className="ad-row ad-form-actions">
     {danger}<span className="ad-spacer" />
     <Button size="sm" variant="ghost" disabled={busy} onClick={cancel}>取消</Button>
     {submit && <Button size="sm" variant="primary" pending={busy} onClick={submit}>{submitLabel}</Button>}

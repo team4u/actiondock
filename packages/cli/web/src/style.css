@@ -18,7 +18,6 @@
 @import './vendor/helmx/ui/primitives/Screen.css' layer(primitives);
 @import './vendor/helmx/ui/primitives/Overlays.css' layer(primitives);
 @import './vendor/helmx/ui/primitives/Utilities.css' layer(primitives);
-@import './vendor/helmx/ui/primitives/DataTable.css' layer(primitives);
 
 @layer app {
   .ad-shell { display: grid; grid-template-columns: 13rem minmax(0, 1fr); height: 100%; }
@@ -49,7 +48,9 @@
   .ad-kv dd { margin: 0; overflow-wrap: anywhere; }
   .ad-fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
   .ad-filter-form { padding: 0; margin: 0; }
-  .ad-filter-form .input { min-width: 0; }
+  .ad-time-filter .input { width: 11.5rem; min-width: 0; }
+  .ad-time-filter label { flex-wrap: nowrap; color: var(--fg-secondary); }
+  .ad-search-apply { flex-wrap: nowrap; }
   .ad-scope-list { border: 1px solid var(--border); border-radius: var(--radius-md); }
   .ad-scope-list > details { padding: var(--space-2) var(--space-3); }
   .ad-scope-list > details + details { border-top: 1px solid var(--border); }
@@ -61,8 +62,10 @@
   .ad-code .hljs-string { color: var(--code-token-string); }
   .ad-code .hljs-attr { color: var(--code-token-variable); }
   .ad-code :is(.hljs-number, .hljs-literal) { color: var(--code-token-number); }
+  .ad-code-note { padding: 0 var(--space-3) var(--space-2); }
   .ad-code .hljs-punctuation { color: var(--fg-secondary); }
   .ad-page-controls { margin: var(--space-3) 0 0; justify-content: flex-end; }
+  .ad-form-actions { width: 100%; }
   .ad-facts { color: var(--fg-muted); font-size: 12px; }
   .ad-mask { -webkit-text-security: disc; text-security: disc; }
   .ad-mask-fallback, .ad-mask-fallback::selection { color: transparent; }
@@ -73,7 +76,8 @@
     .ad-nav nav { display: flex; overflow-x: auto; }
     .ad-nav-footer { display: none; }
     .ad-facts { white-space: normal; }
+    .ad-stage .pane-topbar { height: auto; flex-wrap: wrap; padding-block: 4px; }
+    .ad-stage .pane-title { min-width: 0; line-height: 28px; }
+    .ad-stage .pane-actions { flex-wrap: wrap; margin-left: auto; }
   }
 }
-
-.ad-code-note { padding: 0 var(--space-3) var(--space-2); }

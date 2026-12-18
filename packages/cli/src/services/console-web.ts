@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   ActionDockError, ACCESS_DENIED, CONFIG_DECRYPT_FAILED, CONFIG_ENCRYPTION_ERROR,
   INVALID_ACTION_REF, INVALID_ARGUMENT, NOT_FOUND, RUN_NOT_FOUND, SERVER_ERROR, STORAGE_BUSY, type ActionDockService,
@@ -362,9 +363,15 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
       }
       const asset = await readWebAsset("console", url.pathname.slice("/console".length));
       if (!asset) return failure(404, NOT_FOUND, "Console asset not found");
-      return new Response(req.method === "HEAD" ? null : new Uint8Array(asset.content), {
-        headers: { ...WEB_SECURITY_HEADERS, "Content-Type": asset.contentType },
-      });
+      const headers = new Headers({ ...WEB_SECURITY_HEADERS, "Content-Type": asset.contentType });
+      if (url.pathname === "/console/") {
+        const nonce = randomBytes(16).toString("base64");
+        const csp = WEB_SECURITY_HEADERS["Content-Security-Policy"].replace("style-src 'self'", `style-src 'self' 'nonce-${nonce}'`);
+        headers.set("Content-Security-Policy", csp);
+        const page = asset.content.toString("utf8").replace("__ACTIONDOCK_STYLE_NONCE__", nonce);
+        return new Response(req.method === "HEAD" ? null : page, { headers });
+      }
+      return new Response(req.method === "HEAD" ? null : new Uint8Array(asset.content), { headers });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return failure(503, "CAPABILITY_UNAVAILABLE", "Console assets are missing. Rebuild or reinstall ActionDock.");

@@ -110,8 +110,8 @@ export function createApi(getCsrf: () => string | undefined, expire: () => void)
     const headers = new Headers({ Accept: 'application/json' });
     const write = method !== 'GET';
     if (body !== undefined) headers.set('Content-Type', 'application/json');
+    const csrf = getCsrf();
     if (write && path !== '/login') {
-      const csrf = getCsrf();
       if (!csrf) throw new ApiError('MISSING_CSRF', '会话缺少操作凭据。请刷新页面并重新登录。');
       headers.set('X-CSRF-Token', csrf);
       headers.set('X-Request-Id', crypto.randomUUID());
@@ -127,7 +127,7 @@ export function createApi(getCsrf: () => string | undefined, expire: () => void)
         : new ApiError('SERVICE_UNAVAILABLE', '未能连接到服务。请检查连接后刷新。');
     });
 
-    if (response.status === 401 && path !== '/login' && path !== '/session') expire();
+    if (response.status === 401 && csrf && csrf === getCsrf() && path !== '/login' && path !== '/session') expire();
     const payload: Envelope<T> | null = await response.json().catch(() => null);
     if (response.ok && payload?.ok === true) return payload.data;
     if (payload?.ok === false && typeof payload.error?.message === 'string') {
