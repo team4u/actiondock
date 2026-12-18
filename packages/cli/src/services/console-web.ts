@@ -256,8 +256,10 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
     if (method === "POST" && (path === "/views" || path === "/preview")) {
       const view = parseManagedView(await body(req));
       const [packages, actions] = await catalog(req.signal);
+      if (path === "/preview") {
+        return success({ actions: view.enabled ? filterActionsByPolicy(actions, view).map(({ id }) => ({ id })) : [] });
+      }
       validateCatalogSelection(view, packages, actions);
-      if (path === "/preview") return success({ actions: filterActionsByPolicy(actions, view).map(({ id }) => ({ id })) });
       return success(store.createView(view));
     }
     if (method === "PUT" && viewMatch) {
@@ -268,7 +270,11 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
       const selection = parseManagedView({ name: current.name,
         packageAllowlist: patch.packageAllowlist, actionAllowlist: patch.actionAllowlist });
       const [packages, actions] = await catalog(req.signal);
-      validateCatalogSelection(selection, packages, actions);
+      validateCatalogSelection({
+        ...selection,
+        packageAllowlist: selection.packageAllowlist.filter((id) => !current.packageAllowlist.includes(id)),
+        actionAllowlist: selection.actionAllowlist.filter((id) => !current.actionAllowlist.includes(id)),
+      }, packages, actions);
       return success(store.updateView(current.id, { ...patch, revision }));
     }
     if (method === "DELETE" && viewMatch) {

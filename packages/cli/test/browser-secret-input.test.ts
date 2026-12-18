@@ -3,10 +3,8 @@ import { describe, it } from "node:test";
 import http from "node:http";
 import { EventEmitter } from "node:events";
 import { CONFIG_VALUE_INVALID } from "@actiondock/core";
-import {
-  launchSystemBrowser,
-  promptBrowserSecret,
-} from "../src/services/browser-secret-input";
+import { promptBrowserSecret } from "../src/services/browser-secret-input";
+import { launchSystemBrowser } from "../src/services/open-browser";
 import { ExecutionError, SigintError } from "../src/errors";
 
 function extractTicketAndOrigin(url: string): { origin: string; host: string; ticket: string; port: number } {

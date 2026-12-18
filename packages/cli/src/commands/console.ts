@@ -3,7 +3,7 @@ import { isLoopbackHost, readServerRecord } from "@actiondock/core/server";
 import type { Command } from "commander";
 import { ArgumentError, ExecutionError } from "../errors";
 import { writeStderr, writeStdout } from "../renderer";
-import { launchSystemBrowser } from "../services/browser-secret-input";
+import { launchSystemBrowser } from "../services/open-browser";
 import { readConsoleCredential } from "../services/console-auth";
 import { isObject } from "../services/server-control";
 import { resolveSharedServer } from "../services/shared-server";
