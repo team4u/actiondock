@@ -35,6 +35,7 @@ import {
   buildMinimalStdioEnv,
   DefaultUpstreamMcpConnector,
 } from "../src/upstream-connector";
+import { waitWithTimeout } from "./helpers/in-memory-client";
 
 interface LoopbackUpstreamServer {
   url: string;
@@ -53,7 +54,7 @@ async function startLoopbackMcpHttpServer(options: {
   expectedToken?: () => string | undefined;
   dropSocketOnTool?: string;
   hangMsOnTool?: { tool: string; ms: number };
-  elicitHoldMs?: number;
+  onElicitation?: (prompt: string, phase: "request" | "response") => Promise<void>;
 } = {}): Promise<LoopbackUpstreamServer> {
   const seenAuthHeaders: string[] = [];
   const seenSessionIds: string[] = [];
@@ -186,15 +187,11 @@ async function startLoopbackMcpHttpServer(options: {
         description: "Triggers elicitation/create reverse request",
         inputSchema: {
           prompt: z.string(),
-          holdMs: z.number().optional(),
         },
       },
       async (args, ctx) => {
         toolCallCounts.askUser = (toolCallCounts.askUser ?? 0) + 1;
-        const holdMs = args.holdMs ?? options.elicitHoldMs ?? 0;
-        if (holdMs > 0) {
-          await delay(holdMs);
-        }
+        await options.onElicitation?.(args.prompt, "request");
         try {
           const elicited = await ctx.mcpReq.elicitInput({
             mode: "form",
@@ -219,6 +216,8 @@ async function startLoopbackMcpHttpServer(options: {
             isError: true,
             content: [{ type: "text", text: `elicit_rejected:${err?.message || String(err)}` }],
           };
+        } finally {
+          await options.onElicitation?.(args.prompt, "response");
         }
       }
     );
@@ -1065,7 +1064,19 @@ describe("DefaultUpstreamMcpConnector & service-resolver upstream integration", 
   });
 
   it("enforces allowBridge allowlist, HTTP fail-closed when inFlight > 1, and immediate rejection for stateless 2026, ad run, or missing capabilities", async () => {
-    const server = await startLoopbackMcpHttpServer();
+    const barriers = {
+      request: { arrived: 0, ...Promise.withResolvers<void>() },
+      response: { arrived: 0, ...Promise.withResolvers<void>() },
+    };
+    const server = await startLoopbackMcpHttpServer({
+      async onElicitation(prompt, phase) {
+        if (prompt !== "c1" && prompt !== "c2") return;
+        const barrier = barriers[phase];
+        // 两条调用都在途时才发反向请求，两条反向请求都结束后才返回工具响应。
+        if (++barrier.arrived === 2) barrier.resolve();
+        await waitWithTimeout(barrier.promise, 5_000, `both elicitation calls at ${phase}`);
+      },
+    });
     const registry = new BridgeSessionRegistry();
     const connector = new DefaultUpstreamMcpConnector({
       bridgeRegistry: registry,
@@ -1245,7 +1256,7 @@ describe("DefaultUpstreamMcpConnector & service-resolver upstream integration", 
             packageId: "mcp.http-full",
             config: interactiveCfg,
             toolName: "askUser",
-            arguments: { prompt: "c1", holdMs: 80 },
+            arguments: { prompt: "c1" },
             requestId: concurrentSession1.requestId,
             runId: "r-c1",
             rootRunId: "r-c1",
@@ -1257,7 +1268,7 @@ describe("DefaultUpstreamMcpConnector & service-resolver upstream integration", 
             packageId: "mcp.http-full",
             config: interactiveCfg,
             toolName: "askUser",
-            arguments: { prompt: "c2", holdMs: 80 },
+            arguments: { prompt: "c2" },
             requestId: concurrentSession2.requestId,
             runId: "r-c2",
             rootRunId: "r-c2",

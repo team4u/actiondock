@@ -1,4 +1,7 @@
-import { Agent } from "undici";
+import { createRequire } from "node:module";
+import type { Agent } from "undici";
+
+const require = createRequire(import.meta.url);
 
 /**
  * 全局单例 Undici Agent（忽略服务端证书校验）。
@@ -11,8 +14,9 @@ let globalInsecureAgent: Agent | undefined;
  * 获取用于忽略服务端证书校验的全局单例 Undici Agent 调度器。
  */
 export function getInsecureDispatcher(): unknown {
-  if (!globalInsecureAgent || (globalInsecureAgent as any).closed || (globalInsecureAgent as any).destroyed) {
-    globalInsecureAgent = new Agent({
+  if (!globalInsecureAgent || globalInsecureAgent.closed || globalInsecureAgent.destroyed) {
+    const { Agent: InsecureAgent } = require("undici") as typeof import("undici");
+    globalInsecureAgent = new InsecureAgent({
       connect: {
         rejectUnauthorized: false,
       },

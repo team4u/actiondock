@@ -454,7 +454,13 @@ describe("ad mcp cold start against the real CLI", () => {
       assert.equal(child.exitCode, null);
       const interruptAt = Date.now();
       child.kill("SIGINT");
-      const result = await Promise.race([closed, new Promise<undefined>((r) => setTimeout(() => r(undefined), 5_000))]);
+      const result = await new Promise<Awaited<typeof closed> | undefined>((resolveExit) => {
+        const timer = setTimeout(resolveExit, 5_000);
+        void closed.then((exit) => {
+          clearTimeout(timer);
+          resolveExit(exit);
+        });
+      });
       assert.ok(result, `ad mcp must exit promptly after SIGINT; stderr=${stderr}`);
       assert.ok(Date.now() - interruptAt < 3_000, "interrupted waiter must not keep retrying the lock");
       assert.ok(result.code === 130 || result.signal === "SIGINT" || result.code === 1, `unexpected exit ${JSON.stringify(result)}; stderr=${stderr}`);

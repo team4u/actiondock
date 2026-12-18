@@ -196,11 +196,19 @@ function killProcessTree(proc: ChildProcess): void {
   } catch {}
 }
 
-function childExitPromise(proc: ChildProcess): Promise<void> {
+function waitForChildExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolveExit) => {
-    if (proc.exitCode !== null || proc.signalCode !== null) return resolveExit();
-    proc.once("exit", () => resolveExit());
-    proc.once("error", () => resolveExit());
+    const exited = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    const finish = (didExit: boolean) => {
+      clearTimeout(timer);
+      proc.off("exit", exited);
+      proc.off("error", exited);
+      resolveExit(didExit);
+    };
+    proc.once("exit", exited);
+    proc.once("error", exited);
   });
 }
 
@@ -211,15 +219,16 @@ function childExitPromise(proc: ChildProcess): Promise<void> {
  */
 export async function terminateChildTree(proc: ChildProcess | undefined, options: { graceMs?: number } = {}): Promise<void> {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
-  const exited = childExitPromise(proc);
   if (proc.stdin && !proc.stdin.destroyed) {
     try {
       proc.stdin.end();
     } catch {}
   }
-  if (await Promise.race([exited.then(() => true), delay(options.graceMs ?? 3_000).then(() => false)])) return;
+  if (await waitForChildExit(proc, options.graceMs ?? 3_000)) return;
   killProcessTree(proc);
-  await Promise.race([exited, delay(5_000)]);
+  if (!(await waitForChildExit(proc, 5_000))) {
+    throw new Error(`Child process ${proc.pid} did not exit after termination`);
+  }
 }
 
 /** 延后回收队列：进程退出时再试一次 */

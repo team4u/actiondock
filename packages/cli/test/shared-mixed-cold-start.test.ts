@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { test, type TestContext } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { linkPackage } from "@actiondock/core/registry";
 import {
   acquireServerStartupLock,
@@ -271,199 +271,201 @@ async function assertSingleReadyInstance(home: string): Promise<ServerRegistryRe
   return record;
 }
 
-test("混合冷启动：并发 ad run --shared 与默认 ad mcp 只产生一个实例，每个业务请求只提交一次", { timeout: 120_000 }, async (t) => {
-  const fx = await fixture(t, "ad-mixed-cold-start-");
-  const { dir, home, pkg } = fx;
+describe("共享实例混合冷启动真实进程验收", { concurrency: 3 }, () => {
+  test("混合冷启动：并发 ad run --shared 与默认 ad mcp 只产生一个实例，每个业务请求只提交一次", { timeout: 120_000 }, async (t) => {
+    const fx = await fixture(t, "ad-mixed-cold-start-");
+    const { dir, home, pkg } = fx;
 
-  // 普通前台 CLI：不带 --shared 的 ad run 在当前进程内执行，不拉起实例
-  const local = json<any>(await runCli(["run", "demo.mixed/echo", "--json", "--", "tag=local"], { cwd: dir, home }));
-  assert.equal(local.ok, true);
-  assert.deepEqual(executionMarks(pkg), [{ tag: "local", pid: local.data.pid }]);
-  assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
+    // 普通前台 CLI：不带 --shared 的 ad run 在当前进程内执行，不拉起实例
+    const local = json<any>(await runCli(["run", "demo.mixed/echo", "--json", "--", "tag=local"], { cwd: dir, home }));
+    assert.equal(local.ok, true);
+    assert.deepEqual(executionMarks(pkg), [{ tag: "local", pid: local.data.pid }]);
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
 
-  // 混合冷启动：调用方令牌不得进入共享实例
-  const callerToken = `caller-only-${Math.random().toString(16).slice(2)}`;
-  const bridge = spawnBridge({ cwd: dir, home, env: { ACTIONDOCK_TOKEN: callerToken, ACTIONDOCK_PROFILE: "remote-profile" } });
-  fx.track(bridge.proc.child);
-  const runs = [1, 2].map((n) => {
-    const proc = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--request-id", `mixed-${n}`, "--", `tag=run-${n}`], { cwd: dir, home });
-    fx.track(proc.child);
-    return proc;
+    // 混合冷启动：调用方令牌不得进入共享实例
+    const callerToken = `caller-only-${Math.random().toString(16).slice(2)}`;
+    const bridge = spawnBridge({ cwd: dir, home, env: { ACTIONDOCK_TOKEN: callerToken, ACTIONDOCK_PROFILE: "remote-profile" } });
+    fx.track(bridge.proc.child);
+    const runs = [1, 2].map((n) => {
+      const proc = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--request-id", `mixed-${n}`, "--", `tag=run-${n}`], { cwd: dir, home });
+      fx.track(proc.child);
+      return proc;
+    });
+    const [init, ...results] = await Promise.all([bridge.initialize(1), ...runs.map((run) => run.exited)]);
+    assert.equal(init.error, undefined, init.error?.message);
+
+    const record = await assertSingleReadyInstance(home);
+    assert.notEqual(record.token, callerToken);
+    const tags: string[] = [];
+    for (const result of results) {
+      const payload = json<any>(result);
+      assert.equal(payload.ok, true);
+      assert.equal(payload.data.pid, record.pid, "共享执行必须落在登记的实例进程内");
+      tags.push(payload.data.tag);
+    }
+    assert.deepEqual(tags.sort(), ["run-1", "run-2"]);
+    const afterRuns = executionMarks(pkg);
+    assert.equal(afterRuns.filter((mark) => mark.tag === "run-1").length, 1);
+    assert.equal(afterRuns.filter((mark) => mark.tag === "run-2").length, 1);
+    assert.ok(afterRuns.filter((mark) => mark.tag !== "local").every((mark) => mark.pid === record.pid));
+
+    // 经默认 ad mcp 桥接的业务请求落在同一实例且只提交一次（桥接沿用服务端默认的扁平暴露）
+    const tools = await bridge.list(2);
+    const echoTool = tools.find((tool) => tool.name === "echo" || tool.name.endsWith("_echo"));
+    assert.ok(echoTool, JSON.stringify(tools));
+    const called = await bridge.call(3, echoTool.name, { tag: "mcp" });
+    assert.equal(called.error, undefined, called.error?.message);
+    assert.notEqual(called.result?.isError, true, JSON.stringify(called.result));
+    const afterMcp = executionMarks(pkg);
+    assert.equal(afterMcp.filter((mark) => mark.tag === "mcp").length, 1);
+    assert.equal(afterMcp.length, afterRuns.length + 1);
+    assert.equal((await assertSingleReadyInstance(home)).instanceId, record.instanceId);
+
+    // 显式远端：--server 直连同一实例按普通调用执行，不读取本机注册表
+    const remote = json<any>(await runCli(["run", "demo.mixed/echo", "--server", record.url, "--token", record.token, "--json", "--", "tag=remote"], { cwd: dir, home }));
+    assert.equal(remote.ok, true);
+    assert.equal(remote.data.pid, record.pid);
+    assert.equal(executionMarks(pkg).filter((mark) => mark.tag === "remote").length, 1);
+    const remoteBridge = spawnBridge({ cwd: dir, home, args: ["--server", record.url, "--token", record.token] });
+    fx.track(remoteBridge.proc.child);
+    const remoteInit = await remoteBridge.initialize(1);
+    assert.equal(remoteInit.error, undefined, remoteInit.error?.message);
+    await remoteBridge.close();
+
+    // 实例在线时普通前台 CLI 仍在进程内执行，不改投共享实例
+    const localAgain = json<any>(await runCli(["run", "demo.mixed/echo", "--json", "--", "tag=local-again"], { cwd: dir, home }));
+    assert.equal(localAgain.ok, true);
+    assert.notEqual(localAgain.data.pid, record.pid);
+    assert.equal(executionMarks(pkg).filter((mark) => mark.tag === "local-again").length, 1);
+    assert.equal((await assertSingleReadyInstance(home)).instanceId, record.instanceId);
+
+    await bridge.close();
+    await stopShared(home);
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
   });
-  const [init, ...results] = await Promise.all([bridge.initialize(1), ...runs.map((run) => run.exited)]);
-  assert.equal(init.error, undefined, init.error?.message);
 
-  const record = await assertSingleReadyInstance(home);
-  assert.notEqual(record.token, callerToken);
-  const tags: string[] = [];
-  for (const result of results) {
-    const payload = json<any>(result);
-    assert.equal(payload.ok, true);
-    assert.equal(payload.data.pid, record.pid, "共享执行必须落在登记的实例进程内");
-    tags.push(payload.data.tag);
-  }
-  assert.deepEqual(tags.sort(), ["run-1", "run-2"]);
-  const afterRuns = executionMarks(pkg);
-  assert.equal(afterRuns.filter((mark) => mark.tag === "run-1").length, 1);
-  assert.equal(afterRuns.filter((mark) => mark.tag === "run-2").length, 1);
-  assert.ok(afterRuns.filter((mark) => mark.tag !== "local").every((mark) => mark.pid === record.pid));
+  test("冷启动持锁的等待者被 Ctrl-C 取消后不提交业务请求，实例照常登记且其他等待者复用同一实例", { timeout: 120_000 }, async (t) => {
+    const fx = await fixture(t, "ad-mixed-cancel-holder-");
+    const { dir, home, pkg } = fx;
+    const lockPath = resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home);
 
-  // 经默认 ad mcp 桥接的业务请求落在同一实例且只提交一次（桥接沿用服务端默认的扁平暴露）
-  const tools = await bridge.list(2);
-  const echoTool = tools.find((tool) => tool.name === "echo" || tool.name.endsWith("_echo"));
-  assert.ok(echoTool, JSON.stringify(tools));
-  const called = await bridge.call(3, echoTool.name, { tag: "mcp" });
-  assert.equal(called.error, undefined, called.error?.message);
-  assert.notEqual(called.result?.isError, true, JSON.stringify(called.result));
-  const afterMcp = executionMarks(pkg);
-  assert.equal(afterMcp.filter((mark) => mark.tag === "mcp").length, 1);
-  assert.equal(afterMcp.length, afterRuns.length + 1);
-  assert.equal((await assertSingleReadyInstance(home)).instanceId, record.instanceId);
+    const holder = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=holder"], { cwd: dir, home });
+    fx.track(holder.child);
+    // 首个调用者独占启动锁并开始拉起实例：锁目录出现且实例尚未登记
+    await until(() => (existsSync(lockPath) && !existsSync(join(home, ".actiondock", "servers", `${LOCAL_SHARED_SERVER_NAME}.json`)) ? true : undefined));
 
-  // 显式远端：--server 直连同一实例按普通调用执行，不读取本机注册表
-  const remote = json<any>(await runCli(["run", "demo.mixed/echo", "--server", record.url, "--token", record.token, "--json", "--", "tag=remote"], { cwd: dir, home }));
-  assert.equal(remote.ok, true);
-  assert.equal(remote.data.pid, record.pid);
-  assert.equal(executionMarks(pkg).filter((mark) => mark.tag === "remote").length, 1);
-  const remoteBridge = spawnBridge({ cwd: dir, home, args: ["--server", record.url, "--token", record.token] });
-  fx.track(remoteBridge.proc.child);
-  const remoteInit = await remoteBridge.initialize(1);
-  assert.equal(remoteInit.error, undefined, remoteInit.error?.message);
-  await remoteBridge.close();
+    const keeper = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=keeper"], { cwd: dir, home });
+    fx.track(keeper.child);
+    const bridge = spawnBridge({ cwd: dir, home });
+    fx.track(bridge.proc.child);
 
-  // 实例在线时普通前台 CLI 仍在进程内执行，不改投共享实例
-  const localAgain = json<any>(await runCli(["run", "demo.mixed/echo", "--json", "--", "tag=local-again"], { cwd: dir, home }));
-  assert.equal(localAgain.ok, true);
-  assert.notEqual(localAgain.data.pid, record.pid);
-  assert.equal(executionMarks(pkg).filter((mark) => mark.tag === "local-again").length, 1);
-  assert.equal((await assertSingleReadyInstance(home)).instanceId, record.instanceId);
+    holder.child.kill("SIGINT");
+    const cancelled = await holder.exited;
+    assertCancelledBySigint(cancelled);
 
-  await bridge.close();
-  await stopShared(home);
-  assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
-});
+    const [keeperResult, init] = await Promise.all([keeper.exited, bridge.initialize(1)]);
+    assert.equal(init.error, undefined, init.error?.message);
+    const record = await assertSingleReadyInstance(home);
+    assert.notEqual(record.pid, holder.child.pid, "实例由拉起的后台子进程登记，不是被取消的调用方");
+    const payload = json<any>(keeperResult);
+    assert.equal(payload.data.pid, record.pid);
+    assert.deepEqual(executionMarks(pkg).map((mark) => mark.tag), ["keeper"]);
+    assert.equal(existsSync(lockPath), false, "启动结束后锁已释放");
+    await bridge.close();
+    await stopShared(home);
+  });
 
-test("冷启动持锁的等待者被 Ctrl-C 取消后不提交业务请求，实例照常登记且其他等待者复用同一实例", { timeout: 120_000 }, async (t) => {
-  const fx = await fixture(t, "ad-mixed-cancel-holder-");
-  const { dir, home, pkg } = fx;
-  const lockPath = resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home);
+  test("等待启动锁的调用者被 Ctrl-C 取消后及时退出，不伤锁与其他等待者", { timeout: 120_000 }, async (t) => {
+    const fx = await fixture(t, "ad-mixed-cancel-waiter-");
+    const { dir, home, pkg } = fx;
+    const lockPath = resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home);
 
-  const holder = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=holder"], { cwd: dir, home });
-  fx.track(holder.child);
-  // 首个调用者独占启动锁并开始拉起实例：锁目录出现且实例尚未登记
-  await until(() => (existsSync(lockPath) && !existsSync(join(home, ".actiondock", "servers", `${LOCAL_SHARED_SERVER_NAME}.json`)) ? true : undefined));
+    // 测试进程持有启动锁，模拟另一进程正在拉起实例：持锁期间不可能有就绪实例
+    const lock = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    let released = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      await lock.release();
+    };
+    t.after(() => release());
 
-  const keeper = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=keeper"], { cwd: dir, home });
-  fx.track(keeper.child);
-  const bridge = spawnBridge({ cwd: dir, home });
-  fx.track(bridge.proc.child);
+    const cancelledProc = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=cancelled"], { cwd: dir, home });
+    const keeper = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=keeper"], { cwd: dir, home });
+    const bridge = spawnBridge({ cwd: dir, home });
+    for (const child of [cancelledProc.child, keeper.child, bridge.proc.child]) fx.track(child);
 
-  holder.child.kill("SIGINT");
-  const cancelled = await holder.exited;
-  assertCancelledBySigint(cancelled);
+    // 让各调用者完成引导进入锁等待；锁被持有期间实例不存在，取消前不可能提交业务请求
+    await delay(1_200);
+    assert.equal(cancelledProc.child.exitCode, null, cancelledProc.stderr());
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
+    assert.equal(existsSync(lockPath), true);
 
-  const [keeperResult, init] = await Promise.all([keeper.exited, bridge.initialize(1)]);
-  assert.equal(init.error, undefined, init.error?.message);
-  const record = await assertSingleReadyInstance(home);
-  assert.notEqual(record.pid, holder.child.pid, "实例由拉起的后台子进程登记，不是被取消的调用方");
-  const payload = json<any>(keeperResult);
-  assert.equal(payload.data.pid, record.pid);
-  assert.deepEqual(executionMarks(pkg).map((mark) => mark.tag), ["keeper"]);
-  assert.equal(existsSync(lockPath), false, "启动结束后锁已释放");
-  await bridge.close();
-  await stopShared(home);
-});
+    // 持锁期间被取消的等待者必须已经退出：等锁退避可取消，不残留计时器，也不等待获取超时
+    cancelledProc.child.kill("SIGINT");
+    const cancelled = await withTimeout(cancelledProc.exited, 8_000, "cancelled lock waiter did not exit while the startup lock was still held");
+    assertCancelledBySigint(cancelled);
+    assert.equal(existsSync(lockPath), true, "取消没有破坏其他进程持有的锁");
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "取消的等待者没有拉起实例");
 
-test("等待启动锁的调用者被 Ctrl-C 取消后及时退出，不伤锁与其他等待者", { timeout: 120_000 }, async (t) => {
-  const fx = await fixture(t, "ad-mixed-cancel-waiter-");
-  const { dir, home, pkg } = fx;
-  const lockPath = resolveServerLockPath(LOCAL_SHARED_SERVER_NAME, home);
+    await release();
+    const [keeperResult, init] = await Promise.all([keeper.exited, bridge.initialize(1)]);
+    assert.equal(init.error, undefined, init.error?.message);
+    const record = await assertSingleReadyInstance(home);
+    const payload = json<any>(keeperResult);
+    assert.equal(payload.data.pid, record.pid);
+    assert.deepEqual(executionMarks(pkg).map((mark) => mark.tag), ["keeper"]);
+    assert.equal(existsSync(lockPath), false, "启动结束后锁已释放");
+    await bridge.close();
+    await stopShared(home);
+  });
 
-  // 测试进程持有启动锁，模拟另一进程正在拉起实例：持锁期间不可能有就绪实例
-  const lock = await acquireServerStartupLock(LOCAL_SHARED_SERVER_NAME, { customHome: home });
-  let released = false;
-  const release = async () => {
-    if (released) return;
-    released = true;
-    await lock.release();
-  };
-  t.after(() => release());
+  test("自定义数据目录的实例不发布共享执行能力：ad run --shared 在提交前拒绝且不替换实例", { timeout: 120_000 }, async (t) => {
+    const fx = await fixture(t, "ad-mixed-data-dir-");
+    const { dir, home, pkg } = fx;
+    const dataDir = join(dir, "data");
 
-  const cancelledProc = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=cancelled"], { cwd: dir, home });
-  const keeper = spawnCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=keeper"], { cwd: dir, home });
-  const bridge = spawnBridge({ cwd: dir, home });
-  for (const child of [cancelledProc.child, keeper.child, bridge.proc.child]) fx.track(child);
+    // 显式共享与自定义数据目录互斥，在启动与请求之前拒绝
+    const conflict = await runCli(["run", "demo.mixed/echo", "--shared", "--data-dir", dataDir, "--json", "--", "tag=never"], { cwd: dir, home });
+    assert.notEqual(conflict.code, 0);
+    assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
+    assert.deepEqual(executionMarks(pkg), []);
 
-  // 让各调用者完成引导进入锁等待；锁被持有期间实例不存在，取消前不可能提交业务请求
-  await delay(1_200);
-  assert.equal(cancelledProc.child.exitCode, null, cancelledProc.stderr());
-  assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
-  assert.equal(existsSync(lockPath), true);
+    // 默认 ad mcp --data-dir 冷启动独立数据目录实例
+    const bridge = spawnBridge({ cwd: dir, home, args: ["--data-dir", dataDir] });
+    fx.track(bridge.proc.child);
+    const init = await bridge.initialize(1);
+    assert.equal(init.error, undefined, init.error?.message);
+    const record = await until(() => readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }));
+    assert.equal(readSharedExecutionCapability(await healthOf(record)), undefined);
+    assert.ok(existsSync(dataDir));
 
-  // 持锁期间被取消的等待者必须已经退出：等锁退避可取消，不残留计时器，也不等待获取超时
-  cancelledProc.child.kill("SIGINT");
-  const cancelled = await withTimeout(cancelledProc.exited, 8_000, "cancelled lock waiter did not exit while the startup lock was still held");
-  assertCancelledBySigint(cancelled);
-  assert.equal(existsSync(lockPath), true, "取消没有破坏其他进程持有的锁");
-  assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined, "取消的等待者没有拉起实例");
+    const refused = await runCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=never"], { cwd: dir, home });
+    assert.notEqual(refused.code, 0);
+    const error = errorEnvelope(refused);
+    assert.equal(error.code, "PROTOCOL_UNSUPPORTED");
+    assert.equal(error.details.phase, "control");
+    assert.match(error.message, /not sent|No action was submitted/);
+    // 同安装版本缺能力的指引指向自定义数据目录与停机重启，而不是误导性的升级提示
+    assert.match(error.hint ?? "", /custom data directory.*ad serve stop/s);
+    assert.doesNotMatch(error.hint ?? "", /Upgrade ActionDock/);
+    assert.deepEqual(executionMarks(pkg), []);
+    const probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
+    assert.equal(probe.state, "ready");
+    if (probe.state !== "ready") throw new Error("unreachable");
+    assert.equal(probe.record.instanceId, record.instanceId, "拒绝不得替换或重启该实例");
+    assert.equal(probe.record.pid, record.pid);
 
-  await release();
-  const [keeperResult, init] = await Promise.all([keeper.exited, bridge.initialize(1)]);
-  assert.equal(init.error, undefined, init.error?.message);
-  const record = await assertSingleReadyInstance(home);
-  const payload = json<any>(keeperResult);
-  assert.equal(payload.data.pid, record.pid);
-  assert.deepEqual(executionMarks(pkg).map((mark) => mark.tag), ["keeper"]);
-  assert.equal(existsSync(lockPath), false, "启动结束后锁已释放");
-  await bridge.close();
-  await stopShared(home);
-});
+    await bridge.close();
+    await stopShared(home);
 
-test("自定义数据目录的实例不发布共享执行能力：ad run --shared 在提交前拒绝且不替换实例", { timeout: 120_000 }, async (t) => {
-  const fx = await fixture(t, "ad-mixed-data-dir-");
-  const { dir, home, pkg } = fx;
-  const dataDir = join(dir, "data");
-
-  // 显式共享与自定义数据目录互斥，在启动与请求之前拒绝
-  const conflict = await runCli(["run", "demo.mixed/echo", "--shared", "--data-dir", dataDir, "--json", "--", "tag=never"], { cwd: dir, home });
-  assert.notEqual(conflict.code, 0);
-  assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }), undefined);
-  assert.deepEqual(executionMarks(pkg), []);
-
-  // 默认 ad mcp --data-dir 冷启动独立数据目录实例
-  const bridge = spawnBridge({ cwd: dir, home, args: ["--data-dir", dataDir] });
-  fx.track(bridge.proc.child);
-  const init = await bridge.initialize(1);
-  assert.equal(init.error, undefined, init.error?.message);
-  const record = await until(() => readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home }));
-  assert.equal(readSharedExecutionCapability(await healthOf(record)), undefined);
-  assert.ok(existsSync(dataDir));
-
-  const refused = await runCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=never"], { cwd: dir, home });
-  assert.notEqual(refused.code, 0);
-  const error = errorEnvelope(refused);
-  assert.equal(error.code, "PROTOCOL_UNSUPPORTED");
-  assert.equal(error.details.phase, "control");
-  assert.match(error.message, /not sent|No action was submitted/);
-  // 同安装版本缺能力的指引指向自定义数据目录与停机重启，而不是误导性的升级提示
-  assert.match(error.hint ?? "", /custom data directory.*ad serve stop/s);
-  assert.doesNotMatch(error.hint ?? "", /Upgrade ActionDock/);
-  assert.deepEqual(executionMarks(pkg), []);
-  const probe = await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home });
-  assert.equal(probe.state, "ready");
-  if (probe.state !== "ready") throw new Error("unreachable");
-  assert.equal(probe.record.instanceId, record.instanceId, "拒绝不得替换或重启该实例");
-  assert.equal(probe.record.pid, record.pid);
-
-  await bridge.close();
-  await stopShared(home);
-
-  // 独立数据目录实例停止后，默认数据目录的共享路径恢复冷启动并发布能力
-  const after = json<any>(await runCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=after"], { cwd: dir, home }));
-  assert.equal(after.ok, true);
-  const fresh = await assertSingleReadyInstance(home);
-  assert.notEqual(fresh.instanceId, record.instanceId);
-  assert.equal(after.data.pid, fresh.pid);
-  assert.deepEqual(executionMarks(pkg).map((mark) => mark.tag), ["after"]);
-  await stopShared(home);
+    // 独立数据目录实例停止后，默认数据目录的共享路径恢复冷启动并发布能力
+    const after = json<any>(await runCli(["run", "demo.mixed/echo", "--shared", "--json", "--", "tag=after"], { cwd: dir, home }));
+    assert.equal(after.ok, true);
+    const fresh = await assertSingleReadyInstance(home);
+    assert.notEqual(fresh.instanceId, record.instanceId);
+    assert.equal(after.data.pid, fresh.pid);
+    assert.deepEqual(executionMarks(pkg).map((mark) => mark.tag), ["after"]);
+    await stopShared(home);
+  });
 });

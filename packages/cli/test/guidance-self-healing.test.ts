@@ -17,7 +17,12 @@ const SLOW_ACTION_FIXTURE: FixturePackageSpec = {
   actions: {
     slow: {
       entry: "actions/slow.ts",
-      source: "export default async function run() { await new Promise((r) => setTimeout(r, 2000)); return {}; }\n",
+      source: `import { setTimeout as delay } from "node:timers/promises";
+export default async function run(_input, ctx) {
+  await delay(30_000, undefined, { signal: ctx.signal });
+  return {};
+}
+`,
     },
   },
 };
@@ -126,7 +131,7 @@ describe("ActionDock CLI 全自提示与零文档依赖增强体系", () => {
       await withTempWorkspace(
         { prefix: "ad-guidance-timeout-", fixture: SLOW_ACTION_FIXTURE },
         async (ws) => {
-          const proc = await ws.runInproc(["run", "slow", "--timeout", "10ms"]);
+          const proc = await ws.runInproc(["run", "slow", "--timeout", "100ms"]);
           assert.strictEqual(proc.exitCode, 1);
           const stderr = proc.stderr.toString();
           assert.ok((stderr).includes("Error [ACTION_TIMEOUT]"));
@@ -333,7 +338,7 @@ describe("ActionDock CLI 全自提示与零文档依赖增强体系", () => {
       await withTempWorkspace(
         { prefix: "ad-guidance-timeout-json-", fixture: SLOW_ACTION_FIXTURE },
         async (ws) => {
-          const proc = await ws.runInproc(["run", "slow", "--timeout", "10ms", "--json"]);
+          const proc = await ws.runInproc(["run", "slow", "--timeout", "100ms", "--json"]);
           assert.strictEqual(proc.exitCode, 1);
           assert.strictEqual(proc.stderr.toString().trim(), "");
 

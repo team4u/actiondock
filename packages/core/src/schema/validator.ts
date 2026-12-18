@@ -1,19 +1,18 @@
-import Ajv, { type ValidateFunction } from "ajv";
-import addFormats from "ajv-formats";
+import { createRequire } from "node:module";
+import type { default as Ajv, ValidateFunction } from "ajv";
 import type { JsonSchema } from "@actiondock/sdk";
 
-// 延迟初始化全局 Ajv 实例，预载所有标准 format 格式校验器，避免在模块导入阶段产生无谓耗时
-let _ajv: Ajv | undefined;
+const require = createRequire(import.meta.url);
+let ajvInstance: Ajv | undefined;
 function getAjv(): Ajv {
-  if (!_ajv) {
-    _ajv = new Ajv({
-      allErrors: true,
-      strict: false,
-      coerceTypes: false,
-    });
-    addFormats(_ajv);
+  if (!ajvInstance) {
+    const { default: Ajv } = require("ajv") as typeof import("ajv");
+    const { default: addFormats } = require("ajv-formats") as typeof import("ajv-formats");
+    const ajv = new Ajv({ allErrors: true, strict: false, coerceTypes: false });
+    addFormats(ajv);
+    ajvInstance = ajv;
   }
-  return _ajv;
+  return ajvInstance;
 }
 
 // 缓存已编译的 ValidateFunction，提升性能并支持同对象引用复用

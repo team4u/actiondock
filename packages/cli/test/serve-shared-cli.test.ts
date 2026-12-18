@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -19,6 +18,9 @@ import {
   resolveServerLogPath,
   resolveServerRecordPath,
 } from "@actiondock/core/server";
+import { runCliAsync } from "./helpers/run-cli";
+import { cleanupSharedFixture, stopChildProcess } from "./helpers/serve-harness";
+
 const cliPath = resolve(import.meta.dirname, "../bin/ad.js");
 
 function runCli(
@@ -187,42 +189,18 @@ async function waitForSharedAlive(customHome: string, timeoutMs = 15_000) {
   throw new Error("Timed out waiting for local-shared to become alive");
 }
 
-describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/reload/stop/logs) and ad mcp (shared / remote / standalone)", () => {
-  let tempDir: string;
-  let fakeHome: string;
-  let spawnedProcs: ChildProcess[] = [];
+function createFixture(t: TestContext) {
+  const tempDir = mkdtempSync(join(tmpdir(), "actiondock-serve-shared-cli-"));
+  const fakeHome = join(tempDir, "home");
+  const spawnedProcs: ChildProcess[] = [];
+  t.after(() => cleanupSharedFixture(tempDir, fakeHome, spawnedProcs));
+  mkdirSync(fakeHome, { recursive: true });
+  return { tempDir, fakeHome, spawnedProcs };
+}
 
-  beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "actiondock-serve-shared-cli-"));
-    fakeHome = join(tempDir, "home");
-    mkdirSync(fakeHome, { recursive: true });
-    spawnedProcs = [];
-  });
-
-  afterEach(async () => {
-    // Best-effort graceful stop of any running local-shared in this temp home
-    try {
-      const rec = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: fakeHome });
-      if (rec) {
-        await runCli(["serve", "stop", LOCAL_SHARED_SERVER_NAME], {
-          cwd: tempDir,
-          customHome: fakeHome,
-        });
-      }
-    } catch {}
-
-    for (const proc of spawnedProcs) {
-      if (proc.pid && !proc.killed) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {}
-      }
-    }
-    await new Promise((r) => setTimeout(r, 150));
-    rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  it("rejects missing or empty explicit -d directories loudly without upward fallback", async () => {
+describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/reload/stop/logs) and ad mcp (shared / remote / standalone)", { concurrency: 3 }, () => {
+  it("rejects missing or empty explicit -d directories loudly without upward fallback", async (t) => {
+    const { tempDir, fakeHome } = createFixture(t);
     // Parent directory has a valid package to prove zero upward fallback
     writeSamplePackage(tempDir, { id: "parent.pkg", version: "1.0.0", returnValue: "parent" });
 
@@ -244,7 +222,8 @@ describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/relo
     assert.match(emptyRes.stderr.toString(), /No ActionDock package found|actiondock\.json/i);
   });
 
-  it("supports ad serve --shared with workspace -d, ps, reload, warm-pool ad run reuse, logs, and stop", async () => {
+  it("supports ad serve --shared with workspace -d, ps, reload, warm-pool ad run reuse, logs, and stop", async (t) => {
+    const { tempDir, fakeHome, spawnedProcs } = createFixture(t);
     const workspaceDir = join(tempDir, "workspace");
     const pkgADir = join(workspaceDir, "pkg-a");
     const pkgBDir = join(workspaceDir, "pkg-b");
@@ -464,7 +443,8 @@ describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/relo
     assert.equal(existsSync(resolveServerRecordPath(LOCAL_SHARED_SERVER_NAME, fakeHome)), false);
   });
 
-  it("writes foreground ad serve --shared logs strictly to stdout/stderr without creating rotating log files", async () => {
+  it("writes foreground ad serve --shared logs strictly to stdout/stderr without creating rotating log files", async (t) => {
+    const { tempDir, fakeHome, spawnedProcs } = createFixture(t);
     const serveProc = spawn(
       process.execPath,
       [cliPath, "serve", "--shared"],
@@ -492,7 +472,8 @@ describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/relo
     assert.equal(stopRes.exitCode, 0, stopRes.stderr.toString());
   });
 
-  it("supports default ad mcp (no --connect) and concurrent --exposure gateway + --exposure flat sharing the same local-shared instance", async () => {
+  it("supports default ad mcp (no --connect) and concurrent --exposure gateway + --exposure flat sharing the same local-shared instance", async (t) => {
+    const { tempDir, fakeHome, spawnedProcs } = createFixture(t);
     // Pre-link a package so auto-started local-shared exposes it
     const pkgDir = join(tempDir, "linked-skill");
     writeSamplePackage(pkgDir, { id: "team.linked-skill", version: "1.0.0", returnValue: "linked-pong" });
@@ -682,20 +663,15 @@ describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/relo
     assert.equal(stopRes.exitCode, 0, stopRes.stderr.toString());
   });
 
-  it("supports ad serve --mcp-only (404 on /api/v2/*, /health + /mcp* active) and rejects --mcp-only with --shared or --no-mcp", async () => {
+  it("supports ad serve --mcp-only (404 on /api/v2/*, /health + /mcp* active) and rejects --mcp-only with --shared or --no-mcp", async (t) => {
+    const { tempDir, fakeHome, spawnedProcs } = createFixture(t);
     // 1. Mutual exclusion: --mcp-only + --shared must throw ArgumentError (exit code 2)
-    const sharedConflict = await runCli(["serve", "--mcp-only", "--shared"], {
-      cwd: tempDir,
-      customHome: fakeHome,
-    });
+    const sharedConflict = await runCliAsync(["serve", "--mcp-only", "--shared"], tempDir, { ACTIONDOCK_HOME: fakeHome });
     assert.equal(sharedConflict.exitCode, 2);
     assert.match(sharedConflict.stderr.toString(), /--mcp-only.*--shared|local-shared/i);
 
     // 2. Mutual exclusion: --mcp-only + --no-mcp must throw ArgumentError (exit code 2)
-    const noMcpConflict = await runCli(["serve", "--mcp-only", "--no-mcp"], {
-      cwd: tempDir,
-      customHome: fakeHome,
-    });
+    const noMcpConflict = await runCliAsync(["serve", "--mcp-only", "--no-mcp"], tempDir, { ACTIONDOCK_HOME: fakeHome });
     assert.equal(noMcpConflict.exitCode, 2);
     assert.match(noMcpConflict.stderr.toString(), /--mcp-only.*--no-mcp/i);
 
@@ -913,9 +889,11 @@ describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/relo
 
     // Confirm no local-shared server was ever started during remote bridge tests
     assert.equal(await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: fakeHome }), undefined);
+    await stopChildProcess(serveProc);
   });
 
-  it("enforces strict flag conflict errors and rejects removed --connect / mcp serve loudly", async () => {
+  it("enforces strict flag conflict errors and rejects removed --connect / mcp serve loudly", async (t) => {
+    const { tempDir, fakeHome } = createFixture(t);
     const conflictCases: Array<{ args: string[]; pattern: RegExp }> = [
       // Removed flags / subcommands
       { args: ["mcp", "--connect", "local-shared"], pattern: /unknown option.*--connect/i },
@@ -935,7 +913,7 @@ describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/relo
     ];
 
     for (const tc of conflictCases) {
-      const res = await runCli(tc.args, { cwd: tempDir, customHome: fakeHome });
+      const res = await runCliAsync(tc.args, tempDir, { ACTIONDOCK_HOME: fakeHome });
       assert.equal(
         res.exitCode,
         2,
@@ -949,7 +927,8 @@ describe("Unified CLI: ad serve (--shared / --mcp-only / -d workspaces / ps/relo
     }
   });
 
-  it("runs ad mcp --standalone and ad mcp -d . as isolated STDIO without touching local-shared", async () => {
+  it("runs ad mcp --standalone and ad mcp -d . as isolated STDIO without touching local-shared", async (t) => {
+    const { tempDir, fakeHome, spawnedProcs } = createFixture(t);
     const pkgDir = join(tempDir, "standalone-pkg");
     writeSamplePackage(pkgDir, { id: "team.standalone", version: "1.0.0", returnValue: "isolated-ok" });
 

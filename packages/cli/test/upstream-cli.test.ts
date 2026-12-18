@@ -18,11 +18,12 @@ import {
 } from "@actiondock/core/upstream";
 import { createStorage, resolveDatabasePath } from "@actiondock/core/package";
 import { listServerRecords, resolveServerRecordPath, LOCAL_SHARED_SERVER_NAME } from "@actiondock/core/server";
+import { runCliAsync } from "./helpers/run-cli";
 import { runCommandSync } from "../../../scripts/lib/spawn-helper.mjs";
 
 const cliPath = resolve(import.meta.dirname, "../bin/ad.js");
 
-function runCli(
+function runCliSubprocess(
   args: string[],
   options: { cwd: string; customHome: string; env?: Record<string, string> }
 ) {
@@ -36,6 +37,10 @@ function runCli(
     stdout: "pipe",
     stderr: "pipe",
   });
+}
+
+function runCli(args: string[], options: { cwd: string; customHome: string; env?: Record<string, string> }) {
+  return runCliAsync(args, options.cwd, { ACTIONDOCK_HOME: options.customHome, ...options.env });
 }
 
 /**
@@ -197,7 +202,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
 
   it("supports ad upstream add/list/sync/remove, offline list/describe/info/config -P mcp.<name>, and keeps upstreams.json declarative", async () => {
     // 1. Register STDIO upstream with --deny-tool, --secret-env, and immediate sync
-    const addRes = runCli(
+    const addRes = await runCli(
       [
         "upstream",
         "add",
@@ -242,7 +247,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.ok(existsSync(getUpstreamSnapshotPath("demo", fakeHome)));
 
     // 2. HTTP INSECURE_TRANSPORT guard on non-loopback plaintext HTTP without --allow-insecure-http
-    const insecureRes = runCli(
+    const insecureRes = await runCli(
       ["upstream", "add", "bad-http", "--url", "http://api.example.com/mcp", "--no-sync"],
       { cwd: tempDir, customHome: fakeHome }
     );
@@ -250,7 +255,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.match(insecureRes.stderr.toString(), /INSECURE_TRANSPORT|plaintext HTTP/i);
 
     // HTTP with --allow-insecure-http and --no-sync succeeds without network
-    const httpAddRes = runCli(
+    const httpAddRes = await runCli(
       [
         "upstream",
         "add",
@@ -272,7 +277,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(httpAddJson.sync.synced, false);
 
     // 3. Offline ad upstream list & list <name>
-    const listAllRes = runCli(["upstream", "list", "--json"], {
+    const listAllRes = await runCli(["upstream", "list", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -280,7 +285,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     const listAllJson = JSON.parse(listAllRes.stdout.toString());
     assert.equal(listAllJson.upstreams.length, 2);
 
-    const listOneRes = runCli(["upstream", "list", "demo", "--json"], {
+    const listOneRes = await runCli(["upstream", "list", "demo", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -293,12 +298,12 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(listOneJson.snapshot.tools[0].originalToolName, "echoText");
 
     // 4. Offline ad list, ad describe mcp.demo/echo_text, ad info -P mcp.demo
-    const adListRes = runCli(["list", "--json"], { cwd: tempDir, customHome: fakeHome });
+    const adListRes = await runCli(["list", "--json"], { cwd: tempDir, customHome: fakeHome });
     assert.equal(adListRes.exitCode, 0, adListRes.stderr.toString());
     const adListJson = JSON.parse(adListRes.stdout.toString());
     assert.ok(adListJson.items.some((i: any) => i.id === "mcp.demo/echo_text"));
 
-    const adListPkgRes = runCli(["list", "-P", "mcp.demo", "--json"], {
+    const adListPkgRes = await runCli(["list", "-P", "mcp.demo", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -307,7 +312,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(adListPkgJson.items.length, 1);
     assert.equal(adListPkgJson.items[0].id, "echo_text");
 
-    const describeRes = runCli(["describe", "mcp.demo/echo_text", "--json"], {
+    const describeRes = await runCli(["describe", "mcp.demo/echo_text", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -316,7 +321,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(describeJson.id, "echo_text");
     assert.ok(describeJson.inputSchema?.properties?.text);
 
-    const infoPkgRes = runCli(["info", "-P", "mcp.demo", "--json"], {
+    const infoPkgRes = await runCli(["info", "-P", "mcp.demo", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -326,13 +331,13 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.ok(infoPkgJson.config.DEMO_API_KEY?.secret === true);
 
     // 5. Offline ad config set / get / list -P mcp.demo (encrypted & redacted)
-    const setCfgRes = runCli(
+    const setCfgRes = await runCli(
       ["config", "set", "DEMO_API_KEY", "super-secret-token-123", "-P", "mcp.demo"],
       { cwd: tempDir, customHome: fakeHome }
     );
     assert.equal(setCfgRes.exitCode, 0, setCfgRes.stderr.toString());
 
-    const getCfgRes = runCli(["config", "get", "DEMO_API_KEY", "-P", "mcp.demo", "--json"], {
+    const getCfgRes = await runCli(["config", "get", "DEMO_API_KEY", "-P", "mcp.demo", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -343,7 +348,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(getCfgJson.source, "package");
     assert.equal(getCfgJson.value, undefined); // Top-level secret redacted
 
-    const listCfgRes = runCli(["config", "list", "-P", "mcp.demo", "--json"], {
+    const listCfgRes = await runCli(["config", "list", "-P", "mcp.demo", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -356,7 +361,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(demoKeyItem.value, undefined);
 
     // 6. Foreground ad run mcp.demo/echo_text — verifies decrypted secret injection & ZERO daemon spawned!
-    const runRes = runCli(
+    const runRes = runCliSubprocess(
       ["run", "mcp.demo/echo_text", "--input", '{"text":"hello-upstream"}', "--json"],
       { cwd: tempDir, customHome: fakeHome }
     );
@@ -376,7 +381,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     (cfg.mcpServers.demo as any).env = { FAKE_MCP_MODE: "v2" };
     writeFileSync(getUpstreamsConfigPath(fakeHome), JSON.stringify(cfg, null, 2) + "\n", "utf8");
 
-    const syncRes = runCli(["upstream", "sync", "demo", "--json"], {
+    const syncRes = await runCli(["upstream", "sync", "demo", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -388,7 +393,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.deepEqual(syncJson.results[0].diff.changed, ["echo_text"]);
 
     // 8. ad upstream remove demo cleans up upstreams.json, snapshot, and encrypted DB entries
-    const removeRes = runCli(["upstream", "remove", "demo", "--json"], {
+    const removeRes = await runCli(["upstream", "remove", "demo", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -444,7 +449,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     );
 
     // 1. --dry-run makes zero disk/DB writes and never leaks plaintext secret
-    const dryRes = runCli(["upstream", "import", importFile, "--dry-run", "--json"], {
+    const dryRes = await runCli(["upstream", "import", importFile, "--dry-run", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -458,7 +463,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(existsSync(getUpstreamsConfigPath(fakeHome)), false);
 
     // 2. Real import with --no-sync writes declarative upstreams.json and encrypts secrets into runtime.db
-    const importRes = runCli(["upstream", "import", importFile, "--no-sync", "--json"], {
+    const importRes = await runCli(["upstream", "import", importFile, "--no-sync", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -480,7 +485,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     }
 
     // 3. Re-import without --overwrite skips existing; with --overwrite updates
-    const skipRes = runCli(["upstream", "import", importFile, "--no-sync", "--json"], {
+    const skipRes = await runCli(["upstream", "import", importFile, "--no-sync", "--json"], {
       cwd: tempDir,
       customHome: fakeHome,
     });
@@ -489,7 +494,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
     assert.equal(skipJson.appliedUpstreams.length, 0);
     assert.equal(skipJson.skippedUpstreams.length, 2);
 
-    const overwriteRes = runCli(
+    const overwriteRes = await runCli(
       ["upstream", "import", importFile, "--no-sync", "--overwrite", "--json"],
       { cwd: tempDir, customHome: fakeHome }
     );
@@ -499,7 +504,7 @@ describe("Wave 3A CLI: ad upstream lifecycle, offline mcp.* commands, and zero-d
   });
 
   it("allows local package action to call ctx.actions.invoke('mcp.*') in-process via ad run without spawning any daemon", async () => {
-    const addRes = runCli(
+    const addRes = await runCli(
       [
         "upstream",
         "add",
@@ -564,7 +569,7 @@ export default defineAction({
       "utf8"
     );
 
-    const runRes = runCli(
+    const runRes = runCliSubprocess(
       ["run", "call-upstream", "--input", '{"msg":"nested-ok"}', "--json"],
       { cwd: pkgDir, customHome: fakeHome }
     );

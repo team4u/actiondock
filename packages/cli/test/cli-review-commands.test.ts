@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import pkg from "../package.json";
+import pkg from "../package.json" with { type: "json" };
 import { createCliWorkspace, type CliWorkspace } from "./helpers/temp-workspace";
 
 describe("CLI Review - Commands & Arguments Regression", () => {

@@ -245,8 +245,13 @@ describe("孤儿收割竞态：以宿主存活而非会话归属判定", () => {
 
     // 等待子进程落库在途记录（就绪消息或超时兑底）
     await new Promise<void>((resolve) => {
-      child.once("message", () => resolve());
-      setTimeout(resolve, 8000);
+      const ready = () => {
+        clearTimeout(timer);
+        child.off("message", ready);
+        resolve();
+      };
+      const timer = setTimeout(ready, 8000);
+      child.once("message", ready);
     });
     const probe = openStorage();
     assert.notStrictEqual(
@@ -267,14 +272,17 @@ describe("孤儿收割竞态：以宿主存活而非会话归属判定", () => {
 
     // 子进程退出并完成回收（回收前僵尸态下探测仍返回存活，须等待回收完成）
     const exited = await new Promise<boolean>((resolve) => {
-      child.once("exit", () => resolve(true));
-      child.send("exit");
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         try {
           child.kill("SIGKILL");
         } catch {}
         resolve(false);
       }, 5000);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+      child.send("exit");
     });
     assert.strictEqual(exited, true, "expected child process to exit");
     // 显式等待回收，确保内核释放进程标识后探测才返回不存在

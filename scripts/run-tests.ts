@@ -128,7 +128,11 @@ async function main() {
     cwd: rootDir,
     stdio: "inherit",
     // 授权 test-preload.ts 的文件级退出看门狗：预加载只在测试文件子进程里武装并立即删除该标记
-    env: { ...process.env, ACTIONDOCK_TEST_EXIT_WATCHDOG: "1" },
+    env: {
+      NODE_COMPILE_CACHE: join(rootDir, "node_modules", ".cache", "actiondock-tests"),
+      ...process.env,
+      ACTIONDOCK_TEST_EXIT_WATCHDOG: "1",
+    },
   });
 
   testProc.on("exit", (code, signal) => {

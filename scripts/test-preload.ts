@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { registerHooks } from "node:module";
+import { resolveTestImport } from "./test-loader.ts";
 
 const rootDir = resolve(import.meta.dirname, "..");
 const sdkDist = join(rootDir, "packages", "sdk", "dist", "index.js");
@@ -17,14 +18,7 @@ if (!existsSync(sdkDist)) {
   }
 }
 
-// Register loader hooks in Node
-import { register } from "node:module";
-try {
-  const loaderUrl = pathToFileURL(join(rootDir, "scripts", "test-loader.mjs")).href;
-  register(loaderUrl);
-} catch {
-  // Ignore if already registered
-}
+registerHooks({ resolve: resolveTestImport });
 
 /**
  * 文件级退出看门狗。

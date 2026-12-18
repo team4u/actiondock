@@ -202,8 +202,14 @@ describe("ad serve --shared 会话租约真实验收", () => {
     const record = await waitForSharedAlive(home);
     const service = await connectActionDock(record.url, { token: record.token });
     const targetFor = () => buildSharedExecutionTarget({ instanceId: record.instanceId, manifest: loadProjectConfig(pkgDir), realPath: realpathSync(pkgDir) });
-    const status = async () => JSON.parse((await runCli(["serve", "status", "--json"], { cwd: root, customHome: home })).stdout);
-    // 延期换代窗口内 status 可能短暂不带可选字段（实例切换期间为错误信封），轮询需空安全；超时时附上最后一次状态便于定位
+    const status = async () => {
+      const response = await fetch(`${record.url}/_control/status`, {
+        headers: { Authorization: `Bearer ${record.token}` },
+        signal: AbortSignal.timeout(5_000),
+      });
+      return response.json();
+    };
+    // 延期换代时可能收到错误信封。保留最后一次状态以便诊断。
     const waitStatus = async (predicate: (current: any) => boolean, timeoutMs = 10_000) => {
       let last: unknown;
       try {
@@ -212,7 +218,7 @@ describe("ad serve --shared 会话租约真实验收", () => {
           return predicate(last);
         }, timeoutMs);
       } catch (err) {
-        throw new Error(`${(err as Error).message}; last status=${JSON.stringify(last)}`);
+        throw new Error(`${(err as Error).message}; last status=${JSON.stringify(last)}`, { cause: err });
       }
     };
 
@@ -226,7 +232,9 @@ describe("ad serve --shared 会话租约真实验收", () => {
       assert.equal(opened.ok, true, JSON.stringify(opened));
       const sessionId = (opened as any).data.sessionId as string;
       const processId = (opened as any).data.processId as string;
-      const held = await status();
+      const cliStatus = await runCli(["serve", "status", "--json"], { cwd: root, customHome: home });
+      assert.equal(cliStatus.exitCode, 0, cliStatus.stderr);
+      const held = JSON.parse(cliStatus.stdout);
       assert.equal(held.leases.active, 1);
       assert.deepEqual(held.leases.packages.map((p: any) => p.packageId), ["demo.session"]);
 

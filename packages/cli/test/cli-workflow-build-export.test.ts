@@ -22,8 +22,8 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     await ws.cleanup();
   });
 
-  it("scaffolds new actions and playbooks via action create and playbook create", () => {
-    const createAct = ws.runSubprocess([
+  it("scaffolds new actions and playbooks via action create and playbook create", async () => {
+    const createAct = await ws.runInproc([
       "action", "create", "calc", "--desc", "Calculator action", "--file", "calc.ts",
     ]);
     assert.strictEqual(createAct.exitCode, 0);
@@ -33,7 +33,7 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     assert.notStrictEqual(manifestAfterAct.actions.calc, undefined);
     assert.strictEqual(manifestAfterAct.actions.calc.entry, "actions/calc.ts");
 
-    const createPb = ws.runSubprocess([
+    const createPb = await ws.runInproc([
       "playbook", "create", "calc-flow", "--desc", "Calculation SOP", "--actions", "calc",
     ]);
     assert.strictEqual(createPb.exitCode, 0);
@@ -43,7 +43,7 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     assert.notStrictEqual(manifestAfterPb.playbooks["calc-flow"], undefined);
     assert.deepStrictEqual(manifestAfterPb.playbooks["calc-flow"].actions, ["calc"]);
 
-    const valPb = ws.runSubprocess(["playbook", "validate", "calc-flow", "--json"]);
+    const valPb = await ws.runInproc(["playbook", "validate", "calc-flow", "--json"]);
     assert.strictEqual(valPb.exitCode, 0);
   });
 
@@ -71,20 +71,20 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-skill", "actions", "greet.ts")), true);
 
     // 10b. export skill --mode node
-    const exportNodeProc = ws.runSubprocess(["export", "skill", "--mode", "node"]);
+    const exportNodeProc = await ws.runInproc(["export", "skill", "--mode", "node"]);
     assert.strictEqual(exportNodeProc.exitCode, 0);
     assert.strictEqual(existsSync(join(ws.dir, "dist", "github-ops-skill", "entry.mjs")), true);
 
     // 10c. export skill --standalone (alias for --mode node)
     const standaloneOut = join(ws.dir, "dist", "github-ops-standalone");
-    const exportStandaloneProc = ws.runSubprocess(["export", "skill", "--standalone", "-o", standaloneOut]);
+    const exportStandaloneProc = await ws.runInproc(["export", "skill", "--standalone", "-o", standaloneOut]);
     assert.strictEqual(exportStandaloneProc.exitCode, 0);
     assert.strictEqual(existsSync(join(standaloneOut, "entry.mjs")), true);
     assert.strictEqual(existsSync(join(standaloneOut, "SKILL.md")), true);
 
     // 10d. export skill with --playbook selective flag
     const selectiveOut = join(ws.dir, "dist", "custom-skill");
-    const exportSelectiveProc = ws.runSubprocess(["export", "skill", "--playbook", "greet-user", "-o", selectiveOut]);
+    const exportSelectiveProc = await ws.runInproc(["export", "skill", "--playbook", "greet-user", "-o", selectiveOut]);
     assert.strictEqual(exportSelectiveProc.exitCode, 0);
     assert.strictEqual(existsSync(join(selectiveOut, "SKILL.md")), true);
     assert.strictEqual(existsSync(join(selectiveOut, "playbooks", "greet-user.md")), true);
@@ -92,7 +92,7 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
 
     // 10d. export skill --bundle composite mode
     const bundleOut = join(ws.dir, "dist", "my-composite-suite");
-    const exportBundleProc = ws.runSubprocess(["export", "skill", "--bundle", "my-composite-suite", "-o", bundleOut]);
+    const exportBundleProc = await ws.runInproc(["export", "skill", "--bundle", "my-composite-suite", "-o", bundleOut]);
     assert.strictEqual(exportBundleProc.exitCode, 0);
     assert.strictEqual(existsSync(join(bundleOut, "SKILL.md")), true);
     assert.strictEqual(existsSync(join(bundleOut, "actiondock.skill.json")), false);
@@ -115,19 +115,19 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     }
 
     // 10e. export skill validation tests: conflict rejection
-    const conflictProc = ws.runSubprocess(["export", "skill", "--bundle", "suite", "--mode", "node"]);
+    const conflictProc = await ws.runInproc(["export", "skill", "--bundle", "suite", "--mode", "node"]);
     assert.notStrictEqual(conflictProc.exitCode, 0);
     assert.ok((conflictProc.stderr.toString()).includes("Composite Skill export (--bundle) currently only supports source mode"));
 
-    const conflictStandaloneProc = ws.runSubprocess(["export", "skill", "--bundle", "suite", "--standalone"]);
+    const conflictStandaloneProc = await ws.runInproc(["export", "skill", "--bundle", "suite", "--standalone"]);
     assert.notStrictEqual(conflictStandaloneProc.exitCode, 0);
     assert.ok((conflictStandaloneProc.stderr.toString()).includes("Composite Skill export (--bundle) currently only supports source mode"));
 
-    const conflictSourceProc = ws.runSubprocess(["export", "skill", "--all", "--workspace"]);
+    const conflictSourceProc = await ws.runInproc(["export", "skill", "--all", "--workspace"]);
     assert.notStrictEqual(conflictSourceProc.exitCode, 0);
     assert.ok((conflictSourceProc.stderr.toString()).includes("mutually exclusive"));
 
-    const conflictSkillCustomProc = ws.runSubprocess([
+    const conflictSkillCustomProc = await ws.runInproc([
       "export", "skill", "--skill-md", "some/path.md", "--custom-md", "some/custom.md",
     ]);
     assert.notStrictEqual(conflictSkillCustomProc.exitCode, 0);
@@ -138,7 +138,7 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     writeFileSync(preExistingSkillPath, "# Custom Pre-existing CLI Skill\n", "utf-8");
     try {
       const reuseOut = join(ws.dir, "dist", "reuse-skill");
-      const reuseProc = ws.runSubprocess(["export", "skill", "-o", reuseOut]);
+      const reuseProc = await ws.runInproc(["export", "skill", "-o", reuseOut]);
       assert.strictEqual(reuseProc.exitCode, 0);
       assert.ok((reuseProc.stdout.toString()).includes("Reused existing file from"));
       const content = readFileSync(join(reuseOut, "SKILL.md"), "utf-8");
@@ -156,7 +156,7 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
     );
     try {
       const customOut = join(ws.dir, "dist", "custom-cli-skill");
-      const customProc = ws.runSubprocess(["export", "skill", "--custom-md", customDeclPath, "-o", customOut]);
+      const customProc = await ws.runInproc(["export", "skill", "--custom-md", customDeclPath, "-o", customOut]);
       assert.strictEqual(customProc.exitCode, 0);
       const customContent = readFileSync(join(customOut, "SKILL.md"), "utf-8");
       assert.ok(customContent.includes("description: CLI 自定义描述"));
@@ -184,7 +184,7 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
       },
     });
     try {
-      const linkProc = ws.runSubprocess(["link", extWs.dir]);
+      const linkProc = await ws.runInproc(["link", extWs.dir]);
       assert.strictEqual(linkProc.exitCode, 0);
 
       // Main package declares dependency on team.ext-dep/calc
@@ -194,7 +194,7 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
 
       // 1. Default shallow export: preserves uses, no packages/ dir
       const shallowOut = join(ws.dir, "dist", "shallow-skill");
-      const shallowProc = ws.runSubprocess(["export", "skill", "-o", shallowOut]);
+      const shallowProc = await ws.runInproc(["export", "skill", "-o", shallowOut]);
       assert.strictEqual(shallowProc.exitCode, 0);
       assert.strictEqual(existsSync(join(shallowOut, "packages")), false);
       assert.strictEqual(existsSync(join(shallowOut, "actiondock.json")), true);
@@ -204,19 +204,19 @@ describe("CLI Workflow - Build, Export & Distribution", () => {
 
       // 2. Default shallow export supports filtering (--actions calc-user) without error
       const shallowFilterOut = join(ws.dir, "dist", "shallow-filter-skill");
-      const shallowFilterProc = ws.runSubprocess(["export", "skill", "--actions", "calc-user", "-o", shallowFilterOut]);
+      const shallowFilterProc = await ws.runInproc(["export", "skill", "--actions", "calc-user", "-o", shallowFilterOut]);
       assert.strictEqual(shallowFilterProc.exitCode, 0);
       assert.strictEqual(existsSync(join(shallowFilterOut, "packages")), false);
 
       // 3. --bundle-deps: materializes into micro-workspace with packages/ directory
       const bundleDepsOut = join(ws.dir, "dist", "bundled-skill");
-      const bundleDepsProc = ws.runSubprocess(["export", "skill", "--bundle-deps", "-o", bundleDepsOut]);
+      const bundleDepsProc = await ws.runInproc(["export", "skill", "--bundle-deps", "-o", bundleDepsOut]);
       assert.strictEqual(bundleDepsProc.exitCode, 0);
       assert.strictEqual(existsSync(join(bundleDepsOut, "packages")), true);
       assert.strictEqual(existsSync(join(bundleDepsOut, "packages", "ext-dep")), true);
 
       // 4. --bundle-deps with filter (--actions) is rejected
-      const bundleFilterProc = ws.runSubprocess(["export", "skill", "--bundle-deps", "--actions", "calc-user"]);
+      const bundleFilterProc = await ws.runInproc(["export", "skill", "--bundle-deps", "--actions", "calc-user"]);
       assert.notStrictEqual(bundleFilterProc.exitCode, 0);
     } finally {
       await extWs.cleanup();
