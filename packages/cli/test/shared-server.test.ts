@@ -484,13 +484,17 @@ describe("ad mcp cold start against the real CLI", () => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     spawned.push(manual);
-    const deadline = Date.now() + 20_000;
+    let manualOutput = "";
+    manual.stdout!.on("data", (chunk: Buffer) => { manualOutput += chunk.toString(); });
+    manual.stderr!.on("data", (chunk: Buffer) => { manualOutput += chunk.toString(); });
+    // 冷启动在慢速 runner 上可能远慢于本机，等待登记时保留输出以便失败时定位
+    const deadline = Date.now() + 60_000;
     let manualRecord: ServerRegistryRecord | undefined;
     while (Date.now() < deadline && !manualRecord) {
       manualRecord = await readServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: home });
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.ok(manualRecord);
+    assert.ok(manualRecord, `manual instance did not register within 60s: exit=${manual.exitCode}\n${manualOutput.slice(-2000)}`);
     assert.equal(manualRecord.reusable, false);
     const refused = await runCli(["mcp"], { cwd: dir, customHome: home, stdin: "pipe" });
     assert.notEqual(refused.exitCode, 0);

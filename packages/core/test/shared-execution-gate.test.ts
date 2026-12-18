@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { defineAction } from "@actiondock/sdk";
 import { ActionDockError } from "../src/errors";
@@ -14,6 +14,7 @@ import {
   SHARED_EXECUTION_CAPABILITY,
 } from "../src/service/shared-target";
 import { computeDigest } from "../src/project/digest";
+import { safeRealPath } from "../src/registry/package-conflict";
 import { loadProjectConfig } from "../src/project/loader";
 import { createMemoryHost, startTestHttpServer } from "./helpers/runtime-fixtures";
 import { createFixturePackage, createTempDir, removeDir } from "./helpers/temp-package";
@@ -79,9 +80,11 @@ describe("共享执行目标单一事实源", () => {
       packageId: "pkg.shared",
       version: "0.1.0",
       manifestDigest: computeDigest(config),
-      sourceDigest: computeDigest({ realPath: dir }),
+      // 来源摘要建立在规范真实路径上（Windows 8.3 短名等别名不改变身份）
+      sourceDigest: computeDigest({ realPath: safeRealPath(dir) }),
     });
-    assert.equal(computeSourceDigest(dir), computeDigest({ realPath: dir }));
+    assert.equal(computeSourceDigest(dir), computeDigest({ realPath: safeRealPath(dir) }));
+    assert.equal(computeSourceDigest(join(dir, "..", basename(dir))), computeSourceDigest(dir), "别名路径得到同一来源摘要");
   });
 
   it("能力读取只认精确等级 1：缺失、字符串、未知未来等级都返回 undefined", () => {
