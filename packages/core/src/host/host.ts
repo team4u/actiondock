@@ -1921,6 +1921,10 @@ export class DefaultActionDockHost implements ActionDockHost {
     return configState.setConfig(this.configStateTarget(), packageId, key, value);
   }
 
+  async setConfigs(packageId: string, entries: Record<string, JsonValue>): Promise<void> {
+    return configState.setConfigs(this.configStateTarget(), packageId, entries);
+  }
+
   async deleteConfig(packageId: string, key: string): Promise<boolean> {
     return configState.deleteConfig(this.configStateTarget(), packageId, key);
   }

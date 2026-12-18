@@ -106,6 +106,34 @@ describe("配置加密存储", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it("批量写入后项失败时回滚前项值、加密行及密钥指纹", (t) => {
+    const driver = new NodeSqliteDriver(":memory:");
+    const storage = new SqliteRuntimeStorage({ dbPath: ":memory:", packageId: "demo.batch", driver });
+    t.after(() => storage.close());
+    storage.setConfig("USER", "previous");
+    driver.exec(`
+      CREATE TRIGGER reject_port BEFORE INSERT ON config
+      WHEN NEW.key = 'PORT' AND (SELECT COUNT(*) FROM config WHERE key = 'TOKEN') = 1
+      BEGIN
+        SELECT RAISE(ABORT, 'test write failure');
+      END;
+    `);
+    const entries = [
+      { key: "USER", value: "updated" },
+      { key: "TOKEN", value: "fixture-token", declarations: [SECRET_DECL] },
+      { key: "PORT", value: 3306 },
+    ];
+    assert.throws(() => storage.setConfigs(entries), /test write failure/);
+    assert.deepEqual(storage.listConfig(), { USER: "previous" });
+    assert.equal(driver.prepare("SELECT key_id FROM config_encryption WHERE id = 1").get(), undefined);
+
+    driver.exec("DROP TRIGGER reject_port");
+    storage.setConfigs(entries);
+    assert.deepEqual(storage.listConfig(), { PORT: 3306, TOKEN: "fixture-token", USER: "updated" });
+    const row = driver.prepare("SELECT value_json FROM config WHERE key = 'TOKEN'").get<{ value_json: string }>();
+    assert.match(row?.value_json ?? "", /^adenc:v1:/);
+  });
+
   it("保护元数据最小化：不携带 default/env/description/enum 等值内容", () => {
     const harness = mutableProvider();
     const storage = new SqliteRuntimeStorage({

@@ -18,6 +18,7 @@ import {
   type RunsClearOptions,
   type ConfigSnapshot,
   type ConfigWriteOptions,
+  type ConfigWriteEntry,
   type IdempotencyCheckResult,
   type IdempotencyRecord,
   type RunsQueryFilterOptions,
@@ -214,6 +215,10 @@ export class SqliteRuntimeStorage implements RuntimeStorage {
 
   setConfig(key: string, value: unknown, options?: ConfigWriteOptions): void {
     this.configStore.setConfig(key, value, options);
+  }
+
+  setConfigs(entries: readonly ConfigWriteEntry[]): void {
+    this.configStore.setConfigs(entries);
   }
 
   deleteConfig(key: string): boolean {

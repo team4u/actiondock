@@ -186,6 +186,7 @@ export function createManagementPort(
     config: {
       get: ready((packageId, key) => host.getConfig(packageId, key)),
       set: ready((packageId, key, value) => host.setConfig(packageId, key, value)),
+      setMany: ready((packageId, entries) => host.setConfigs(packageId, entries)),
       delete: ready((packageId, key) => host.deleteConfig(packageId, key)),
       list: ready((packageId) => host.listConfig(packageId)),
     },

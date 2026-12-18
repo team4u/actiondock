@@ -405,6 +405,9 @@ export interface PackageRuntime {
   /** 写入持久化配置项 */
   setConfig(key: string, value: JsonValue): Promise<void>;
 
+  /** 原子写入当前包的多个持久化配置项 */
+  setConfigs?(entries: Record<string, JsonValue>): Promise<void>;
+
   /** 删除持久化配置项 */
   deleteConfig(key: string): Promise<boolean>;
 
