@@ -10,6 +10,7 @@
 import { ActionDockError, INVALID_ARGUMENT } from "../errors";
 import type { ProjectConfig } from "../project/types";
 import { computeDigest, computeManifestDigest } from "../project/digest";
+import { safeRealPath } from "../registry/package-conflict";
 import { assertValidPackageId } from "../utils";
 import type { RunOrigin } from "@actiondock/sdk";
 import type { SharedExecutionTarget } from "./types";
@@ -42,11 +43,12 @@ export function resolveManifestVersion(manifest: { version?: string }): string {
 }
 
 /**
- * 对规范化真实包根路径计算来源摘要。
- * 仅用于同机来源比对，不是授权凭据，也不替代注册表校验。
+ * 对包根路径的规范真实形计算来源摘要。
+ * 调用方传入的可能是符号链接或 Windows 8.3 短名等别名，摘要必须建立在规范形上，
+ * 否则同一目录会因路径写法不同被当成不同来源。仅用于同机来源比对，不是授权凭据，也不替代注册表校验。
  */
 export function computeSourceDigest(realPath: string): string {
-  return computeDigest({ realPath });
+  return computeDigest({ realPath: safeRealPath(realPath) });
 }
 
 /**

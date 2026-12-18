@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+// 期望的真实路径必须用原生 realpath：Windows 上 JS 实现不会展开 8.3 短名，而产品侧走的是原生实现
 import { realpathSync } from "node:fs";
 import { loadProjectConfig } from "@actiondock/core/project";
 import { linkPackage } from "@actiondock/core/registry";
@@ -123,7 +124,7 @@ it("--shared 优先于目标地址环境变量与默认 Profile，只使用注�
   assert.deepEqual(posts[0].body.sharedTarget, buildSharedExecutionTarget({
     instanceId: INSTANCE_ID,
     manifest: loadProjectConfig(workspace.dir),
-    realPath: realpathSync(workspace.dir),
+    realPath: realpathSync.native(workspace.dir),
   }));
   assert.ok(!proc.stdout.toString().includes(SHARED_TOKEN));
   assert.ok(!proc.stdout.toString().includes(instance.url));
@@ -268,8 +269,8 @@ it("当前工程与已登记包同 ID 不同源时拒绝共享调用", async (t)
   assert.equal(proc.exitCode, 1);
   const conflict = errorOf(proc);
   assert.equal(conflict.code, "PACKAGE_ID_CONFLICT");
-  assert.equal(conflict.details.incomingPath, twin);
-  assert.equal(conflict.details.existingPath, workspace.dir);
+  assert.equal(conflict.details.incomingPath, realpathSync.native(twin));
+  assert.equal(conflict.details.existingPath, realpathSync.native(workspace.dir));
   assert.deepEqual(instance.requests, []);
 });
 
@@ -278,7 +279,7 @@ it("共享身份按已登记真实路径与清单经核心单一实现求值，�
   const identity = await resolveSharedPackageIdentity({ ref: "csv.tools/convert", customHome: homeOf(workspace) });
   assert.deepEqual(identity, {
     packageId: "csv.tools",
-    realPath: realpathSync(workspace.dir),
+    realPath: realpathSync.native(workspace.dir),
     manifest: loadProjectConfig(workspace.dir),
   });
   const connection = {
@@ -291,7 +292,7 @@ it("共享身份按已登记真实路径与清单经核心单一实现求值，�
   assert.deepEqual(target, buildSharedExecutionTarget({
     instanceId: INSTANCE_ID,
     manifest: loadProjectConfig(workspace.dir),
-    realPath: realpathSync(workspace.dir),
+    realPath: realpathSync.native(workspace.dir),
   }));
   assert.equal(target.packageId, "csv.tools");
   assert.equal(target.version, "1.2.3");

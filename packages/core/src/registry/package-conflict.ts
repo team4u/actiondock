@@ -29,13 +29,16 @@ export function quotePathForCli(
 }
 
 /**
- * 安全解析真实物理路径。
- * 仅对明确的路径失效异常（ENOENT 与 ENOTDIR）回退至 resolve 绝对路径，
- * 其余系统异常（如权限不足 EACCES / EPERM）向上传播。
+ * 安全解析真实物理路径（规范形）。
+ *
+ * 与异步版一样采用平台原生实现：Windows 上只有 `realpathSync.native` 会把 8.3 短文件名
+ * （如 GitHub runner 的 `%TEMP%` = `C:\Users\RUNNER~1\...`）展开为真实长名，JS 实现只解析符号链接、
+ * 原样保留短名。两版结果必须一致，否则用短路径与长路径登记的同一目录会被判成不同来源。
+ * 仅对明确的路径失效异常（ENOENT 与 ENOTDIR）回退至 resolve 绝对路径，其余系统异常向上传播。
  */
 export function safeRealPath(p: string): string {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch (err: any) {
     if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
       return resolve(p);
@@ -45,7 +48,7 @@ export function safeRealPath(p: string): string {
 }
 
 /**
- * 安全解析真实物理路径（异步版，容错语义与同步版完全一致）。
+ * 安全解析真实物理路径（异步版，容错语义与同步版完全一致；`fs/promises.realpath` 本身就是平台原生实现）。
  */
 export async function safeRealPathAsync(p: string): Promise<string> {
   try {
