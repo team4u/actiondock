@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { readServerRecord } from "@actiondock/core/server";
 import { readConsoleCredential } from "../src/services/console-auth";
@@ -21,10 +22,10 @@ async function signIn(origin: string, home: string) {
   assert.match(cookie, /SameSite=Strict; HttpOnly/);
   const loginData = await response.json();
   assert.equal((await login()).status, 401);
-  return (path: string, method = "GET", payload?: unknown, originHeader = origin) =>
+  return (path: string, method = "GET", payload?: unknown, originHeader = origin, requestId = randomUUID()) =>
     fetch(`${origin}/console/api${path}`, {
       method,
-      headers: { Cookie: cookie.split(";")[0], Origin: originHeader, "X-CSRF-Token": loginData.data.csrf,
+      headers: { Cookie: cookie.split(";")[0], Origin: originHeader, "X-CSRF-Token": loginData.data.csrf, "X-Request-Id": requestId,
         ...(payload !== undefined && { "Content-Type": "application/json" }) },
       body: payload === undefined ? undefined : JSON.stringify(payload),
     });
@@ -67,7 +68,11 @@ test("内置受管控制台批量配置同角色的凭据并在重启后保留�
     enableMcp: true, enableManagement: false, enabled: true };
   assert.equal((await api("/views", "POST", draft, "https://elsewhere.invalid")).status, 403);
   assert.deepEqual((await expectData(await api("/preview", "POST", draft))).actions, [{ id: "console.example/query" }]);
-  const view = await expectData(await api("/views", "POST", draft));
+  const requestId = randomUUID();
+  const view = await expectData(await api("/views", "POST", draft, server.url, requestId));
+  const repeated = await api("/views", "POST", { ...draft, name: "repeated" }, server.url, requestId);
+  assert.equal(repeated.status, 409);
+  assert.equal((await repeated.json()).error.code, "SERVICE_RESULT_UNKNOWN");
   const importInput = { default: { packageAllowlist: ["*"] }, imported: { actionAllowlist: ["console.example/query"] } };
   const importedPreview = await expectData(await api("/views/import", "POST", { views: importInput, preview: true }));
   assert.equal(importedPreview.skippedDefault, true);

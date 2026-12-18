@@ -6,6 +6,7 @@ import { getActionDockHome } from "@actiondock/core/registry";
 const TICKET_DURATION_MS = 60_000;
 const SESSION_DURATION_MS = 60 * 60_000;
 const MAX_SESSIONS = 128;
+const MAX_SESSION_MUTATIONS = 4096;
 const randomSecret = (): string => randomBytes(32).toString("base64url");
 const digest = (value: string): Buffer => createHash("sha256").update(value).digest();
 
@@ -27,6 +28,14 @@ export async function readConsoleCredential(instanceId: string, origin: string, 
 interface ConsoleSession {
   csrf: string;
   expiresAt: number;
+  mutations: Set<string>;
+}
+
+export function reserveConsoleMutation(session: ConsoleSession, id: string): "accepted" | "duplicate" | "exhausted" {
+  if (session.mutations.has(id)) return "duplicate";
+  if (session.mutations.size >= MAX_SESSION_MUTATIONS) return "exhausted";
+  session.mutations.add(id);
+  return "accepted";
 }
 
 export function createConsoleAuth(instanceId: string, customHome?: string, remoteToken?: string) {
@@ -85,7 +94,7 @@ export function createConsoleAuth(instanceId: string, customHome?: string, remot
         if (oldest !== undefined) sessions.delete(oldest);
       }
       const id = randomSecret();
-      const session = { csrf: randomSecret(), expiresAt: Date.now() + SESSION_DURATION_MS };
+      const session = { csrf: randomSecret(), expiresAt: Date.now() + SESSION_DURATION_MS, mutations: new Set<string>() };
       sessions.set(id, session);
       return { session, cookie: cookieHeader(id, SESSION_DURATION_MS / 1000, secure) };
     },

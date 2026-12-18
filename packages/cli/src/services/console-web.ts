@@ -4,11 +4,12 @@ import {
   type openManagedAccess, parseManagedView,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
+import { SERVICE_RESULT_UNKNOWN } from "@actiondock/core/upstream";
 import {
   assertServerViewsValid, filterActionsByPolicy, getRequestPeerAddress, isLoopbackHost, readJsonBody, validateLoopbackRequest,
   type NormalizedServerView,
 } from "@actiondock/core/server";
-import type { ConsoleAuth } from "./console-auth";
+import { reserveConsoleMutation, type ConsoleAuth } from "./console-auth";
 import { readWebAsset, WEB_SECURITY_HEADERS } from "./web-assets";
 
 type ManagedAccess = Awaited<ReturnType<typeof openManagedAccess>>;
@@ -180,6 +181,13 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
     }
     if (method === "POST" && path === "/logout") {
       return success(null, { "Set-Cookie": auth.logout(req, secure) });
+    }
+    if (method !== "GET") {
+      const requestId = req.headers.get("x-request-id");
+      if (!requestId || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(requestId)) invalid("Invalid or missing X-Request-Id");
+      const reservation = reserveConsoleMutation(session, requestId);
+      if (reservation === "duplicate") return failure(409, SERVICE_RESULT_UNKNOWN, "This request may already have executed. Check the current state.");
+      if (reservation === "exhausted") return failure(429, ACCESS_DENIED, "Sign in again to continue submitting changes");
     }
 
     if (method === "GET" && path === "/overview") {
