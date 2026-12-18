@@ -1,0 +1,123 @@
+/* Button & IconButton 原语（md 32px / sm 28px / xs 22px，5 正交变体） */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  max-width: 100%; height: var(--control-h-md); padding: 0 11px;
+  border-radius: var(--control-radius-md); border: 1px solid var(--border);
+  background: var(--bg-elevated); color: var(--fg);
+  font-size: var(--control-font-md); font-weight: 500; box-shadow: var(--shadow-sm);
+  box-sizing: border-box; cursor: pointer; white-space: nowrap;
+  user-select: none; -webkit-user-select: none;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, opacity 100ms ease, filter 120ms ease, transform 100ms var(--ease-out);
+}
+.btn > svg, .btn-icon > svg, .btn-icon-sm > svg, .btn-icon-xs > svg { flex-shrink: 0; }
+.btn-label, .btn > .pane-action-label { min-width: 0; overflow-x: clip; text-overflow: ellipsis; line-height: 1.35; }
+/* 图标旁文字光学居中：align-items 只居中行盒，ascent≫descent 的字体（如 Windows Segoe UI）小写主体会偏低 ~0.16em；
+   把行盒裁到 cap-height→基线再居中。不支持 text-box 的引擎维持现状；height:auto 的 .btn-inline 靠行盒撑高，不裁。 */
+.btn:not(.btn-inline) > .btn-label, .btn:not(.btn-inline) > .pane-action-label { text-box-trim: trim-both; text-box-edge: cap alphabetic; }
+.btn:active:not(:disabled) { background: var(--bg-hover); transform: scale(0.98); }
+.btn:disabled { opacity: 0.48; cursor: not-allowed; }
+
+.btn-secondary { border: 1px solid var(--border); background: var(--bg-elevated); color: var(--fg); box-shadow: var(--shadow-sm); }
+.btn:focus-visible:not(:disabled), .btn-secondary:focus-visible:not(:disabled) {
+  border-color: var(--border-focus); background: var(--bg-subtle); color: var(--fg);
+  box-shadow: 0 0 0 2px var(--focus-ring-soft);
+}
+
+.btn-primary { border: none; background: var(--primary-bg); color: var(--primary-fg); font-weight: 500; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+.btn-primary:active:not(:disabled) { background: var(--primary-bg); opacity: 0.9; }
+.btn-primary:focus-visible:not(:disabled) {
+  background: var(--primary-hover-bg); border: none; color: var(--primary-fg);
+  box-shadow: 0 0 0 1.5px var(--bg-elevated), 0 0 0 2.5px var(--border-focus);
+}
+
+.btn-danger { border: 1px solid var(--err-border); background: var(--err-bg); color: var(--err); }
+.btn-danger:focus-visible:not(:disabled) {
+  background: var(--err); border-color: var(--err); color: var(--fg-on-solid); filter: brightness(0.98);
+  box-shadow: 0 0 0 1.5px var(--bg-elevated), 0 0 0 2.5px var(--err-border);
+}
+
+.btn-ghost { border: none; background: transparent; color: var(--fg-secondary); box-shadow: none; }
+.btn-ghost:active:not(:disabled) { background: var(--bg-hover); }
+.btn-ghost:focus-visible:not(:disabled) { background: var(--bg-hover); color: var(--fg); box-shadow: 0 0 0 1px var(--border-focus); }
+.btn-ghost:not(.is-active)[data-state='open'] { background: var(--bg-muted); color: var(--fg); }
+
+.btn-sm { height: var(--control-h-sm); padding: 0 9px; font-size: var(--control-font-sm); border-radius: var(--control-radius-sm); }
+.btn-xs { height: var(--control-h-xs); padding: 0 6px; font-size: var(--control-font-xs); gap: 4px; border-radius: var(--control-radius-xs); }
+
+.btn-inline {
+  height: auto; padding: 2px 4px; gap: 4px; width: fit-content; border: none; background: transparent;
+  box-shadow: none; color: var(--fg-muted); font-size: 11.5px; font-weight: 400; border-radius: var(--control-radius-xs);
+}
+.btn-inline:active:not(:disabled) { background: var(--bg-hover); transform: none; }
+.btn-inline:focus-visible:not(:disabled) { color: var(--fg); background: var(--bg-hover); box-shadow: 0 0 0 1px var(--border-focus); }
+.btn-pill { border-radius: var(--radius-pill); }
+
+.btn.btn-icon, .btn.btn-icon-sm, .btn.btn-icon-xs { padding: 0; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.btn.btn-icon { width: var(--control-h-md); height: var(--control-h-md); border-radius: var(--control-radius-md); }
+.btn.btn-icon-sm { width: var(--control-h-sm); height: var(--control-h-sm); border-radius: var(--control-radius-sm); }
+.btn.btn-icon-xs { width: var(--control-h-xs); height: var(--control-h-xs); border-radius: var(--control-radius-xs); }
+
+.btn-ghost.is-active, .btn-icon.is-active, .btn-icon-sm.is-active, .btn-icon-xs.is-active {
+  background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent);
+}
+
+/* CopyButton multi-option trigger ([copy ▾]) */
+.helmx-copy-menu-trigger { gap: 2px; }
+.btn.btn-icon.helmx-copy-menu-trigger { width: auto; min-width: var(--control-h-md); padding: 0 6px; }
+.btn.btn-icon-sm.helmx-copy-menu-trigger { width: auto; min-width: var(--control-h-sm); padding: 0 5px; }
+.btn.btn-icon-xs.helmx-copy-menu-trigger { width: auto; min-width: var(--control-h-xs); padding: 0 4px; }
+.helmx-copy-menu-chevron { opacity: 0.72; flex-shrink: 0; transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+.helmx-copy-menu-trigger[data-state='open'] { background: var(--bg-hover); color: var(--fg); }
+.helmx-copy-menu-trigger[data-state='open'] .helmx-copy-menu-chevron { opacity: 1; transform: rotate(180deg); }
+
+@keyframes helmxCopyIconPop { 0% { transform: scale(0.8); } 60% { transform: scale(1.12); } 100% { transform: scale(1); } }
+.btn[data-copied='true'] { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+.btn[data-copied='true'] > svg:first-child { animation: helmxCopyIconPop var(--dur-normal) var(--ease-out); }
+.btn[data-copy-failed='true'] { color: var(--err); background: var(--err-bg); border-color: var(--err-border); }
+.btn-ghost[data-copied='true'], .btn-inline[data-copied='true'],
+.btn-ghost[data-copy-failed='true'], .btn-inline[data-copy-failed='true'] { border-color: transparent; }
+
+.btn[data-copied='true']:focus-visible:not(:disabled),
+.btn-secondary[data-copied='true']:focus-visible:not(:disabled) { color: var(--ok); background: var(--ok-bg); border-color: var(--border-focus); box-shadow: 0 0 0 2px var(--focus-ring-soft); }
+.btn-ghost[data-copied='true']:focus-visible:not(:disabled),
+.btn-inline[data-copied='true']:focus-visible:not(:disabled) { color: var(--ok); background: var(--ok-bg); border-color: transparent; box-shadow: 0 0 0 1px var(--border-focus); }
+.btn[data-copy-failed='true']:focus-visible:not(:disabled),
+.btn-secondary[data-copy-failed='true']:focus-visible:not(:disabled) { color: var(--err); background: var(--err-bg); border-color: var(--border-focus); box-shadow: 0 0 0 2px var(--focus-ring-soft); }
+.btn-ghost[data-copy-failed='true']:focus-visible:not(:disabled),
+.btn-inline[data-copy-failed='true']:focus-visible:not(:disabled) { color: var(--err); background: var(--err-bg); border-color: transparent; box-shadow: 0 0 0 1px var(--border-focus); }
+
+@media (hover: hover) {
+  .btn:hover:not(:disabled), .btn-secondary:hover:not(:disabled) { border-color: var(--fg-muted); background: var(--bg-subtle); color: var(--fg); }
+  .btn-primary:hover:not(:disabled) { background: var(--primary-hover-bg); border: none; color: var(--primary-fg); }
+  .btn-danger:hover:not(:disabled) { background: var(--err); border-color: var(--err); color: var(--fg-on-solid); filter: brightness(0.98); }
+  .btn-ghost:hover:not(:disabled) { background: var(--bg-muted); color: var(--fg); border: none; }
+  .btn-inline:hover:not(:disabled) { color: var(--fg); background: var(--bg-hover); border: none; }
+  .btn-ghost.is-active:hover:not(:disabled), .btn-icon.is-active:hover:not(:disabled),
+  .btn-icon-sm.is-active:hover:not(:disabled), .btn-icon-xs.is-active:hover:not(:disabled) {
+    background: var(--accent-bg); border-color: var(--accent-border); color: var(--accent);
+  }
+  .btn[data-copied='true']:hover:not(:disabled), .btn-secondary[data-copied='true']:hover:not(:disabled) { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+  .btn-ghost[data-copied='true']:hover:not(:disabled), .btn-inline[data-copied='true']:hover:not(:disabled) { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+  .btn[data-copy-failed='true']:hover:not(:disabled), .btn-secondary[data-copy-failed='true']:hover:not(:disabled) { color: var(--err); background: var(--err-bg); border-color: var(--err-border); }
+  .btn-ghost[data-copy-failed='true']:hover:not(:disabled), .btn-inline[data-copy-failed='true']:hover:not(:disabled) { color: var(--err); background: var(--err-bg); border-color: transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn:active:not(:disabled) { transform: none; }
+}
+
+/* 统一响应式动作按钮标签折叠（<= 680px） */
+@container (max-width: 680px) {
+  .pane-action-label { display: none; }
+  .btn.btn-sm:has(> svg):has(> .pane-action-label):not(:has(> .badge)):not(:has(> :not(svg):not(.pane-action-label))):not(:has(> svg ~ svg)):not(.helmx-copy-menu-trigger) {
+    width: var(--control-h-sm); padding: 0; gap: 0; flex-shrink: 0;
+  }
+  .btn.btn-sm.helmx-copy-menu-trigger:has(> svg):has(> .pane-action-label) { min-width: var(--control-h-sm); padding: 0 5px; }
+}
+@media (max-width: 680px) {
+  .pane-action-label { display: none; }
+  .btn.btn-sm:has(> svg):has(> .pane-action-label):not(:has(> .badge)):not(:has(> :not(svg):not(.pane-action-label))):not(:has(> svg ~ svg)):not(.helmx-copy-menu-trigger) {
+    width: var(--control-h-sm); padding: 0; gap: 0; flex-shrink: 0;
+  }
+  .btn.btn-sm.helmx-copy-menu-trigger:has(> svg):has(> .pane-action-label) { min-width: var(--control-h-sm); padding: 0 5px; }
+}

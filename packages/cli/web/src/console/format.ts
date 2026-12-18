@@ -12,26 +12,19 @@ export function matches(query: string, ...parts: (string | undefined)[]) {
   return terms.every((term) => text.includes(term));
 }
 
-export async function copyText(text: string) {
-  if (navigator.clipboard) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      // Try the browser's selection-based copy mechanism.
-    }
-  }
-  const active = document.activeElement;
-  const field = document.createElement('textarea');
-  field.className = 'sr-only';
-  field.value = text;
-  const container = document.querySelector('dialog[open]') ?? document.body;
-  container.append(field);
-  try {
-    field.select();
-    if (!document.execCommand('copy')) throw new Error('Clipboard unavailable');
-  } finally {
-    field.remove();
-    if (active instanceof HTMLElement) active.focus();
-  }
+export function localDateTime(value?: string | null) {
+  if (!value) return '';
+  const date = new Date(value);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
+
+export function tokenState(token: { enabled: boolean; expiresAt: string | null }, view?: { enabled?: boolean }) {
+  if (!token.enabled) return 'disabled';
+  if (token.expiresAt && Date.parse(token.expiresAt) <= Date.now()) return 'expired';
+  if (!view || view.enabled === false) return 'inactive-role';
+  return 'enabled';
+}
+
+export const tokenStates = {
+  enabled: '已启用', disabled: '已停用', expired: '已过期', 'inactive-role': '角色不可用',
+};

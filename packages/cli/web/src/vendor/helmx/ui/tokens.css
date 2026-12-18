@@ -1,0 +1,430 @@
+/* ==========================================================================
+ * Helmx Web UI Design System — Quiet Surface
+ * 视觉原则：
+ * 1. 使用中性纸面底色、1px 发丝边框、半透明着色按钮、淡色侧栏选中背景
+ *    与 tabular-nums 等宽数字对齐；保留 Helmx 全视口多栏分屏骨架。
+ * 2. 零 Emoji 铁律：全界面仅使用纯文本 + lucide-react 矢量线性图标。
+ * 3. 层次分明：AI 正文无外框气泡，工具调用 26px 单行静音轨迹，业务卡片与审批卡突出。
+ * ========================================================================== */
+
+:root {
+  --conversation-max-width: 960px;
+  --conversation-gutter: 24px;
+  --helmx-modal-dock-width: clamp(360px, 42vw, 760px);
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  /* 统一控件几何尺码（md 32px 表单/弹窗、sm 28px 顶栏/工具栏/窄面板、xs 22px 行尾微动作） */
+  --control-h-md: 32px;
+  --control-h-sm: 28px;
+  --control-h-xs: 22px;
+  --control-radius-md: var(--radius-sm);
+  --control-radius-sm: var(--radius-xs);
+  --control-radius-xs: var(--radius-xs);
+  --control-font-md: 13px;
+  --control-font-sm: 12px;
+  --control-font-xs: 11px;
+  /* 界面密度节奏令牌（默认 standard，保留 32/28/22 控件高度不变） */
+  --reading-turn-gap: 14px;
+  --reading-inner-gap: 10px;
+  --reading-block-gap: 8px;
+  --reading-pad-y: 20px;
+  --prose-paragraph-gap: 11px;
+  --list-row-min-h: 44px;
+  --list-row-pad-y: 10px;
+  --list-row-compact-min-h: 36px;
+  --list-row-compact-pad-y: 7px;
+  --card-pad-y: 14px;
+  --card-pad-x: 16px;
+  --card-gap: var(--space-3);
+  --screen-gutter: 24px;
+  --screen-gap: 14px;
+  --screen-pad-y: 20px;
+  --drawer-body-pad: 20px;
+  --drawer-body-gap: 16px;
+  --modal-body-pad: 16px;
+  --modal-body-gap: 12px;
+  /* 正文字号与行高令牌（默认 md = 15px / 1.7） */
+  --reading-font-size: 15px;
+  --reading-line-height: 1.7;
+  --reading-human-font-size: 15px;
+  --reading-human-line-height: 1.55;
+  --reading-secondary-font-size: 13.5px;
+  --reading-code-font-size: 13px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-normal: 180ms;
+  --z-base: 1;
+  --z-sticky: 2;
+  --z-pane-indicator: 5;
+  --z-resizer: 6;
+  --z-floating: 10;
+  --z-composer-popover: 40;
+  --z-pane-popover: 50;
+  --z-banner: 65;
+  --z-mobile-nav: 70;
+  --z-mobile-backdrop: 71;
+  --z-mobile-drawer: 72;
+  --z-popover: 80;
+  --z-loading-overlay: 95;
+  --z-modal: 100;
+  --z-tooltip: 100;
+  --z-error-overlay: 105;
+  --z-dialog-top: 120;
+  --z-toast: 9000;
+}
+
+:root[data-density='comfortable'] {
+  --conversation-gutter: 28px;
+  --reading-turn-gap: 18px;
+  --reading-inner-gap: 13px;
+  --reading-block-gap: 10px;
+  --reading-pad-y: 24px;
+  --prose-paragraph-gap: 13px;
+  --list-row-min-h: 48px;
+  --list-row-pad-y: 12px;
+  --list-row-compact-min-h: 40px;
+  --list-row-compact-pad-y: 9px;
+  --card-pad-y: 16px;
+  --card-pad-x: 18px;
+  --card-gap: 14px;
+  --screen-gutter: 28px;
+  --screen-gap: 18px;
+  --screen-pad-y: 24px;
+  --drawer-body-pad: 24px;
+  --drawer-body-gap: 18px;
+  --modal-body-pad: 18px;
+  --modal-body-gap: 14px;
+}
+
+:root[data-density='compact'] {
+  --conversation-gutter: 18px;
+  --reading-turn-gap: 10px;
+  --reading-inner-gap: 7px;
+  --reading-block-gap: 6px;
+  --reading-pad-y: 14px;
+  --prose-paragraph-gap: 9px;
+  --list-row-min-h: 38px;
+  --list-row-pad-y: 7px;
+  --list-row-compact-min-h: 32px;
+  --list-row-compact-pad-y: 5px;
+  --card-pad-y: 11px;
+  --card-pad-x: 14px;
+  --card-gap: 10px;
+  --screen-gutter: 18px;
+  --screen-gap: 10px;
+  --screen-pad-y: 14px;
+  --drawer-body-pad: 16px;
+  --drawer-body-gap: 12px;
+  --modal-body-pad: 13px;
+  --modal-body-gap: 10px;
+}
+
+:root[data-font-size='sm'] {
+  --reading-font-size: 14px;
+  --reading-line-height: 1.65;
+  --reading-human-font-size: 14px;
+  --reading-human-line-height: 1.52;
+  --reading-secondary-font-size: 12.5px;
+  --reading-code-font-size: 12.5px;
+}
+
+:root[data-font-size='lg'] {
+  --reading-font-size: 16.5px;
+  --reading-line-height: 1.74;
+  --reading-human-font-size: 16.5px;
+  --reading-human-line-height: 1.58;
+  --reading-secondary-font-size: 14.5px;
+  --reading-code-font-size: 13.5px;
+}
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f4f4f6;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f9f9fb;
+  --bg-inset: var(--bg-subtle);
+  --bg-muted: #f1f1f4;
+  --bg-hover: #e9e9ee;
+  --bg-active: rgba(28, 28, 33, 0.08);
+  --bg-backdrop: rgba(0, 0, 0, 0.28);
+
+  /* 代码高亮：借鉴 pi 的 OKHSL 语义色相映射（蓝=关键字、黄=函数、紫=类型、
+     blue=variables, orange=strings, green=numbers, gray=comments/punctuation); light theme desaturates one notch (S×0.85)
+     for a paper-ink feel while keeping backgrounds ≥4.5:1; surfaces stay on Quiet Surface neutral gray (no GitHub blue cast) */
+  --code-bg: #f8f8fa;
+  --code-border: #dddde4;
+  --code-token-comment: #677176;
+  --code-token-keyword: #36728f;
+  --code-token-string: #9e5829;
+  --code-token-title: #8c6919;
+  --code-token-type: #725ea8;
+  --code-token-variable: #31767c;
+  --code-token-number: #3a7959;
+  --code-token-muted: #677176;
+  --code-token-addition: #3a7959;
+  --code-token-deletion: #bb3d46;
+
+  /* 工具差异展示语义底色（行级淡底 + 词级加深）与行号槽 */
+  --diff-add-bg: rgba(26, 127, 55, 0.12);
+  --diff-remove-bg: rgba(207, 34, 46, 0.1);
+  --diff-add-word-bg: rgba(26, 127, 55, 0.32);
+  --diff-remove-word-bg: rgba(207, 34, 46, 0.28);
+  --diff-gutter-bg: #f3f3f6;
+  --diff-gutter-border: rgba(28, 28, 33, 0.08);
+
+  /* 人类输入胶囊：纸白降半档（低于 elevated 纯白），避免时间线上最亮表面抢视线 */
+  --human-pill-bg: #fbfbfd;
+  --human-pill-border: #dcdce3;
+
+  --fg: #1c1c21;
+  --fg-secondary: #484851;
+  --fg-muted: #62626b;
+  /* Strictly for decorative icons, dividers, scrollbars & disabled UI (>=3:1 non-text); never use for readable text */
+  --fg-subtle: #878792;
+  --fg-on-solid: #ffffff;
+
+  /* Markdown 正文阅读色阶（Soft Ink）：正文墨阶去眩光，标题/加粗压实锚点，
+     List markers and quotes fade to gray; inline code uses translucent neutral tint so it adapts cleanly inside alerts, table headers, and pills */
+  --prose-fg: #26272e;
+  --prose-strong: #16161b;
+  --prose-muted: #555660;
+  --prose-marker: #787882;
+  --prose-code-fg: #323544;
+  --prose-code-bg: color-mix(in srgb, var(--fg) 6%, transparent);
+  --prose-code-border: color-mix(in srgb, var(--fg) 10%, transparent);
+  --prose-link: #2454c4;
+
+  --border: #e1e1e7;
+  --border-strong: #ccccd4;
+  /* 极轻纸面键盘焦点环：略深于 --border-strong 一档，在 Quiet Surface 各底面上轻声可辨；
+     高对比度模式由 base.css 中的 @media (forced-colors: active) 接管 */
+  --border-focus: #c4c4ce;
+  --focus-ring-soft: rgba(28, 28, 33, 0.03);
+  --line-2: #ececf1;
+
+  /* 分段控制器与导航滑轨阴影 */
+  --seg-track: #efeff3;
+  --seg-thumb: #ffffff;
+  --seg-edge: 0 1px 1.5px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.07);
+
+  /* 工作区页签顶轨（微凹于 --bg，使贴底 --bg 激活页签无缝融入下方顶栏） */
+  --tab-rail-bg: #e7e7ed;
+  --tab-hover-bg: rgba(28, 28, 33, 0.055);
+
+  /* 侧栏交互与选中态色阶 */
+  --nav-hover-bg: #eeeef3;
+  --nav-list-hover-bg: #f0f0f4;
+  --nav-list-active-bg: #e6e6ed;
+  --nav-split-bg: #f2f2f6;
+  --nav-active-bg: var(--bg-elevated);
+  --nav-active-fg: var(--fg);
+  --nav-active-muted: var(--fg-muted);
+
+  /* 主按钮与拆分主按钮石墨色令牌 */
+  --primary-bg: #1c1c21;
+  --primary-hover-bg: #32323a;
+  --primary-fg: #ffffff;
+
+  /* 主强调色与语义指示色 */
+  --accent: #2454c4;
+  --accent-bg: #ecf2fc;
+  --accent-border: rgba(36, 84, 196, 0.24);
+  /* 仅蓝色进行中灯使用的极轻呼吸微光圈 */
+  --accent-halo: color-mix(in srgb, var(--accent) 16%, transparent);
+
+  --ok: #147638;
+  --ok-bg: #e4f6ec;
+  --ok-border: rgba(20, 118, 56, 0.24);
+  /* 6px 绿色状态灯在浅色底上比正文 --ok 略提亮，避免小圆点发暗，同时保持文字/徽章对比度 */
+  --ok-dot: #16a34a;
+
+  --warn: #a14a07;
+  --warn-bg: #fbf0df;
+  --warn-border: rgba(161, 74, 7, 0.24);
+
+  --err: #c53030;
+  --err-bg: #fbe9e9;
+  --err-border: rgba(197, 48, 48, 0.24);
+
+  /* GitHub Markdown Alerts（纯左竖线 + 标题着色，无底色填充） */
+  --md-alert-note: var(--accent);
+  --md-alert-tip: var(--ok);
+  --md-alert-important: #7849c6;
+  --md-alert-warning: var(--warn);
+  --md-alert-caution: var(--err);
+
+  /* 图表分类色阶（Quiet Surface 纸面低眩光 8 色，供未显式指定语义 tone 的多系列与环形扇区使用） */
+  --chart-1: #2f63c8;
+  --chart-2: #1f837e;
+  --chart-3: #6c5ab5;
+  --chart-4: #b56824;
+  --chart-5: #2d8055;
+  --chart-6: #a8487a;
+  --chart-7: #3a7ca5;
+  --chart-8: #7d6d4d;
+
+  /* 阴影层次 */
+  --shadow-sm: 0 1px 2px rgba(20, 22, 30, 0.04), 0 0 0 0.5px rgba(20, 22, 30, 0.03);
+  --shadow-md: 0 2px 8px rgba(20, 22, 30, 0.06), 0 0 0 0.5px rgba(20, 22, 30, 0.1);
+  --shadow-lg: 0 16px 44px rgba(20, 22, 30, 0.16), 0 2px 8px rgba(20, 22, 30, 0.06), 0 0 0 0.5px rgba(20, 22, 30, 0.1);
+  --shadow-drawer: -8px 0 28px rgba(20, 22, 30, 0.10), -1px 0 0 rgba(20, 22, 30, 0.04);
+  --shadow-modal: 0 0 0 1px var(--border), 0 20px 48px rgba(20, 22, 30, 0.16), 0 2px 8px rgba(20, 22, 30, 0.06);
+  --shadow-toast: 0 10px 28px rgba(20, 22, 30, 0.11), 0 2px 6px rgba(20, 22, 30, 0.05), 0 0 0 0.5px rgba(20, 22, 30, 0.06);
+  --pop-bg: rgba(255, 255, 255, 0.94);
+
+  /* 基础微圆角阶梯 */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* 西文优先 + 平台原生 hinting 字体优先：避免 Windows 被无 ClearType hinting 的 Noto Sans SC 抢占，
+     且在 macOS/Windows 命中后再落到 system-ui 供 Android/Linux 遵循系统字体配置 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, "Noto Sans SC", "Noto Sans CJK SC", sans-serif;
+  /* 等宽栈里的中文必须显式落到平台黑体：若漏到通用 monospace，中文 Windows 会命中默认的「新宋体」(NSimSun)，
+     细横画在 11px 等小字号下只能轮廓渲染，发虚难读，且随机器的浏览器默认等宽字体 / ClearType / 缩放而时好时坏；
+     汉字字形本身即 1em 全宽，不破坏等宽对齐 */
+  --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Cascadia Mono", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", monospace;
+  --font: var(--font-sans);
+  --code: var(--font-mono);
+
+  /* 文本 I 形鼠标指针：系统指针颜色跟随 OS 深浅色（Windows 深色模式下为白色），页面无法改色，
+     故随主题内置 SVG 指针（主题前景色竖线 + 对比底色 1px 描边），`text` 为不支持时的原生回退 */
+  --cursor-text: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Cpath d='M8 3.5h9M12.5 3.5v17M8 20.5h9' fill='none' stroke='%23ffffff' stroke-width='3'/%3E%3Cpath d='M8 3.5h9M12.5 3.5v17M8 20.5h9' fill='none' stroke='%231c1c21'/%3E%3C/svg%3E") 12 12, text;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #1a1a1e;
+  --bg-elevated: #232327;
+  --bg-subtle: #1f1f23;
+  --bg-inset: var(--bg-subtle);
+  --bg-muted: #2d2d33;
+  --bg-hover: #36363d;
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --bg-backdrop: rgba(0, 0, 0, 0.55);
+
+  /* 代码高亮：与浅色主题同一套 pi 语义色相，OKHSL L≈67% 保证深底高对比；底槽收敛回中性深炭避免 GitHub 蓝偏色 */
+  --code-bg: #151519;
+  --code-border: #2c2c34;
+  --code-token-comment: #9da5a9;
+  --code-token-keyword: #69add0;
+  --code-token-string: #de8d5a;
+  --code-token-title: #cd9a22;
+  --code-token-type: #a798d7;
+  --code-token-variable: #5db3ba;
+  --code-token-number: #68b78d;
+  --code-token-muted: #9da5a9;
+  --code-token-addition: #68b78d;
+  --code-token-deletion: #ea7f81;
+
+  /* 工具差异展示语义底色（行级淡底 + 词级加深）与行号槽 */
+  --diff-add-bg: rgba(46, 160, 67, 0.16);
+  --diff-remove-bg: rgba(248, 81, 73, 0.15);
+  --diff-add-word-bg: rgba(63, 185, 80, 0.38);
+  --diff-remove-word-bg: rgba(248, 81, 73, 0.36);
+  --diff-gutter-bg: #1b1b20;
+  --diff-gutter-border: rgba(237, 237, 241, 0.08);
+
+  --human-pill-bg: #26262c;
+  --human-pill-border: #3a3a45;
+
+  --fg: #ededf1;
+  --fg-secondary: #bcbcc4;
+  --fg-muted: #a6a6b0;
+  /* Strictly for decorative icons, dividers, scrollbars & disabled UI (>=3:1 non-text); never use for readable text */
+  --fg-subtle: #777782;
+  --fg-on-solid: #16161a;
+
+  /* 正文保持墨阶去光晕（Halation）：标题/加粗才提亮，列表符号去噪；
+     Inline code uses translucent neutral tint so it adapts cleanly across alerts, tables, and pills */
+  --prose-fg: #dcdce3;
+  --prose-strong: #f3f3f7;
+  --prose-muted: #a6a6b1;
+  --prose-marker: #7c7c86;
+  --prose-code-fg: #d5d8e6;
+  --prose-code-bg: color-mix(in srgb, var(--fg) 8%, transparent);
+  --prose-code-border: color-mix(in srgb, var(--fg) 12%, transparent);
+  --prose-link: #8bb9fe;
+
+  --border: #323239;
+  --border-strong: #42424b;
+  /* 极轻深色键盘焦点环：略亮于 --border-strong 一档，在 Quiet Surface 各底面上轻声可辨；
+     高对比度模式由 base.css 中的 @media (forced-colors: active) 接管 */
+  --border-focus: #4c4c56;
+  --focus-ring-soft: rgba(255, 255, 255, 0.04);
+  --line-2: #2b2b32;
+
+  --seg-track: rgba(255, 255, 255, 0.03);
+  --seg-thumb: rgba(255, 255, 255, 0.11);
+  --seg-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+
+  /* 工作区页签顶轨（低一阶于 --bg，使贴底 --bg 激活页签无缝融入下方顶栏） */
+  --tab-rail-bg: #121216;
+  --tab-hover-bg: rgba(255, 255, 255, 0.06);
+
+  --nav-hover-bg: #2a2a31;
+  --nav-list-hover-bg: #26262c;
+  --nav-list-active-bg: #31313a;
+  --nav-split-bg: #27272e;
+  --nav-active-bg: #3c3c45;
+  --nav-active-fg: var(--fg);
+  --nav-active-muted: var(--fg-muted);
+
+  /* 主按钮与拆分主按钮石墨色令牌 */
+  --primary-bg: #ededf1;
+  --primary-hover-bg: #d6d6df;
+  --primary-fg: #16161a;
+
+  --accent: #7ab0ff;
+  --accent-bg: #1f2b3e;
+  --accent-border: rgba(122, 176, 255, 0.28);
+  /* 仅蓝色进行中灯使用的极轻呼吸微光圈 */
+  --accent-halo: color-mix(in srgb, var(--accent) 22%, transparent);
+
+  --ok: #44e994;
+  --ok-bg: #1e3a2b;
+  --ok-border: rgba(68, 233, 148, 0.28);
+  --ok-dot: var(--ok);
+
+  --warn: #f2b544;
+  --warn-bg: #3f3220;
+  --warn-border: rgba(242, 181, 68, 0.3);
+
+  --err: #f28b82;
+  --err-bg: #45272a;
+  --err-border: rgba(242, 139, 130, 0.3);
+
+  /* GitHub Markdown Alerts（深色模式去荧光，与 Quiet Surface 深底对齐） */
+  --md-alert-note: var(--accent);
+  --md-alert-tip: #4ec67e;
+  --md-alert-important: #b08ef0;
+  --md-alert-warning: var(--warn);
+  --md-alert-caution: var(--err);
+
+  /* 图表分类色阶（深色主题平衡明度，避免高饱和荧光大色块眩光，并保证深色切片字对比度） */
+  --chart-1: #76a9fa;
+  --chart-2: #5bc2ba;
+  --chart-3: #a695e7;
+  --chart-4: #e2a25a;
+  --chart-5: #68c695;
+  --chart-6: #dd87b4;
+  --chart-7: #76b6d8;
+  --chart-8: #bfb08e;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32), inset 0 0.5px 0 rgba(255, 255, 255, 0.04);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.4), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --shadow-lg: 0 16px 44px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+  --shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.48), -1px 0 0 rgba(255, 255, 255, 0.06);
+  --shadow-modal: 0 0 0 1px var(--border), 0 24px 60px rgba(0, 0, 0, 0.55), 0 2px 10px rgba(0, 0, 0, 0.3);
+  --shadow-toast: inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --pop-bg: rgba(38, 38, 43, 0.96);
+
+  --cursor-text: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Cpath d='M8 3.5h9M12.5 3.5v17M8 20.5h9' fill='none' stroke='%231a1a1e' stroke-width='3'/%3E%3Cpath d='M8 3.5h9M12.5 3.5v17M8 20.5h9' fill='none' stroke='%23ededf1'/%3E%3C/svg%3E") 12 12, text;
+}

@@ -1,4 +1,4 @@
-import { inject, type InjectionKey } from 'vue';
+import { createContext, useContext } from 'react';
 
 export interface Session {
   authenticated: boolean;
@@ -68,7 +68,17 @@ export interface Run {
   status: string;
   startedAt: string;
   durationMs?: number;
-  origin?: unknown;
+  origin?: { channel: 'http' | 'mcp'; viewName: string; authenticated: boolean; tokenId?: string; tokenName?: string; viewId?: string; viewRevision?: number; credentialVersion?: number };
+}
+
+export interface RunDetail extends Run {
+  input?: unknown;
+  output?: unknown;
+  error?: unknown;
+  finishedAt?: string;
+  requestId?: string;
+  rootRunId?: string;
+  parentRunId?: string;
 }
 
 export interface Audit {
@@ -78,6 +88,7 @@ export interface Audit {
   target: string;
   result: string;
   detail?: unknown;
+  actor?: { kind: 'local-admin' | 'remote-admin'; sessionId: string };
 }
 
 export interface Page<T> { items: T[]; hasMore: boolean }
@@ -133,10 +144,10 @@ export function createApi(getCsrf: () => string | undefined, expire: () => void)
   };
 }
 
-export const apiKey: InjectionKey<ReturnType<typeof createApi>> = Symbol('console api');
+export const ApiContext = createContext<ReturnType<typeof createApi> | null>(null);
 
 export function useApi() {
-  const api = inject(apiKey);
+  const api = useContext(ApiContext);
   if (!api) throw new Error('Missing console API');
   return api;
 }

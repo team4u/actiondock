@@ -1,0 +1,169 @@
+/* Tabs / SegmentedControl / TabCount 分段控制器、下划线页签与胶囊筛选原语 */
+
+.helmx-tabs,
+.helmx-tabs-underline,
+.tabs-content,
+.helmx-tabs-scrollable { min-width: 0; }
+
+/* 下划线页签（Tabs variant="underline"） */
+.tabs-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  height: 36px;
+  padding: 0 4px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.tab-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 10px;
+  font-size: var(--control-font-md);
+  font-weight: 500;
+  color: var(--fg-muted);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  user-select: none;
+  box-sizing: border-box;
+  transition: color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.tab-btn:not(:disabled):not([data-disabled]):focus-visible { outline: none; box-shadow: none; color: var(--fg); }
+.tab-btn:not(:disabled):not([data-disabled]):focus-visible::after {
+  content: '';
+  position: absolute;
+  inset: 4px 2px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-focus);
+  pointer-events: none;
+}
+
+.tab-btn-active,
+.tab-btn[data-state='active'] { color: var(--fg); border-bottom-color: var(--fg); }
+.helmx-tabs-sm .tab-btn { padding: 0 8px; font-size: var(--control-font-sm); }
+.helmx-tabs-md .tab-btn { padding: 0 10px; font-size: var(--control-font-md); }
+
+/* 分段控制器（SegmentedControl & Tabs variant="segmented"）与胶囊筛选（pills） */
+.helmx-tabs-segmented,
+.helmx-tabs-pills { display: inline-flex; max-width: 100%; min-width: 0; }
+.helmx-tabs-segmented { flex-shrink: 0; }
+
+.segmented-control,
+.tabs-pills { align-items: center; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.segmented-control::-webkit-scrollbar,
+.tabs-pills::-webkit-scrollbar { display: none; }
+
+.segmented-control {
+  display: inline-flex;
+  background: var(--seg-track);
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius-md);
+  padding: 2px;
+  gap: 1px;
+  box-sizing: border-box;
+}
+
+.segmented-control-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: calc(var(--control-h-md) - 6px);
+  padding: 0 10px;
+  font-size: var(--control-font-md);
+  font-weight: 400;
+  line-height: 1;
+  color: var(--fg-muted);
+  background: transparent;
+  border: none;
+  border-radius: 4.5px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  white-space: nowrap;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  user-select: none;
+}
+.segmented-control-btn:focus-visible:not(:disabled) { color: var(--fg); background: var(--bg-hover); box-shadow: inset 0 0 0 1px var(--border-focus); }
+
+.segmented-control-btn.is-active,
+.segmented-control-btn[aria-pressed='true'],
+.segmented-control-btn[data-state='active'] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge); }
+
+.segmented-control-btn.is-active:focus-visible,
+.segmented-control-btn[aria-pressed='true']:focus-visible,
+.segmented-control-btn[data-state='active']:focus-visible {
+  background: var(--seg-thumb);
+  color: var(--fg);
+  font-weight: 500;
+  box-shadow: var(--seg-edge), inset 0 0 0 1px var(--border-focus);
+}
+
+.helmx-tabs-sm .segmented-control { border-radius: var(--control-radius-sm); }
+.helmx-tabs-sm .segmented-control-btn { height: calc(var(--control-h-sm) - 6px); padding: 0 8px; gap: 4px; font-size: var(--control-font-sm); border-radius: 3px; }
+.helmx-tabs-md .segmented-control { border-radius: var(--control-radius-md); }
+.helmx-tabs-md .segmented-control-btn { height: calc(var(--control-h-md) - 6px); padding: 0 10px; gap: 4px; font-size: var(--control-font-md); border-radius: 4.5px; }
+
+.tabs-pills { display: flex; gap: 3px; }
+.tabs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--control-h-md);
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: var(--control-font-md);
+  line-height: 1;
+  color: var(--fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  box-sizing: border-box;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.tabs-pill.is-active,
+.tabs-pill[data-state='active'] { background: var(--bg-muted); color: var(--fg); border-color: transparent; font-weight: 500; }
+.tabs-pill:focus-visible { background: var(--bg-hover); border-color: var(--border-focus); color: var(--fg); box-shadow: 0 0 0 2px var(--focus-ring-soft); }
+.helmx-tabs-sm .tabs-pill { height: var(--control-h-sm); padding: 0 8px; font-size: var(--control-font-sm); }
+.helmx-tabs-md .tabs-pill { height: var(--control-h-md); padding: 0 10px; font-size: var(--control-font-md); }
+
+.tab-btn:disabled,
+.tab-btn[data-disabled],
+.segmented-control-btn:disabled,
+.segmented-control-btn[data-disabled],
+.tabs-pill:disabled,
+.tabs-pill[data-disabled] { opacity: 0.45; cursor: not-allowed; }
+
+.helmx-tab-count {
+  font-size: var(--control-font-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-muted);
+  line-height: 1;
+}
+
+@media (hover: hover) {
+  .tab-btn:hover:not(:disabled):not([data-disabled]) { color: var(--fg); }
+  .segmented-control-btn:hover:not(:disabled) { color: var(--fg); background: var(--bg-hover); }
+  .tabs-pill:hover:not(:disabled) { background: var(--bg-subtle); color: var(--fg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-btn,
+  .segmented-control-btn,
+  .tabs-pill { transition: none; }
+}

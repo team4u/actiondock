@@ -1,0 +1,54 @@
+/* 通用无内联布局与文本修饰工具类（位于 @layer ui-primitives 末尾） */
+.flex-1 { flex: 1; min-width: 0; }
+.flex-row { display: flex; align-items: center; gap: 6px; }
+.flex-col-xs { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.flex-col { display: flex; flex-direction: column; min-width: 0; }
+.flex-row-sm { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
+.flex-row-md { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.flex-between { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+.flex-wrap { flex-wrap: wrap; }
+.items-start { align-items: flex-start; }
+.shrink-0 { flex-shrink: 0; }
+.min-w-0 { min-width: 0; }
+.min-h-0 { min-height: 0; }
+.w-full { width: 100%; }
+
+.gap-1 { gap: var(--space-1); }
+.gap-2 { gap: var(--space-2); }
+.gap-3 { gap: var(--space-3); }
+.p-2 { padding: var(--space-2); }
+.p-3 { padding: var(--space-3); }
+
+.truncate { overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.line-clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.text-xs { font-size: 11px; }
+.text-sm { font-size: 12px; }
+.font-medium { font-weight: 500; }
+
+.surface-hairline { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); }
+.divider-t { border-top: 1px solid var(--border); }
+.border-accent { border-color: var(--accent) !important; }
+.text-muted { font-size: 12px; color: var(--fg-muted); }
+.text-subtle { font-size: 11px; color: var(--fg-muted); }
+.text-err { color: var(--err); }
+.nowrap { white-space: nowrap; }
+.break-word { white-space: normal; word-break: break-word; overflow-wrap: anywhere; min-width: 0; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+
+.helmx-scroll-fade-x { overflow-x: auto; scrollbar-width: none; }
+.helmx-scroll-fade-x::-webkit-scrollbar { display: none; }
+.helmx-scroll-fade-x[data-overflow-left='true']:not([data-overflow-right='true']) {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+}
+.helmx-scroll-fade-x[data-overflow-right='true']:not([data-overflow-left='true']) {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+.helmx-scroll-fade-x[data-overflow-left='true'][data-overflow-right='true'] {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+}

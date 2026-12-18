@@ -1,40 +1,35 @@
-import { ref } from 'vue';
+import { useSyncExternalStore } from 'react';
 
-const themeKey = 'actiondock-web-theme';
+const key = 'actiondock-web-theme';
 const preference = window.matchMedia('(prefers-color-scheme: dark)');
-const dark = ref(preference.matches);
-let followSystem = true;
-
-function apply(isDark: boolean) {
-  dark.value = isDark;
-  document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+const listeners = new Set<() => void>();
+let explicit: 'light' | 'dark' | undefined;
+try {
+  const saved = localStorage.getItem(key);
+  if (saved === 'light' || saved === 'dark') explicit = saved;
+} catch {
+  // Browser storage may be unavailable in a private session.
 }
 
-export function initTheme() {
-  try {
-    const saved = localStorage.getItem(themeKey);
-    if (saved === 'dark' || saved === 'light') {
-      followSystem = false;
-      apply(saved === 'dark');
-    }
-  } catch {
-    // Some browser policies disable storage.
-  }
-  if (followSystem) apply(preference.matches);
-  preference.addEventListener('change', ({ matches }) => {
-    if (followSystem) apply(matches);
-  });
+function apply() {
+  document.documentElement.dataset.theme = explicit ?? (preference.matches ? 'dark' : 'light');
+  for (const listener of listeners) listener();
+}
+
+apply();
+preference.addEventListener('change', apply);
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 
 export function useTheme() {
-  function toggleTheme() {
-    followSystem = false;
-    apply(!dark.value);
-    try {
-      localStorage.setItem(themeKey, dark.value ? 'dark' : 'light');
-    } catch {
-      // The theme still applies for this tab.
-    }
+  const dark = useSyncExternalStore(subscribe, () => document.documentElement.dataset.theme === 'dark');
+  function toggle() {
+    explicit = dark ? 'light' : 'dark';
+    try { localStorage.setItem(key, explicit); } catch { /* The current tab still applies the preference. */ }
+    apply();
   }
-  return { dark, toggleTheme };
+  return { dark, toggle };
 }

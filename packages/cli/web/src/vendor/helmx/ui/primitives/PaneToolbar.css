@@ -1,0 +1,37 @@
+/* PaneToolbar 统一紧凑二级/阅读器/弹窗/工作台工具条原语（@container 驱动） */
+.helmx-pane-toolbar { container-type: inline-size; width: 100%; min-width: 0; flex-shrink: 0; box-sizing: border-box; }
+.helmx-pane-toolbar--surface-subtle { background: var(--bg-subtle); }
+.helmx-pane-toolbar--surface-elevated { background: var(--bg-elevated); }
+.helmx-pane-toolbar--surface-transparent { background: transparent; }
+.helmx-pane-toolbar--border-bottom { border-bottom: 1px solid var(--border); }
+.helmx-pane-toolbar--border-all { border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.helmx-pane-toolbar--border-none { border: none; }
+
+.helmx-pane-toolbar-inner { display: flex; align-items: center; gap: 6px 8px; flex-wrap: nowrap; width: 100%; min-width: 0; box-sizing: border-box; }
+.helmx-pane-toolbar--density-default > .helmx-pane-toolbar-inner { min-height: 36px; padding: 4px 12px; }
+.helmx-pane-toolbar--density-compact > .helmx-pane-toolbar-inner { min-height: 34px; padding: 3px 12px; }
+
+.helmx-pane-toolbar-start { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; min-width: 0; max-width: 100%; }
+.helmx-pane-toolbar-meta { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.helmx-pane-toolbar-meta > .badge { flex-shrink: 0; }
+.helmx-pane-toolbar-title {
+  flex: 0 1 auto; min-width: 0; font-size: var(--control-font-sm); color: var(--fg-muted);
+  overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; cursor: default; user-select: text;
+}
+.helmx-pane-toolbar-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; min-width: 0; max-width: 100%; }
+.helmx-pane-toolbar-start:empty, .helmx-pane-toolbar-meta:empty, .helmx-pane-toolbar-actions:empty { display: none; }
+
+@container (max-width: 680px) {
+  .helmx-pane-toolbar--density-default > .helmx-pane-toolbar-inner { padding: 4px 10px; }
+  .helmx-pane-toolbar--density-compact > .helmx-pane-toolbar-inner { padding: 3px 10px; }
+  .helmx-pane-toolbar-inner { flex-wrap: wrap; gap: 6px; }
+  .helmx-pane-toolbar-start { order: 1; flex-shrink: 0; }
+  .helmx-pane-toolbar-meta { order: 1; flex: 1 1 96px; min-width: 0; }
+  .helmx-pane-toolbar-actions { order: 2; margin-left: auto; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+  .helmx-pane-toolbar[data-has-start='true'] > .helmx-pane-toolbar-inner:has(> .helmx-pane-toolbar-start:not(:empty)) > .helmx-pane-toolbar-meta {
+    order: 3; flex: 1 0 100%; min-width: 0; flex-wrap: wrap;
+  }
+}
+
+.helmx-modal-toolbar > .helmx-pane-toolbar { background: transparent; border: none; border-radius: 0; }
+.helmx-modal-toolbar > .helmx-pane-toolbar > .helmx-pane-toolbar-inner { min-height: 0; padding: 0; }
