@@ -269,6 +269,9 @@ export interface ActionDockHost extends ActionDockService {
   /** 设置配置项 */
   setConfig(packageId: string, key: string, value: JsonValue): Promise<void>;
 
+  /** 原子写入同一作用域的多个配置项 */
+  setConfigs(packageId: string, entries: Record<string, JsonValue>): Promise<void>;
+
   /** 删除配置项 */
   deleteConfig(packageId: string, key: string): Promise<boolean>;
 

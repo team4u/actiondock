@@ -442,7 +442,7 @@ describe("ActionDock CLI 全自提示与零文档依赖增强体系", () => {
           assert.strictEqual(parsed.ok, false);
           assert.strictEqual(parsed.missingCount, 1);
           assert.deepStrictEqual(parsed.hints, [
-            "Tip: Run 'ad config set <KEY> <val>' to configure required settings.",
+            "Tip: Run 'ad config setup -P test.cfg-req --missing --browser' to configure required settings.",
           ]);
         }
       );

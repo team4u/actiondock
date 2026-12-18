@@ -3,8 +3,8 @@ import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
 import http from "node:http";
 import { EventEmitter } from "node:events";
-import { CONFIG_VALUE_INVALID } from "@actiondock/core";
-import { promptBrowserSecret } from "../src/services/browser-secret-input";
+import { ActionDockError, CONFIG_VALUE_INVALID } from "@actiondock/core";
+import { promptBrowserConfig, promptBrowserSecret } from "../src/services/browser-secret-input";
 import { launchSystemBrowser } from "../src/services/open-browser";
 import { ExecutionError, SigintError } from "../src/errors";
 
@@ -1031,5 +1031,103 @@ describe("浏览器敏感配置输入底层服务与启动器测试", () => {
       await sessionPromise;
       assert.strictEqual(savedValue, "immediate-disconnect-value");
     });
+  });
+});
+
+describe("浏览器配置表单批量提交", () => {
+  it("仅公开非敏感初始值，校验更新范围和字段类型并原样提交字符串", async (t) => {
+    const ready = createDeferred<string>();
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const secret = "NEVER_RETURN_THIS_VALUE";
+    const passwordKey = "DB.PASSWORD[主库]";
+    const submissions: unknown[] = [];
+    const session = promptBrowserConfig({
+      targetLabel: "auth-pkg", signal: controller.signal, timeoutMs: 3000,
+      openBrowser: (url) => { ready.resolve(url); return true; },
+      fields: [
+        { key: "DB_USERNAME", type: "string", secret: false, required: false, configured: true, source: "package", value: "alice" },
+        { key: passwordKey, type: "string", secret: true, required: true, configured: false, value: secret },
+        { key: "DB_PORT", type: "number", secret: false, required: false, configured: false, value: 3306, source: "default" },
+        { key: "TLS", type: "boolean", secret: false, required: false, configured: false },
+        { key: "OPTIONS", type: "object", secret: false, required: false, configured: false },
+        { key: "HOSTS", type: "array", secret: false, required: false, configured: false },
+        { key: "__proto__", type: "string", secret: false, required: false, configured: false },
+      ],
+      onSubmit: async (entries) => {
+        submissions.push(entries);
+        if (submissions.length === 1) {
+          throw new ActionDockError(CONFIG_VALUE_INVALID, `Internal message containing ${secret}`, { key: passwordKey, value: secret });
+        }
+      },
+    });
+    void session.catch(() => undefined);
+    const { origin, host, ticket, port } = extractTicketAndOrigin(await ready.promise);
+    const headers = { Host: host, Origin: origin, "Content-Type": "application/json" };
+    const context = await makeRawHttpRequest(port, "/context", { ...headers, Authorization: `Bearer ${ticket}` });
+    assert.equal(context.status, 200);
+    assert.doesNotMatch(context.text, new RegExp(secret));
+    const { fields } = JSON.parse(context.text);
+    assert.equal(fields[0].value, "alice");
+    assert.equal(fields[1].key, passwordKey);
+    assert.equal(fields[1].value, undefined);
+    assert.equal(fields[2].value, 3306);
+    assert.equal(fields[2].source, "default");
+
+    const submit = (entries: unknown) => makeRawHttpRequest(port, "/submit", headers, JSON.stringify({ ticket, entries }));
+    const invalid = [
+      { entries: [["DB_USERNAME", "bob"]], key: passwordKey },
+      { entries: [[passwordKey, "p"], [passwordKey, "again"]], key: passwordKey },
+      { entries: [[passwordKey, "p"], ["FOREIGN", secret]] },
+      { entries: [[passwordKey, "p"], ["DB_PORT", "3306"]], key: "DB_PORT" },
+      { entries: [[passwordKey, "p"], ["TLS", "false"]], key: "TLS" },
+      { entries: [[passwordKey, "p"], ["OPTIONS", []]], key: "OPTIONS" },
+      { entries: [[passwordKey, "p"], ["HOSTS", null]], key: "HOSTS" },
+    ];
+    for (const { entries, key } of invalid) {
+      const result = await submit(entries);
+      assert.equal(result.status, 400);
+      assert.equal(JSON.parse(result.text).error.details?.key, key);
+      assert.doesNotMatch(result.text, new RegExp(secret));
+    }
+    const nonFinite = await makeRawHttpRequest(port, "/submit", headers,
+      `{"ticket":${JSON.stringify(ticket)},"entries":[["OPTIONS",{"n":1e999}],[${JSON.stringify(passwordKey)},"value"]]}`);
+    assert.equal(nonFinite.status, 400);
+    assert.equal(JSON.parse(nonFinite.text).error.details?.key, "OPTIONS");
+    assert.deepEqual(submissions, []);
+
+    const rejected = await submit([[passwordKey, secret]]);
+    assert.equal(rejected.status, 400);
+    assert.equal(JSON.parse(rejected.text).error.code, CONFIG_VALUE_INVALID);
+    assert.deepEqual(JSON.parse(rejected.text).error.details, { key: passwordKey });
+    assert.doesNotMatch(rejected.text, new RegExp(secret));
+
+    const rawUser = '  true  ';
+    const final = [
+      ["DB_USERNAME", rawUser], [passwordKey, ""], ["DB_PORT", 3306], ["TLS", false],
+      ["OPTIONS", { retries: 2 }], ["HOSTS", ["localhost"]], ["__proto__", "data"],
+    ];
+    assert.equal((await submit(final)).status, 200);
+    await session;
+    assert.deepEqual(submissions[1], Object.fromEntries(final));
+    assert.equal(Object.getPrototypeOf(submissions[1]), Object.prototype);
+  });
+
+  it("未修改任何字段时正常完成录入，且不调用写入回调", async (t) => {
+    const ready = createDeferred<string>();
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const session = promptBrowserConfig({
+      targetLabel: "auth-pkg", signal: controller.signal, timeoutMs: 3000,
+      openBrowser: (url) => { ready.resolve(url); return true; },
+      fields: [{ key: "SECRET", type: "string", secret: true, required: false, configured: true }],
+      onSubmit: async () => assert.fail("空提交不应调用写入回调"),
+    });
+    void session.catch(() => undefined);
+    const { origin, host, ticket, port } = extractTicketAndOrigin(await ready.promise);
+    const result = await makeRawHttpRequest(port, "/submit", { Host: host, Origin: origin, "Content-Type": "application/json" },
+      JSON.stringify({ ticket, entries: [] }));
+    assert.equal(result.status, 200);
+    await session;
   });
 });

@@ -9,6 +9,8 @@ import { type ActionContext, defineAction } from "@actiondock/sdk";
 import { MemoryStorage } from "@actiondock/testing";
 import {
   ActionDockError,
+  CAPABILITY_UNAVAILABLE,
+  CONFIG_VALUE_INVALID,
   CONFIG_DECRYPT_FAILED,
   CONFIG_ENCRYPTION_ERROR,
 } from "../src/errors";
@@ -352,6 +354,76 @@ describe("敏感配置加密运行时集成契约", () => {
     assert.strictEqual(sharedView.secret, true);
     assert.deepStrictEqual(sharedView.value, { password: "********", user: "bob" });
     await host2.close();
+  });
+
+  it("本地管理端口整组写入包级和全局配置，校验失败后保留原值", async (t) => {
+    const dataDir = makeTempDir("ad-config-batch-");
+    const packageId = "pkg.batch";
+    const host = await createActionDockHost({
+      packages: [
+        { projectConfig: makeProjectConfig({
+          BATCH_USER: { type: "string", schema: { type: "string" } },
+          BATCH_PASSWORD: { type: "string", schema: { type: "string", minLength: 1 } },
+          BATCH_CREDENTIALS: { type: "object", secret: true, schema: {
+            type: "object", additionalProperties: { type: "string" },
+          } },
+          BATCH_PORT: { type: "number", schema: { type: "integer" } },
+        }, packageId) },
+        { projectConfig: makeProjectConfig({
+          BATCH_PASSWORD: { type: "string", secret: true, schema: { type: "string", minLength: 8 } },
+        }, "pkg.batch.policy") },
+      ],
+      dataDir,
+      autoLoadCurrentProject: false,
+    });
+    t.after(() => host.close());
+    const config = host.management!.config;
+    assert.ok(config.setMany);
+    await config.setMany(packageId, { BATCH_USER: "previous", BATCH_PORT: 3306 });
+    await assert.rejects(
+      config.setMany(packageId, { BATCH_USER: "discard", BATCH_CREDENTIALS: { "sensitive-field-name": 7 } }),
+      (error: unknown) => {
+        assert.ok(error instanceof ActionDockError);
+        assert.equal(error.code, CONFIG_VALUE_INVALID);
+        assert.deepEqual(error.details, { key: "BATCH_CREDENTIALS" });
+        assert.doesNotMatch(error.message, /sensitive-field-name/);
+        return true;
+      }
+    );
+    assert.equal((await config.get(packageId, "BATCH_USER")).value, "previous");
+    assert.equal((await config.get(packageId, "BATCH_CREDENTIALS")).source, null);
+
+    await config.setMany("global", { BATCH_USER: "global-previous", BATCH_PASSWORD: "fixture-password" });
+    await assert.rejects(
+      config.setMany("global", { BATCH_USER: "discard", BATCH_PASSWORD: "short" }),
+      { code: CONFIG_VALUE_INVALID, details: { key: "BATCH_PASSWORD" } }
+    );
+    await assert.rejects(
+      config.setMany(packageId, { BATCH_USER: "discard", BATCH_PORT: Infinity }),
+      { code: CONFIG_VALUE_INVALID, details: { key: "BATCH_PORT" } }
+    );
+    assert.equal((await config.get("global", "BATCH_USER")).value, "global-previous");
+    assert.equal((await config.get(packageId, "BATCH_PORT")).value, 3306);
+    assert.equal((await config.get(packageId, "BATCH_USER")).value, "previous");
+    assert.equal((await config.get("global", "BATCH_PASSWORD")).value, undefined);
+    const ciphertext = readRawConfigValue(join(dataDir, "global.db"), "__global__", "BATCH_PASSWORD");
+    assert.match(ciphertext ?? "", /^adenc:v1:/);
+    assert.ok(!ciphertext?.includes("fixture-password"));
+  });
+
+  it("旧存储适配器继续接受单键写入，批量调用不会逐键写入", async (t) => {
+    const fake = new FakeProtectionStorage();
+    const runtime = new DefaultPackageRuntime({
+      projectConfig: makeProjectConfig({}, "pkg.legacy-batch"),
+      storage: asStorage(fake),
+      inMemory: true,
+    });
+    t.after(() => runtime.close());
+    await runtime.setConfig("BATCH_USER", "previous");
+    await assert.rejects(runtime.setConfigs({ BATCH_USER: "discard", BATCH_PORT: 3306 }), {
+      code: CAPABILITY_UNAVAILABLE,
+    });
+    assert.deepEqual(fake.listConfig(), { BATCH_USER: "previous" });
   });
 
   it("读取走 getConfigSnapshot 原子配对：旧方法陷阱（先值后规则）不得泄漏", async () => {

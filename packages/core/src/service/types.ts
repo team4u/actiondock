@@ -291,6 +291,8 @@ export interface ConfigPort {
   get(packageId: string, key: string): Promise<ConfigValueView>;
   /** 写入或覆盖指定包的配置项 */
   set(packageId: string, key: string, value: JsonValue): Promise<void>;
+  /** 在同一作用域内原子替换多个配置项。仅由支持原子批量写入的服务实现。 */
+  setMany?(packageId: string, entries: Record<string, JsonValue>): Promise<void>;
   /** 删除指定包的指定配置项 */
   delete(packageId: string, key: string): Promise<boolean>;
   /** 列出指定包所有配置项的安全视图列表 */

@@ -19,6 +19,7 @@ import { findProjectRoot, loadProjectConfig } from "../project/loader";
 import { resolveExecutionPolicy } from "../project/manifest";
 import type { ProjectConfig } from "../project/types";
 import { RuntimeConfig } from "../runtime/context";
+import { prepareConfigBatch, writeConfigBatch } from "../runtime/config-writes";
 import { normalizeActionCollection } from "../runtime/action-collection";
 import { redactConfigValue, sanitizeConfigDefinitions } from "../storage/mask";
 import { redactConfigValueWithProtection } from "../storage";
@@ -30,7 +31,7 @@ import {
   validateConfigValue,
 } from "../project/config-declarations";
 import { decodeStateKeyLoose } from "../storage/sqlite";
-import type { RunsClearOptions, RunsRetentionPolicy, RuntimeStorage, ScopedRunCleanup } from "../storage/types";
+import type { ConfigWriteOptions, RunsClearOptions, RunsRetentionPolicy, RuntimeStorage, ScopedRunCleanup } from "../storage/types";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import {
   ACTION_NOT_FOUND,
@@ -902,18 +903,23 @@ export class DefaultPackageRuntime implements HostManagedPackageRuntime {
     };
   }
 
-  async setConfig(key: string, value: JsonValue): Promise<void> {
-    this.assertOpen();
+  private configWriteOptions(key: string, value: JsonValue): ConfigWriteOptions | undefined {
     assertConcreteConfigKey(key);
     const decl = resolveConfigDeclaration(this.projectConfig.config, key);
     validateConfigValue(key, value, decl?.item);
-    // 传递当前有效声明（具体键优先于模板解析结果），
-    // 由存储统一判定整键加密并合并历史保护，禁止保护弱化
-    await (await this.prepareStorageAsync()).setConfig(
-      key,
-      value,
-      decl?.item ? { declarations: [decl.item] } : undefined
-    );
+    return decl?.item ? { declarations: [decl.item] } : undefined;
+  }
+
+  async setConfig(key: string, value: JsonValue): Promise<void> {
+    this.assertOpen();
+    const options = this.configWriteOptions(key, value);
+    await (await this.prepareStorageAsync()).setConfig(key, value, options);
+  }
+
+  async setConfigs(entries: Record<string, JsonValue>): Promise<void> {
+    this.assertOpen();
+    const writes = prepareConfigBatch(entries, (key, value) => this.configWriteOptions(key, value));
+    await writeConfigBatch(await this.prepareStorageAsync(), writes);
   }
 
   async deleteConfig(key: string): Promise<boolean> {

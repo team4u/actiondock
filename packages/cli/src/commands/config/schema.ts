@@ -162,7 +162,7 @@ export function registerConfigSchemaCommand(configCmd: Command, context?: CliCon
             ...(!ok
               ? {
                   hints: [
-                    "Tip: Run 'ad config set <KEY> <val>' to configure required settings.",
+                    `Tip: Run 'ad config setup -P ${projConfig.id} --missing --browser' to configure required settings.`,
                   ],
                 }
               : {}),

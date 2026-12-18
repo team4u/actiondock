@@ -7,6 +7,8 @@ import { decryptConfigEnvelope, encryptConfigEnvelope, mergeProtectionDeclaratio
 import { isSecretConfigKey } from "./mask";
 import {
   type ConfigSnapshot,
+  type ConfigWriteEntry,
+  type ConfigWriteOptions,
   type SqliteDriver,
   type SqliteStatement,
 } from "./types";
@@ -225,14 +227,17 @@ export class SqliteConfigStore {
 
   // --- Config 写入 ---
 
-  setConfig(key: string, value: unknown, options?: { declarations?: readonly ConfigItemDefinition[] }): void {
-    // 读后写升级场景：事务开始即取得写保留锁，避免并发提交下快照升级 SQLITE_BUSY
-    this.driver.transaction(
-      () => {
-        this.applyConfigWrite(key, value, options?.declarations ?? []);
-      },
-      "immediate"
-    );
+  setConfig(key: string, value: unknown, options?: ConfigWriteOptions): void {
+    this.setConfigs([{ key, value, declarations: options?.declarations }]);
+  }
+
+  setConfigs(entries: readonly ConfigWriteEntry[]): void {
+    // 先取得写保留锁，避免事务内读后写时出现快照升级冲突。
+    this.driver.transaction(() => {
+      for (const { key, value, declarations } of entries) {
+        this.applyConfigWrite(key, value, declarations ?? []);
+      }
+    }, "immediate");
   }
 
   /**

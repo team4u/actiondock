@@ -201,6 +201,11 @@ export interface ConfigWriteOptions {
   declarations?: readonly ConfigItemDefinition[];
 }
 
+export interface ConfigWriteEntry extends ConfigWriteOptions {
+  key: string;
+  value: unknown;
+}
+
 /**
  * 单键配置原子读取快照。
  *
@@ -332,6 +337,8 @@ export interface RuntimeStorage {
   getConfig<T = unknown>(key: string): T | undefined;
   listConfig(): Record<string, unknown>;
   setConfig(key: string, value: unknown, options?: ConfigWriteOptions): void | Promise<void>;
+  /** 以单次事务提交所有配置写入。传入项已经过作用域及声明校验。 */
+  setConfigs?(entries: readonly ConfigWriteEntry[]): void | Promise<void>;
   deleteConfig(key: string): boolean | Promise<boolean>;
   /**
    * 单次读取同时解出业务值与历史保护声明的原子快照。

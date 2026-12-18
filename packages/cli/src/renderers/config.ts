@@ -80,6 +80,7 @@ export function renderConfigSchema(
     secret: boolean;
     description: string;
     matchCount?: number;
+    required?: boolean;
   }>,
   packageId: string,
   root: string
@@ -117,16 +118,15 @@ export function renderConfigSchema(
       `  ${item.key.padEnd(24)} ${statusLabel.padEnd(12)} ${sourceLabel.padEnd(14)} ${matchesLabel.padEnd(10)} ${secretLabel.padEnd(8)} ${item.description}`
     );
 
-    if (item.status === "MISSING") {
+    if (item.status === "MISSING" && item.required) {
       missing.push(item.key);
     }
   }
 
   if (missing.length > 0) {
     lines.push(`\n[WARNING] ${missing.length} required config(s) not set:`);
-    for (const m of missing) {
-      lines.push(`  - ${m}: Run 'ad config set ${m} <value>' to configure.`);
-    }
+    lines.push(`  ${missing.join(", ")}`);
+    lines.push(`  Run 'ad config setup -P ${packageId} --missing --browser' to configure them.`);
   } else {
     lines.push("\n[OK] All configuration dependencies are satisfied.");
   }
