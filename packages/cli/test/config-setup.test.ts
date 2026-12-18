@@ -108,6 +108,26 @@ describe("ad config setup", () => {
     assert.equal(stored().DB_USERNAME, '"false"');
   });
 
+  it("全局批量写入使用全局库，拒绝远端而不消费输入", async () => {
+    const env = { ACTIONDOCK_HOME: home, ACTIONDOCK_PROFILE: undefined, ACTIONDOCK_SERVER_URL: undefined };
+    const result = await runCliAsync(["config", "setup", "--global", "--stdin"], root, env,
+      '{"DB_USERNAME":"global-user","DB_PASSWORD":"global-secret"}');
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    const global = new DatabaseSync(join(home, ".actiondock", "global.db"), { readOnly: true });
+    try {
+      const row = global.prepare("SELECT value_json FROM config WHERE key = ?");
+      assert.equal(row.get("DB_USERNAME")?.value_json, '"global-user"');
+      assert.match(String(row.get("DB_PASSWORD")?.value_json), /^adenc:v1:/);
+    } finally { global.close(); }
+    let opened = false;
+    await execute(["--missing", "--browser"], undefined, async () => { opened = true; });
+    assert.equal(opened, false);
+    const remote = await runCliAsync(["config", "setup", "--global", "--stdin"], root,
+      { ...env, ACTIONDOCK_SERVER_URL: "https://example.invalid" }, "invalid-json");
+    assert.equal(remote.exitCode, 2);
+    assert.match(remote.stderr.toString(), /only supported for local/);
+  });
+
   it("发现缺失的必填项，排除默认值、可选项及模板", async () => {
     const opened: string[][] = [];
     await execute(["--missing", "--browser"], undefined, async ({ fields, onSubmit }) => {

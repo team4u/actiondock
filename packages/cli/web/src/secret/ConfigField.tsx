@@ -32,8 +32,8 @@ export function ConfigField({ field, id, draft, initial, changed, disabled, erro
   const multiline = structured || field.multiline === true || initial.includes('\n');
   const masked = field.secret && (!revealed || disabled);
   const value = draft ?? initial;
-  const label = legacy ? '新的配置值' : field.key;
-  const hint = legacy ? '敏感配置会加密保存。支持多行，换行按 LF 保存。' : field.description;
+  const label = legacy ? '新的配置值' : field.description || field.key;
+  const hint = legacy ? '敏感配置会加密保存。支持多行，换行按 LF 保存。' : field.description && <code>{field.key}</code>;
   const useBooleanButtons = field.type === 'boolean' && !field.secret;
   const initialStatus = field.source ? sourceLabels.get(field.source) : undefined;
   let previewValue: unknown;

@@ -48,9 +48,11 @@ async function getSetupField(
     ? (await Promise.all(requiredBy.map((entry) => config.get(entry.packageId, key)))).some(({ source }) => source === null)
     : requiredBy.length > 0 && view.source === null;
   const secret = view.secret || declarations.some(({ item }) => isSecretConfigKey(key, item));
+  const type = getFieldType(key, declarations);
   return {
     key,
-    type: getFieldType(key, declarations),
+    type,
+    ...(type === "string" && secret && { multiline: true }),
     description: declarations.find(({ item }) => item.description)?.item.description,
     secret,
     required: missing,
