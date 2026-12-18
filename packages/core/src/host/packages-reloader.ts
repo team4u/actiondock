@@ -15,7 +15,7 @@ import { loadProjectConfigAsync } from "../project/loader";
 import type { ProjectConfig } from "../project/types";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import { collectLinkedPackageEntriesAsync } from "../registry/linked-packages";
-import { createPackageIdConflictError, isSameRealPathAsync, safeRealPathAsync } from "../registry/package-conflict";
+import { createPackageIdConflictError, isSameRealPathAsync, safeRealPath, safeRealPathAsync } from "../registry/package-conflict";
 import { loadRegistryAsync } from "../registry/registry";
 import { discoverProjectsAsync } from "../registry/scan";
 import { computeSourceDigest } from "../service/shared-target";
@@ -2276,7 +2276,7 @@ export class PackagesReloader {
     }
     const snapshotsDir = join(getActionDockHome(this.customHome), ".actiondock", "upstream-snapshots");
     try {
-      const watcher = watch(snapshotsDir, { persistent: false }, (_eventType, filename) => {
+      const watcher = watch(safeRealPath(snapshotsDir), { persistent: false }, (_eventType, filename) => {
         if (this.closed) return;
         if (filename && String(filename).includes(".tmp.")) {
           return;
@@ -2303,8 +2303,11 @@ export class PackagesReloader {
     handler: (eventType: string, filename: string | Buffer | null) => void,
     bucket: FSWatcher[]
   ): void {
+    // 一律监视规范长路径：目录含 8.3 短名（如 Windows 用户目录别名或短路径 %TEMP%）时，
+    // libuv 把事件文件名展开成长名后与监视目录比对失败，旧版 Node 会直接断言崩溃
+    const canonicalPath = safeRealPath(dirPath);
     try {
-      const watcher = watch(dirPath, { recursive, persistent: false }, (eventType, filename) => {
+      const watcher = watch(canonicalPath, { recursive, persistent: false }, (eventType, filename) => {
         if (this.closed) return;
         handler(eventType, filename);
       });
@@ -2315,7 +2318,7 @@ export class PackagesReloader {
     } catch {
       if (recursive) {
         try {
-          const fallback = watch(dirPath, { persistent: false }, (eventType, filename) => {
+          const fallback = watch(canonicalPath, { persistent: false }, (eventType, filename) => {
             if (this.closed) return;
             handler(eventType, filename);
           });

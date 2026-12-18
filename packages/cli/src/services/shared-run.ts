@@ -275,9 +275,12 @@ export async function resolveSharedPackageIdentity(args: {
       // 当前工程清单损坏时不参与来源比对，由已登记包继续解析
     }
     let sameSource = false;
+    let currentRealPath: string | undefined;
     if (current?.id === resolvedId) {
       try {
-        sameSource = (await realpath(currentRoot)) === realPath;
+        // 诊断字段与来源比对统一用规范真实路径，避免短名别名与长名并列出现
+        currentRealPath = await realpath(currentRoot);
+        sameSource = currentRealPath === realPath;
       } catch {
         sameSource = false;
       }
@@ -285,11 +288,11 @@ export async function resolveSharedPackageIdentity(args: {
     if (current?.id === resolvedId && !sameSource) {
       throw new ActionDockError(
         PACKAGE_ID_CONFLICT,
-        `PACKAGE_ID_CONFLICT: Package ID '${resolvedId}' is declared by two different sources: '${realPath}' and the current project '${currentRoot}'. Shared execution only accepts the registered source.`,
+        `PACKAGE_ID_CONFLICT: Package ID '${resolvedId}' is declared by two different sources: '${realPath}' and the current project '${currentRealPath ?? currentRoot}'. Shared execution only accepts the registered source.`,
         controlDetails({
           packageId: resolvedId,
           existingPath: realPath,
-          incomingPath: currentRoot,
+          incomingPath: currentRealPath ?? currentRoot,
           incomingIsCurrentProject: true,
         }),
         undefined,
