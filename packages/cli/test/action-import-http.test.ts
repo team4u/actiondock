@@ -89,7 +89,9 @@ test("拒绝不安全目标、未声明映射和非法请求选项，错误省�
     [{ query: { q: { input: "id", literal: "secret-marker" } } }, /unknown field/],
     [{ headers: { Authorization: "secret-marker" } }, /mapping must be an object/],
     [{ headers: { Authorization: { config: "*" } } }, /configuration key/],
-    [{ headers: { Authorization: { config: "TOKEN", prefix: "Bearer\r\nsecret-marker" } } }, /printable ASCII/],
+    [{ headers: { Authorization: { config: "TOKEN", prefix: "Bearer\r\nsecret-marker" } } }, /authentication scheme/],
+    [{ headers: { Authorization: { config: "TOKEN", prefix: "Bearer secret-marker " } } }, /authentication scheme/],
+    [{ successStatus: 400 }, /2xx status/],
     [{ headers: { Host: { config: "TARGET" } } }, /reserved header name/],
     [{ headers: { "Content-Length": { config: "LENGTH" } } }, /reserved header name/],
     [{ headers: { authorization: { config: "A" }, Authorization: { config: "B" } } }, /duplicate header name/],
@@ -258,4 +260,15 @@ test("调用方取消后关闭正在等待响应的回环连接", async (t) => {
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.error.code, "ACTION_CANCELLED");
   await closed.promise;
+});
+
+
+test("OpenAPI 声明了唯一成功状态时拒绝其他 2xx 状态", async (t) => {
+  const origin = await listen(t, (_req, res) => {
+    res.writeHead(202);
+    res.end("{}");
+  });
+  const { source } = generateHttp({ ...baseSpec, url: origin, successStatus: 200 }, inputSchema, false);
+  const action = await loadAction(t, source);
+  await assert.rejects(createTestRuntime().run(action, {}), /HTTP request returned status 202/);
 });

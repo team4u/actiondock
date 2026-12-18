@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { isLoopbackHttpTarget } from "./http";
+
 type JsonObject = Record<string, unknown>;
 type Resolve = (value: unknown, field: string) => JsonObject;
 
@@ -181,16 +184,18 @@ function pathParameters(path: string, allowTemplate: boolean): Set<string> {
 
 function readServer(servers: unknown): URL {
   if (!Array.isArray(servers) || servers.length !== 1) {
-    throw new Error("OpenAPI 操作必须有一个明确的 HTTPS 服务地址");
+    throw new Error("OpenAPI 操作必须有一个明确的服务地址");
   }
   const server = object(servers[0], "server");
   onlyFields(server, ["url", "description"], "server");
   const raw = server.url;
-  const parts = typeof raw === "string" ? /^https:\/\/([^/@?#\\\s{}]+)(\/[^?#\\\s{}]*)?$/i.exec(raw) : null;
-  if (!parts || parts[0] !== raw) throw new Error("OpenAPI 服务地址必须是无凭据的固定 HTTPS 地址");
+  const parts = typeof raw === "string" ? /^https?:\/\/([^/@?#\\\s{}]+)(\/[^?#\\\s{}]*)?$/i.exec(raw) : null;
+  if (!parts || parts[0] !== raw) throw new Error("OpenAPI 服务地址必须是无凭据的固定 HTTPS 或回环 HTTP 地址");
   pathParameters(parts[2] ?? "/", false);
   try {
-    return new URL(parts[0]);
+    const url = new URL(parts[0]);
+    if (url.protocol === "http:" && !isLoopbackHttpTarget(url)) throw new Error();
+    return url;
   } catch {
     throw new Error("OpenAPI 服务地址无效");
   }
@@ -261,7 +266,6 @@ export function fromOpenApi(document: unknown, operations?: string[]): { actions
   const ids = new Set<string>();
   const resolve = makeResolver(api);
   const convert = makeSchemaConverter(resolve, api.openapi.startsWith("3.1."));
-  let bearer: { name: string; origin: string } | undefined;
 
   for (const [path, value] of Object.entries(object(api.paths, "paths"))) {
     if (path.startsWith("x-")) continue;
@@ -274,7 +278,7 @@ export function fromOpenApi(document: unknown, operations?: string[]): { actions
       }
       const operation = object(details, "operation");
       const originalId = operation.operationId;
-      if (typeof originalId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(originalId)) {
+      if (typeof originalId !== "string" || !/^[A-Za-z][A-Za-z0-9._-]*$/.test(originalId)) {
         throw new Error("OpenAPI operationId 缺失或无法转换为 Action 标识符");
       }
       const id = originalId.toLowerCase();
@@ -290,11 +294,10 @@ export function fromOpenApi(document: unknown, operations?: string[]): { actions
       const http: JsonObject = { method: method.toUpperCase(), url, output: "json" };
       const scheme = bearerScheme(operation.security === undefined ? api.security : operation.security, api, resolve);
       if (scheme !== undefined) {
-        if (bearer && (bearer.name !== scheme || bearer.origin !== server.origin)) {
-          throw new Error("单次 OpenAPI 导入的 Bearer 操作必须使用同一认证方案和服务源");
-        }
-        bearer = { name: scheme, origin: server.origin };
-        http.headers = { Authorization: { config: "API_TOKEN", prefix: "Bearer " } };
+        const name = scheme.replace(/[^A-Za-z0-9_]/g, "_").toUpperCase().slice(0, 32);
+        const scope = JSON.stringify([server.href.replace(/\/$/, ""), scheme]);
+        const suffix = createHash("sha256").update(scope).digest("hex").slice(0, 16).toUpperCase();
+        http.headers = { Authorization: { config: `OPENAPI_${name}_${suffix}_TOKEN`, prefix: "Bearer " } };
       }
 
       const properties = new Map<string, JsonObject>();
@@ -362,7 +365,7 @@ export function fromOpenApi(document: unknown, operations?: string[]): { actions
       const response = resolve(responses[success[0]], "response");
       onlyFields(response, ["description", "headers", "content", "links"], "response");
       const outputSchema = convert(jsonSchema(response.content, "response content"));
-      if (outputSchema.type !== "object") throw new Error("OpenAPI 成功响应必须是 JSON 对象");
+      http.successStatus = Number(success[0]);
 
       const description = [operation.description, operation.summary].find((text): text is string =>
         typeof text === "string" && text.trim() !== "")?.trim() ?? originalId;

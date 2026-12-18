@@ -68,7 +68,7 @@
 }
 ```
 
-- HTTP 支持 `GET`、`POST`、`PUT`、`PATCH`、`DELETE`。使用 HTTPS 或本机回环 HTTP。目标地址固化在源码中，路径模板中的字段应为必填值。使用 `query` 和 `body` 的 `{ "input": "field" }` 绑定查询参数和 JSON 对象属性。`headers` 通过 `config` 引用凭据，可附加 `prefix`。目标和方法不能作为调用入参。
+- HTTP 支持 `GET`、`POST`、`PUT`、`PATCH`、`DELETE`。使用 HTTPS 或本机回环 HTTP。目标地址固化在源码中，路径模板中的字段应为必填值。使用 `query` 和 `body` 的 `{ "input": "field" }` 绑定查询参数和 JSON 对象属性。`headers` 通过 `config` 引用凭据，可附加 `prefix`。目标和方法不能作为调用入参。可通过 `successStatus` 指定唯一的成功状态码，省略时接受 2xx。
 - CLI 使用 `args` 数组。字符串为固定参数，`{ "input": "field" }` 为位置参数，`{ "input": "field", "flag": "--flag" }` 传递带值选项。布尔开关在此对象加上 `"switch": true`。`env` 将宿主配置键映射到指定环境变量。明确约束允许的选项值和位置参数，尤其是文件名、配置路径和可能改变程序行为的值。
 - 两种映射均使用 `output` 指定 `json` 或 `text`。可用 `timeoutMs` 和 `maxOutputBytes` 调整执行时限及输出上限。
 - cURL 模式把 `http` 换成字符串字段 `curl`，并在动作顶层声明 `output`。例如 `curl 'https://orders.example.com/orders/{orderId}' -H 'Authorization: Bearer {ORDER_TOKEN}'`。支持确定可映射的单条请求，动态值使用占位符。转换阶段只解析文本。管道、重定向、命令替换、文件引用和明文凭据应先从模板中移除。
@@ -76,7 +76,7 @@
 ## OpenAPI 文件
 
 - 使用 `ad action import api.json --operation getOrder listOrders --dry-run` 选择一组 `operationId`。省略 `--operation` 时检查文档中的全部操作。
-- 导入面向固定服务器、路径及查询参数、JSON 对象请求体、明确的 JSON 成功响应和 Bearer 认证的操作。可通过本地引用复用受支持的定义。遇到不兼容的操作、远程引用或无法映射的契约时，转换会报错。可选择受支持的操作，或者改用动作映射表达具体需求。
+- 导入面向固定 HTTPS 或回环 HTTP 服务、路径及查询参数、JSON 对象请求体、单一 2xx JSON 响应和 Bearer 认证的操作。转换器按服务基地址和认证方案生成凭据键。可通过本地引用复用受支持的定义。遇到不兼容的操作、远程引用或无法映射的契约时，转换会报错。可选择受支持的操作，或者改用动作映射表达具体需求。
 
 ## 凭据、导入和远端授权
 

@@ -25,9 +25,9 @@ export function stopPendingWorkerRun(state: WorkerRunStart): boolean {
   return Atomics.compareExchange(state, 0, pending, stopped) === started;
 }
 
-export function sideEffectTimeoutError(): ActionDockError {
+export function sideEffectInterruptedError(reason: "timed out" | "lost its worker"): ActionDockError {
   return new ActionDockError(
     SERVICE_RESULT_UNKNOWN,
-    "Action timed out after execution began and its side effects could not be confirmed. Verify the outcome before retrying."
+    `Action ${reason} after execution began and its side effects could not be confirmed. Verify the outcome before retrying.`
   );
 }

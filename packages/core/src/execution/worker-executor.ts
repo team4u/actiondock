@@ -34,7 +34,7 @@ import type { LocalActionResolver } from "./types";
 import {
   createWorkerRunStart,
   sideEffectRuns,
-  sideEffectTimeoutError,
+  sideEffectInterruptedError,
   stopPendingWorkerRun,
   type WorkerRunStart,
 } from "./side-effect-run";
@@ -1141,7 +1141,7 @@ export class WorkerGenerationRunner {
         }
       }
       call.rpcControllers.clear();
-      call.reject(timedOut && started ? sideEffectTimeoutError() : err);
+      call.reject(started ? sideEffectInterruptedError(timedOut ? "timed out" : "lost its worker") : err);
     }
 
     for (const [callId, pending] of this.pendingPreflights) {

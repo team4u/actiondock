@@ -167,3 +167,25 @@ export default { run() { return executions; } };
   const count = await runner.execute("read", {});
   assert.deepEqual(count, { ok: true, runId: count.runId, data: 0 });
 });
+
+
+it("preserves the unknown outcome when the worker is disconnected after entry", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ad-worker-lost-run-"));
+  const worker = new WorkerGenerationRunner({ packageId, packageRoot: root });
+  const { runner, storage } = createMemoryRunner({ packageId, actionResolver: worker.createActionResolver() });
+  t.after(async () => {
+    await runner.close();
+    await worker.terminateNow();
+    storage.close?.();
+    rmSync(root, { recursive: true });
+  });
+  writePackage(root, { "wait.ts": waitForAbort }, {
+    write: { entry: "actions/wait.ts", annotations: { "actiondock.sideEffects": true } },
+  });
+  const entered = Promise.withResolvers<void>();
+  const ticket = await runner.start("write", {}, { progress: { report: () => entered.resolve() } });
+  await entered.promise;
+  await worker.terminateNow();
+  assertFailure(await ticket.result, SERVICE_RESULT_UNKNOWN);
+  assert.equal(storage.getRun(ticket.runId)?.error?.code, SERVICE_RESULT_UNKNOWN);
+});

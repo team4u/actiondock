@@ -100,7 +100,7 @@ export function createLocalActionLoader(
     const matched = actionsMap.get(targetActionId);
     if (matched) {
       if (config.actions?.[targetActionId]?.annotations?.[SIDE_EFFECTS_ANNOTATION] === true) {
-        matched.annotations = { [SIDE_EFFECTS_ANNOTATION]: true };
+        matched.annotations = { ...matched.annotations, [SIDE_EFFECTS_ANNOTATION]: true };
       }
       return { action: matched };
     }

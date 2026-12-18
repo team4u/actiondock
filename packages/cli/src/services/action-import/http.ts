@@ -1,5 +1,5 @@
 const METHODS = new Set(["GET", "POST", "PUT", "DELETE", "PATCH"]);
-const HTTP_FIELDS = ["method", "url", "query", "headers", "body", "output", "timeoutMs", "maxOutputBytes"];
+const HTTP_FIELDS = ["method", "url", "query", "headers", "body", "output", "successStatus", "timeoutMs", "maxOutputBytes"];
 const INVALID_HEADER_NAME_CHAR = /[^!#$%&'*+.^_`|~0-9A-Za-z-]/;
 const TRANSPORT_HEADERS = new Set([
   "host", "connection", "content-length", "transfer-encoding", "expect",
@@ -58,6 +58,10 @@ function inputMappings(value: unknown, properties: Record<string, unknown>, kind
   });
 }
 
+export function isLoopbackHttpTarget(target: URL): boolean {
+  return target.hostname === "localhost" || target.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(target.hostname);
+}
+
 function parseTarget(value: unknown, properties: Record<string, unknown>, required: unknown) {
   const invalidTarget = "http.url must be an HTTPS or loopback HTTP URL without credentials, a query or fragment";
   if (typeof value !== "string" || /[\s\\?#\u0000-\u001f\u007f]/u.test(value)) throw new Error(invalidTarget);
@@ -70,8 +74,7 @@ function parseTarget(value: unknown, properties: Record<string, unknown>, requir
   } catch {
     throw new Error(invalidTarget);
   }
-  const loopback = target.hostname === "localhost" || target.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(target.hostname);
-  if (target.port === "0" || (target.protocol === "http:" && !loopback)) throw new Error(invalidTarget);
+  if (target.port === "0" || (target.protocol === "http:" && !isLoopbackHttpTarget(target))) throw new Error(invalidTarget);
 
   const path = match[2] ?? "/";
   if (DOT_SEGMENT.test(path) || /%(?![0-9a-f]{2})/i.test(path)) {
@@ -106,8 +109,8 @@ function headerMappings(value: unknown): [string, string, string][] {
         ["__proto__", "constructor", "prototype"].includes(config)) {
       throw new Error("http.headers mapping requires a concrete configuration key");
     }
-    if (typeof prefix !== "string" || /[^\x20-\x7e]/.test(prefix)) {
-      throw new Error("http.headers mapping prefix must be printable ASCII");
+    if (typeof prefix !== "string" || (prefix !== "" && !/^[A-Za-z][A-Za-z0-9_-]* $/.test(prefix))) {
+      throw new Error("http.headers mapping prefix must be an authentication scheme followed by a space");
     }
     return [lowerName, config, prefix];
   });
@@ -119,11 +122,15 @@ export function generateHttp(
   sideEffects: boolean,
 ): { source: string; secrets: string[] } {
   const http = checkedObject(spec, HTTP_FIELDS, "http");
-  const { method, output } = http;
+  const { method, output, successStatus } = http;
   if (typeof method !== "string" || !METHODS.has(method)) throw new Error("http.method is unsupported");
   if (method !== "GET" && sideEffects !== true) throw new Error("HTTP write methods require sideEffects: true");
   if (method === "GET" && http.body !== undefined) throw new Error("http.body is unsupported for GET");
   if (output !== "json" && output !== "text") throw new Error("http.output must be json or text");
+  if (successStatus !== undefined &&
+      (typeof successStatus !== "number" || !Number.isInteger(successStatus) || successStatus < 200 || successStatus > 299)) {
+    throw new Error("http.successStatus must be a 2xx status code");
+  }
   const { properties, required } = inputSchema;
   if (!isRecord(properties)) throw new Error("HTTP input schema requires a properties object");
 
@@ -133,6 +140,7 @@ export function generateHttp(
     ...target,
     method,
     output,
+    successStatus,
     headers,
     query: inputMappings(http.query, properties, "query"),
     body: http.body === undefined ? null : inputMappings(http.body, properties, "body"),
@@ -149,6 +157,7 @@ const spec: {
   pathParts: string[];
   method: string;
   output: "json" | "text";
+  successStatus?: number;
   headers: [string, string, string][];
   query: [string, string][];
   body: [string, string][] | null;
@@ -255,7 +264,7 @@ export default defineAction<Record<string, unknown>, unknown>(async (input, ctx)
   }
 
   const status = response.statusCode ?? 0;
-  if (status < 200 || status >= 300) {
+  if (status < 200 || status >= 300 || (spec.successStatus !== undefined && status !== spec.successStatus)) {
     response.destroy();
     throw new Error("HTTP request returned status " + status);
   }

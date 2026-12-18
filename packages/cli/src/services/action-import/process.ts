@@ -242,11 +242,11 @@ export default defineAction<Record<string, unknown>, unknown>(async (input, ctx)
   if (result.truncated) {
     throw new ActionRuntimeError({ code: "PROCESS_OUTPUT_LIMIT", message: "进程输出超过字节上限" });
   }
+  if (${sideEffects === true} && (result.exit.signal !== null || result.exit.code === null)) {
+    throw new ActionRuntimeError({ code: "SERVICE_RESULT_UNKNOWN", message: "无法确认进程执行结果，请先核对外部操作状态" });
+  }
   if (result.exit.signal !== null) {
     throw new ActionRuntimeError({ code: "PROCESS_FAILED", message: "进程被信号终止" });
-  }
-  if (result.exit.code === null && ${sideEffects === true}) {
-    throw new ActionRuntimeError({ code: "SERVICE_RESULT_UNKNOWN", message: "进程退出状态未知，请先确认外部操作结果" });
   }
   if (result.exit.code !== 0) {
     const message = result.exit.code === null ? "进程未报告退出码" : \`进程执行失败，退出码为 \${result.exit.code}\`;

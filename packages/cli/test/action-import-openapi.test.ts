@@ -79,8 +79,9 @@ test("转换本地引用、路径和查询参数、必需正文、成功响应�
     outputSchema,
     http: {
       method: "PATCH",
+      successStatus: 200,
       url: "https://api.example.com/v1/orders/{orderId}",
-      headers: { Authorization: { config: "API_TOKEN", prefix: "Bearer " } },
+      headers: { Authorization: { config: "OPENAPI_ORDERS_257DEE862B486A43_TOKEN", prefix: "Bearer " } },
       query: { limit: { input: "limit" } },
       body: { note: { input: "note" }, priority: { input: "priority" } },
       output: "json",
@@ -106,13 +107,13 @@ test("批量映射所选操作，允许覆盖服务地址和取消继承认证",
   assert.deepEqual(actions.map(({ id, description, sideEffects, http }) => ({ id, description, sideEffects, http })), [
     {
       id: "listorders", description: "订单列表", sideEffects: false,
-      http: { method: "GET", url: "https://api.example.com/v2/orders", output: "json" },
+      http: { method: "GET", url: "https://api.example.com/v2/orders", output: "json", successStatus: 200 },
     },
     {
       id: "createorder", description: "CreateOrder", sideEffects: true,
       http: {
-        method: "POST", url: "https://api.example.com/v2/orders", output: "json",
-        headers: { Authorization: { config: "API_TOKEN", prefix: "Bearer " } },
+        method: "POST", url: "https://api.example.com/v2/orders", output: "json", successStatus: 201,
+        headers: { Authorization: { config: "OPENAPI_ORDERS_1B2ED0B2012A29F9_TOKEN", prefix: "Bearer " } },
       },
     },
   ]);
@@ -198,7 +199,7 @@ test("拒绝无法序列化或无法绑定到路径模板的参数", () => {
   }
 });
 
-test("拒绝有歧义的正文及无法映射为对象的成功响应", () => {
+test("拒绝有歧义的正文及无明确契约的成功响应", () => {
   const body = { type: "object", properties: { note: { type: "string" } } };
   const validBody = { required: true, content: json(body) };
   assert.throws(() => fromOpenApi(document({ requestBody: validBody })), /非 GET/);
@@ -222,7 +223,6 @@ test("拒绝有歧义的正文及无法映射为对象的成功响应", () => {
     { 400: objectResponse },
     { 200: { description: "无正文" } },
     { 200: { content: { ...json({ type: "object" }), "text/plain": {} } } },
-    { 200: response({ type: "array", items: { type: "object" } }) },
     { 200: response({ type: "object", nullable: true }) },
     { 200: response({ type: "object", properties: { note: { type: "string", writeOnly: true } } }) },
   ]) {
@@ -230,7 +230,7 @@ test("拒绝有歧义的正文及无法映射为对象的成功响应", () => {
   }
 });
 
-test("拒绝非 Bearer 认证、认证组合和跨服务复用 Bearer 配置", () => {
+test("拒绝非 Bearer 认证和认证组合，为不同服务与方案分配独立凭据键", () => {
   for (const invalid of [[{}, ...security], [{ orders: ["read"] }], [{ orders: [], other: [] }]]) {
     assert.throws(() => fromOpenApi(document({ security: invalid }, { components: { securitySchemes } })), /Bearer/);
   }
@@ -239,13 +239,28 @@ test("拒绝非 Bearer 认证、认证组合和跨服务复用 Bearer 配置", (
   })), /security scheme|Bearer/);
   const other = { operationId: "otherOrders", responses: { 200: objectResponse } };
   for (const override of [{ servers: [{ url: "https://other.example.com" }] }, { security: [{ other: [] }] }]) {
-    assert.throws(() => fromOpenApi(document({}, {
+    const { actions } = fromOpenApi(document({}, {
       security,
       components: { securitySchemes: { ...securitySchemes, other: securitySchemes.orders } },
       paths: {
         "/orders": { get: { ...other, operationId: "listOrders" } },
         "/other": { get: { ...other, ...override } },
       },
-    })), /同一认证方案和服务源/);
+    }));
+    const keys = actions.map(({ http }) => (http as { headers: { Authorization: { config: string } } }).headers.Authorization.config);
+    assert.equal(new Set(keys).size, 2);
+    assert.ok(keys.every(key => /^OPENAPI_(ORDERS|OTHER)_[A-F0-9]{16}_TOKEN$/.test(key)));
   }
+});
+
+
+test("支持回环 API 的数组响应并保存唯一的成功状态码", () => {
+  const outputSchema = { type: "array", items: { type: "string" } };
+  const { actions: [action] } = fromOpenApi(document({ responses: { 200: response(outputSchema) } }, {
+    servers: [{ url: "http://127.0.0.1:3010" }],
+  }));
+  assert.deepEqual(action.outputSchema, outputSchema);
+  assert.deepEqual(action.http, {
+    method: "GET", url: "http://127.0.0.1:3010/orders", output: "json", successStatus: 200,
+  });
 });

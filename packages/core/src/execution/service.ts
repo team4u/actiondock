@@ -81,7 +81,7 @@ import {
 } from "./input-validation";
 import { ActiveRunRegistry, type ActiveRun } from "./active-run-registry";
 import { isActionTimeoutReason } from "../utils/timeout-reason";
-import { SIDE_EFFECTS_ANNOTATION, sideEffectRuns, sideEffectTimeoutError, stopPendingWorkerRun } from "./side-effect-run";
+import { SIDE_EFFECTS_ANNOTATION, sideEffectRuns, sideEffectInterruptedError, stopPendingWorkerRun } from "./side-effect-run";
 
 export type { ExecutionServiceOptions };
 export { RUN_HEARTBEAT_INTERVAL_MS } from "./active-run-registry";
@@ -848,7 +848,7 @@ export class DefaultExecutionService implements ExecutionService {
     const timeoutBudget = context.initialTimeoutMs ?? context.timeoutMs;
     if (finalizer.isTimeout || (controller.signal.aborted && isActionTimeoutReason(reason))) {
       if (sideEffectsStarted) {
-        const failure = err?.code === SERVICE_RESULT_UNKNOWN ? err : sideEffectTimeoutError();
+        const failure = err?.code === SERVICE_RESULT_UNKNOWN ? err : sideEffectInterruptedError("timed out");
         const error: RuntimeError = {
           code: SERVICE_RESULT_UNKNOWN,
           message: failure.message,

@@ -1,3 +1,5 @@
+import { isLoopbackHttpTarget } from "./http";
+
 type InputMapping = { input: string };
 type HeaderMapping = { config: string; prefix?: string };
 
@@ -163,7 +165,7 @@ function parseUrl(raw: string, properties: Record<string, unknown>, required: un
   } catch {
     throw new Error("Invalid curl URL");
   }
-  if (target.protocol === "http:" && !/^(?:localhost|127(?:\.\d+){3}|\[::1\])$/.test(target.hostname)) {
+  if (target.protocol === "http:" && !isLoopbackHttpTarget(target)) {
     throw new Error("Curl URL must use HTTPS for non-loopback hosts");
   }
 
