@@ -2,13 +2,12 @@ import { loadProjectConfig } from "@actiondock/core";
 import { assertConcreteConfigKey, resolveConfigDeclaration } from "@actiondock/core/project";
 import { resolvePackageRoot } from "@actiondock/core/registry";
 import type { Command } from "commander";
-import { ArgumentError, ExecutionError, notInProjectError, packageNotFoundError } from "../../errors";
+import { ArgumentError, ExecutionError, packageNotFoundError } from "../../errors";
 import { writeStdout } from "../../renderer";
 import type { CliContext } from "../../types";
 import {
   applyTargetOptions,
   getEffectiveOptions,
-  resolveTargetFromOptions,
   resolveUpstreamPackageEntry,
   withService,
 } from "../../utils";
@@ -16,6 +15,7 @@ import { addStoredValueOptions, splitStoredValueArgs } from "../../utils/value-i
 import { hasStoredValueInput, resolveStoredValue } from "../../services/value-input";
 import { promptBrowserSecret } from "../../services/browser-secret-input";
 import { resolveConfigValueInput } from "../../prompt";
+import { resolveLocalConfigScope } from "./local-scope";
 import { resolveRemoteConfigScope } from "./remote-helper";
 
 /** 输入先组装为完整值，声明校验和整键替换仍委托核心服务。 */
@@ -54,42 +54,8 @@ export function registerConfigSetCommand(
           );
         }
 
-        if (
-          options.profile ||
-          options.server ||
-          resolveTargetFromOptions(options, context).type === "remote"
-        ) {
-          throw new ArgumentError(
-            "'--browser' is only supported for local targets and cannot be used with remote targets."
-          );
-        }
-
-        const isGlobal = Boolean(options.global);
-        const root = !isGlobal
-          ? resolvePackageRoot(options.package, undefined, context?.customHome)
-          : null;
-        const upstreamEntry =
-          !isGlobal && !root && options.package
-            ? resolveUpstreamPackageEntry(options.package, context?.customHome)
-            : undefined;
-
-        if (!isGlobal) {
-          if (options.package && !root && !upstreamEntry) {
-            throw packageNotFoundError(options.package);
-          }
-          if (!root && !upstreamEntry) {
-            throw notInProjectError("Please specify -P, --package <id> or cd into a package directory.");
-          }
-        }
-
-        const scopeId = upstreamEntry
-          ? upstreamEntry.packageId
-          : root
-            ? loadProjectConfig(root).id
-            : "global";
-        const targetLabel = isGlobal
-          ? "全局配置（可能影响多个包，同名包级配置优先）"
-          : `包：${scopeId}`;
+        const { scopeId, root, resolvedTarget, targetLabel } = resolveLocalConfigScope(options, context, "--browser");
+        const isGlobal = scopeId === "global";
         const scopeDesc = isGlobal ? "global scope" : `package '${scopeId}'`;
 
         await withService(options, context, async (service) => {
@@ -141,7 +107,7 @@ export function registerConfigSetCommand(
           });
 
           writeStdout(`[OK] Configuration '${key}' updated for ${scopeDesc}`, context);
-        }, { localRoot: root || undefined });
+        }, { localRoot: root, resolvedTarget });
         return;
       }
 

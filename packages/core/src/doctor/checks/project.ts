@@ -312,7 +312,7 @@ async function checkProjectConfigReadiness(scope: ProjectCheckScope): Promise<vo
         name: "Config Readiness",
         status: "warn",
         message: `Required config item(s) missing: ${missingKeys.join(", ")}`,
-        fix: `Run 'ad config set <KEY> <VALUE>' to configure missing keys`,
+        fix: `Run 'ad config setup --browser' in the project directory to review declared settings`,
       });
     } else {
       ctx.checks.push({

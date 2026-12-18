@@ -78,7 +78,7 @@ Action 业务继续使用 `ctx.process`。
 | **安装与装载 Skill** | `npx skills add <repo>` 或放置于客户端目录 | 获取与安装智能体技能。配置主流客户端装载路径。 | [consumer.md](references/consumer.md) |
 | **环境与依赖按需自举** | 见排查指引 | 宿主缺少 ad 命令行或依赖损坏时，按指引自愈。 | [consumer.md](references/consumer.md) |
 | **调度已装载技能** | 意图匹配 -> 规程决议 -> 查验契约 -> 执行调用 | 引导智能体调度底层能力。标准化全生命周期流。 | [consumer.md](references/consumer.md) |
-| **管理配置项** | `ad config list`、`ad config get`、`ad config set` | 读取、写入、列出或校验配置。敏感键自动静态加密。旧库自动迁移。 | [cli.md](references/cli.md) |
+| **管理配置项** | `ad config list`、`ad config get`、`ad config set`、`ad config setup --missing --browser` | 读取、写入、列出或校验配置。需要用户录入多项本地配置时，用一个浏览器表单收集并原子保存。 | [cli.md](references/cli.md) |
 | **管理持久化状态** | `ad state list`、`ad state get`、`ad state set` | 跨执行生命周期读写状态键。清理命名空间。 | [cli.md](references/cli.md) |
 | **配置远端执行环境** | `ad profile list`、`ad profile add`、`ad profile use`、`ad profile update` | 管理远端 Runner 连接凭证与内网证书忽略。切换当前目标。 | [cli.md](references/cli.md) |
 | **统一接管外部 MCP** | `ad upstream add`、`import`、`sync`、`list`、`remove` | 声明式 `upstreams.json` 与快照缓存分离。凭据经 `ad config set -P mcp.<name>` 加密。默认仅放行 `progress` 桥接。 | [cli.md](references/cli.md) |
@@ -239,6 +239,10 @@ Action 业务继续使用 `ctx.process`。
     ```bash
     printf '%s' "$MYSQL_PASSWORD" | ad config set MYSQL_191 -P db.tools --stdin-field password -- host=localhost port:=3306 username=root
     ```
+  - 多项配置录入：
+    - 凭据由用户直接输入。执行 `ad config setup -P <package> --missing --browser`，一次填写没有生效值的必填项。已知键名时可以显式列在 `setup` 后。不使用 `--browser` 时在交互终端逐项输入，敏感值遮罩。
+    - 自动化使用 `ad config setup -P <package> --stdin`，从标准输入提供键值 JSON 对象。一次提交只写同一个本地包或全局配置。所有修改的键一起提交，校验失败时原值全部保留。
+    - 批量表单不会回填已有敏感值，也不会把未修改的有效值写入当前作用域。成功保存后再继续原任务。详见 [CLI 参考](references/cli.md#运行时配置与状态持久化-ad-config-ad-state)。
   - 浏览器敏感配置录入：
     - 执行命令：`ad config set <key> [-g, --global] [-P <package>] --browser`。
     - 通过本地临时页面录入凭据，不经过命令参数或模型对话传递。
@@ -347,7 +351,7 @@ Action 业务继续使用 `ctx.process`。
 - 外部 MCP、双代次双向网关与本机共享实例安全边界：
   - 声明式配置 `~/.actiondock/upstreams.json` 严禁保存明文密钥或同步缓存状态；HTTP 上游对非回环明文地址默认拒绝并抛出 `INSECURE_TRANSPORT`（仅显式 `allowInsecureHttp: true` 豁免）；STDIO 上游仅传递最小基础系统路径与显式 `env` 或解密后的 `secretEnv`，不透传宿主全量环境变量。
   - 反向请求桥接白名单 `allowBridge` 默认仅放行 `["progress"]`，严禁默认放行 `elicitation`、`sampling`、`roots`；启用高危反向能力时，STDIO 上游强制单并发互斥，HTTP 上游在归属不明确时立即拒绝，杜绝跨会话串路由。
-  - `ad console` 打开本机共享服务的管理页，缺席时按需启动共享实例。`ad serve --managed <name>` 提供持久化角色和令牌。业务令牌与 `enableManagement` 仅作用于授权范围，管理员登录独立校验。密码录入 `ad config set --browser` 继续使用命令内的临时页面。智能体接入领取 Profile 配置与凭据环境变量，禁止将令牌写入对话、命令行参数或代码仓库。
+  - `ad console` 打开本机共享服务的管理页，缺席时按需启动共享实例。`ad serve --managed <name>` 提供持久化角色和令牌。业务令牌与 `enableManagement` 仅作用于授权范围，管理员登录独立校验。配置录入 `ad config set --browser` 与 `ad config setup --browser` 使用命令内的临时页面。智能体接入领取 Profile 配置与凭据环境变量，禁止将令牌写入对话、命令行参数或代码仓库。
   - 控制台的运行记录可查看动作调用时的令牌名称、角色和执行结果。操作审计可查看控制台变更、管理员登录方式及会话关联标识。旧记录可能没有对应标识。
   - `ad serve` 是唯一 HTTP 与 MCP 服务端（`@actiondock/mcp` 导出 `createDualEraMcpHttpHandler` 挂载于 `startActionDockServer`），同时暴露 `/mcp`、`/mcp/flat`、`/mcp/gateway` 及 `/views/<view>/mcp*` 并共享同一 `InMemoryServerEventBus`；回环监听时默认开启零依赖 `Host` 与 `Origin` 防 DNS Rebinding 校验，并暴露 `Access-Control-Expose-Headers: Mcp-Session-Id`；2025 有状态会话严格绑定 `(viewName, exposure)`，跨视图或跨暴露模式复用 `Mcp-Session-Id` 直接返回 403。
   - 普通 `ad serve` 默认标记 `reusable: false`（公网与临时服务天然隔离）；`--mcp-only` 仅保留 `/health`、`/ready`、回环 `/_control/*` 与 `/mcp*` 而令 `/api/v2/*` 返回 404，且与 `--shared` 严格互斥（因 `local-shared` 须同时承接 `ad run mcp.*` REST 委托）；仅 `ad serve --shared` 与默认 `ad mcp` 注册 `local-shared`（绑定 `127.0.0.1:0`，运行态文件 `~/.actiondock/servers/local-shared.json` 以 `0600` 权限写入，强制关闭查询参数令牌）。

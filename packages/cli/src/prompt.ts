@@ -13,6 +13,8 @@ export interface PromptPasswordOptions {
   inputStream?: NodeJS.ReadableStream;
   /** 自定义输出流，默认为 process.stdout */
   outputStream?: NodeJS.WritableStream;
+  signal?: AbortSignal;
+  cancelOnEof?: boolean;
 }
 
 /**
@@ -27,6 +29,8 @@ export async function promptPassword(
   options: PromptPasswordOptions = {}
 ): Promise<string> {
   const mask = options.mask ?? "*";
+  const signal = options.signal;
+  signal?.throwIfAborted();
   const stdin = (options.inputStream || process.stdin) as NodeJS.ReadStream;
   const stdout = (options.outputStream || process.stdout) as NodeJS.WriteStream;
 
@@ -39,8 +43,8 @@ export async function promptPassword(
     stdout.write(promptText);
 
     let password = "";
+    const previousRawMode = stdin.isRaw;
     stdin.setRawMode(true);
-    stdin.resume();
     stdin.setEncoding("utf-8");
 
     let isCleanedUp = false;
@@ -48,12 +52,22 @@ export async function promptPassword(
       if (isCleanedUp) return;
       isCleanedUp = true;
       try {
-        stdin.setRawMode(false);
+        stdin.setRawMode(previousRawMode);
       } catch {
         // 忽略可能存在的终端模式恢复异常
       }
       stdin.pause();
       stdin.removeListener("data", onData);
+      stdin.removeListener("end", onEnd);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new SigintError("Input closed before completion"));
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(signal?.reason ?? new SigintError("User cancelled input"));
     };
 
     const onData = (chunk: string | Buffer) => {
@@ -65,7 +79,8 @@ export async function promptPassword(
           case "\u0004": // Ctrl+D
             cleanup();
             stdout.write("\n");
-            resolve(password);
+            if (char === "\u0004" && options.cancelOnEof) reject(new SigintError("Input closed before completion"));
+            else resolve(password);
             return;
 
           case "\u0003": // Ctrl+C
@@ -101,6 +116,9 @@ export async function promptPassword(
     };
 
     stdin.on("data", onData);
+    stdin.once("end", onEnd);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    stdin.resume();
   });
 }
 
@@ -115,20 +133,31 @@ export async function promptText(
   options?: {
     inputStream?: NodeJS.ReadableStream;
     outputStream?: NodeJS.WritableStream;
+    signal?: AbortSignal;
   }
 ): Promise<string> {
+  options?.signal?.throwIfAborted();
   const input = options?.inputStream || process.stdin;
   const output = options?.outputStream || process.stdout;
   const rl = createInterface({ input, output });
 
   return new Promise((resolve, reject) => {
-    rl.question(promptText, (answer) => {
-      rl.close();
+    rl.question(promptText, { signal: options?.signal }, (answer) => {
       resolve(answer);
+      rl.close();
+    });
+    const abort = () => {
+      reject(options?.signal?.reason ?? new SigintError("User cancelled input"));
+      rl.close();
+    };
+    options?.signal?.addEventListener("abort", abort, { once: true });
+    rl.once("close", () => {
+      options?.signal?.removeEventListener("abort", abort);
+      reject(new SigintError("Input closed before completion"));
     });
     rl.on("SIGINT", () => {
-      rl.close();
       reject(new SigintError("User cancelled input"));
+      rl.close();
     });
   });
 }
@@ -188,6 +217,8 @@ export async function resolveConfigValueInput(options: {
   mask?: string;
   context?: CliContext;
   useStdin?: boolean;
+  /** 多项提示不可把管道整段消费为第一个字段。 */
+  interactiveOnly?: boolean;
 }): Promise<string> {
   const { promptText: queryText, secret, mask, context, useStdin } = options;
   const effectiveMask = mask ?? (secret ? "*" : undefined);
@@ -195,6 +226,11 @@ export async function resolveConfigValueInput(options: {
   // 1. 如果上下文注入了自定义输入函数（如测试隔离环境），优先调用
   if (context?.promptInput) {
     return await context.promptInput(queryText, { secret, mask: effectiveMask });
+  }
+
+  const isTty = Boolean(process.stdin.isTTY && typeof process.stdin.setRawMode === "function");
+  if (options.interactiveOnly && (context?.stdin || !isTty)) {
+    throw new ArgumentError("Interactive configuration requires a terminal. Use '--stdin' with a JSON object or '--browser'.");
   }
 
   // 2. 如果显式指定了 --stdin 选项
@@ -219,13 +255,14 @@ export async function resolveConfigValueInput(options: {
   }
 
   // 4. 判断是否处于交互式终端设备
-  const isTty = Boolean(process.stdin.isTTY && typeof process.stdin.setRawMode === "function");
 
   if (isTty) {
     if (secret) {
-      return await promptPassword(queryText, { mask: effectiveMask });
+      return await promptPassword(queryText, {
+        mask: effectiveMask, signal: context?.control?.signal, cancelOnEof: options.interactiveOnly,
+      });
     }
-    return await promptText(queryText);
+    return await promptText(queryText, { signal: context?.control?.signal });
   }
 
   // 5. 非交互式终端环境（例如管道输入 echo "val" | ad config set key）

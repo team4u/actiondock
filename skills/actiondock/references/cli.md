@@ -328,6 +328,10 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
   ad config set <key> [value] [-g, --global] [-P, --package <id>] [--stdin | --stdin-field <field>] [--browser] [-- <assignments...>]
   # 浏览器交互式录入敏感配置
   ad config set <key> [-g, --global] [-P, --package <id>] --browser
+  # 在浏览器或当前终端录入多个配置键
+  ad config setup [keys...] [-P, --package <id> | -g, --global] [--missing] [--browser] [--data-dir <path>]
+  # 从标准输入读取配置键值对象
+  ad config setup [-P, --package <id> | -g, --global] --stdin [--data-dir <path>]
   # 移除配置项
   ad config delete <key> [-g, --global] [-P, --package <id>]
   # 查看包配置模式（通配模板单列 TEMPLATE 并统计 matchCount）
@@ -341,6 +345,12 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
     printf '%s' "$MYSQL_PASSWORD" | ad config set MYSQL_191 -P db.tools --stdin-field password -- host=localhost port:=3306 username=root
     ad config set MYSQL_191 --stdin < connection.json
     ```
+  - 批量录入使用 `ad config setup`。每批只写入一个本地包或全局库。全局键以已加载包的配置声明为准，提交值须符合所有有效声明。命令拒绝显式或隐式远端目标。
+    - `ad config setup DB_USERNAME DB_PASSWORD -P db.tools --browser` 在一个临时回环页面中录入多个字段。省略键名时从清单发现具体配置键，跳过通配模板。显式指定匹配模板的具体键可以录入。`--missing` 只显示必填且无生效值的键，已有的包级、全局、环境变量或默认值均可满足包级必填项。全局模式根据声明该键为必填的包判断缺失。
+    - 浏览器按声明渲染字符串、数字、布尔值、对象和数组。对象和数组按 JSON 输入。敏感字段默认遮罩，旧敏感值不进入页面。保存只提交明确选择修改的项。复用单键浏览器录入的票据、64 KiB 请求上限和固定等待期限。提交后断链时先确认结果，禁止自动重试。
+    - 终端模式按照键顺序输入，敏感字段遮罩。可保留的项按回车略过。需要显式写入空字符串时通过浏览器或 `--stdin` 提交。提交前中断会放弃本次输入。普通及敏感字符串按原文保存，结构化字段按 JSON 输入。
+    - `ad config setup -P db.tools --stdin < config.json` 从非空 JSON 对象读取配置键和值。此时键名来自对象。禁止与位置键、`--missing` 或 `--browser` 同用。脚本可以只提交需要更新的键。
+    - 三种渠道共用一套校验和加密机制。每个提交的键整键替换，敏感项按声明加密。任一项校验或持久化失败，整批回滚。
   - 浏览器敏感配置录入：`ad config set <key> [-g, --global] [-P, --package <id>] --browser` 通过本地临时页面录入凭据，不经命令参数或模型对话传递。输入渠道与保存作用域正交，保存后退出，不自动执行 Action。
     - 适用范围与目标：支持本地包级目标与全局配置（`-g/--global`）。拒绝显式远端参数（`--server` 与 `--profile`）以及默认激活 Profile 决议出的隐式远端目标。包级寻址失败时明确报告错误，绝不退回全局作用域。包级需匹配目标包声明。全局需匹配当前宿主所有已加载包声明。要求至少有一项顶层 `secret: true` 且所有显式类型均为 `string`。全局配置在多个包同名声明时共享写入，同名包级配置优先生效。
     - 参数互斥约束：`--browser` 与位置参数值、`--stdin`、`--stdin-field` 以及 `--` 分隔符后的结构化赋值严格互斥（包含显式空分隔符 `--`）。冲突时在读取流、启动服务与写库前以退出码 2 退出。
