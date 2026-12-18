@@ -15,6 +15,7 @@ import type { ModuleLoader } from "../platform/module-loader";
 import { describeActionLoadFailure } from "../errors";
 import { ACTION_NOT_FOUND } from "../errors";
 import { pathExistsAsync } from "../utils";
+import { SIDE_EFFECTS_ANNOTATION } from "./side-effect-run";
 
 /** 工程磁盘装载结果：命中 Action 或结构化解析错误（二者互斥）。 */
 export interface LocalActionLoadResult {
@@ -98,6 +99,9 @@ export function createLocalActionLoader(
 
     const matched = actionsMap.get(targetActionId);
     if (matched) {
+      if (config.actions?.[targetActionId]?.annotations?.[SIDE_EFFECTS_ANNOTATION] === true) {
+        matched.annotations = { [SIDE_EFFECTS_ANNOTATION]: true };
+      }
       return { action: matched };
     }
 

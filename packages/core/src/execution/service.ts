@@ -34,6 +34,7 @@ import {
   INVOCATION_UNSUPPORTED,
   OUTPUT_NOT_JSON,
   SERVICE_CLOSED,
+  SERVICE_RESULT_UNKNOWN,
   UNHANDLED_EXECUTION_ERROR,
 } from "../errors";
 import { resultStatusToRunStatus, type RuntimeStorage } from "../storage/types";
@@ -80,6 +81,7 @@ import {
 } from "./input-validation";
 import { ActiveRunRegistry, type ActiveRun } from "./active-run-registry";
 import { isActionTimeoutReason } from "../utils/timeout-reason";
+import { SIDE_EFFECTS_ANNOTATION, sideEffectRuns, sideEffectTimeoutError, stopPendingWorkerRun } from "./side-effect-run";
 
 export type { ExecutionServiceOptions };
 export { RUN_HEARTBEAT_INTERVAL_MS } from "./active-run-registry";
@@ -761,7 +763,7 @@ export class DefaultExecutionService implements ExecutionService {
     currentAction: ActionDefinition;
     targetActionId: string;
     input: unknown;
-    actionCtx: any;
+    actionCtx: ActionContext;
     controller: AbortController;
     finalizer: RunFinalizer;
     runId: string;
@@ -769,9 +771,19 @@ export class DefaultExecutionService implements ExecutionService {
   }): Promise<ExecutionResult> {
     const { currentAction, targetActionId, input, actionCtx, controller, finalizer, runId, context } = args;
 
+    const sideEffects = (
+      this.projectConfig?.actions?.[targetActionId]?.annotations?.[SIDE_EFFECTS_ANNOTATION] ??
+      currentAction.annotations?.[SIDE_EFFECTS_ANNOTATION]
+    ) === true;
+    let sideEffectsStarted = false;
     const abortPromise = new Promise<never>((_, reject) => {
-      const rejectWithReason = () =>
+      const rejectWithReason = () => {
+        const trackedRun = sideEffectRuns.get(actionCtx);
+        if (trackedRun) {
+          sideEffectsStarted = !trackedRun.workerStart || stopPendingWorkerRun(trackedRun.workerStart);
+        }
         reject(controller.signal.reason || new Error("Action execution was cancelled"));
+      };
       if (controller.signal.aborted) {
         rejectWithReason();
       } else {
@@ -786,6 +798,7 @@ export class DefaultExecutionService implements ExecutionService {
       const rawOutput = await Promise.race([
         Promise.resolve().then(() => {
           controller.signal.throwIfAborted();
+          if (sideEffects) sideEffectRuns.set(actionCtx, {});
           return currentAction.run(input, actionCtx);
         }),
         abortPromise,
@@ -817,7 +830,9 @@ export class DefaultExecutionService implements ExecutionService {
         data: rawOutput as JsonValue,
       };
     } catch (err: any) {
-      return this.classifyExecutionError(err, runId, context, controller, finalizer);
+      return this.classifyExecutionError(err, runId, context, controller, finalizer, sideEffectsStarted);
+    } finally {
+      if (sideEffects) sideEffectRuns.delete(actionCtx);
     }
   }
 
@@ -826,32 +841,33 @@ export class DefaultExecutionService implements ExecutionService {
     runId: string,
     context: InvocationContext,
     controller: AbortController,
-    finalizer: RunFinalizer
+    finalizer: RunFinalizer,
+    sideEffectsStarted: boolean
   ): ExecutionResult {
+    const reason = controller.signal.reason;
     const timeoutBudget = context.initialTimeoutMs ?? context.timeoutMs;
-    if (finalizer.isTimeout) {
+    if (finalizer.isTimeout || (controller.signal.aborted && isActionTimeoutReason(reason))) {
+      if (sideEffectsStarted) {
+        const failure = err?.code === SERVICE_RESULT_UNKNOWN ? err : sideEffectTimeoutError();
+        const error: RuntimeError = {
+          code: SERVICE_RESULT_UNKNOWN,
+          message: failure.message,
+          ...(failure.details !== undefined ? { details: failure.details } : {}),
+        };
+        finalizer.finalize("failed", undefined, error);
+        return { ok: false, runId, error: finalizer.persistError || error };
+      }
       const error: RuntimeError = {
         code: ACTION_TIMEOUT,
-        message: `Action exceeded timeout of ${timeoutBudget}ms`,
+        message: !finalizer.isTimeout && reason instanceof Error
+          ? reason.message
+          : `Action exceeded timeout of ${timeoutBudget}ms`,
       };
       finalizer.finalize("timed_out", undefined, error);
       return { ok: false, runId, error: finalizer.persistError || error };
     }
 
     if (controller.signal.aborted) {
-      const reason = controller.signal.reason;
-      if (isActionTimeoutReason(reason)) {
-        const error: RuntimeError = {
-          code: ACTION_TIMEOUT,
-          message:
-            reason instanceof Error
-              ? reason.message
-              : `Action exceeded timeout of ${timeoutBudget}ms`,
-        };
-        finalizer.finalize("timed_out", undefined, error);
-        return { ok: false, runId, error: finalizer.persistError || error };
-      }
-
       const reasonMsg =
         reason instanceof Error
           ? reason.message

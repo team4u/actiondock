@@ -31,6 +31,13 @@ import type { RuntimeStorage } from "../storage/types";
 import { pathExistsAsync } from "../utils";
 import type { LocalActionLoadResult, LocalActionLoader } from "./local-action-loader";
 import type { LocalActionResolver } from "./types";
+import {
+  createWorkerRunStart,
+  sideEffectRuns,
+  sideEffectTimeoutError,
+  stopPendingWorkerRun,
+  type WorkerRunStart,
+} from "./side-effect-run";
 import type {
   MainToWorkerMessage,
   SerializedWorkerError,
@@ -236,7 +243,12 @@ function postMainSafe(port: MessagePort, msg: MainToWorkerMessage): void {
   try {
     port.postMessage(msg);
   } catch {
-    port.postMessage(toCloneSafe(msg));
+    if (msg.type === "execute" && msg.workerStart) {
+      const { workerStart, ...rest } = msg;
+      port.postMessage({ ...(toCloneSafe(rest) as typeof rest), workerStart });
+    } else {
+      port.postMessage(toCloneSafe(msg));
+    }
   }
 }
 
@@ -308,6 +320,7 @@ interface ActiveWorkerCall {
   resolve: (value: unknown) => void;
   reject: (err: unknown) => void;
   cleanupSignal?: () => void;
+  workerStart?: WorkerRunStart;
   rpcControllers: Map<string, AbortController>;
 }
 
@@ -581,6 +594,9 @@ export class WorkerGenerationRunner {
    * 已回收的代次先经守卫重新激活：守卫由宿主复核来源与清单，清单已变化时抛出而不在旧身份下加载实现。
    */
   async execute(actionId: string, input: unknown, ctx: ActionContext): Promise<unknown> {
+    const trackedRun = sideEffectRuns.get(ctx);
+    const workerStart = trackedRun ? createWorkerRunStart() : undefined;
+    if (trackedRun) trackedRun.workerStart = workerStart;
     if (this.terminated || this.draining) {
       throw new ActionDockError(
         SERVICE_CLOSED,
@@ -614,6 +630,7 @@ export class WorkerGenerationRunner {
       ? this.snapshotConfig(ctx)
       : extractWorkerConfigSnapshot(ctx.config, this.projectConfig);
 
+    if (workerStart) ctx.signal.throwIfAborted();
     const port = this.ensureWorker();
     const callId = `call-${randomUUID()}`;
 
@@ -624,6 +641,7 @@ export class WorkerGenerationRunner {
         ctx,
         resolve,
         reject,
+        workerStart,
         rpcControllers: new Map(),
       };
 
@@ -657,6 +675,7 @@ export class WorkerGenerationRunner {
         actionId,
         input,
         configSnapshot,
+        ...(workerStart ? { workerStart } : {}),
         runInfo: {
           id: ctx.run.id,
           rootId: ctx.run.rootId,
@@ -1111,16 +1130,18 @@ export class WorkerGenerationRunner {
   }
 
   private rejectAllPending(err: Error): void {
+    const timedOut = err instanceof ActionDockError && err.code === ACTION_TIMEOUT;
     for (const [callId, call] of this.activeCalls) {
       this.activeCalls.delete(callId);
       call.cleanupSignal?.();
+      const started = call.workerStart && stopPendingWorkerRun(call.workerStart);
       for (const ctrl of call.rpcControllers.values()) {
         if (!ctrl.signal.aborted) {
           ctrl.abort(err);
         }
       }
       call.rpcControllers.clear();
-      call.reject(err);
+      call.reject(timedOut && started ? sideEffectTimeoutError() : err);
     }
 
     for (const [callId, pending] of this.pendingPreflights) {
