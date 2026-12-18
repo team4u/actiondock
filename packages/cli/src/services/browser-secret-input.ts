@@ -2,21 +2,50 @@ import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import crypto from "node:crypto";
 import { CAPABILITY_UNAVAILABLE, CONFIG_VALUE_INVALID } from "@actiondock/core";
-import { ExecutionError, SigintError } from "../errors";
+import { validateActionInputValue } from "@actiondock/core/project";
+import type { JsonValue } from "@actiondock/sdk";
+import { ArgumentError, ExecutionError, SigintError } from "../errors";
 import { writeStderr } from "../renderer";
 import type { CliContext } from "../types";
 import { launchSystemBrowser } from "./open-browser";
 import { readWebAsset, WEB_SECURITY_HEADERS } from "./web-assets";
 
-export interface PromptBrowserSecretOptions {
+interface BrowserInputOptions {
   targetLabel: string;
-  key: string;
   signal?: AbortSignal;
   context?: CliContext;
-  onSubmit: (secretValue: string) => Promise<void>;
   openBrowser?: (url: string) => Promise<boolean> | boolean;
   timeoutMs?: number;
 }
+
+export interface PromptBrowserSecretOptions extends BrowserInputOptions {
+  key: string;
+  onSubmit: (secretValue: string) => Promise<void>;
+}
+
+export interface BrowserConfigField {
+  key: string;
+  description?: string;
+  type: "string" | "number" | "boolean" | "object" | "array";
+  secret: boolean;
+  /** 当前无有效值，必须在本次提交中写入。 */
+  required: boolean;
+  configured: boolean;
+  source?: string | null;
+  /** 已从安全视图确认可显示的非敏感值。 */
+  value?: JsonValue;
+  multiline?: boolean;
+}
+
+export interface PromptBrowserConfigOptions extends BrowserInputOptions {
+  fields: readonly BrowserConfigField[];
+  /** 仅在存在改动时提交本次填写的配置项。 */
+  onSubmit: (entries: Record<string, JsonValue>) => Promise<void>;
+}
+
+type BrowserInput =
+  | Pick<PromptBrowserSecretOptions, "key" | "onSubmit">
+  | { fields: ReadonlyMap<string, BrowserConfigField>; onSubmit: PromptBrowserConfigOptions["onSubmit"] };
 
 /**
  * 会话结算响应写出规格。
@@ -69,7 +98,7 @@ interface SecretInputSession {
   state: "WAITING" | "SAVING" | "DONE" | "FAILED" | "CANCELLED" | "TIMED_OUT";
   ticket: string;
   targetLabel: string;
-  key: string;
+  input: BrowserInput;
   page: Buffer;
   deadline: number;
   timeoutMessage: string;
@@ -81,7 +110,6 @@ interface SecretInputSession {
   server?: http.Server;
   success: () => void;
   failure: (error: unknown) => void;
-  onSubmit: (secretValue: string) => Promise<void>;
 }
 
 /**
@@ -247,10 +275,55 @@ function handleCancelRequest(
   );
 }
 
+function matchesConfigType(type: BrowserConfigField["type"], value: unknown): boolean {
+  if (type === "array") return Array.isArray(value);
+  if (type === "object") return value !== null && typeof value === "object" && !Array.isArray(value);
+  return typeof value === type;
+}
+
+type Submission = { save: () => Promise<void> } | { message: string; key?: string };
+
+function resolveSubmission(input: BrowserInput, body: Record<string, unknown>): Submission {
+  const badShape = { message: "Invalid payload shape for submit" };
+  if (Object.keys(body).length !== 2) return badShape;
+  if ("key" in input) {
+    const value = body.value;
+    return typeof value === "string" ? { save: () => input.onSubmit(value) } : badShape;
+  }
+  if (!Array.isArray(body.entries)) return badShape;
+
+  const entries = new Map<string, JsonValue>();
+  for (const entry of body.entries) {
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") return badShape;
+    const [key, value] = entry as [string, unknown];
+    const field = input.fields.get(key);
+    if (!field) return { message: "提交包含此次录入范围之外的配置项。" };
+    if (entries.has(key)) return { key, message: "同一配置项只能提交一次。" };
+    if (!matchesConfigType(field.type, value) || !validateActionInputValue(value).valid) {
+      return { key, message: "配置值类型或结构无效。" };
+    }
+    entries.set(key, value as JsonValue);
+  }
+  for (const field of input.fields.values()) {
+    if (field.required && !entries.has(field.key)) return { key: field.key, message: "请填写此配置项。" };
+  }
+  return { save: async () => {
+    if (entries.size > 0) await input.onSubmit(Object.fromEntries(entries));
+  } };
+}
+
+function writeValidationFailure(res: http.ServerResponse, input: BrowserInput, message: string, key?: string): void {
+  res.writeHead(400, { "Content-Type": "application/json", ...WEB_SECURITY_HEADERS });
+  const approvedKey = "fields" in input && key !== undefined && input.fields.has(key) ? key : undefined;
+  res.end(JSON.stringify("key" in input ? { error: message } : {
+    error: { code: CONFIG_VALUE_INVALID, message, ...(approvedKey !== undefined && { details: { key: approvedKey } }) },
+  }));
+}
+
 /** 处理提交请求：SAVING 提交点内执行保存，按结果结算会话。 */
 async function handleSubmitRequest(
   session: SecretInputSession,
-  secretValue: string,
+  save: () => Promise<void>,
   res: http.ServerResponse,
   securityHeaders: Record<string, string>
 ): Promise<void> {
@@ -265,7 +338,7 @@ async function handleSubmitRequest(
   }
 
   try {
-    await session.onSubmit(secretValue);
+    await save();
 
     session.state = "DONE";
     finalizeResponse(
@@ -282,11 +355,11 @@ async function handleSubmitRequest(
     );
   } catch (err: unknown) {
     // 已知校验失败返回 400
-    const errorCode = (err as { code?: string })?.code;
-    if (errorCode === CONFIG_VALUE_INVALID) {
+    const error = err as { code?: string; details?: { key?: unknown } } | null;
+    if (error?.code === CONFIG_VALUE_INVALID) {
+      const key = error.details?.key;
       try {
-        res.writeHead(400, { "Content-Type": "application/json", ...securityHeaders });
-        res.end(JSON.stringify({ error: "配置值不符合模式要求，请修正后重试。" }));
+        writeValidationFailure(res, session.input, "配置值不符合模式要求，请修正后重试。", typeof key === "string" ? key : undefined);
       } catch {
         // Ignore response error
       }
@@ -357,7 +430,7 @@ async function handleSecretInputRequest(
   const port = address.port;
   const exactHost = `127.0.0.1:${port}`;
   const exactOrigin = `http://127.0.0.1:${port}`;
-  const { targetLabel, key, ticket } = session;
+  const { targetLabel, input, ticket } = session;
   const securityHeaders = WEB_SECURITY_HEADERS;
   const matchesTicket = (value: string): boolean => {
     const bytes = Buffer.from(value);
@@ -388,7 +461,8 @@ async function handleSecretInputRequest(
       return;
     }
     res.writeHead(200, { "Content-Type": "application/json", ...securityHeaders });
-    res.end(JSON.stringify({ targetLabel, key }));
+    const context = "key" in input ? { targetLabel, key: input.key } : { targetLabel, fields: [...input.fields.values()] };
+    res.end(JSON.stringify(context));
     return;
   }
 
@@ -457,16 +531,8 @@ async function handleSecretInputRequest(
       return;
     }
 
-    // submit 仅允许包含 ticket 与 value 两个字段
-    if (
-      bodyKeys.length !== 2 ||
-      typeof body.ticket !== "string" ||
-      typeof body.value !== "string" ||
-      !("ticket" in body) ||
-      !("value" in body)
-    ) {
-      res.writeHead(400, { "Content-Type": "application/json", ...securityHeaders });
-      res.end(JSON.stringify({ error: "Invalid payload shape for submit" }));
+    if (typeof body.ticket !== "string") {
+      writeValidationFailure(res, input, "Invalid payload shape for submit");
       return;
     }
 
@@ -488,7 +554,12 @@ async function handleSecretInputRequest(
       return;
     }
 
-    await handleSubmitRequest(session, body.value, res, securityHeaders);
+    const submission = resolveSubmission(input, body);
+    if ("message" in submission) {
+      writeValidationFailure(res, input, submission.message, submission.key);
+      return;
+    }
+    await handleSubmitRequest(session, submission.save, res, securityHeaders);
     return;
   }
 
@@ -531,8 +602,25 @@ function createSecretInputServer(session: SecretInputSession): http.Server {
  * 启动临时本地 HTTP 服务，通过浏览器交互页面安全录入敏感配置。
  * 主流程仅负责会话编排：构建会话、启动服务器、绑定超时与信号并唤起浏览器。
  */
-export async function promptBrowserSecret(options: PromptBrowserSecretOptions): Promise<void> {
-  const { targetLabel, key, signal, context, onSubmit } = options;
+export function promptBrowserSecret(options: PromptBrowserSecretOptions): Promise<void> {
+  return promptBrowserInput(options, { key: options.key, onSubmit: options.onSubmit });
+}
+
+export async function promptBrowserConfig(options: PromptBrowserConfigOptions): Promise<void> {
+  const fields = new Map<string, BrowserConfigField>();
+  if (!options.fields.length) throw new ArgumentError("Browser configuration requires at least one field.");
+  for (const { key, description, type, secret, required, configured, source, value, multiline } of options.fields) {
+    if (!key || fields.has(key)) throw new ArgumentError("Browser configuration field keys must be nonempty and unique.");
+    fields.set(key, {
+      key, description, type, secret, required, configured, source, multiline,
+      ...(!secret && value !== undefined && matchesConfigType(type, value) && validateActionInputValue(value).valid && { value }),
+    });
+  }
+  return promptBrowserInput(options, { fields, onSubmit: options.onSubmit });
+}
+
+async function promptBrowserInput(options: BrowserInputOptions, input: BrowserInput): Promise<void> {
+  const { targetLabel, signal, context } = options;
 
   if (signal?.aborted) {
     throw new SigintError("Operation cancelled by user");
@@ -553,7 +641,7 @@ export async function promptBrowserSecret(options: PromptBrowserSecretOptions): 
       state: "WAITING",
       ticket,
       targetLabel,
-      key,
+      input,
       page: entry.content,
       deadline: Date.now() + timeoutMs,
       timeoutMessage,
@@ -562,7 +650,6 @@ export async function promptBrowserSecret(options: PromptBrowserSecretOptions): 
       cleanedUp: false,
       success: resolve,
       failure: reject,
-      onSubmit,
     };
 
     const server = createSecretInputServer(session);
@@ -576,7 +663,8 @@ export async function promptBrowserSecret(options: PromptBrowserSecretOptions): 
       const port = address.port;
       const url = `http://127.0.0.1:${port}/#ticket=${ticket}`;
 
-      writeStderr(`Open the following URL in your browser to configure '${key}':`, context);
+      const subject = "key" in input ? `'${input.key}'` : `${input.fields.size} configuration item(s)`;
+      writeStderr(`Open the following URL in your browser to configure ${subject}:`, context);
       writeStderr(`  ${url}`, context);
       writeStderr("Waiting for browser input (press Ctrl+C to cancel)...", context);
 
