@@ -286,3 +286,37 @@ test("批量导入策略时保留输入顺序和行号，凭据需要重新签�
   assert.deepEqual(access.listTokens(), []);
   assert.deepEqual(access.listAudit(2, 0).items.map((entry) => entry.operation), ["view.import", "view.import"]);
 });
+
+
+test("管理库升级保留旧审计内容并以独立字段写入操作者", async (t) => {
+  const { options, dbPath, defer } = fixture(t);
+  const first = await openManagedAccess(options);
+  first.close();
+  const raw = new NodeSqliteDriver(dbPath);
+  try {
+    raw.exec(`
+      ALTER TABLE management_audit DROP COLUMN actor_kind;
+      ALTER TABLE management_audit DROP COLUMN actor_session_id;
+      PRAGMA user_version = 1;
+      INSERT INTO management_audit (at, operation, target, result, detail)
+      VALUES ('2025-01-01T00:00:00.000Z', 'external.operation', 'target', 'success', 'legacy text'),
+             ('2025-01-01T00:00:00.000Z', 'view.update', 'legacy-id', 'success', '{"name":"legacy"}');
+    `);
+  } finally {
+    raw.close();
+  }
+  const access = await openManagedAccess(options);
+  defer(() => access.close());
+  assert.equal(access.serviceId, first.serviceId);
+  const old = access.listAudit(10, 0).items;
+  assert.deepEqual(old.map(({ detail }) => detail), [{ name: "legacy" }, "legacy text"]);
+  assert.ok(old.every((item) => !("actor" in item)));
+  const actor = { kind: "remote-admin" as const, sessionId: randomUUID() };
+  const view = access.createView(originalPolicy, actor);
+  assert.throws(() => access.updateView(view.id, { revision: view.revision, enableMcp: false }, { ...actor, sessionId: "bad" }), invalidField("sessionId"));
+  assert.equal(access.listViews()[0].enableMcp, true);
+  const entries = access.listAudit(10, 0, { actorKind: "remote-admin", sessionId: actor.sessionId }).items;
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0].actor, actor);
+  assert.equal(entries[0].operation, "view.create");
+});

@@ -1,14 +1,18 @@
+import type { JsonValue } from "@actiondock/sdk";
 import { randomUUID } from "node:crypto";
 import { ActionDockError, NOT_FOUND, REQUEST_CONFLICT, SERVER_ERROR } from "../errors";
+import { redactManagedCredentials } from "../security/redact-managed-credentials";
 import { createStatementCache } from "../storage/statement-cache";
 import type { SqliteDriver } from "../storage/types";
-import { ManagedCredentials, matchesDigest, redactCredentials, tokenIdFromCredential } from "./credentials";
+import { ManagedCredentials, matchesDigest, tokenIdFromCredential } from "./credentials";
 import { openManagedDatabase } from "./database";
 import {
+  type ManagedAuditActor,
   type ManagedAuditFilters,
   type ManagedSettings,
   type ManagedViewInput,
   invalidArgument,
+  parseAuditActor,
   parseAuditFilters,
   parseManagedId,
   parseManagedView,
@@ -48,12 +52,14 @@ export interface ManagedAuditEntry {
   operation: string;
   target: string;
   result: string;
-  detail?: string;
+  detail?: JsonValue;
+  actor?: ManagedAuditActor;
 }
 
 export interface ManagedAuthentication {
   view: ManagedView;
   tokenId: string;
+  tokenName: string;
   credentialVersion: number;
   expiresAt: string | null;
 }
@@ -76,21 +82,21 @@ export interface ManagedAccessStore {
   close(): void;
   authenticate(token: string, viewName?: string): ManagedAuthentication | null;
   listViews(): ManagedView[];
-  createView(input: unknown): ManagedView;
-  importViews(input: unknown): { views: ManagedView[]; requiresTokenReissue: true };
-  updateView(id: string, input: unknown): ManagedView;
-  deleteView(id: string): void;
+  createView(input: unknown, actor?: ManagedAuditActor): ManagedView;
+  importViews(input: unknown, actor?: ManagedAuditActor): { views: ManagedView[]; requiresTokenReissue: true };
+  updateView(id: string, input: unknown, actor?: ManagedAuditActor): ManagedView;
+  deleteView(id: string, actor?: ManagedAuditActor): void;
   listTokens(): ManagedToken[];
-  createTokens(input: unknown): IssuedManagedToken[];
-  updateTokens(input: unknown): ManagedToken[];
-  updateToken(id: string, input: unknown): ManagedToken;
-  deleteToken(id: string): void;
-  resetToken(id: string): IssuedManagedToken;
-  revealToken(id: string, purpose?: "agent-prompt"): { token: string };
+  createTokens(input: unknown, actor?: ManagedAuditActor): IssuedManagedToken[];
+  updateTokens(input: unknown, actor?: ManagedAuditActor): ManagedToken[];
+  updateToken(id: string, input: unknown, actor?: ManagedAuditActor): ManagedToken;
+  deleteToken(id: string, actor?: ManagedAuditActor): void;
+  resetToken(id: string, actor?: ManagedAuditActor): IssuedManagedToken;
+  revealToken(id: string, purpose?: "agent-prompt", actor?: ManagedAuditActor): { token: string };
   getSettings(): ManagedSettings;
-  updateSettings(input: unknown): ManagedSettings;
+  updateSettings(input: unknown, actor?: ManagedAuditActor): ManagedSettings;
   listAudit(limit: number, offset: number, filters?: ManagedAuditFilters): { items: ManagedAuditEntry[]; hasMore: boolean };
-  recordAudit(operation: string, target: string, result: string, detail?: string): void;
+  recordAudit(operation: string, target: string, result: string, detail?: JsonValue, actor?: ManagedAuditActor): void;
 }
 
 const AUDIT_RETENTION = 10_000n;
@@ -105,7 +111,11 @@ type TokenRow = Omit<ManagedToken, "lastUsedAt" | "enabled"> & {
   digest: Uint8Array;
   ciphertext: string;
 };
-type AuditRow = Omit<ManagedAuditEntry, "detail"> & { detail: string | null };
+type AuditRow = Omit<ManagedAuditEntry, "detail" | "actor"> & {
+  detail: string | null;
+  actor_kind: ManagedAuditActor["kind"] | null;
+  actor_session_id: string | null;
+};
 type TokenPatch = ReturnType<typeof parseTokenUpdate>;
 
 const SELECT_VIEWS = `
@@ -122,6 +132,15 @@ function toView(row: ViewRow): ManagedView {
 function toToken(row: Omit<TokenRow, "credentialVersion" | "digest" | "ciphertext">): ManagedToken {
   const { id, name, viewId, enabled, expiresAt, createdAt, updatedAt, lastUsedAt } = row;
   return { id, name, viewId, enabled: enabled === 1, expiresAt, createdAt, updatedAt, ...(lastUsedAt === null ? {} : { lastUsedAt }) };
+}
+
+function auditPolicy({ packageAllowlist, actionAllowlist, enabled, enableMcp, enableManagement }: ViewPolicy) {
+  return { packageAllowlist, actionAllowlist, enabled, enableMcp, enableManagement };
+}
+
+function parseAuditDetail(detail: string): JsonValue {
+  try { return JSON.parse(detail) as JsonValue; }
+  catch { return detail; }
 }
 
 function tokenAuditDetail(row: Pick<TokenRow, "name" | "viewId" | "credentialVersion" | "enabled" | "expiresAt">) {
@@ -179,27 +198,27 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     if (row.lastUsedAt === null || now.getTime() - Date.parse(row.lastUsedAt) >= LAST_USED_INTERVAL_MS) {
       this.statements.get("UPDATE managed_tokens SET last_used_at = ? WHERE id = ?").run(at, id);
     }
-    return { view, tokenId: id, credentialVersion: row.credentialVersion, expiresAt: row.expiresAt };
+    return { view, tokenId: id, tokenName: redactManagedCredentials(row.name), credentialVersion: row.credentialVersion, expiresAt: row.expiresAt };
   }
 
   listViews(): ManagedView[] {
     return this.statements.get(`${SELECT_VIEWS} ORDER BY v.name`).all<ViewRow>().map(toView);
   }
 
-  createView(input: unknown): ManagedView {
+  createView(input: unknown, actor?: ManagedAuditActor): ManagedView {
     const view = parseManagedView(input);
-    return this.driver.transaction(() => this.insertView(view, "name", "view.create"), "immediate");
+    return this.driver.transaction(() => this.insertView(view, "name", "view.create", actor), "immediate");
   }
 
-  importViews(input: unknown): { views: ManagedView[]; requiresTokenReissue: true } {
+  importViews(input: unknown, actor?: ManagedAuditActor): { views: ManagedView[]; requiresTokenReissue: true } {
     const policies = parseViewImport(input);
     const views = this.driver.transaction(() => policies.map((policy, index) =>
-      this.insertView(policy, `views[${index}].name`, "view.import")
+      this.insertView(policy, `views[${index}].name`, "view.import", actor)
     ), "immediate");
     return { views, requiresTokenReissue: true };
   }
 
-  updateView(id: string, input: unknown): ManagedView {
+  updateView(id: string, input: unknown, actor?: ManagedAuditActor): ManagedView {
     parseManagedId(id, "id");
     const { revision, description, ...patch } = parseViewUpdate(input);
     let change: ManagedAccessChange | undefined;
@@ -211,14 +230,17 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
         }, 409);
       }
       const { tokenCount, name } = row;
-      const policy: ViewPolicy = { ...JSON.parse(row.policy) as ViewPolicy, ...patch };
+      const before = JSON.parse(row.policy) as ViewPolicy;
+      const policy: ViewPolicy = { ...before, ...patch };
       if (description === null) delete policy.description;
       else if (description !== undefined) policy.description = description;
       const json = JSON.stringify(policy);
       if (json === row.policy) return toView(row);
       const nextRevision = revision + 1;
       this.statements.get("UPDATE managed_views SET policy = ?, revision = ? WHERE id = ?").run(json, nextRevision, id);
-      this.writeAudit("view.update", id, "success", JSON.stringify({ name, previousRevision: revision, revision: nextRevision }));
+      this.writeAudit("view.update", id, "success", {
+        name, previousRevision: revision, revision: nextRevision, before: auditPolicy(before), after: auditPolicy(policy),
+      }, actor);
       change = { serviceId: this.serviceId, viewId: id, viewRevision: revision };
       return { id, name, ...policy, revision: nextRevision, tokenCount };
     }, "immediate");
@@ -226,12 +248,12 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     return updated;
   }
 
-  deleteView(id: string): void {
+  deleteView(id: string, actor?: ManagedAuditActor): void {
     parseManagedId(id, "id");
     const { revision } = this.driver.transaction(() => {
       const row = this.requireView(id);
       this.statements.get("DELETE FROM managed_views WHERE id = ?").run(id);
-      this.writeAudit("view.delete", id, "success", JSON.stringify({ name: row.name, revision: row.revision, tokenCount: row.tokenCount }));
+      this.writeAudit("view.delete", id, "success", { name: row.name, revision: row.revision, tokenCount: row.tokenCount }, actor);
       return row;
     }, "immediate");
     this.notify({ serviceId: this.serviceId, viewId: id, viewRevision: revision });
@@ -242,7 +264,7 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
       .all<Omit<TokenRow, "credentialVersion" | "digest" | "ciphertext">>().map(toToken);
   }
 
-  createTokens(input: unknown): IssuedManagedToken[] {
+  createTokens(input: unknown, actor?: ManagedAuditActor): IssuedManagedToken[] {
     const { names, viewId, expiresAt } = parseTokenCreation(input);
     return this.driver.transaction(() => {
       this.requireView(viewId, "viewId");
@@ -256,48 +278,48 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
             (id, name, view_id, enabled, expires_at, created_at, updated_at, credential_version, digest, ciphertext)
           VALUES (?, ?, ?, 1, ?, ?, ?, 1, ?, ?)
         `).run(id, name, viewId, expiresAt, at, at, digest, ciphertext);
-        this.writeAudit("token.create", id, "success", JSON.stringify(tokenAuditDetail({ name, viewId, expiresAt, credentialVersion: 1, enabled: 1 })));
+        this.writeAudit("token.create", id, "success", tokenAuditDetail({ name, viewId, expiresAt, credentialVersion: 1, enabled: 1 }), actor);
         return { id, name, viewId, enabled: true, expiresAt, createdAt: at, updatedAt: at, token };
       });
     }, "immediate");
   }
 
-  updateTokens(input: unknown): ManagedToken[] {
+  updateTokens(input: unknown, actor?: ManagedAuditActor): ManagedToken[] {
     const { ids, ...patch } = parseTokenBatchUpdate(input);
     // 先定位全部凭据，也为失效的批量输入提供目标行号。
     const updates = this.driver.transaction(() => {
       if (patch.viewId !== undefined) this.requireView(patch.viewId, "viewId");
       const rows = ids.map((id, index) => this.requireToken(id, `ids[${index}]`));
       const at = new Date().toISOString();
-      return rows.map((row) => this.applyTokenUpdate(row, patch, at));
+      return rows.map((row) => this.applyTokenUpdate(row, patch, at, actor));
     }, "immediate");
     for (const { change } of updates) if (change) this.notify(change);
     return updates.map(({ token }) => token);
   }
 
-  updateToken(id: string, input: unknown): ManagedToken {
+  updateToken(id: string, input: unknown, actor?: ManagedAuditActor): ManagedToken {
     parseManagedId(id, "id");
     const patch = parseTokenUpdate(input);
     const { token, change } = this.driver.transaction(() => {
       if (patch.viewId !== undefined) this.requireView(patch.viewId, "viewId");
-      return this.applyTokenUpdate(this.requireToken(id), patch, new Date().toISOString());
+      return this.applyTokenUpdate(this.requireToken(id), patch, new Date().toISOString(), actor);
     }, "immediate");
     if (change) this.notify(change);
     return token;
   }
 
-  deleteToken(id: string): void {
+  deleteToken(id: string, actor?: ManagedAuditActor): void {
     parseManagedId(id, "id");
     const previous = this.driver.transaction(() => {
       const row = this.requireToken(id);
       this.statements.get("DELETE FROM managed_tokens WHERE id = ?").run(id);
-      this.writeAudit("token.delete", id, "success", JSON.stringify(tokenAuditDetail(row)));
+      this.writeAudit("token.delete", id, "success", tokenAuditDetail(row), actor);
       return row;
     }, "immediate");
     this.notifyTokenChange(previous);
   }
 
-  resetToken(id: string): IssuedManagedToken {
+  resetToken(id: string, actor?: ManagedAuditActor): IssuedManagedToken {
     parseManagedId(id, "id");
     const { previous, issued } = this.driver.transaction(() => {
       const row = this.requireToken(id);
@@ -307,20 +329,20 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
       this.statements.get(`
         UPDATE managed_tokens SET digest = ?, ciphertext = ?, credential_version = ?, updated_at = ? WHERE id = ?
       `).run(digest, ciphertext, credentialVersion, updatedAt, id);
-      this.writeAudit("token.reset", id, "success", JSON.stringify({ ...tokenAuditDetail(row), nextCredentialVersion: credentialVersion }));
+      this.writeAudit("token.reset", id, "success", { ...tokenAuditDetail(row), nextCredentialVersion: credentialVersion }, actor);
       return { previous: row, issued: { ...toToken({ ...row, updatedAt }), token } };
     }, "immediate");
     this.notifyTokenChange(previous);
     return issued;
   }
 
-  revealToken(id: string, purpose?: "agent-prompt"): { token: string } {
+  revealToken(id: string, purpose?: "agent-prompt", actor?: ManagedAuditActor): { token: string } {
     parseManagedId(id, "id");
     if (purpose !== undefined && purpose !== "agent-prompt") invalidArgument("purpose", "unsupported credential export purpose");
     return this.driver.transaction(() => {
       const row = this.requireToken(id);
       const token = this.credentials.reveal(row.id, row.ciphertext, row.digest);
-      this.writeAudit(purpose === "agent-prompt" ? "token.exportPrompt" : "token.reveal", id, "success", JSON.stringify(tokenAuditDetail(row)));
+      this.writeAudit(purpose === "agent-prompt" ? "token.exportPrompt" : "token.reveal", id, "success", tokenAuditDetail(row), actor);
       return { token };
     }, "immediate");
   }
@@ -332,7 +354,7 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     return row;
   }
 
-  updateSettings(input: unknown): ManagedSettings {
+  updateSettings(input: unknown, actor?: ManagedAuditActor): ManagedSettings {
     const patch = parseSettingsUpdate(input);
     return this.driver.transaction(() => {
       const current = this.getSettings();
@@ -340,7 +362,7 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
       if (next.publicUrl === current.publicUrl && next.auditRetentionDays === current.auditRetentionDays) return current;
       this.statements.get("UPDATE management_settings SET public_url = ?, audit_retention_days = ? WHERE singleton = 1")
         .run(next.publicUrl, next.auditRetentionDays);
-      this.writeAudit("settings.update", this.serviceId, "success", JSON.stringify({ previous: current, current: next }));
+      this.writeAudit("settings.update", this.serviceId, "success", { previous: { ...current }, current: { ...next } }, actor);
       return next;
     }, "immediate");
   }
@@ -348,7 +370,8 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
   listAudit(limit: number, offset: number, filters: ManagedAuditFilters = {}): { items: ManagedAuditEntry[]; hasMore: boolean } {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) invalidArgument("limit", "expected an integer from 1 to 1000");
     if (!Number.isSafeInteger(offset) || offset < 0) invalidArgument("offset", "expected a non-negative integer");
-    const { operation = null, target = null, result = null, since = null, until = null } = parseAuditFilters(filters);
+    const { operation = null, target = null, result = null, actorKind = null, sessionId = null,
+      since = null, until = null } = parseAuditFilters(filters);
     const cutoff = this.auditCutoff();
     const rows = this.statements.get(`
       SELECT * FROM management_audit
@@ -356,25 +379,31 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
         AND ($operation IS NULL OR operation = $operation)
         AND ($target IS NULL OR target = $target)
         AND ($result IS NULL OR result = $result)
+        AND ($actorKind IS NULL OR actor_kind = $actorKind)
+        AND ($sessionId IS NULL OR actor_session_id = $sessionId)
         AND ($since IS NULL OR at >= $since)
         AND ($until IS NULL OR at <= $until)
       ORDER BY id DESC LIMIT $limit OFFSET $offset
-    `).all<AuditRow>({ cutoff, operation, target, result, since, until, limit: limit + 1, offset });
+    `).all<AuditRow>({ cutoff, operation, target, result, actorKind, sessionId, since, until, limit: limit + 1, offset });
     return {
-      items: rows.slice(0, limit).map(({ detail, ...row }) => detail === null ? row : { ...row, detail }),
+      items: rows.slice(0, limit).map(({ detail, actor_kind, actor_session_id, ...row }) => ({
+        ...row,
+        ...(detail !== null && { detail: parseAuditDetail(detail) }),
+        ...(actor_kind !== null && actor_session_id !== null && { actor: { kind: actor_kind, sessionId: actor_session_id } }),
+      })),
       hasMore: rows.length > limit,
     };
   }
 
-  recordAudit(operation: string, target: string, result: string, detail?: string): void {
+  recordAudit(operation: string, target: string, result: string, detail?: JsonValue, actor?: ManagedAuditActor): void {
     parseText(operation, "operation", 128);
     parseText(target, "target", 1024, true);
     parseText(result, "result", 128);
-    if (detail !== undefined) parseText(detail, "detail", 8192, true);
-    this.driver.transaction(() => this.writeAudit(operation, target, result, detail), "immediate");
+    if (typeof detail === "string") parseText(detail, "detail", 8192, true);
+    this.driver.transaction(() => this.writeAudit(operation, target, result, detail, actor), "immediate");
   }
 
-  private insertView(input: ManagedViewInput, field: string, operation: string): ManagedView {
+  private insertView(input: ManagedViewInput, field: string, operation: string, actor?: ManagedAuditActor): ManagedView {
     const { name, ...policy } = input;
     if (this.statements.get("SELECT id FROM managed_views WHERE name = ?").get(name)) {
       throw new ActionDockError(REQUEST_CONFLICT, `Managed view name at ${field} already exists`, { field, name }, 409);
@@ -382,7 +411,7 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     const id = randomUUID();
     this.statements.get("INSERT INTO managed_views (id, name, policy, revision) VALUES (?, ?, ?, 1)")
       .run(id, name, JSON.stringify(policy));
-    this.writeAudit(operation, id, "success", JSON.stringify({ name, revision: 1 }));
+    this.writeAudit(operation, id, "success", { name, revision: 1, ...auditPolicy(policy) }, actor);
     return { id, name, ...policy, revision: 1, tokenCount: 0 };
   }
 
@@ -410,7 +439,7 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     }
   }
 
-  private applyTokenUpdate(row: TokenRow, patch: TokenPatch, at: string): { token: ManagedToken; change?: ManagedAccessChange } {
+  private applyTokenUpdate(row: TokenRow, patch: TokenPatch, at: string, actor?: ManagedAuditActor): { token: ManagedToken; change?: ManagedAccessChange } {
     const { id } = row;
     const name = patch.name ?? row.name;
     const viewId = patch.viewId ?? row.viewId;
@@ -425,19 +454,22 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
     this.statements.get(`
       UPDATE managed_tokens SET name = ?, view_id = ?, enabled = ?, expires_at = ?, updated_at = ?, credential_version = ? WHERE id = ?
     `).run(name, viewId, enabled, expiresAt, at, credentialVersion, id);
-    this.writeAudit("token.update", id, "success", JSON.stringify({ before: tokenAuditDetail(row), after: tokenAuditDetail(next) }));
+    this.writeAudit("token.update", id, "success", { before: tokenAuditDetail(row), after: tokenAuditDetail(next) }, actor);
     return {
       token: toToken(next),
       change: invalidates ? { serviceId: this.serviceId, tokenId: id, credentialVersion: row.credentialVersion } : undefined,
     };
   }
 
-  private writeAudit(operation: string, target: string, result: string, detail?: string): void {
+  private writeAudit(operation: string, target: string, result: string, detail?: JsonValue, actor?: ManagedAuditActor): void {
+    const verifiedActor = actor === undefined ? undefined : parseAuditActor(actor);
     const { changes } = this.statements.get(`
-      INSERT INTO management_audit (at, operation, target, result, detail) VALUES (?, ?, ?, ?, ?)
+      INSERT INTO management_audit (at, operation, target, result, detail, actor_kind, actor_session_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
-      new Date().toISOString(), redactCredentials(operation), redactCredentials(target), redactCredentials(result),
-      detail === undefined ? null : redactCredentials(detail),
+      new Date().toISOString(), redactManagedCredentials(operation), redactManagedCredentials(target), redactManagedCredentials(result),
+      detail === undefined ? null : redactManagedCredentials(JSON.stringify(detail)),
+      verifiedActor?.kind ?? null, verifiedActor?.sessionId ?? null,
     );
     if (changes !== 1) throw new ActionDockError(SERVER_ERROR, "Management audit record was not written");
     this.statements.get("DELETE FROM management_audit WHERE id <= last_insert_rowid() - ?").run(AUDIT_RETENTION);
@@ -457,7 +489,7 @@ class SqliteManagedAccessStore implements ManagedAccessStore {
   private notify(change: ManagedAccessChange): void {
     if (!this.onChange) return;
     const report = (error: unknown) => {
-      const reason = redactCredentials(error instanceof Error ? error.message : String(error));
+      const reason = redactManagedCredentials(error instanceof Error ? error.message : String(error));
       process.emitWarning(`Managed access change listener failed after commit (${change.tokenId ?? change.viewId}): ${reason}`);
     };
     try {

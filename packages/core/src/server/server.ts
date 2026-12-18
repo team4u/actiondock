@@ -847,6 +847,7 @@ function createServerFetchHandler(deps: {
         const identity = Object.freeze({ ...resolved.policy.identity });
         effectivePolicy = {
           viewName: resolved.policy.viewName,
+          tokenName: resolved.policy.tokenName,
           packageAllowlist: resolved.policy.packageAllowlist?.slice(),
           actionAllowlist: resolved.policy.actionAllowlist?.slice(),
           enableManagement: resolved.policy.enableManagement,

@@ -73,10 +73,12 @@ const SCHEMA = `
     operation TEXT NOT NULL,
     target TEXT NOT NULL,
     result TEXT NOT NULL,
-    detail TEXT
+    detail TEXT,
+    actor_kind TEXT,
+    actor_session_id TEXT
   ) STRICT;
 
-  PRAGMA user_version = 1;
+  PRAGMA user_version = 2;
 `;
 
 function initialize(driver: NodeSqliteDriver, name: string, dir: string): Omit<ManagedDatabase, "driver" | "close"> {
@@ -92,7 +94,7 @@ function initialize(driver: NodeSqliteDriver, name: string, dir: string): Omit<M
       driver.prepare("INSERT INTO management_metadata VALUES (1, ?, ?, ?)").run(serviceId, name, key.id);
       return { serviceId, key };
     }
-    if (version !== 1) {
+    if (version !== 1 && version !== 2) {
       throw new ActionDockError(UNSUPPORTED_STORAGE_SCHEMA, `Unsupported management database schema in '${dir}'`, { version });
     }
     const meta = driver.prepare(`
@@ -111,6 +113,13 @@ function initialize(driver: NodeSqliteDriver, name: string, dir: string): Omit<M
     const key = getKey(false);
     if (key.id !== meta.keyId) {
       throw new ActionDockError(CONFIG_ENCRYPTION_ERROR, `The key for management database '${dir}' does not match its recorded identity`);
+    }
+    if (version === 1) {
+      driver.exec(`
+        ALTER TABLE management_audit ADD COLUMN actor_kind TEXT;
+        ALTER TABLE management_audit ADD COLUMN actor_session_id TEXT;
+        PRAGMA user_version = 2;
+      `);
     }
     return { serviceId: meta.serviceId, key };
   }, "immediate");

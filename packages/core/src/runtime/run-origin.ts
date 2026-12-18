@@ -1,5 +1,6 @@
 import type { RunOrigin } from "@actiondock/sdk";
 import { ActionDockError, INVALID_ARGUMENT } from "../errors";
+import { redactManagedCredentials } from "../security/redact-managed-credentials";
 
 /**
  * 运行来源快照辅助函数（纯领域无副作用，单一事实源）。
@@ -40,16 +41,18 @@ export function snapshotRunOrigin(origin?: unknown): RunOrigin | undefined {
     );
   }
 
-  const { serviceId, tokenId, viewId, viewRevision, credentialVersion } = raw;
-  if ([serviceId, tokenId, viewId, viewRevision, credentialVersion].some((value) => value !== undefined)) {
+  const { serviceId, tokenId, tokenName, viewId, viewRevision, credentialVersion } = raw;
+  if ([serviceId, tokenId, tokenName, viewId, viewRevision, credentialVersion].some((value) => value !== undefined)) {
     if (raw.authenticated !== true || typeof serviceId !== "string" || !serviceId.trim() ||
         typeof tokenId !== "string" || !tokenId.trim() || typeof viewId !== "string" || !viewId.trim() ||
+        (tokenName !== undefined && (typeof tokenName !== "string" || !tokenName.trim() || tokenName.length > 128 || /\p{Cc}/u.test(tokenName))) ||
         (viewRevision !== undefined && (!Number.isSafeInteger(viewRevision) || Number(viewRevision) < 0)) ||
         (credentialVersion !== undefined && (!Number.isSafeInteger(credentialVersion) || Number(credentialVersion) < 0))) {
       throw new ActionDockError(INVALID_ARGUMENT, "Invalid managed run origin identity");
     }
     return Object.freeze({
       channel, viewName, authenticated: true, serviceId, tokenId, viewId,
+      ...(typeof tokenName === "string" ? { tokenName: redactManagedCredentials(tokenName) } : {}),
       ...(typeof viewRevision === "number" ? { viewRevision } : {}),
       ...(typeof credentialVersion === "number" ? { credentialVersion } : {}),
     });

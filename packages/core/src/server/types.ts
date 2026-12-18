@@ -72,6 +72,8 @@ export interface EffectiveServerPolicy {
   viewName?: string;
   /** 受管模式下经鉴权的凭据与视图快照 */
   identity?: ManagedAccessIdentity;
+  /** 受管令牌的显示名称。仅用于运行记录。 */
+  tokenName?: string;
   /** 静态模式下当前生效的 Bearer Token 鉴权令牌 */
   token?: string;
   /** 当前生效的整包授权列表，独立 * 代表全部 */
