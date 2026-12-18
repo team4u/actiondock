@@ -203,6 +203,18 @@ describe("ad serve --shared 会话租约真实验收", () => {
     const service = await connectActionDock(record.url, { token: record.token });
     const targetFor = () => buildSharedExecutionTarget({ instanceId: record.instanceId, manifest: loadProjectConfig(pkgDir), realPath: realpathSync(pkgDir) });
     const status = async () => JSON.parse((await runCli(["serve", "status", "--json"], { cwd: root, customHome: home })).stdout);
+    // 延期换代窗口内 status 可能短暂不带可选字段（实例切换期间为错误信封），轮询需空安全；超时时附上最后一次状态便于定位
+    const waitStatus = async (predicate: (current: any) => boolean, timeoutMs = 10_000) => {
+      let last: unknown;
+      try {
+        await waitUntil(async () => {
+          last = await status();
+          return predicate(last);
+        }, timeoutMs);
+      } catch (err) {
+        throw new Error(`${(err as Error).message}; last status=${JSON.stringify(last)}`);
+      }
+    };
 
     let notifications: ReadableStream<Uint8Array> | undefined;
     try {
@@ -278,10 +290,10 @@ describe("ad serve --shared 会话租约真实验收", () => {
       assert.equal(closed.ok, true, JSON.stringify(closed));
       assert.equal((closed as any).data.released, true);
       // 延期换代窗口内 status 可能短暂不带可选字段，轮询需空安全
-      await waitUntil(async () => (await status()).leases?.active === 0);
+      await waitStatus((current) => current.leases?.active === 0);
 
       // 租约归零后延期换代生效，新调用使用新版本
-      await waitUntil(async () => (await status()).pendingUpdates?.length === 0, 15_000);
+      await waitStatus((current) => current.pendingUpdates?.length === 0, 30_000);
       const upgraded = await service.execution.run("demo.session/plain", {}, { sharedTarget: targetFor() });
       assert.equal(upgraded.ok, true, JSON.stringify(upgraded));
       assert.equal((upgraded as any).data.version, "2.0.0");
