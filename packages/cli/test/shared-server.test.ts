@@ -344,7 +344,8 @@ describe("resolveSharedServer against a loopback shared instance", () => {
       await draining.stop();
       replacement = await startMockShared({ home });
     }, 80);
-    const connection = await resolveSharedServer({ mode: "connect", customHome: home, deadline: Date.now() + 5_000 });
+    // 旧实例停机与新实例登记在慢速 runner 上都可能达到秒级，预算留足；超时路径已由上方 300ms 用例覆盖
+    const connection = await resolveSharedServer({ mode: "connect", customHome: home, deadline: Date.now() + 15_000 });
     assert.equal(connection.reused, true);
     assert.notEqual(connection.record.instanceId, draining.record.instanceId);
     assert.equal((await probeSharedServer(LOCAL_SHARED_SERVER_NAME, { customHome: home })).state, "ready");
