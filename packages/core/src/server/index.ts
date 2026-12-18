@@ -1,10 +1,18 @@
 export * from "./types";
+export {
+  matchesManagedAccess,
+  matchesManagedPrincipal,
+  sameManagedAccess,
+  type ManagedAccessIdentity,
+  type ManagedAccessFilter,
+} from "../runtime/managed-identity";
 export * from "./security";
 export * from "./policy";
 export * from "./body";
 export * from "./routes";
 export * from "./server";
 export * from "./mcp-endpoint";
+export { ManagedAccessStreams } from "./managed-streams";
 export * from "./http-server";
 export * from "./registry";
 export {

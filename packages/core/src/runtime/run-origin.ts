@@ -4,7 +4,7 @@ import { ActionDockError, INVALID_ARGUMENT } from "../errors";
 /**
  * 运行来源快照辅助函数（纯领域无副作用，单一事实源）。
  *
- * 仅安全提取 channel、viewName 与 authenticated 3个非秘密字段并冻结对象，
+ * 仅提取非秘密来源字段并冻结对象，
  * 严禁携带额外凭证或扩展字段，防范对象后续被篡改。
  * 若入参缺省则返回 undefined；非法来源严格校验报错，杜绝静默吞没。
  */
@@ -38,6 +38,21 @@ export function snapshotRunOrigin(origin?: unknown): RunOrigin | undefined {
       INVALID_ARGUMENT,
       `Invalid run origin authenticated: expected boolean, got '${typeof raw.authenticated}'`
     );
+  }
+
+  const { serviceId, tokenId, viewId, viewRevision, credentialVersion } = raw;
+  if ([serviceId, tokenId, viewId, viewRevision, credentialVersion].some((value) => value !== undefined)) {
+    if (raw.authenticated !== true || typeof serviceId !== "string" || !serviceId.trim() ||
+        typeof tokenId !== "string" || !tokenId.trim() || typeof viewId !== "string" || !viewId.trim() ||
+        (viewRevision !== undefined && (!Number.isSafeInteger(viewRevision) || Number(viewRevision) < 0)) ||
+        (credentialVersion !== undefined && (!Number.isSafeInteger(credentialVersion) || Number(credentialVersion) < 0))) {
+      throw new ActionDockError(INVALID_ARGUMENT, "Invalid managed run origin identity");
+    }
+    return Object.freeze({
+      channel, viewName, authenticated: true, serviceId, tokenId, viewId,
+      ...(typeof viewRevision === "number" ? { viewRevision } : {}),
+      ...(typeof credentialVersion === "number" ? { credentialVersion } : {}),
+    });
   }
 
   return Object.freeze({

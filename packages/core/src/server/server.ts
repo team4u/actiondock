@@ -1,8 +1,10 @@
 import { posix, resolve } from "node:path";
+import { sameManagedAccess } from "../runtime/managed-identity";
+import { ManagedAccessStreams } from "./managed-streams";
 import { afterHttpResponse, getRequestPeerAddress, NodeHttpServer } from "./http-server";
 import { ACTIONDOCK_VERSION } from "../version";
 import { createActionDock } from "../service/factory";
-import { ActionDockError, ACCESS_DENIED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, NOT_FOUND, SERVICE_CLOSED, SERVICE_ERROR, STORAGE_BUSY, UNAUTHORIZED } from "../errors";
+import { ActionDockError, ACCESS_DENIED, CAPABILITY_UNAVAILABLE, INVALID_ARGUMENT, INSECURE_TRANSPORT, NOT_FOUND, SERVICE_CLOSED, SERVICE_ERROR, STORAGE_BUSY, UNAUTHORIZED } from "../errors";
 import { readOptionalJsonBody, RequestTooLargeError } from "./body";
 import { parseActionRef } from "../catalog/resolve-action";
 import { findProjectRoot, loadProjectConfig } from "../project/loader";
@@ -31,6 +33,7 @@ import {
   resolveMcpEndpointPath,
   type McpDelegateContext,
   type McpDelegateHandler,
+  type McpEndpointHandler,
 } from "./mcp-endpoint";
 import {
   extractBearerToken,
@@ -174,6 +177,12 @@ function ensureLoopbackAuthPolicy(
   options: ServerOptions,
   views: Map<string, NormalizedServerView>
 ): void {
+  if (options.managedAccess) {
+    if (!isLoopbackHost(host) && !options.tls) {
+      throw new ActionDockError(INSECURE_TRANSPORT, "Managed access requires native HTTPS on a non-loopback listener");
+    }
+    return;
+  }
   if (isLoopbackHost(host) || options.allowInsecureNoAuth) return;
   if (!Array.from(views.values()).some(({ policy }) => Boolean(policy.token))) {
     throw new ActionDockError(
@@ -223,7 +232,23 @@ export async function startActionDockServer(
 
   const lifecycle = { draining: false, stopScheduled: false, drained: undefined as Promise<void> | undefined };
   // 3. 为每个启用 MCP 的视图独立装配 MCP 处理器（统一启用 merge CORS 与视图/单次解析上下文）
-  if (options.enableMcp !== false) {
+  let managedMcp: McpEndpointHandler | undefined;
+  if (options.managedAccess && options.enableMcp !== false) {
+    if (options.mcpHandlerFactory || options.mcpHandler) {
+      managedMcp = createMcpEndpointHandler(async (req, context) => {
+        if (!lifecycle.draining && context?.isAccessCurrent?.()) await options.beforeDispatch?.();
+        if (!context?.policy || !context.isAccessCurrent?.()) {
+          return unauthorizedResponse(resolveCorsHeaders(req.headers.get("origin"), options.corsOrigins));
+        }
+        const view = { ...defaultView, name: context.viewName ?? "default", policy: context.policy, rawOptions: {} };
+        return resolveViewMcpDelegate(options, view)?.(req, context);
+      }, {
+        corsOrigins: options.corsOrigins,
+        maxBodyBytes: options.maxBodyBytes,
+        corsApplyMode: "merge",
+      });
+    }
+  } else if (options.enableMcp !== false) {
     for (const v of views.values()) {
       if (v.enableMcp !== false) {
         const delegate = resolveViewMcpDelegate(options, v);
@@ -250,6 +275,7 @@ export async function startActionDockServer(
     lifecycle.draining = true;
     return lifecycle.drained ??= drainableService.beginDrain?.() ?? Promise.resolve();
   };
+  const managedStreams = new ManagedAccessStreams();
   const fetchHandler = createServerFetchHandler({
     options,
     host,
@@ -260,6 +286,8 @@ export async function startActionDockServer(
     service: serviceInstance,
     enforceLoopbackProtection,
     lifecycle,
+    managedMcp,
+    managedStreams,
   });
 
   return assembleServerInstance({
@@ -268,6 +296,7 @@ export async function startActionDockServer(
     port,
     service: serviceInstance,
     beginDrain,
+    managedStreams,
     httpServer: await launchHttpServer(port, host, fetchHandler, options.tls),
   });
 }
@@ -477,7 +506,7 @@ async function handleControlRoutes(args: {
     );
   }
 
-  const controlToken = defaultView.policy.token || options.token;
+  const controlToken = options.managedAccess ? options.token?.trim() : defaultView.policy.token || options.token;
   if (controlToken) {
     if (!verifyBearerToken(req, controlToken, { allowQueryToken: false })) {
       return jsonResponse(
@@ -494,7 +523,7 @@ async function handleControlRoutes(args: {
     }
   } else {
     const hasScopedViewToken = Array.from(views.values()).some((v) => Boolean(v.policy.token));
-    if (!isLoopbackHost(host) || hasScopedViewToken) {
+    if (options.managedAccess || !isLoopbackHost(host) || hasScopedViewToken) {
       return jsonResponse(
         {
           ok: false,
@@ -665,6 +694,8 @@ function createServerFetchHandler(deps: {
   customHome?: string;
   service: ActionDockService;
   enforceLoopbackProtection: boolean;
+  managedMcp?: McpEndpointHandler;
+  managedStreams: ManagedAccessStreams;
   lifecycle: { draining: boolean; stopScheduled: boolean };
 }): (req: Request) => Promise<Response> {
   const {
@@ -677,9 +708,15 @@ function createServerFetchHandler(deps: {
     service: serviceInstance,
     enforceLoopbackProtection,
     lifecycle,
+    managedMcp,
+    managedStreams,
   } = deps;
 
   const handleInnerRequest = async (req: Request): Promise<Response> => {
+    const rawPathname = new URL(req.url).pathname;
+    if (options.webHandler && (rawPathname === "/console" || rawPathname.startsWith("/console/"))) {
+      return await options.webHandler(req) ?? jsonResponse({ ok: false, error: { code: NOT_FOUND, message: "Console route not found" } }, 404);
+    }
     const origin = req.headers.get("origin");
     const corsHeaders = resolveCorsHeaders(origin, options.corsOrigins);
 
@@ -710,9 +747,6 @@ function createServerFetchHandler(deps: {
       });
     }
 
-    const url = new URL(req.url);
-    const rawPathname = url.pathname;
-
     // 0. 本机常驻服务运维控制路由（仅限根路径，不向 /views/:name 暴露）
     const controlResponse = await handleControlRoutes({
       req,
@@ -728,10 +762,9 @@ function createServerFetchHandler(deps: {
       return controlResponse;
     }
 
-    let activeView: NormalizedServerView;
+    let activeView = defaultView;
+    let namedView: string | undefined;
     let effectivePathname: string;
-    let effectiveReq: Request = req;
-
     // 1. 检查是否为 /views/:viewName/... 命名空间路由
     const viewMatch = rawPathname.match(/^\/views\/([^/]+)(\/.*)?$/);
     if (viewMatch) {
@@ -752,8 +785,9 @@ function createServerFetchHandler(deps: {
         );
       }
 
+      namedView = viewName;
       const matched = views.get(viewName);
-      if (!matched) {
+      if (!options.managedAccess && !matched) {
         return jsonResponse(
           {
             ok: false,
@@ -766,7 +800,7 @@ function createServerFetchHandler(deps: {
           corsHeaders
         );
       }
-      activeView = matched;
+      if (matched) activeView = matched;
 
       // 规范化子路径，防范路径穿透与多斜杠混淆
       let rawEffective = viewMatch[2] || "/";
@@ -775,7 +809,61 @@ function createServerFetchHandler(deps: {
       }
       const normalizedPath = posix.normalize(rawEffective);
       effectivePathname = normalizedPath.startsWith("/") ? normalizedPath : "/" + normalizedPath;
+    } else {
+      // 根路径请求：智能根据 Bearer Token 匹配视图或回退默认视图（遍历全量视图以防范时序差异）
+      effectivePathname = rawPathname;
+      const clientToken = options.managedAccess ? null : extractBearerToken(req, options.allowQueryToken);
+      if (clientToken) {
+        const matchedByToken = matchViewByToken(clientToken, views.values());
+        activeView = matchedByToken ?? defaultView;
+      }
+    }
 
+    const access = options.managedAccess;
+    let effectivePolicy = activeView.policy;
+    let mcpEndpoint = activeView.mcpEndpointHandler;
+    let enableMcp = activeView.enableMcp;
+    let isAccessCurrent: (() => boolean) | undefined;
+    if (access) {
+      const rootHealth = rawPathname === "/health" && req.method === "GET";
+      const controlToken = options.token?.trim();
+      const isControl = Boolean(controlToken && verifyBearerToken(req, controlToken));
+      const peer = getRequestPeerAddress(req);
+      const isLocalControl = isControl && peer && isLoopbackHost(peer.replace(/^::ffff:/i, "")) && validateLoopbackRequest(req).ok;
+      if (rootHealth && (!req.headers.has("authorization") || (isControl && !isLocalControl))) {
+        return jsonResponse({ ok: true, status: "healthy", instanceId: options.instanceId }, 200, corsHeaders);
+      }
+      if (isControl) {
+        if (!rootHealth || !isLocalControl) {
+          return unauthorizedResponse(corsHeaders);
+        }
+        effectivePolicy = { token: controlToken };
+        mcpEndpoint = managedMcp;
+      } else {
+        const resolved = extractBearerToken(req) ? access.resolve(req, namedView) : null;
+        if (!resolved?.policy.identity || (namedView !== undefined && namedView !== resolved.policy.viewName)) {
+          return unauthorizedResponse(corsHeaders);
+        }
+        const identity = Object.freeze({ ...resolved.policy.identity });
+        effectivePolicy = {
+          viewName: resolved.policy.viewName,
+          packageAllowlist: resolved.policy.packageAllowlist?.slice(),
+          actionAllowlist: resolved.policy.actionAllowlist?.slice(),
+          enableManagement: resolved.policy.enableManagement,
+          identity,
+        };
+        enableMcp = resolved.enableMcp;
+        mcpEndpoint = enableMcp ? managedMcp : undefined;
+        isAccessCurrent = () => {
+          const current = access.resolve(req, namedView);
+          return current?.policy.viewName === effectivePolicy.viewName &&
+            current?.enableMcp === enableMcp && sameManagedAccess(identity, current?.policy.identity);
+        };
+      }
+    }
+
+    let effectiveReq = req;
+    if (viewMatch) {
       // 剥离 /views/:viewName 前缀后重构 URL 与 Request
       const rewrittenUrl = new URL(req.url);
       rewrittenUrl.pathname = effectivePathname;
@@ -797,19 +885,7 @@ function createServerFetchHandler(deps: {
       } catch {
         effectiveReq = req;
       }
-    } else {
-      // 根路径请求：智能根据 Bearer Token 匹配视图或回退默认视图（遍历全量视图以防范时序差异）
-      effectivePathname = rawPathname;
-      const clientToken = extractBearerToken(req, options.allowQueryToken);
-      if (clientToken) {
-        const matchedByToken = matchViewByToken(clientToken, views.values());
-        activeView = matchedByToken ?? defaultView;
-      } else {
-        activeView = defaultView;
-      }
     }
-
-    const effectivePolicy = activeView.policy;
 
     const effectiveUrl = new URL(effectiveReq.url);
     effectiveUrl.pathname = effectivePathname;
@@ -824,9 +900,10 @@ function createServerFetchHandler(deps: {
       service: serviceInstance!,
       options,
       activePolicy: effectivePolicy,
-      viewPrefix: viewMatch ? `/views/${encodeURIComponent(activeView.name)}` : undefined,
+      viewPrefix: namedView !== undefined ? `/views/${encodeURIComponent(namedView)}` : undefined,
       draining: () => lifecycle.draining,
-      mcpAvailable: Boolean(activeView.mcpEndpointHandler),
+      mcpAvailable: Boolean(mcpEndpoint),
+      isAccessCurrent,
       peerAddress: getRequestPeerAddress(req),
     };
 
@@ -842,46 +919,40 @@ function createServerFetchHandler(deps: {
     // 3. MCP 统一网关端点（精确支持 /mcp、/mcp/flat、/mcp/gateway；其余 /mcp/* 路径交由 404 兜底）
     const mcpRoute = resolveMcpEndpointPath(effectivePathname);
     if (mcpRoute.matched) {
-      if (activeView.enableMcp === false || options.enableMcp === false) {
+      if (enableMcp === false || options.enableMcp === false) {
         return jsonResponse(
           {
             ok: false,
             error: {
               code: NOT_FOUND,
-              message: `MCP endpoint is disabled for view '${activeView.name}'`,
+              message: `MCP endpoint is disabled for view '${effectivePolicy.viewName ?? "default"}'`,
             },
           },
           404,
           corsHeaders
         );
       }
-      if (activeView.mcpEndpointHandler) {
-        const mcpRes = await activeView.mcpEndpointHandler(
-          effectiveReq,
-          mcpRoute.exposure ? { exposure: mcpRoute.exposure } : undefined
-        );
+      if (mcpEndpoint) {
+        const routeContext = mcpRoute.exposure ? { exposure: mcpRoute.exposure } : undefined;
+        const mcpRes = await mcpEndpoint(effectiveReq, isAccessCurrent ? {
+          ...routeContext,
+          viewName: effectivePolicy.viewName,
+          policy: effectivePolicy,
+          isAccessCurrent,
+        } : routeContext);
         if (mcpRes) return mcpRes;
       }
     }
 
     // 4. API 认证鉴权拦截（基于当前生效策略中的 Token）
-    if (!verifyBearerToken(effectiveReq, effectivePolicy.token, options)) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: UNAUTHORIZED,
-            message: "Invalid or missing Bearer token",
-          },
-        },
-        401,
-        corsHeaders
-      );
+    if (!access && !verifyBearerToken(effectiveReq, effectivePolicy.token, options)) {
+      return unauthorizedResponse(corsHeaders);
     }
 
     // 5. 业务领域路由分发（mcpOnly 模式下关闭全部 /api/v2/* REST 路由，直接落入 404）
     if (!options.mcpOnly) {
       if (!lifecycle.draining && isCatalogRequest(effectivePathname)) await options.beforeDispatch?.();
+      if (isAccessCurrent && !isAccessCurrent()) return unauthorizedResponse(corsHeaders);
       const routeResponse =
         (await handleInfoRoute(ctx)) ||
         (await handleDoctorRoute(ctx)) ||
@@ -892,7 +963,9 @@ function createServerFetchHandler(deps: {
         (await handleConfigRoutes(ctx));
 
       if (routeResponse) {
-        return routeResponse;
+        return effectivePolicy.identity && isAccessCurrent
+          ? managedStreams.track(routeResponse, effectivePolicy.identity, isAccessCurrent, req.signal)
+          : routeResponse;
       }
     }
 
@@ -942,6 +1015,10 @@ function createServerFetchHandler(deps: {
   };
 }
 
+function unauthorizedResponse(corsHeaders: Record<string, string>): Response {
+  return jsonResponse({ ok: false, error: { code: UNAUTHORIZED, message: "Invalid or missing Bearer token" } }, 401, corsHeaders);
+}
+
 function isCatalogRequest(pathname: string): boolean {
   const subpath = pathname.replace(/^\/api\/v2(?=\/)/, "");
   return /^\/(?:actions|info|packages|playbooks)(?:\/|$)/.test(subpath);
@@ -957,6 +1034,7 @@ async function assembleServerInstance(deps: {
   service: ActionDockService;
   httpServer: CoreHttpServerInstance;
   beginDrain: () => Promise<void>;
+  managedStreams: ManagedAccessStreams;
 }): Promise<ActionDockServerInstance> {
   const { options, host, port, service: serviceInstance } = deps;
   const server = deps.httpServer;
@@ -983,6 +1061,7 @@ async function assembleServerInstance(deps: {
 
   let stopPromise: Promise<void> | undefined;
   const instance: ActionDockServerInstance = {
+    revokeManagedAccess: (filter) => deps.managedStreams.revoke(filter),
     get port() {
       return server.port ?? port;
     },

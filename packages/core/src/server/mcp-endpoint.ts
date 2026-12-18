@@ -1,3 +1,4 @@
+import type { EffectiveServerPolicy } from "./types";
 import { ACCESS_DENIED, REQUEST_TOO_LARGE, UNAUTHORIZED } from "../errors";
 import { jsonResponse } from "./routes/common";
 import { DEFAULT_MAX_BODY_BYTES, readBodyWithLimit, RequestTooLargeError } from "./body";
@@ -12,6 +13,10 @@ export type McpRouteExposure = "flat" | "gateway";
  * 传递给 MCP 委托处理器的请求上下文。
  */
 export interface McpDelegateContext {
+  /** 当前请求通过鉴权后的策略快照。 */
+  policy?: EffectiveServerPolicy;
+  /** 复核受管身份及版本，在请求体读取与执行准备后调用。 */
+  isAccessCurrent?: () => boolean;
   /** 当前请求所属视图名称（多视图服务端传入） */
   viewName?: string;
   /** 由路由路径（/mcp/flat 或 /mcp/gateway）显式指定的工具暴露模式；/mcp 根端点时省略 */
@@ -208,7 +213,7 @@ function applyCorsToResponse(
  */
 export type McpEndpointHandler = (
   req: Request,
-  routeContext?: Pick<McpDelegateContext, "exposure">
+  routeContext?: Omit<McpDelegateContext, "parsedBody">
 ) => Promise<Response | null | undefined>;
 
 /**
@@ -250,7 +255,7 @@ export function createMcpEndpointHandler(
 
   return async (
     req: Request,
-    routeContext?: Pick<McpDelegateContext, "exposure">
+    routeContext?: Omit<McpDelegateContext, "parsedBody">
   ): Promise<Response | null | undefined> => {
     const origin = req.headers.get("origin");
     const corsHeaders = resolveCorsHeaders(origin, corsOrigins);
@@ -325,6 +330,7 @@ export function createMcpEndpointHandler(
 
     const delegateContext: McpDelegateContext = {
       ...(viewName !== undefined ? { viewName } : {}),
+      ...routeContext,
       ...(exposure !== undefined ? { exposure } : {}),
       ...(parsedBody !== undefined ? { parsedBody } : {}),
     };

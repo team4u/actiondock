@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
+  matchesManagedAccess,
+  sameManagedAccess,
+  type EffectiveServerPolicy,
+  type ManagedAccessFilter,
+  type ManagedAccessIdentity,
+} from "@actiondock/core/server";
+import {
   isInitializeRequest,
   WebStandardStreamableHTTPServerTransport,
   type AuthInfo,
@@ -27,6 +34,7 @@ export interface LegacySessionRecord {
   readonly sessionId: string;
   readonly viewName: string;
   readonly exposure: McpExposureMode;
+  readonly identity?: ManagedAccessIdentity;
   readonly server: ActionDockMcpServer;
   readonly transport: WebStandardStreamableHTTPServerTransport;
   readonly toolHandles: ReadonlyMap<string, RegisteredTool>;
@@ -42,7 +50,7 @@ export interface LegacySessionRecord {
  */
 export interface LegacyMcpSessionPoolOptions {
   /** 按视图名称与暴露模式构造独立 ActionDockMcpServer 实例的工厂 */
-  serverFactory: (viewName: string, exposure: McpExposureMode) => Promise<ActionDockMcpServer>;
+  serverFactory: (viewName: string, exposure: McpExposureMode, policy?: EffectiveServerPolicy) => Promise<ActionDockMcpServer>;
   /** 默认工具暴露模式（当请求上下文未显式指定时回退，默认 "flat"） */
   defaultExposure?: McpExposureMode;
   /** 共享事件总线，用于接收目录变更并驱动所有活跃会话全量句柄对账 */
@@ -73,6 +81,8 @@ export interface LegacySessionRequestOptions {
   parsedBody?: unknown;
   /** 可选认证信息透传 */
   authInfo?: AuthInfo;
+  policy?: EffectiveServerPolicy;
+  isAccessCurrent?: () => boolean;
 }
 
 function createJsonRpcErrorResponse(
@@ -163,7 +173,8 @@ export class LegacyMcpSessionPool {
   private readonly sessions = new Map<string, LegacySessionRecord>();
   private readonly serverFactory: (
     viewName: string,
-    exposure: McpExposureMode
+    exposure: McpExposureMode,
+    policy?: EffectiveServerPolicy,
   ) => Promise<ActionDockMcpServer>;
   private readonly defaultExposure: McpExposureMode;
   private readonly idleTimeoutMs: number;
@@ -175,6 +186,7 @@ export class LegacyMcpSessionPool {
   private cleanupTimer?: ReturnType<typeof setInterval>;
   private closed = false;
   private pendingBusReconcile: Promise<void> = Promise.resolve();
+  private initializing = 0;
 
   constructor(options: LegacyMcpSessionPoolOptions) {
     this.serverFactory = options.serverFactory;
@@ -260,6 +272,10 @@ export class LegacyMcpSessionPool {
       return createJsonRpcErrorResponse(503, -32000, "MCP session pool is closed");
     }
 
+    if (options.policy?.identity && !options.isAccessCurrent?.()) {
+      return createJsonRpcErrorResponse(401, -32000, "Managed MCP access has changed");
+    }
+
     const viewName = options.viewName ?? "default";
     const exposure: McpExposureMode = options.exposure ?? this.defaultExposure;
     const sessionId = req.headers.get("mcp-session-id")?.trim();
@@ -286,10 +302,15 @@ export class LegacyMcpSessionPool {
     }
 
     if (isInitializePayload(parsedBody)) {
-      return this.handleInitializeRequest(req, viewName, exposure, parsedBody, options.authInfo);
+      return this.handleInitializeRequest(req, viewName, exposure, { ...options, parsedBody });
     }
 
-    return this.handleStatelessFallbackPost(req, viewName, exposure, parsedBody, options.authInfo);
+    return this.handleStatelessFallbackPost(req, viewName, exposure, { ...options, parsedBody });
+  }
+
+  async revoke(filter: ManagedAccessFilter): Promise<void> {
+    const targets = [...this.sessions.values()].filter((record) => record.identity && matchesManagedAccess(record.identity, filter));
+    await Promise.all(targets.map((record) => this.disposeSession(record)));
   }
 
   /**
@@ -321,11 +342,11 @@ export class LegacyMcpSessionPool {
     }
 
     // 视图与暴露模式强绑定检查：严禁跨视图或跨暴露模式复用或劫持会话
-    if (record.viewName !== viewName) {
+    if (record.viewName !== viewName || !sameManagedAccess(record.identity, options.policy?.identity)) {
       return createJsonRpcErrorResponse(
         403,
         -32003,
-        "Forbidden: Mcp-Session-Id does not belong to the authenticated view"
+        "Forbidden: Mcp-Session-Id does not belong to the current authorization"
       );
     }
     if (record.exposure !== exposure) {
@@ -372,11 +393,10 @@ export class LegacyMcpSessionPool {
     req: Request,
     viewName: string,
     exposure: McpExposureMode,
-    parsedBody: unknown,
-    authInfo?: AuthInfo
+    options: LegacySessionRequestOptions,
   ): Promise<Response> {
     await this.evictIdleSessions();
-    if (this.sessions.size >= this.maxSessions) {
+    if (this.sessions.size + this.initializing >= this.maxSessions) {
       return createJsonRpcErrorResponse(
         503,
         -32000,
@@ -384,7 +404,21 @@ export class LegacyMcpSessionPool {
       );
     }
 
-    const server = await this.serverFactory(viewName, exposure);
+    this.initializing++;
+    try {
+      return await this.initializeSession(req, viewName, exposure, options);
+    } finally {
+      this.initializing--;
+    }
+  }
+
+  private async initializeSession(
+    req: Request,
+    viewName: string,
+    exposure: McpExposureMode,
+    { parsedBody, authInfo, policy, isAccessCurrent }: LegacySessionRequestOptions,
+  ): Promise<Response> {
+    const server = await this.serverFactory(viewName, exposure, policy);
     let record: LegacySessionRecord | undefined;
 
     const transport = new WebStandardStreamableHTTPServerTransport({
@@ -396,6 +430,7 @@ export class LegacyMcpSessionPool {
           sessionId: newSessionId,
           viewName,
           exposure,
+          identity: policy?.identity,
           server,
           transport,
           toolHandles: server.toolHandles,
@@ -426,11 +461,24 @@ export class LegacyMcpSessionPool {
 
     try {
       await server.connect(transport);
+      if (this.closed || (isAccessCurrent && !isAccessCurrent())) {
+        await this.safeClosePair(transport, server);
+        return this.closed
+          ? createJsonRpcErrorResponse(503, -32000, "MCP session pool is closed")
+          : createJsonRpcErrorResponse(401, -32000, "Managed MCP access has changed");
+      }
       const response = await transport.handleRequest(req, {
         parsedBody,
         authInfo,
       });
 
+      if (this.closed || (isAccessCurrent && !isAccessCurrent())) {
+        if (record) await this.disposeSession(record);
+        else await this.safeClosePair(transport, server);
+        return this.closed
+          ? createJsonRpcErrorResponse(503, -32000, "MCP session pool is closed")
+          : createJsonRpcErrorResponse(401, -32000, "Managed MCP access has changed");
+      }
       if (!transport.sessionId || response.status >= 400) {
         if (record) {
           await this.disposeSession(record);
@@ -458,10 +506,10 @@ export class LegacyMcpSessionPool {
     req: Request,
     viewName: string,
     exposure: McpExposureMode,
-    parsedBody: unknown,
-    authInfo?: AuthInfo
+    options: LegacySessionRequestOptions,
   ): Promise<Response> {
-    const server = await this.serverFactory(viewName, exposure);
+    const { parsedBody, authInfo, policy, isAccessCurrent } = options;
+    const server = await this.serverFactory(viewName, exposure, policy);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       keepAliveMs: this.keepAliveMs,
@@ -479,6 +527,10 @@ export class LegacyMcpSessionPool {
 
     try {
       await server.connect(transport);
+      if (this.closed || (isAccessCurrent && !isAccessCurrent())) {
+        cleanup();
+        return createJsonRpcErrorResponse(401, -32000, "Managed MCP access has changed");
+      }
       const response = await transport.handleRequest(req, {
         parsedBody,
         authInfo,

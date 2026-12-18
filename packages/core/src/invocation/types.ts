@@ -133,6 +133,7 @@ export interface InvocationContext {
   readonly owner?: ProcessOwner;
   /** 运行来源追踪快照 */
   readonly origin?: RunOrigin;
+  readonly isAccessCurrent?: () => boolean;
   /** 宿主已验明的会话调用授权工厂；仅主线程内部构造，不跨网络透传，子调用不继承 */
   readonly session?: SessionCallAuthorizer;
 }
@@ -177,6 +178,7 @@ export function createInvocationContext(options: CreateInvocationContextOptions)
     progress: options.progress,
     process: options.process,
     origin,
+    isAccessCurrent: options.isAccessCurrent,
     owner: options.owner ??
       createDefaultProcessOwner({
         tenantId: options.tenantId,
@@ -226,6 +228,7 @@ export interface CreateRootInvocationContextOptions {
   owner?: ProcessOwner;
   /** 运行来源追踪快照 */
   origin?: RunOrigin;
+  isAccessCurrent?: () => boolean;
   /** 宿主已验明的会话调用授权工厂（可选透传） */
   session?: SessionCallAuthorizer;
 }
@@ -261,6 +264,7 @@ export function createRootInvocationContext(options: CreateRootInvocationContext
     tenantId: options.tenantId,
     principalId: options.principalId,
     origin: options.origin,
+    isAccessCurrent: options.isAccessCurrent,
     ...(options.session ? { session: options.session } : {}),
   });
   return {

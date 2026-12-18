@@ -2,6 +2,7 @@ import { decodeStateKey } from "../../storage";
 import {
   AMBIGUOUS_STATE_KEY,
   CAPABILITY_UNAVAILABLE,
+  UNAUTHORIZED,
   INVALID_ARGUMENT,
   INVALID_PACKAGE_ID,
   PACKAGE_NOT_FOUND,
@@ -11,7 +12,7 @@ import {
   STATE_KEY_NOT_FOUND,
   STATE_LIST_ERROR,
 } from "../../errors";
-import { readJsonBody } from "../body";
+import { readJsonBody, readOptionalJsonBody, RequestTooLargeError } from "../body";
 import {
   getSubPath,
   isManagementAllowedByPolicy,
@@ -97,11 +98,19 @@ async function handleStateList(ctx: RouteContext): Promise<Response> {
 async function handleStateClear(ctx: RouteContext): Promise<Response> {
   const { req, url, corsHeaders, options, service } = ctx;
   try {
-    const body = await readJsonBody(req, { maxBytes: options.maxBodyBytes }).catch(() => ({}));
+    const parsed = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+    if (!parsed.ok && ctx.isAccessCurrent) {
+      const status = parsed.error instanceof RequestTooLargeError ? 413 : 400;
+      return errorResponse(parsed.error.code, parsed.error.message, status, corsHeaders);
+    }
+    const body = parsed.ok ? parsed.body : {};
     const actionParam = resolveActionParam(url, body);
     const baseNs = body.namespace ?? url.searchParams.get("namespace") ?? undefined;
     const targetPackageId = await resolveStateTargetPackage(ctx, body.package);
 
+    if (ctx.isAccessCurrent && !ctx.isAccessCurrent()) {
+      return errorResponse(UNAUTHORIZED, "Managed access has changed", 401, corsHeaders);
+    }
     const clearedCount = await service.management!.state.clear(targetPackageId, actionParam, {
       namespace: baseNs,
       all: Boolean(body.all ?? url.searchParams.get("all") === "true"),
@@ -160,6 +169,9 @@ async function handleStateKeySet(
   const explicitNs = body.namespace ?? nsParam;
   const { key: actualKey, namespace: ns } = resolveScopedStateKey(key, bodyAction, explicitNs);
 
+  if (ctx.isAccessCurrent && !ctx.isAccessCurrent()) {
+    return errorResponse(UNAUTHORIZED, "Managed access has changed", 401, corsHeaders);
+  }
   await service.management!.state.set(targetPackageId, bodyAction ?? "", actualKey, val, {
     namespace: ns,
     ttl,
@@ -180,6 +192,9 @@ async function handleStateKeyDelete(
   const { key, targetPackageId, actionParam, nsParam } = args;
   const { key: actualKey, namespace: ns } = resolveScopedStateKey(key, actionParam, nsParam);
 
+  if (ctx.isAccessCurrent && !ctx.isAccessCurrent()) {
+    return errorResponse(UNAUTHORIZED, "Managed access has changed", 401, corsHeaders);
+  }
   const deleted = await service.management!.state.delete(targetPackageId, actionParam ?? "", actualKey, {
     namespace: ns,
   });

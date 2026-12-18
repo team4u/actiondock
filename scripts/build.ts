@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { discoverWorkspacePackages, type WorkspacePackage } from "./lib/discover-workspace-packages.ts";
 
@@ -119,6 +120,22 @@ function buildAll(): void {
     }
 
     rewriteDistImports(distDir);
+
+    if (pkg.name === "@actiondock/cli") {
+      console.log("[BUILD] Bundling ActionDock web entries...");
+      const require = createRequire(join(pkg.dir, "package.json"));
+      const viteDir = dirname(require.resolve("vite/package.json"));
+      const webBuild = spawnSync(process.execPath, [join(viteDir, "bin", "vite.js"), "build", "--config", "web/vite.config.ts"], {
+        cwd: pkg.dir,
+        stdio: "inherit",
+      });
+      if (webBuild.error) throw webBuild.error;
+      if (webBuild.status !== 0) {
+        console.error("[ERROR] Failed to build ActionDock web entries");
+        process.exit(1);
+      }
+    }
+
     console.log(`[OK] Built ${pkg.name}`);
   }
 

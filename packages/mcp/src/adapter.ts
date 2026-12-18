@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   ACTIONDOCK_VERSION,
+  ACCESS_DENIED,
   ACTION_FORBIDDEN,
   ActionDockError,
   INVALID_ARGUMENT,
@@ -501,6 +502,19 @@ export async function createActionDockMcpServer(
     dispatch: { explicitTimeoutMs?: number; sessionId?: string } = {}
   ): Promise<CallToolResult> => {
     const signal = extractCancelSignal(ctx);
+    const isAccessCurrent = options.getAccessCheck?.();
+    if (options.origin?.serviceId !== undefined && !isAccessCurrent?.()) {
+      return gatewayErrorResult(ACCESS_DENIED, "Managed MCP access has changed");
+    }
+    const executionController = isAccessCurrent && signal ? new AbortController() : undefined;
+    // 撤权关闭传输时停止投递事件，已受理的运行继续结算。
+    const onClientAbort = () => {
+      if (isAccessCurrent?.()) executionController?.abort(signal?.reason);
+    };
+    if (executionController && signal) {
+      if (signal.aborted) onClientAbort();
+      else signal.addEventListener("abort", onClientAbort, { once: true });
+    }
     const effectiveTimeoutMs =
       typeof dispatch.explicitTimeoutMs === "number" && dispatch.explicitTimeoutMs > 0
         ? dispatch.explicitTimeoutMs
@@ -508,7 +522,8 @@ export async function createActionDockMcpServer(
     const requestId = randomUUID();
     // 会话引用只随执行选项交给宿主定位原代次，不进入业务 input；普通动作不携带该字段
     const executionOptions: RunOptions = {
-      signal,
+      signal: executionController?.signal ?? signal,
+      isAccessCurrent,
       timeoutMs: effectiveTimeoutMs,
       origin: options.origin,
       requestId,
@@ -641,7 +656,7 @@ export async function createActionDockMcpServer(
 
       const result = await service.execution.run(actionRef, input as JsonValue, executionOptions);
       return toMcpResult(result);
-    });
+    }).finally(() => signal?.removeEventListener("abort", onClientAbort));
   };
 
   // 句柄追踪表（供 2025 有状态会话全量句柄对账与调试观测）

@@ -1,3 +1,4 @@
+import type { ManagedAccessFilter, ManagedAccessIdentity } from "../runtime/managed-identity";
 import type { ActionDockService } from "../service/types";
 import type { SharedExecutionGate } from "../service/shared-target";
 import type { McpDelegateContext } from "./mcp-endpoint";
@@ -69,7 +70,9 @@ export interface ServerViewOptions {
 export interface EffectiveServerPolicy {
   /** 当前生效的视图名称（默认视图为 "default"） */
   viewName?: string;
-  /** 当前生效的 Bearer Token 鉴权令牌 */
+  /** 受管模式下经鉴权的凭据与视图快照 */
+  identity?: ManagedAccessIdentity;
+  /** 静态模式下当前生效的 Bearer Token 鉴权令牌 */
   token?: string;
   /** 当前生效的整包授权列表，独立 * 代表全部 */
   packageAllowlist?: string[];
@@ -93,6 +96,12 @@ export interface ServerRestartPlan {
 
 /** 启动 ActionDock HTTP Runner 服务端的配置选项。 */
 export interface ServerOptions {
+  /** 受管服务的业务鉴权入口，每次请求使用当前凭据与视图。 */
+  managedAccess?: {
+    resolve(req: Request, viewName?: string): { policy: EffectiveServerPolicy; enableMcp: boolean } | null;
+  };
+  /** 根 /console 路径处理器，使用原始请求并独立实施安全校验。 */
+  webHandler?: (req: Request) => Promise<Response | null>;
   /** 监听端口号（默认 5177） */
   port?: number;
   /** 绑定监听的主机地址（默认 "127.0.0.1"） */
@@ -202,6 +211,8 @@ export interface ServerOptions {
  * 路由处理统一上下文对象。
  */
 export interface RouteContext {
+  /** 涉及异步读取时在执行前复核受管凭据及其视图版本。 */
+  isAccessCurrent?: () => boolean;
   req: Request;
   url: URL;
   pathname: string;
@@ -222,6 +233,8 @@ export interface RouteContext {
  * 已启动的 ActionDock HTTP Runner 实例句柄。
  */
 export interface ActionDockServerInstance {
+  /** 关闭匹配旧凭据或视图版本的 HTTP 运行事件流。 */
+  revokeManagedAccess(filter: ManagedAccessFilter): void;
   /** 实际监听的端口号 */
   port: number;
   /** 关联的 ActionDockService 服务端口实例 */

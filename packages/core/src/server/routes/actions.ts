@@ -352,6 +352,9 @@ async function handleActionExecution(
   }
 
   const parsed = await readOptionalJsonBody(req, { maxBytes: options.maxBodyBytes });
+  if (ctx.isAccessCurrent && !ctx.isAccessCurrent()) {
+    return executionErrorResponse(ctx, new ActionDockError(ACCESS_DENIED, "Managed execution access has changed"), ACTION_START_FAILED);
+  }
   if (!parsed.ok) return executionErrorResponse(ctx, parsed.error, INVALID_JSON);
   const body = parsed.body;
   const invalid = (message: string) => executionErrorResponse(
@@ -493,6 +496,7 @@ async function executeAsyncStart(
         requestId: args.requestId,
         sessionId: args.sessionId,
         origin,
+        isAccessCurrent: ctx.isAccessCurrent,
       }));
 
     if (ticket.status === "failed") {
@@ -538,6 +542,7 @@ async function executeSyncRun(
       requestId: args.requestId,
       sessionId: args.sessionId,
       origin,
+      isAccessCurrent: ctx.isAccessCurrent,
     };
     // 共享路径先经校验入口取得票据（固定代次），再在调度之外等待终态；普通路径保持原同步调用
     if (!args.sharedRequest) {

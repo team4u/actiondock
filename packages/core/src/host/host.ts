@@ -40,6 +40,7 @@ import {
 import { InMemoryEventSink, type EventSink } from "../runtime/events";
 import { createPackageIdentity, type PackageIdentity } from "../runtime/identity";
 import { snapshotRunOrigin } from "../runtime/run-origin";
+import { managedPrincipal } from "../runtime/managed-identity";
 import {
   ActionDockError,
   ACCESS_DENIED,
@@ -1266,6 +1267,10 @@ export class DefaultActionDockHost implements ActionDockHost {
       );
     }
 
+    if (effectiveOptions.isAccessCurrent && !effectiveOptions.isAccessCurrent()) {
+      return failTicket(randomUUID(), ACCESS_DENIED, "Managed execution access has changed");
+    }
+
     // 会话运行路径在实际模块解析与延迟包初始化之前早拒绝：按真实主体、视图、角色与当前活动代次做无副作用校验
     const sessionCall = this.resolveSessionCall({
       sessionId: effectiveOptions.sessionId,
@@ -1290,8 +1295,8 @@ export class DefaultActionDockHost implements ActionDockHost {
       maxCallDepth: this.maxCallDepth,
       process: this.options.process,
       origin: effectiveOptions.origin,
-      // 会话调用的主体来自服务派生的可信标识，进程与租约归属据此区分；普通调用沿用缺省主体
-      ...(sessionCall.kind === "none" ? {} : { principalId: sessionCall.principalId }),
+      isAccessCurrent: effectiveOptions.isAccessCurrent,
+      principalId: sessionCall.kind === "none" ? managedPrincipal(origin) : sessionCall.principalId,
       // 会话授权工厂只挂在根调用：执行服务在输入校验与幂等回放之后、确定运行身份时恰好调用一次
       ...(sessionCall.kind === "none"
         ? {}
@@ -1300,6 +1305,7 @@ export class DefaultActionDockHost implements ActionDockHost {
               operation: sessionCall.kind,
               sessionId: effectiveOptions.sessionId,
               viewName: effectiveOptions.origin?.viewName ?? "default",
+              isAccessCurrent: effectiveOptions.isAccessCurrent,
             }),
           }),
     });
@@ -1324,9 +1330,10 @@ export class DefaultActionDockHost implements ActionDockHost {
     operation: "open" | "use" | "close";
     sessionId: string | undefined;
     viewName: string;
+    isAccessCurrent?: () => boolean;
   }): SessionCallAuthorizer {
     const leases = this.sessionLeases!;
-    const { operation, sessionId, viewName } = args;
+    const { operation, sessionId, viewName, isAccessCurrent } = args;
     return Object.assign(
       (scope: SessionCallScope): SessionCallBinding => {
         let use: ReturnType<typeof leases.beginUse> | undefined;
@@ -1338,6 +1345,23 @@ export class DefaultActionDockHost implements ActionDockHost {
           const owner = lease ? { ...scope.owner, generationId: lease.owner.generationId } : scope.owner;
           use = leases.beginUse(sessionId!, { owner, viewName, runId: scope.runId });
           runtime = leases.forCall({ owner, viewName, runId: scope.runId, operation, signal: scope.signal, use });
+        }
+        if (isAccessCurrent) {
+          const leaseRuntime = runtime;
+          const assertAccess = () => {
+            if (!isAccessCurrent()) throw new ActionDockError(ACCESS_DENIED, "Managed lease access has changed");
+          };
+          runtime = Object.freeze<ReturnType<typeof leases.forCall>>({
+            ...leaseRuntime,
+            async acquireLease(input) {
+              assertAccess();
+              return leaseRuntime.acquireLease(input);
+            },
+            async renewLease(input) {
+              assertAccess();
+              return leaseRuntime.renewLease(input);
+            },
+          });
         }
         let settled = false;
         return {
@@ -1492,7 +1516,9 @@ export class DefaultActionDockHost implements ActionDockHost {
     }
 
     // 主体只来自服务在鉴权边界的派生，绝不取自输入；匿名或不可区分身份不能持有会话
-    const principalId = origin ? this.resolvePrincipal?.(origin) : undefined;
+    const principalId = origin?.serviceId !== undefined
+      ? managedPrincipal(origin)
+      : origin ? this.resolvePrincipal?.(origin) : undefined;
     if (!principalId) {
       return reject(
         ACCESS_DENIED,

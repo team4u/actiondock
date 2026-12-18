@@ -1,4 +1,6 @@
 import {
+  ACCESS_DENIED,
+  ActionDockError,
   CAPABILITY_UNAVAILABLE,
   EVENT_BACKPRESSURE_LIMIT,
   EVENT_CURSOR_EXPIRED,
@@ -14,7 +16,7 @@ import {
   RUNS_LIST_ERROR,
   SERVER_ERROR,
 } from "../../errors";
-import { isTerminalRunStatus } from "../../storage/types";
+import { isTerminalRunStatus, type ScopedRunCleanup } from "../../storage/types";
 import type { ExecutionEvent, RunRecord } from "@actiondock/sdk";
 import type { ListRunsOptions } from "../../service/types";
 import { getScopedRunsQuery, type RunScopePredicate } from "../../host/run-query";
@@ -51,10 +53,13 @@ function errorResponse(
 
 /** 校验单条运行记录的包可见性与动作级访问权限。 */
 function authorizeRunAccess(
-  run: Pick<RunRecord, "packageId" | "actionId">,
+  run: RunRecord,
   policy: EffectiveServerPolicy,
   corsHeaders: Record<string, string>
 ): Response | null {
+  if (!ownsRun(run, policy)) {
+    return errorResponse(RUN_NOT_FOUND, `Run '${run.id}' not found`, 404, corsHeaders);
+  }
   if (!isPackageVisibleByPolicy(run.packageId, policy)) {
     return packageForbiddenResponse(run.packageId, corsHeaders);
   }
@@ -62,6 +67,26 @@ function authorizeRunAccess(
     return actionForbiddenResponse({ packageId: run.packageId, actionId: run.actionId }, corsHeaders);
   }
   return null;
+}
+
+function ownsRun(run: RunRecord, policy: EffectiveServerPolicy): boolean {
+  const identity = policy.identity;
+  return identity
+    ? run.origin?.serviceId === identity.serviceId && run.origin.tokenId === identity.tokenId
+    : run.origin?.serviceId === undefined;
+}
+
+function cleanupScope(ctx: RouteContext): ScopedRunCleanup | undefined {
+  if (!ctx.activePolicy.identity) return { filter: { unownedOnly: true } };
+  if (!ctx.isAccessCurrent) return undefined;
+  const { serviceId, tokenId } = ctx.activePolicy.identity;
+  return { filter: { serviceId, tokenId }, isAccessCurrent: ctx.isAccessCurrent };
+}
+
+function cleanupError(err: unknown, ctx: RouteContext): Response {
+  const code = err instanceof ActionDockError ? err.code : RUNS_CLEAR_ERROR;
+  const status = code === CAPABILITY_UNAVAILABLE ? 501 : code === ACCESS_DENIED ? 403 : 500;
+  return errorResponse(code, err instanceof Error ? err.message : String(err), status, ctx.corsHeaders);
 }
 
 /** 读取可选 JSON 请求体；失败时返回与 actions 路由对齐的 413/400 结构化错误信封。 */
@@ -211,7 +236,7 @@ async function pageRunsWithPolicy(
   const page = queryScoped && await queryScoped({ ...queryOptions, offset, limit }, allows);
   if (page) {
     if (req.signal?.aborted) throw createAbortError(req.signal.reason);
-    if (page.runs.some((run) => !allows(run))) {
+    if (page.runs.some((run) => !allows(run) || !ownsRun(run, policy))) {
       throw new Error("Scoped run query returned records outside the allowed scope");
     }
     return page;
@@ -238,7 +263,7 @@ async function pageRunsWithPolicy(
     if (batch.length === 0) break;
 
     for (const run of batch) {
-      if (allows(run)) {
+      if (allows(run) && ownsRun(run, policy)) {
         if (matchedCount >= offset && pagedRuns.length < limit) {
           pagedRuns.push(run);
         }
@@ -337,12 +362,15 @@ async function handleRunsList(ctx: RouteContext): Promise<Response> {
       requestIds: requestIds.length > 0 ? requestIds : undefined,
       signal: req.signal,
       packageAllowlist: backendPackageFilter,
+      serviceId: policy.identity?.serviceId,
+      tokenId: policy.identity?.tokenId,
+      unownedOnly: !policy.identity,
     };
 
     let runs: RunRecord[];
     let total: number | undefined;
 
-    if (hasPolicyFilter) {
+    if (hasPolicyFilter || policy.identity) {
       const paged = await pageRunsWithPolicy(ctx, policy, queryOptions, offset, limit);
       runs = paged.runs;
       total = paged.total;
@@ -355,7 +383,13 @@ async function handleRunsList(ctx: RouteContext): Promise<Response> {
       if (req.signal?.aborted) {
         throw createAbortError(req.signal.reason);
       }
-      total = await resolveRunsTotal(ctx, queryOptions, runs, offset, limit);
+      if (runs.some((run) => !ownsRun(run, policy))) {
+        const page = await pageRunsWithPolicy(ctx, policy, queryOptions, offset, limit);
+        runs = page.runs;
+        total = page.total;
+      } else {
+        total = await resolveRunsTotal(ctx, queryOptions, runs, offset, limit);
+      }
     }
 
     const responseData: { ok: true; items: RunRecord[]; total?: number; limit: number; offset: number } = {
@@ -430,19 +464,15 @@ async function handleRunsClear(ctx: RouteContext): Promise<Response> {
       return errorResponse(PACKAGE_FORBIDDEN, scopeCheck.reason, 403, corsHeaders);
     }
 
-    const clearedCount = service.runs.clear
-      ? await service.runs.clear({
-          packageId: scopeCheck.filter.packageId,
-          actionId: scopeCheck.filter.actionId,
-          status,
-          olderThanMs,
-          keep,
-        })
-      : 0;
-
+    const clearOptions = { ...scopeCheck.filter, status, olderThanMs, keep };
+    const scope = cleanupScope(ctx);
+    if (!scope || (!service.runs.clearScoped && (policy.identity || service.runs.clear))) {
+      return errorResponse(CAPABILITY_UNAVAILABLE, "Scoped run cleanup is unavailable", 501, corsHeaders);
+    }
+    const clearedCount = await service.runs.clearScoped?.(clearOptions, scope) ?? 0;
     return jsonResponse({ ok: true, clearedCount }, 200, corsHeaders);
   } catch (err: any) {
-    return errorResponse(RUNS_CLEAR_ERROR, err.message, 500, corsHeaders);
+    return cleanupError(err, ctx);
   }
 }
 
@@ -460,10 +490,14 @@ async function handleRunsCleanExpired(ctx: RouteContext): Promise<Response> {
   try {
     const bodyResult = await readRunsOptionalBody(ctx, Boolean(req.headers.get("content-type")?.includes("json")));
     if (!bodyResult.ok) return bodyResult.response;
-    const cleanedCount = service.runs.cleanExpired ? await service.runs.cleanExpired(bodyResult.body) : 0;
+    const scope = cleanupScope(ctx);
+    if (!scope || (!service.runs.cleanExpiredScoped && (policy.identity || service.runs.cleanExpired))) {
+      return errorResponse(CAPABILITY_UNAVAILABLE, "Scoped expired run cleanup is unavailable", 501, corsHeaders);
+    }
+    const cleanedCount = await service.runs.cleanExpiredScoped?.(bodyResult.body, scope) ?? 0;
     return jsonResponse({ ok: true, cleanedCount }, 200, corsHeaders);
   } catch (err: any) {
-    return errorResponse(RUNS_CLEAR_ERROR, err.message, 500, corsHeaders);
+    return cleanupError(err, ctx);
   }
 }
 
@@ -645,16 +679,20 @@ async function handleRunShow(ctx: RouteContext, runId: string): Promise<Response
 /** Run Cancel: POST /api/v2/runs/:runId/cancel */
 async function handleRunCancel(ctx: RouteContext, runId: string): Promise<Response> {
   const { corsHeaders, service, activePolicy: policy } = ctx;
-  if (!isFullAccessGranted(policy)) {
-    const run = await service.runs.get(runId);
-    if (run) {
-      const denied = authorizeRunAccess(run, policy, corsHeaders);
-      if (denied) return denied;
-    }
+  const run = await service.runs.get(runId, { signal: ctx.req.signal });
+  if (!run && policy.identity) {
+    return errorResponse(RUN_NOT_FOUND, `Run '${runId}' not found`, 404, corsHeaders);
+  }
+  if (run) {
+    const denied = authorizeRunAccess(run, policy, corsHeaders);
+    if (denied) return denied;
   }
   const bodyResult = await readRunsOptionalBody(ctx);
   if (!bodyResult.ok) return bodyResult.response;
 
+  if (ctx.isAccessCurrent && !ctx.isAccessCurrent()) {
+    return errorResponse(ACCESS_DENIED, "Managed run access has changed", 403, corsHeaders);
+  }
   const reason = bodyResult.body?.reason || "Cancelled by client request";
   const cancelResult = await service.runs.cancel(runId, reason);
 

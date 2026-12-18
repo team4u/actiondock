@@ -1,6 +1,7 @@
 import type { PackageInfo } from "../../package/types";
 import {
   CAPABILITY_UNAVAILABLE,
+  UNAUTHORIZED,
   CONFIG_DELETE_ERROR,
   CONFIG_ENV_ERROR,
   CONFIG_LIST_ERROR,
@@ -154,6 +155,9 @@ async function handleConfigUpdate(ctx: RouteContext): Promise<Response> {
       return errorResponse(INVALID_ARGUMENT, "Config 'key' is required", 400, corsHeaders);
     }
     assertConcreteConfigKey(key);
+    if (ctx.isAccessCurrent && !ctx.isAccessCurrent()) {
+      return errorResponse(UNAUTHORIZED, "Managed access has changed", 401, corsHeaders);
+    }
     await service.management!.config.set(targetPackageId, key, body.value);
     return jsonResponse({ ok: true, packageId: targetPackageId, key, message: "updated" }, 200, corsHeaders);
   } catch (err: any) {
@@ -181,6 +185,9 @@ async function handleConfigItemDelete(ctx: RouteContext, key: string): Promise<R
   try {
     assertConcreteConfigKey(key);
     const { targetPackageId } = await resolveConfigTargetPackage(ctx);
+    if (ctx.isAccessCurrent && !ctx.isAccessCurrent()) {
+      return errorResponse(UNAUTHORIZED, "Managed access has changed", 401, corsHeaders);
+    }
     const deleted = await service.management!.config.delete(targetPackageId, key);
     return jsonResponse({ ok: true, packageId: targetPackageId, key, deleted }, 200, corsHeaders);
   } catch (err: any) {

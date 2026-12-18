@@ -1,4 +1,11 @@
-import type { McpDelegateContext } from "@actiondock/core/server";
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  isPackageAllowedByPolicy,
+  ManagedAccessStreams,
+  type EffectiveServerPolicy,
+  type ManagedAccessFilter,
+  type McpDelegateContext,
+} from "@actiondock/core/server";
 import {
   createMcpHandler,
   InMemoryServerEventBus,
@@ -27,6 +34,8 @@ export interface DualEraMcpHttpHandlerOptions {
     era: "modern" | "legacy";
     exposure: McpExposureMode;
     authInfo?: AuthInfo;
+    policy?: EffectiveServerPolicy;
+    getAccessCheck?: () => (() => boolean) | undefined;
   }) => Promise<ActionDockMcpServer>;
   /** 默认工具暴露模式（当请求上下文未显式指定 exposure 时回退，默认 "flat"） */
   defaultExposure?: McpExposureMode;
@@ -63,6 +72,8 @@ export interface DualEraMcpHttpHandler {
   notify: ServerNotifier;
   /** 2025 有状态会话池实例 */
   sessionPool: LegacyMcpSessionPool;
+  /** 按受管身份退役相关长流与旧协议会话。 */
+  revoke: (filter: ManagedAccessFilter) => Promise<void>;
   /** 关闭全部 2026 在途交换与 2025 活跃会话 */
   close: () => Promise<void>;
 }
@@ -94,8 +105,8 @@ function jsonRpcErrorResponse(
  *
  * - 全量视图与 `flat` / `gateway` 暴露模式共享同一 `InMemoryServerEventBus` 实例；
  * - 使用 SDK 原生 `isLegacyRequest(req, parsedBody)` 执行协议时代分流，消除重复解析与 clone；
- * - modern 分支按 `(viewName, exposure)` 委托 `createMcpHandler(..., { legacy: "reject", bus, responseMode: "auto", keepAliveMs: 15000 })`；
- * - legacy 分支委托强绑定 `(viewName, exposure)` 的 `WebStandardStreamableHTTPServerTransport` 有状态会话池。
+ * - modern 分支为每个请求构造协议服务器，由入口提供当前策略，再委托 `createMcpHandler(..., { legacy: "reject", bus, responseMode: "auto", keepAliveMs: 15000 })`；
+ * - legacy 分支委托绑定视图、暴露模式及受管身份版本的 `WebStandardStreamableHTTPServerTransport` 有状态会话池。
  */
 export function createDualEraMcpHttpHandler(
   options: DualEraMcpHttpHandlerOptions
@@ -107,25 +118,46 @@ export function createDualEraMcpHttpHandler(
   const responseMode = options.responseMode ?? "auto";
 
   const modernHandlers = new Map<string, McpHttpHandler>();
+  const managedRequest = new AsyncLocalStorage<McpDelegateContext>();
+  const streams = new ManagedAccessStreams();
+  const getAccessCheck = () => managedRequest.getStore()?.isAccessCurrent;
+  const scopedBus: ServerEventBus = {
+    publish: (event) => bus.publish(event),
+    subscribe: (listener) => {
+      const access = managedRequest.getStore();
+      return bus.subscribe((event) => {
+        if (!access?.isAccessCurrent?.()) return;
+        if (event.kind === "resource_updated") {
+          const playbookRef = event.uri.startsWith("playbook://") ? event.uri.slice(11) : "";
+          const separator = playbookRef.lastIndexOf("/");
+          if (separator < 1 || !isPackageAllowedByPolicy(playbookRef.slice(0, separator), access.policy)) return;
+        }
+        listener(event);
+      });
+    },
+  };
 
   const getModernHandler = (
     viewName: string,
-    exposure: McpExposureMode
+    exposure: McpExposureMode,
+    managed: boolean,
   ): McpHttpHandler => {
-    const key = `${viewName}\0${exposure}`;
+    const key = managed ? `managed\0${exposure}` : `static\0${viewName}\0${exposure}`;
     let existing = modernHandlers.get(key);
     if (!existing) {
       existing = createMcpHandler(
         (mcpCtx) =>
           options.serverFactory({
-            viewName,
+            viewName: managed ? managedRequest.getStore()?.policy?.viewName ?? "default" : viewName,
             era: "modern",
             exposure,
             authInfo: mcpCtx.authInfo,
+            policy: managed ? managedRequest.getStore()?.policy : undefined,
+            getAccessCheck: managed ? getAccessCheck : undefined,
           }),
         {
           legacy: "reject",
-          bus,
+          bus: managed ? scopedBus : bus,
           responseMode,
           keepAliveMs,
           maxSubscriptions: options.maxSubscriptions,
@@ -138,11 +170,13 @@ export function createDualEraMcpHttpHandler(
   };
 
   const sessionPool = new LegacyMcpSessionPool({
-    serverFactory: (viewName, exposure) =>
+    serverFactory: (viewName, exposure, policy) =>
       options.serverFactory({
         viewName,
         era: "legacy",
         exposure,
+        policy,
+        getAccessCheck: policy?.identity ? getAccessCheck : undefined,
       }),
     defaultExposure,
     bus,
@@ -165,7 +199,12 @@ export function createDualEraMcpHttpHandler(
     req: Request,
     context?: McpDelegateContext & { authInfo?: AuthInfo }
   ): Promise<Response> => {
-    const viewName = context?.viewName ?? "default";
+    const viewName = context?.viewName ?? context?.policy?.viewName ?? "default";
+    const isAccessCurrent = context?.isAccessCurrent;
+    const identity = context?.policy?.identity;
+    if (identity && !isAccessCurrent?.()) {
+      return jsonRpcErrorResponse(401, -32000, "Managed MCP access has changed");
+    }
     const exposure: McpExposureMode = context?.exposure ?? defaultExposure;
     const parsedBody = context?.parsedBody;
     const authInfo = context?.authInfo;
@@ -179,21 +218,18 @@ export function createDualEraMcpHttpHandler(
       );
     }
 
-    const legacy = await isLegacyRequest(req, parsedBody);
-    if (legacy) {
-      return sessionPool.handleRequest(req, {
-        viewName,
-        exposure,
-        parsedBody,
-        authInfo,
-      });
+    const legacy = Boolean(identity && req.headers.has("mcp-session-id")) || await isLegacyRequest(req, parsedBody);
+    const dispatch = () => legacy
+      ? sessionPool.handleRequest(req, { viewName, exposure, parsedBody, authInfo, policy: context?.policy, isAccessCurrent })
+      : getModernHandler(viewName, exposure, Boolean(identity)).fetch(req, { parsedBody, authInfo });
+    if (!context || !identity || !isAccessCurrent) return dispatch();
+    if (!isAccessCurrent()) return jsonRpcErrorResponse(401, -32000, "Managed MCP access has changed");
+    const response = await managedRequest.run(context, dispatch);
+    if (!isAccessCurrent()) {
+      void response.body?.cancel().catch(() => {});
+      return jsonRpcErrorResponse(401, -32000, "Managed MCP access has changed");
     }
-
-    const modern = getModernHandler(viewName, exposure);
-    return modern.fetch(req, {
-      parsedBody,
-      authInfo,
-    });
+    return streams.track(response, identity, isAccessCurrent, req.signal);
   };
 
   const close = async (): Promise<void> => {
@@ -224,6 +260,10 @@ export function createDualEraMcpHttpHandler(
     bus,
     notify,
     sessionPool,
+    revoke: (filter) => {
+      streams.revoke(filter);
+      return sessionPool.revoke(filter);
+    },
     close,
   };
 }

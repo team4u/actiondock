@@ -1,5 +1,5 @@
 import type { RuntimeError, RunRecord, RunStatus } from "@actiondock/sdk";
-import { ACTION_CANCELLED, ACTION_TIMEOUT } from "../errors";
+import { ActionDockError, ACTION_CANCELLED, ACTION_TIMEOUT, INVALID_ARGUMENT } from "../errors";
 import type { ConfigItemDefinition } from "../project/types";
 import type { ConfigKeyProvider } from "../security/config-cipher";
 import type { Clock } from "./clock";
@@ -50,7 +50,39 @@ export interface RunsRetentionPolicy {
 /**
  * 运行记录通用检索与统计过滤选项。
  */
-export interface RunsQueryFilterOptions {
+export interface RunOriginFilter {
+  serviceId?: string;
+  tokenId?: string;
+  viewId?: string;
+  /** 服务筛选时纳入没有服务归属的旧记录，其他条件仍生效。 */
+  includeUnowned?: boolean;
+  /** 仅选择无受管服务归属的运行。 */
+  unownedOnly?: boolean;
+}
+
+export function assertRunOriginFilter(filter?: RunOriginFilter): void {
+  if (filter?.unownedOnly && (filter.serviceId !== undefined || filter.includeUnowned)) {
+    throw new ActionDockError(INVALID_ARGUMENT, "unownedOnly cannot be combined with serviceId or includeUnowned");
+  }
+}
+
+export type RunOwnership = Required<Pick<RunOriginFilter, "serviceId" | "tokenId">>;
+
+export interface RunsClearOptions {
+  actionId?: string;
+  status?: string;
+  olderThanMs?: number;
+  keep?: number;
+}
+
+export type RunCleanupFilter = RunOwnership | { unownedOnly: true };
+
+export interface ScopedRunCleanup {
+  filter: RunCleanupFilter;
+  isAccessCurrent?: () => boolean;
+}
+
+export interface RunsQueryFilterOptions extends RunOriginFilter {
   /** 目标动作标识筛选 */
   actionId?: string;
   /** 当前包内允许的原始动作标识。空集合不匹配任何记录。 */
@@ -361,6 +393,8 @@ export interface RuntimeStorage {
   }): number;
   /** 按保留策略清理过期及超额的终态运行记录（基于时间与数量策略） */
   cleanExpiredRuns?(policy?: RunsRetentionPolicy): number;
+  clearScopedRuns?(options: RunsClearOptions, filter: RunCleanupFilter): number;
+  cleanExpiredScopedRuns?(policy: RunsRetentionPolicy, filter: RunCleanupFilter): number;
 
   /**
    * 收敛死亡宿主遗留的非终态运行任务（含无会话标识的遗留非终态记录），

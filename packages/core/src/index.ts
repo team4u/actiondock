@@ -246,3 +246,18 @@ export type {
   ConfigKeyProvider,
 } from "./security/config-cipher";
 export { createConfigKeyProvider } from "./security/config-key";
+
+// 服务受管视图、凭据与操作审计
+export { openManagedAccess } from "./access/store";
+export { parseManagedView } from "./access/parse";
+export type { ManagedAuditFilters, ManagedViewInput } from "./access/parse";
+export type {
+  IssuedManagedToken,
+  ManagedAccessChange,
+  ManagedAccessStore,
+  ManagedAuditEntry,
+  ManagedAuthentication,
+  ManagedToken,
+  ManagedView,
+  OpenManagedAccessOptions,
+} from "./access/store";

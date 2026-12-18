@@ -75,6 +75,8 @@ export interface ActionDockMcpOptions {
    * 运行来源追踪快照（若由受信任的服务端执行绑定）。
    */
   origin?: RunOrigin;
+  /** 按当前 HTTP 请求获取受管授权复核回调。 */
+  getAccessCheck?: () => (() => boolean) | undefined;
   /**
    * 工具暴露模式（默认 flat，传 gateway 启用四元工具检索网关）。
    */

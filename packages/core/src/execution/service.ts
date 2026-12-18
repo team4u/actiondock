@@ -22,6 +22,7 @@ import { type Clock, SystemClock } from "../storage/clock";
 import { type EventSink, InMemoryEventSink } from "../runtime/events";
 import {
   ActionDockError,
+  ACCESS_DENIED,
   ACTION_CANCELLED,
   ACTION_FAILED,
   ACTION_NOT_FOUND,
@@ -54,6 +55,7 @@ import {
   createDefaultProcessOwner,
 } from "../invocation/types";
 import { snapshotRunOrigin } from "../runtime/run-origin";
+import { managedIdempotencyOwner } from "../runtime/managed-identity";
 import {
   ActionRegistry,
   isActionDefinitionObject,
@@ -366,6 +368,10 @@ export class DefaultExecutionService implements ExecutionService {
 
       if (this.isClosing) {
         throw new ActionDockError(SERVICE_CLOSED, "ExecutionService is closing: new tasks rejected");
+      }
+
+      if (context.isAccessCurrent && !context.isAccessCurrent()) {
+        throw new ActionDockError(ACCESS_DENIED, "Managed execution access has changed");
       }
 
       // 幂等登记与运行记录创建之间不能让出执行权，否则并发调用可能重建同一登记。
@@ -747,6 +753,7 @@ export class DefaultExecutionService implements ExecutionService {
       owner: opts.owner,
       requestId: opts.requestId,
       origin: snapshotRunOrigin(opts.origin),
+      isAccessCurrent: opts.isAccessCurrent,
     };
   }
 
@@ -974,7 +981,7 @@ export class DefaultExecutionService implements ExecutionService {
     }
 
     const idemp = this.storage.checkAndRecordIdempotency({
-      ownerId: this.ownerId,
+      ownerId: managedIdempotencyOwner(context.origin, this.ownerId),
       actionRef,
       requestId: context.requestId,
       inputDigest,

@@ -1,9 +1,10 @@
 import type { JsonValue, Logger, RuntimeError, RunRecord } from "@actiondock/sdk";
-import type { SqliteDriver, SqliteStatement, TerminalRunStatus, RunsRetentionPolicy, IdempotencyRecord, IdempotencyCheckResult, RunsQueryFilterOptions } from "./types";
-import { isTerminalRunStatus, DEFAULT_MAX_RUNS_PER_PACKAGE, DEFAULT_MIN_RETAIN_RUNS, DEFAULT_RUNS_RETENTION_MS } from "./types";
+import type { SqliteDriver, SqliteStatement, TerminalRunStatus, RunsRetentionPolicy, IdempotencyRecord, IdempotencyCheckResult, RunsQueryFilterOptions, RunCleanupFilter, RunOriginFilter, RunsClearOptions } from "./types";
+import { assertRunOriginFilter, isTerminalRunStatus, DEFAULT_MAX_RUNS_PER_PACKAGE, DEFAULT_MIN_RETAIN_RUNS, DEFAULT_RUNS_RETENTION_MS } from "./types";
 import type { Clock } from "./clock";
 import { createStatementCache, type StatementCache } from "./statement-cache";
 import { safeParseStoredJson } from "./utils";
+import { MANAGED_IDEMPOTENCY_PREFIX, managedIdempotencyScope } from "../runtime/managed-identity";
 import { snapshotRunOrigin } from "../runtime/run-origin";
 import { isRunHostDead, type ProcessLivenessProbe } from "./run-liveness";
 import { ActionDockError, STORAGE_CLOSED, STORED_ERROR_DECODE_FAILED } from "../errors";
@@ -327,6 +328,7 @@ export class SqliteRunsStore {
       sql += " AND json_extract(runs.origin_json, '$.viewName') = ?";
       params.push(options.view);
     }
+    sql += this.originConditions(options, params);
     if (options.since) {
       sql += " AND runs.started_at >= ?";
       params.push(options.since);
@@ -342,6 +344,22 @@ export class SqliteRunsStore {
     if (options.parentRunId) {
       sql += " AND runs.parent_run_id = ?";
       params.push(options.parentRunId);
+    }
+    return sql;
+  }
+
+  private originConditions(options: RunOriginFilter, params: (string | number)[]): string {
+    assertRunOriginFilter(options);
+    let sql = options.unownedOnly ? " AND json_extract(runs.origin_json, '$.serviceId') IS NULL" : "";
+    for (const key of ["serviceId", "tokenId", "viewId"] as const) {
+      const value = options[key];
+      if (value !== undefined) {
+        const field = `json_extract(runs.origin_json, '$.${key}')`;
+        sql += key === "serviceId" && options.includeUnowned
+          ? ` AND (${field} = ? OR ${field} IS NULL)`
+          : ` AND ${field} = ?`;
+        params.push(value);
+      }
     }
     return sql;
   }
@@ -482,14 +500,17 @@ export class SqliteRunsStore {
     return result;
   }
 
-  clearRuns(options: {
-    actionId?: string;
-    status?: string;
-    olderThanMs?: number;
-    keep?: number;
-  } = {}): number {
+  clearRuns(options: RunsClearOptions = {}, filter?: RunCleanupFilter): number {
     let sql = "DELETE FROM runs WHERE package_id = ?";
-    const params: any[] = [this.packageId];
+    const params: (string | number)[] = [this.packageId];
+    const scope = (params: (string | number)[]) => {
+      if (!filter) return "";
+      const origin = this.originConditions(filter, params);
+      return "serviceId" in filter
+        ? `${origin} AND status IN ('success', 'failed', 'cancelled', 'timed_out', 'interrupted')`
+        : origin;
+    };
+    sql += scope(params);
     if (options.actionId) {
       sql += " AND action_id = ?";
       params.push(options.actionId);
@@ -505,7 +526,8 @@ export class SqliteRunsStore {
     }
     if (typeof options.keep === "number" && options.keep > 0) {
       let subQuery = "SELECT id FROM runs WHERE package_id = ?";
-      const subParams: any[] = [this.packageId];
+      const subParams: (string | number)[] = [this.packageId];
+      subQuery += scope(subParams);
       if (options.actionId) {
         subQuery += " AND action_id = ?";
         subParams.push(options.actionId);
@@ -525,7 +547,7 @@ export class SqliteRunsStore {
     const res = stmt.run(...params);
 
     try {
-      this.getStatement("DELETE FROM idempotency_keys WHERE run_id NOT IN (SELECT id FROM runs)").run();
+      this.cleanOrphanedIdempotencyKeys(filter);
     } catch (err) {
       this.logWarn(
         `[actiondock] orphaned idempotency keys cleanup failed: ${err instanceof Error ? err.message : String(err)}`
@@ -535,67 +557,34 @@ export class SqliteRunsStore {
     return res.changes;
   }
 
-  cleanExpiredRuns(isClosed: boolean, policy?: RunsRetentionPolicy): number {
+  cleanExpiredRuns(isClosed: boolean, policy?: RunsRetentionPolicy, filter?: RunCleanupFilter): number {
     if (isClosed) return 0;
     try {
       const resolved = this.resolveRetentionPolicy(policy);
       const { maxAgeMs, maxRuns, minRetainRuns } = resolved;
       let totalDeleted = 0;
 
-      if (maxAgeMs > 0) {
-        const now = this.clock.now().getTime();
-        const cutoff = new Date(now - maxAgeMs).toISOString();
+      const params: (string | number)[] = [this.packageId];
+      const scope = `package_id = ? AND status IN ('success', 'failed', 'cancelled', 'timed_out', 'interrupted')`
+        + (filter ? this.originConditions(filter, params) : "");
+      const latest = `SELECT id FROM runs WHERE ${scope} ORDER BY started_at DESC LIMIT ?`;
 
-        if (minRetainRuns > 0) {
-          const stmt = this.getStatement(`
-            DELETE FROM runs
-            WHERE package_id = ?
-              AND status IN ('success', 'failed', 'cancelled', 'timed_out', 'interrupted')
-              AND started_at < ?
-              AND id NOT IN (
-                SELECT id FROM runs
-                WHERE package_id = ?
-                  AND status IN ('success', 'failed', 'cancelled', 'timed_out', 'interrupted')
-                ORDER BY started_at DESC
-                LIMIT ?
-              )
-          `);
-          const res = stmt.run(this.packageId, cutoff, this.packageId, minRetainRuns);
-          totalDeleted += res.changes;
-        } else {
-          const stmt = this.getStatement(`
-            DELETE FROM runs
-            WHERE package_id = ?
-              AND status IN ('success', 'failed', 'cancelled', 'timed_out', 'interrupted')
-              AND started_at < ?
-          `);
-          const res = stmt.run(this.packageId, cutoff);
-          totalDeleted += res.changes;
-        }
+      if (maxAgeMs > 0) {
+        const cutoff = new Date(this.clock.now().getTime() - maxAgeMs).toISOString();
+        const keepNewest = minRetainRuns > 0 ? ` AND id NOT IN (${latest})` : "";
+        const keepParams = minRetainRuns > 0 ? [...params, minRetainRuns] : [];
+        totalDeleted += this.getStatement(`DELETE FROM runs WHERE ${scope} AND started_at < ?${keepNewest}`)
+          .run(...params, cutoff, ...keepParams).changes;
       }
 
       if (maxRuns > 0) {
-        const stmt = this.getStatement(`
-          DELETE FROM runs
-          WHERE package_id = ?
-            AND status IN ('success', 'failed', 'cancelled', 'timed_out', 'interrupted')
-            AND id NOT IN (
-              SELECT id FROM runs
-              WHERE package_id = ?
-                AND status IN ('success', 'failed', 'cancelled', 'timed_out', 'interrupted')
-              ORDER BY started_at DESC
-              LIMIT ?
-            )
-        `);
-        const res = stmt.run(this.packageId, this.packageId, maxRuns);
-        totalDeleted += res.changes;
+        totalDeleted += this.getStatement(`DELETE FROM runs WHERE ${scope} AND id NOT IN (${latest})`)
+          .run(...params, ...params, maxRuns).changes;
       }
 
       if (totalDeleted > 0) {
         try {
-          this.getStatement(
-            "DELETE FROM idempotency_keys WHERE run_id NOT IN (SELECT id FROM runs)"
-          ).run();
+          this.cleanOrphanedIdempotencyKeys(filter);
         } catch (err) {
           this.logWarn(
             `[actiondock] orphaned idempotency keys cleanup failed: ${err instanceof Error ? err.message : String(err)}`
@@ -605,10 +594,22 @@ export class SqliteRunsStore {
 
       return totalDeleted;
     } catch (err) {
+      if (filter) throw err;
       this.logWarn(
         `[actiondock] cleanExpiredRuns failed: ${err instanceof Error ? err.message : String(err)}`
       );
       return 0;
+    }
+  }
+
+  private cleanOrphanedIdempotencyKeys(filter?: RunCleanupFilter): void {
+    const sql = "DELETE FROM idempotency_keys WHERE run_id NOT IN (SELECT id FROM runs)";
+    if (!filter) {
+      this.getStatement(sql).run();
+    } else if ("serviceId" in filter) {
+      this.getStatement(`${sql} AND owner_id GLOB ?`).run(`${managedIdempotencyScope(filter)}*`);
+    } else {
+      this.getStatement(`${sql} AND owner_id NOT GLOB ?`).run(`${MANAGED_IDEMPOTENCY_PREFIX}*`);
     }
   }
 

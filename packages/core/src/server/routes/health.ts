@@ -19,7 +19,7 @@ export async function handleHealthRoute(ctx: RouteContext): Promise<Response | n
     return null;
   }
 
-  if (!verifyBearerToken(req, policy.token, options)) {
+  if (!policy.identity && !verifyBearerToken(req, policy.token, policy.token && options.managedAccess ? false : options)) {
     return jsonResponse(
       {
         ok: false,

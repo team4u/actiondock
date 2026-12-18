@@ -792,6 +792,13 @@ export interface RunOrigin {
   readonly viewName: string;
   /** 是否通过该视图配置的有效令牌完成鉴权 */
   readonly authenticated: boolean;
+  /** 受管服务、凭据与视图的非秘密标识。 */
+  readonly serviceId?: string;
+  readonly tokenId?: string;
+  readonly viewId?: string;
+  /** 受理执行时的视图修订与凭据版本。 */
+  readonly viewRevision?: number;
+  readonly credentialVersion?: number;
 }
 
 /**
