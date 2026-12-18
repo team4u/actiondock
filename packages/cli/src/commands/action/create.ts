@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  acquireProjectLock,
   assertPathWithinRoot,
   getPackageSlug,
   loadManifest,
@@ -12,6 +13,7 @@ import {
   loadProjectConfig,
 } from "@actiondock/core";
 import type { Command } from "commander";
+import { registerActionImport } from "./import";
 import { ExecutionError, notInProjectError, wrapAsExecutionError } from "../../errors";
 import { writeStdout } from "../../renderer";
 import type { CliContext } from "../../types";
@@ -78,7 +80,7 @@ export function parseSchemaFields(rawFields?: string[] | string): {
 }
 
 /**
- * 注册 action 命令组（仅保留脚手架创建指令 action create）。
+ * 注册 action 命令组。
  *
  * @param program Commander 根程序对象
  * @param context 命令行上下文
@@ -86,7 +88,9 @@ export function parseSchemaFields(rawFields?: string[] | string): {
 export function registerActionCommands(program: Command, context?: CliContext): void {
   const actionCmd = program
     .command("action")
-    .description("Manage Action definitions and scaffolding (create)");
+    .description("Manage Action definitions and scaffolding (create, import)");
+
+  registerActionImport(actionCmd, context);
 
   actionCmd
     .command("create <id>")
@@ -109,6 +113,7 @@ export async function handleActionCreate(
   if (!root) {
     throw notInProjectError();
   }
+  const unlock = acquireProjectLock(root);
   try {
     const config = loadProjectConfig(root);
     const actionsDir = resolve(root, config.actionsDir || "actions");
@@ -238,5 +243,7 @@ ${returnBody}
     writeStdout(`  Append --json only when structured extraction is needed`, context);
   } catch (err: any) {
     throw wrapAsExecutionError(err);
+  } finally {
+    unlock();
   }
 }

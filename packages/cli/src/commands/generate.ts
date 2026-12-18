@@ -3,6 +3,7 @@ import {
   findProjectRoot,
 } from "@actiondock/core";
 import {
+  acquireProjectLock,
   writeActionTypes,
 } from "@actiondock/core/project";
 import { notInProjectError, wrapAsExecutionError } from "../errors";
@@ -32,6 +33,7 @@ export function registerGenerateCommands(program: Command, context?: CliContext)
         throw notInProjectError();
       }
 
+      const unlock = acquireProjectLock(root);
       try {
         const { filePath, digest } = writeActionTypes(root);
         const result = {
@@ -47,6 +49,8 @@ export function registerGenerateCommands(program: Command, context?: CliContext)
         });
       } catch (err: any) {
         throw wrapAsExecutionError(err, "Failed to generate types: ");
+      } finally {
+        unlock();
       }
     });
 }

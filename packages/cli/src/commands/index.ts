@@ -89,7 +89,7 @@ const COMMAND_DECLARATIONS: CommandDeclaration[] = [
   {
     name: "action",
     spec: "action",
-    description: "Manage Action definitions and scaffolding (create)",
+    description: "Manage Action definitions and scaffolding (create, import)",
     loader: "./action/create",
     registerFn: "registerActionCommands",
   },

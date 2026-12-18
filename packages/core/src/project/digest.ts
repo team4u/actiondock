@@ -89,7 +89,7 @@ function registerKey(
 ): void {
   if (depth < 0) return;
   // quoteEndPos 是闭合引号的位置,键内容为 [start, quoteEndPos)
-  if (quoteEndPos <= start) return;
+  if (quoteEndPos < start) return;
   const raw = jsonText.slice(start, quoteEndPos);
   const key = unescapeJsonKey(raw);
   const seen = seenPerDepth[depth];

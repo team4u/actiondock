@@ -64,7 +64,7 @@ export function jsonSchemaToTypeScript(schema: any, indent = 0): string {
 /**
  * 将 Action 标识符转换为合法的 TypeScript 标识符（PascalCase）。
  */
-function toPascalCase(str: string): string {
+export function actionTypeName(str: string): string {
   return str
     .replace(/[^a-zA-Z0-9]+(.)/g, (_, chr) => chr.toUpperCase())
     .replace(/^[a-z]/, (chr) => chr.toUpperCase())
@@ -80,7 +80,7 @@ export function generateActionTypes(manifest: ActionDockManifest): { code: strin
   const actionEntries = Object.entries(actions);
 
   const namespaceBlocks = actionEntries.map(([actionId, item]) => {
-    const name = toPascalCase(actionId);
+    const name = actionTypeName(actionId);
     const inType = jsonSchemaToTypeScript(item.inputSchema, 4);
     const outType = jsonSchemaToTypeScript(item.outputSchema, 4);
     const descComment = item.description
@@ -90,7 +90,7 @@ export function generateActionTypes(manifest: ActionDockManifest): { code: strin
   });
 
   const mapEntries = actionEntries.map(([actionId]) => {
-    const name = toPascalCase(actionId);
+    const name = actionTypeName(actionId);
     return `    "${actionId}": {\n      Input: Actions.${name}.Input;\n      Output: Actions.${name}.Output;\n    };`;
   });
 

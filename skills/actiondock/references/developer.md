@@ -138,6 +138,7 @@ ad generate types
 ```
 
 - 契约编译产物：命令在 `.actiondock/generated/actions.d.ts` 生成对应 Action 的类型声明。产物包含 `ActionInput<T>` 与 `ActionOutput<T>` 泛型工具类型。
+- 已有 CLI 或 HTTP API 可以批量生成原生 Action。准备动作映射、cURL 模板或 OpenAPI 文档后，先预览再导入。详见 [转换指南](action-import.md)。
 - 脚手架快速起步：使用 `ad action create <id> -i "name:string, count?:number" -o "message:string"` 生成动作时，脚手架会自动完成模式登记并刷新类型文件。
 - 复杂模式深化：命令行 `--input` 与 `--output` 仅支持基础标量类型的扁平简写。若需添加字段描述、枚举约束（`enum`）、嵌套结构（`properties`）或数值区间（`minimum`、`maximum`），直接在 `actiondock.json` 中扩展标准 JSON Schema。随后执行 `ad generate types` 刷新类型。
 

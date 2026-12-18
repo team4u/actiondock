@@ -3,6 +3,7 @@ name: actiondock
 description: >-
   ActionDock 2.x 开发者套件与开发指南。用户执行以下任务时激活此技能。
   生成、编写、修改或测试 ActionDock Action 工具。
+  将现有 CLI 命令、HTTP API、cURL 模板或 OpenAPI JSON 批量转换为原生 Action。
   调度受管进程与系统命令，使用 defineAction 与 ActionContext。
   编写、校验或执行 Playbook 任务规程。
   使用或排查 ad 命令行工具。
@@ -54,6 +55,7 @@ Action 业务继续使用 `ctx.process`。
 | :--- | :--- | :--- | :--- |
 | **生成工程项目** | `ad init [directory] -i <id> -n <name>` | 生成标准工程骨架。包含清单、配置、代码与规程目录。 | [developer.md](references/developer.md) |
 | **生成 Action 工具** | `ad action create <id> [-i <fields...>] [-o <fields...>]` | 脚手架生成代码骨架与基础清单条目。复杂模式在清单中扩展。 | [developer.md](references/developer.md) |
+| **转换已有 CLI 与 HTTP API** | `ad action import <file> --dry-run` | 从动作映射或 OpenAPI JSON 预览转换。确认后去掉 `--dry-run` 生成原生源码。 | [action-import.md](references/action-import.md) |
 | **生成 Playbook 规程** | `ad playbook create <id> [-d <desc>] [-a <actions...>]` | 脚手架生成规程 Markdown 模板。在清单中登记规程。 | [developer.md](references/developer.md) |
 | **探索可用能力** | `ad info <patterns...>` 或 `ad info -i <pattern>` | 模糊意图检索。优先校验规程与工具清单。 | [cli.md](references/cli.md) |
 | **列出可用 Action** | `ad list [patterns...] [-P <pkg>]` | 按包或关键词检索。列出当前包、工作区或远端的所有 Action。 | [cli.md](references/cli.md) |
@@ -149,6 +151,7 @@ Action 业务继续使用 `ctx.process`。
 
 - 初始化工程：执行 `ad init [directory] -i <package-id> -n <name>` 生成标准工程骨架。
 - 生成模板代码：执行 `ad action create <action-id> -d "描述" -i "name:string, count?:number" -o "message:string"` 脚手架生成初始源码并在清单中登记。命令行支持基础类型简写与可选标记。
+- 转换已有 CLI 或 HTTP API 时，先确认输入、输出与副作用，再用 `ad action import` 批量生成。详见 [转换指南](references/action-import.md)。
 - 完善清单契约：若存在字段描述、枚举、嵌套结构或复杂约束，在 `actiondock.json` 中扩展标准 JSON Schema。推荐通过 `examples` 字段补充示例以消除模型理解歧义。
 - 明确依赖与调度范围：宿主内同包调用默认豁免 `uses`。显式声明时使用短标识符。跨包或跨执行目标的调用必须声明 `uses`。跨目标即使同包名也不豁免。远端依赖使用完全限定引用。在调用方 `.actiondock/bindings.json` 中绑定执行位置。禁止把 Profile 写进 `uses`。同一引用支持多个命名绑定。
 - 生成强类型：执行 `ad generate types` 生成强类型声明文件 `.actiondock/generated/actions.d.ts`。
@@ -383,7 +386,7 @@ Action 业务继续使用 `ctx.process`。
 - 规程优先原则：面对业务编排任务，必须优先检索并遵循既有 Playbook。严禁擅自拼凑 Action 调度次序。
 - 按需排查原则：严禁在任务执行前盲目校验环境、重装依赖或执行 `ad doctor`。默认环境完备就绪。仅在实际遇到错误时按需修复。
 - 元数据规范原则：修改源码或新增 Action 后，在 `actiondock.json` 中登记。执行 `ad validate` 确保清单与 Schema 严格匹配。需要类型提示时执行 `ad generate types`。
-- 脚手架命令原则：新增 Action 工具使用 `ad action create <id>`。命令行 `--input` 与 `--output` 仅用于生成基础字段骨架。复杂语义必须在 `actiondock.json` 中以 JSON Schema 声明。执行 `ad generate types` 同步类型。新增 Playbook 规程使用 `ad playbook create <id>`。
+- 脚手架命令原则：手写 Action 使用 `ad action create <id>` 生成骨架，已有 CLI 或 HTTP API 使用 `ad action import` 生成原生 Action。命令行 `--input` 与 `--output` 仅用于生成基础字段骨架。复杂语义必须在 `actiondock.json` 中以 JSON Schema 声明。执行 `ad generate types` 同步类型。新增 Playbook 规程使用 `ad playbook create <id>`。
 - 依赖与权限边界：正式本地依赖使用 `ad add`，`ad link` 仅处理本机源码挂载。`uses` 仅授权，不作为安装清单。本地 `ad run` 按实际调用准备已有目标。远端子调用不触发本机同名包准备。禁装策略贯穿调用链。准备失败时不重跑父动作，也不撤销既有副作用。已有 `node_modules` 缺包时只报告错误，不自动重建。目标路径位于 `node_modules` 时跳过首装。系统不沿符号链接进入外部源码目录安装。接入细节参见 [developer.md](references/developer.md#本地包执行前准备)。
 - 进程受管隔离原则：严禁在 Action 内部直接调用 Node.js 原生 `child_process`。所有系统命令与外部进程必须通过 `ctx.process` 统一纳管。
 - 确定性动作测试红线：使用 `runtime.actions.register` 或 `registerOnce` 精确模拟下游。保留真实 Runner、`uses` 授权与契约校验。不手工替换 `ctx`。未命中的具名模拟直接失败，不能访问真实远端。网络协议能力使用回环服务集成测试验证。

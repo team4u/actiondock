@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import {
+  acquireProjectLock,
   assertPathWithinRoot,
   loadManifest,
   saveManifest,
@@ -29,6 +30,7 @@ export function handlePlaybookCreate(
   context?: CliContext
 ): void {
   const { root } = requirePackageRoot(undefined);
+  const unlock = acquireProjectLock(root);
   try {
     const config = loadProjectConfig(root);
     const pbDir = resolve(root, config.playbooksDir || "playbooks");
@@ -88,6 +90,8 @@ This playbook provides task execution guidance for AI Agents.
       throw err;
     }
     throw wrapAsExecutionError(err);
+  } finally {
+    unlock();
   }
 }
 

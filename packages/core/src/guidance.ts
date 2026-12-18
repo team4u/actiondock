@@ -190,7 +190,7 @@ export function resolveExecutionHint(
     return (
       error.hint ||
       (error.details as any)?.hint ||
-      "Tip: The call was already dispatched before disconnection or timeout, so the remote outcome is unknown. Verify remote state before retrying manually; never auto-retry side-effecting calls."
+      "Tip: The call may have taken effect. Verify the upstream or process state before retrying manually and never auto-retry side-effecting calls."
     );
   }
   // 共享执行与持久宿主要求：仅当抛出方未自带 hint 时代为补全指引，不覆盖更具体的诊断；

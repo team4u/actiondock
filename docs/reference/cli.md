@@ -70,6 +70,14 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
     - 复杂字段与数值范围需在 `actiondock.json` 中扩展标准 JSON Schema。
     - 修改后执行 `ad generate types` 刷新类型。
 
+- 转换已有 CLI 和 HTTP API（`ad action import`）
+
+  ```bash
+  ad action import <file> [--operation <ids...>] [--dry-run] [--json]
+  ```
+
+  在当前工程中导入 JSON 动作映射或 OpenAPI 3 JSON 文档。用 `-` 从标准输入读取。`--operation` 按 OpenAPI 操作 ID 筛选。`--dry-run` 校验并预览动作、目标和凭据键。执行导入时生成原生 Action 和类型声明，并更新清单。映射规范见 [转换指南](../../skills/actiondock/references/action-import.md)。
+
 - 生成新 Playbook 规程模板 (`ad playbook create`)：
   ```bash
   ad playbook create <id> [-d, --desc <description>] [-a, --actions <actions...>] [-f, --file <filePath>]

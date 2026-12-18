@@ -3,16 +3,33 @@ import type { default as Ajv, ValidateFunction } from "ajv";
 import type { JsonSchema } from "@actiondock/sdk";
 
 const require = createRequire(import.meta.url);
+function createValidator(strictSchema: boolean): Ajv {
+  const { default: Ajv } = require("ajv") as typeof import("ajv");
+  const { default: addFormats } = require("ajv-formats") as typeof import("ajv-formats");
+  const ajv = new Ajv({
+    allErrors: true, strict: false, strictSchema, coerceTypes: false, addUsedSchema: !strictSchema,
+  });
+  addFormats(ajv);
+  return ajv;
+}
+
 let ajvInstance: Ajv | undefined;
 function getAjv(): Ajv {
-  if (!ajvInstance) {
-    const { default: Ajv } = require("ajv") as typeof import("ajv");
-    const { default: addFormats } = require("ajv-formats") as typeof import("ajv-formats");
-    const ajv = new Ajv({ allErrors: true, strict: false, coerceTypes: false });
-    addFormats(ajv);
-    ajvInstance = ajv;
-  }
-  return ajvInstance;
+  return ajvInstance ??= createValidator(false);
+}
+
+// 开发期拒绝运行时会忽略的关键字，避免导入后悄悄丢失约束。
+let schemaCompiler: Ajv | undefined;
+export function assertCompilableActionSchema(schema: Record<string, unknown>): void {
+  const compiler = schemaCompiler ??= createValidator(true);
+  if (schema.$async !== undefined) throw new Error("Async schemas are unsupported");
+  compileSchema(compiler, schema);
+}
+
+function compileSchema(compiler: Ajv, schema: Record<string, unknown>): ValidateFunction {
+  // 每个动作独立编译，项目之间可以复用相同的 Schema ID。
+  const { $id, ...localSchema } = schema;
+  return compiler.compile($id === undefined ? schema : localSchema);
 }
 
 // 缓存已编译的 ValidateFunction，提升性能并支持同对象引用复用
@@ -67,13 +84,7 @@ export function validateSchemaOnly(
   try {
     let validate = validatorCache.get(schema);
     if (!validate) {
-      // 避免因相同 $id 误用全局旧验证器，剥离 $id 进行独立编译
-      if ("$id" in schema) {
-        const { $id, ...cleanSchema } = schema as Record<string, unknown>;
-        validate = getAjv().compile(cleanSchema);
-      } else {
-        validate = getAjv().compile(schema);
-      }
+      validate = compileSchema(getAjv(), schema);
       validatorCache.set(schema, validate);
     }
     const valid = validate(data);

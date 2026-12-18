@@ -54,6 +54,14 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
     - 深层嵌套属性、字段说明、枚举取值、正则校验、数值范围等复杂语义规范，需在 `actiondock.json` 中扩展标准 JSON Schema。
     - 扩展后执行 `ad generate types` 刷新类型。
 
+- 转换已有 CLI 和 HTTP API（`ad action import`）
+
+  ```bash
+  ad action import <file> [--operation <ids...>] [--dry-run] [--json]
+  ```
+
+  在当前工程中导入 JSON 动作映射或 OpenAPI 3 JSON 文档。文件位置用 `-` 表示从标准输入读取。`--operation` 仅用于按 OpenAPI 操作 ID 筛选。`--dry-run` 校验并预览动作、目标和凭据键。执行导入时生成原生 Action 和类型声明，并更新清单。映射规范见 [转换指南](action-import.md)。
+
 - 生成 Playbook 规程模板 (`ad playbook create`)：
   ```bash
   ad playbook create <id> [-d, --desc <description>] [-a, --actions <actions...>] [-f, --file <filePath>]

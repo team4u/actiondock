@@ -85,6 +85,8 @@ export {
   mapInputValidationFailure,
   stripBom,
   readStdinBounded,
+  readRegularFileBounded,
+  decodeUtf8Strict,
   type ResolveInputOptions,
   type ResolveValueInputOptions,
   type ResolveActionInputOptions,
@@ -106,3 +108,5 @@ export {
   matchIntent,
   type Extractor,
 } from "../utils/intent";
+
+export { assertCompilableActionSchema } from "../schema/validator";
