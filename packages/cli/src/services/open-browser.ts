@@ -44,9 +44,8 @@ export function launchSystemBrowser(
       proc.on("error", () => finish(false));
       proc.on("exit", (code) => finish(code === 0));
 
-      // 若在确认门限时间内未退出（未收到 exit 0），保守判定为无法确认成功（返回 false）
+      // 仅有浏览器启动器在运行时，CLI 仍需等待结果或超时，才能给出手动访问地址。
       const timer = setTimeout(() => finish(false), confirmationTimeoutMs);
-      timer.unref();
 
       if (typeof proc.unref === "function") {
         proc.unref();

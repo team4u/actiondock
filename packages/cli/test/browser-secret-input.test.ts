@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
 import http from "node:http";
 import { EventEmitter } from "node:events";
@@ -61,6 +62,18 @@ function makeRawHttpRequest(
 
 describe("浏览器敏感配置输入底层服务与启动器测试", () => {
   describe("launchSystemBrowser 系统启动器单元测试（可注入边界）", () => {
+    it("独立 CLI 在没有其他活跃句柄时等待浏览器启动确认", () => {
+      const entry = new URL("../dist/services/open-browser.js", import.meta.url).href;
+      const result = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+        import { EventEmitter } from "node:events";
+        import { launchSystemBrowser } from ${JSON.stringify(entry)};
+        const opened = await launchSystemBrowser("http://127.0.0.1", () => new EventEmitter(), 20);
+        console.log(opened);
+      `], { encoding: "utf8", timeout: 2_000 });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), "false");
+    });
+
     it("子进程触发 error 事件时返回 false", async () => {
       const mockSpawn = () => {
         const ee = new EventEmitter() as any;
