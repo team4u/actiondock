@@ -225,6 +225,9 @@ async function waitForDrainingReplacement(
   while (Date.now() < deadline) {
     await delay(PROBE_POLL_MS, undefined, { signal: request.signal });
     const probe = await probeSharedServer(name, probeOptions(request));
+    // 验活会把探测期间的中止吞成"不可达"；调用方信号（如命令截止时间）已触发时以中止原因结束等待，
+    // 否则慢机器上会被误报成排空超时（SERVICE_CLOSED），而不是调用方自己的 ACTION_TIMEOUT
+    request.signal?.throwIfAborted();
     if (probe.state === "ready") {
       return probe;
     }

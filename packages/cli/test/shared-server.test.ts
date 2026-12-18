@@ -47,6 +47,9 @@ interface MockShared {
   stop(): Promise<void>;
 }
 
+/** 本文件拉起的全部 mock 实例：用例中途失败时由 afterEach 统一关闭，不让监听句柄拖住测试文件进程退出。 */
+const liveMockServers = new Set<http.Server>();
+
 async function startMockShared(options: MockSharedOptions): Promise<MockShared> {
   const version = options.version ?? CLI_VERSION;
   const restartRequests: unknown[] = [];
@@ -98,6 +101,7 @@ async function startMockShared(options: MockSharedOptions): Promise<MockShared> 
   });
 
   await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  liveMockServers.add(server);
   const port = (server.address() as any).port as number;
   record = createServerRegistryRecord({
     name: LOCAL_SHARED_SERVER_NAME,
@@ -118,7 +122,7 @@ async function startMockShared(options: MockSharedOptions): Promise<MockShared> 
     },
     stop: async () => {
       await removeServerRecord(LOCAL_SHARED_SERVER_NAME, { customHome: options.home, expectedInstanceId: record.instanceId });
-      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      await closeMockServer(server);
     },
   };
 }
@@ -152,7 +156,20 @@ function makeHome(): { dir: string; home: string } {
   return { dir, home };
 }
 
+/** 关闭 mock 监听：被中止的探测与 keep-alive 连接会让 close 迟迟不回调（Windows 上尤为明显），需一并断开。 */
+async function closeMockServer(server: http.Server): Promise<void> {
+  liveMockServers.delete(server);
+  await new Promise<void>((resolveClose) => {
+    server.close(() => resolveClose());
+    server.closeAllConnections();
+  });
+}
+
 afterEach(async () => {
+  for (const server of liveMockServers) {
+    await closeMockServer(server).catch(() => {});
+  }
+  liveMockServers.clear();
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
