@@ -1,6 +1,7 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { ManagedAuditActor } from "@actiondock/core";
 import { getActionDockHome } from "@actiondock/core/registry";
 
 const TICKET_DURATION_MS = 60_000;
@@ -26,6 +27,7 @@ export async function readConsoleCredential(instanceId: string, origin: string, 
 }
 
 interface ConsoleSession {
+  actor: ManagedAuditActor;
   csrf: string;
   expiresAt: number;
   mutations: Set<string>;
@@ -83,9 +85,9 @@ export function createConsoleAuth(instanceId: string, customHome?: string, remot
       const fingerprint = presented.toString("hex");
       const ticket = local ? tickets.get(fingerprint) : undefined;
       if (ticket !== undefined) tickets.delete(fingerprint);
-      const authorized = (ticket !== undefined && ticket > Date.now()) ||
-        (secure && remoteDigest !== undefined && timingSafeEqual(presented, remoteDigest));
-      if (!authorized) return undefined;
+      const kind = ticket !== undefined && ticket > Date.now() ? "local-admin" :
+        secure && remoteDigest !== undefined && timingSafeEqual(presented, remoteDigest) ? "remote-admin" : undefined;
+      if (!kind) return undefined;
       for (const [id, session] of sessions) {
         if (session.expiresAt <= Date.now()) sessions.delete(id);
       }
@@ -94,7 +96,10 @@ export function createConsoleAuth(instanceId: string, customHome?: string, remot
         if (oldest !== undefined) sessions.delete(oldest);
       }
       const id = randomSecret();
-      const session = { csrf: randomSecret(), expiresAt: Date.now() + SESSION_DURATION_MS, mutations: new Set<string>() };
+      const session: ConsoleSession = {
+        actor: { kind, sessionId: randomUUID() },
+        csrf: randomSecret(), expiresAt: Date.now() + SESSION_DURATION_MS, mutations: new Set<string>(),
+      };
       sessions.set(id, session);
       return { session, cookie: cookieHeader(id, SESSION_DURATION_MS / 1000, secure) };
     },

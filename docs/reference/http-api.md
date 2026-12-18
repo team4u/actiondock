@@ -68,6 +68,14 @@ ActionDock 微服务模式通过 `ad serve` 启动。该模式提供 RESTful API
 
 `ad serve --managed <name>` 要求所有业务 HTTP 和 MCP 请求携带 `Authorization: Bearer <token>`。服务通过有效令牌确定角色，根路径无需指定视图。使用 `/views/<viewName>` 时，服务还校验令牌所属视图。无效、停用、过期或已重置的令牌返回 401。受管请求只能读取和控制该服务内本令牌创建且当前权限仍覆盖的运行记录。根 `/health` 可匿名获取基础实例状态。
 
+### 控制台运行详情与操作审计
+
+以下接口使用控制台管理员会话。
+
+- `GET /console/api/runs` 返回运行摘要。`actionId` 接受短动作名或 `<packageId>/<actionId>`。`since` 和 `until` 接受带时区的 ISO 8601 时间，按开始时间作闭区间筛选。`status` 接受 `RunStatus` 枚举值。无效筛选返回 400。
+- `GET /console/api/runs/:runId` 按运行记录字段名返回详情，包括 `rootRunId`、`parentRunId`、`input`、`output`、`error` 和完成时间。不存在或属于其他服务的记录返回 404。详情与列表均按服务隔离。受管服务仅允许本机控制台使用 `includeUnowned=true` 显式纳入未归属记录。声明式服务仅显示未归属记录。新受管记录在 `origin` 中保存调用时的 `tokenName` 和 `viewName`，旧记录中的 `tokenName` 可缺省。
+- `GET /console/api/audit` 可按 `operation`、`target`、`result`、`actorKind`、`sessionId`、`since` 和 `until` 筛选。`actor` 可缺省，存在时包含 `kind` 和 `sessionId`。`kind` 可为 `local-admin` 或 `remote-admin`，根据成功认证所用的凭据区分。`sessionId` 是关联审计记录的非秘密标识。`detail` 返回结构化 JSON 或旧记录的文本。
+
 `/console/` 与 `/console/api/*` 使用独立的管理员会话。浏览器写请求须来自同源，携带会话对应的 `X-CSRF-Token` 及每次操作唯一的 `X-Request-Id`。重复写入请求返回 409 `SERVICE_RESULT_UNKNOWN`，需要查询确认当前状态。本机登录使用 `ad console` 申请的一次性票据，显式开启的远程管理使用独立管理员令牌。业务配置与状态管理接口继续使用各视图的 `enableManagement` 门禁。
 
 ## 系统与运维端点

@@ -19,10 +19,17 @@ export interface ManagedViewInput {
   enabled: boolean;
 }
 
+export interface ManagedAuditActor {
+  kind: "local-admin" | "remote-admin";
+  sessionId: string;
+}
+
 export interface ManagedAuditFilters {
   operation?: string;
   target?: string;
   result?: string;
+  actorKind?: ManagedAuditActor["kind"];
+  sessionId?: string;
   since?: string;
   until?: string;
 }
@@ -228,17 +235,35 @@ function parseDateTime(value: unknown, field: string): string {
   return normalized;
 }
 
+export function parseDateRange(since?: unknown, until?: unknown): { since?: string; until?: string } {
+  const start = since === undefined ? undefined : parseDateTime(since, "since");
+  const end = until === undefined ? undefined : parseDateTime(until, "until");
+  if (start !== undefined && end !== undefined && start > end) {
+    invalidArgument("since", "must be at or before until");
+  }
+  return { since: start, until: end };
+}
+
+function parseActorKind(value: unknown): ManagedAuditActor["kind"] {
+  if (value !== "local-admin" && value !== "remote-admin") {
+    invalidArgument("actorKind", "expected local-admin or remote-admin");
+  }
+  return value;
+}
+
+export function parseAuditActor(input: unknown): ManagedAuditActor {
+  const { kind, sessionId } = fields(input, ["kind", "sessionId"]);
+  return { kind: parseActorKind(kind), sessionId: parseManagedId(sessionId, "sessionId") };
+}
+
 export function parseAuditFilters(input: unknown): ManagedAuditFilters {
-  const values = fields(input, ["operation", "target", "result", "since", "until"]);
-  const filters: ManagedAuditFilters = {};
+  const values = fields(input, ["operation", "target", "result", "actorKind", "sessionId", "since", "until"]);
+  const filters: ManagedAuditFilters = parseDateRange(values.since, values.until);
   if (values.operation !== undefined) filters.operation = parseText(values.operation, "operation", 128);
   if (values.target !== undefined) filters.target = parseText(values.target, "target", 1024, true);
   if (values.result !== undefined) filters.result = parseText(values.result, "result", 128);
-  if (values.since !== undefined) filters.since = parseDateTime(values.since, "since");
-  if (values.until !== undefined) filters.until = parseDateTime(values.until, "until");
-  if (filters.since !== undefined && filters.until !== undefined && filters.since > filters.until) {
-    invalidArgument("since", "must be at or before until");
-  }
+  if (values.actorKind !== undefined) filters.actorKind = parseActorKind(values.actorKind);
+  if (values.sessionId !== undefined) filters.sessionId = parseManagedId(values.sessionId, "sessionId");
   return filters;
 }
 

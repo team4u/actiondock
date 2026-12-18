@@ -249,8 +249,8 @@ export { createConfigKeyProvider } from "./security/config-key";
 
 // 服务受管视图、凭据与操作审计
 export { openManagedAccess } from "./access/store";
-export { parseManagedView } from "./access/parse";
-export type { ManagedAuditFilters, ManagedViewInput } from "./access/parse";
+export { parseDateRange, parseManagedView } from "./access/parse";
+export type { ManagedAuditActor, ManagedAuditFilters, ManagedViewInput } from "./access/parse";
 export type {
   IssuedManagedToken,
   ManagedAccessChange,

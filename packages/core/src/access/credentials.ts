@@ -27,10 +27,6 @@ export function matchesDigest(token: string, digest?: Uint8Array): boolean {
   return timingSafeEqual(digestToken(token), digest ?? EMPTY_DIGEST) && digest !== undefined;
 }
 
-export function redactCredentials(value: string): string {
-  return value.replace(/ad_[0-9a-f-]{36}_[A-Za-z0-9_-]{43}/g, "[REDACTED]");
-}
-
 export class ManagedCredentials {
   private readonly scope: string;
   private readonly key: ConfigEncryptionKey;

@@ -1,7 +1,7 @@
 import {
   ActionDockError, ACCESS_DENIED, CONFIG_DECRYPT_FAILED, CONFIG_ENCRYPTION_ERROR,
-  INVALID_ARGUMENT, NOT_FOUND, SERVER_ERROR, STORAGE_BUSY, type ActionDockService,
-  type openManagedAccess, parseManagedView,
+  INVALID_ACTION_REF, INVALID_ARGUMENT, NOT_FOUND, RUN_NOT_FOUND, SERVER_ERROR, STORAGE_BUSY, type ActionDockService,
+  isTerminalRunStatus, type openManagedAccess, parseDateRange, parseManagedView,
 } from "@actiondock/core";
 import { parseActionRef } from "@actiondock/core/graph";
 import { SERVICE_RESULT_UNKNOWN } from "@actiondock/core/upstream";
@@ -92,6 +92,16 @@ function parsePagination(query: URLSearchParams) {
   return { limit: pageValue("limit", 50, 1, 100), offset: pageValue("offset", 0, 0, Number.MAX_SAFE_INTEGER) };
 }
 
+function consoleRunScope(params: URLSearchParams, serviceId: string | undefined, local: boolean) {
+  const includeUnowned = params.get("includeUnowned");
+  if (includeUnowned !== null && (includeUnowned !== "true" || !local || params.get("tokenId"))) {
+    invalid("Unattributed runs are available locally without a token filter");
+  }
+  return serviceId === undefined
+    ? { unownedOnly: true as const }
+    : { serviceId, includeUnowned: includeUnowned === "true" };
+}
+
 function validateCatalogSelection(
   view: ReturnType<typeof parseManagedView>,
   packages: readonly { id: string }[],
@@ -171,16 +181,18 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
         if (failures++ === 0) store?.recordAudit("console.login", "console", "denied");
         return failure(401, "UNAUTHORIZED", "Invalid or expired administrator credential");
       }
-      store?.recordAudit("console.login", "console", "success");
+      store?.recordAudit("console.login", "console", "success", undefined, login.session.actor);
       return success({ authenticated: true, managed: Boolean(store), local, csrf: login.session.csrf }, { "Set-Cookie": login.cookie });
     }
 
     const session = auth.session(req);
     if (!session) return failure(401, "UNAUTHORIZED", "Console sign-in required");
+    const { actor } = session;
     if (method !== "GET" && req.headers.get("x-csrf-token") !== session.csrf) {
       return failure(403, ACCESS_DENIED, "Invalid console request token");
     }
     if (method === "POST" && path === "/logout") {
+      store?.recordAudit("console.logout", "console", "success", undefined, actor);
       return success(null, { "Set-Cookie": auth.logout(req, secure) });
     }
     if (method !== "GET") {
@@ -213,25 +225,37 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
     }
     if (method === "GET" && path === "/runs") {
       const { limit, offset } = parsePagination(url.searchParams);
-      const read = (field: string): string | undefined => url.searchParams.get(field) || undefined;
-      const tokenId = read("tokenId");
-      const includeUnowned = read("includeUnowned");
-      if (includeUnowned && (includeUnowned !== "true" || !local || tokenId)) {
-        invalid("Unattributed runs are available locally without a token filter");
-      }
-      const source = store
-        ? { serviceId: store.serviceId, ...(includeUnowned === "true" && { includeUnowned: true }) }
-        : { unownedOnly: true };
-      const items = await service.runs.list({ ...source, limit: limit + 1, offset, view: read("view"), status: read("status"),
-        tokenId, signal: req.signal });
+      const { searchParams } = url;
+      const scope = consoleRunScope(searchParams, store?.serviceId, local);
+      const status = searchParams.get("status") ?? undefined;
+      if (status !== undefined && status !== "running" && !isTerminalRunStatus(status)) invalid("Invalid run status");
+      const dateRange = parseDateRange(searchParams.get("since") ?? undefined, searchParams.get("until") ?? undefined);
+      const action = searchParams.get("actionId");
+      const actionFilter = action === null ? {} : parseActionRef(action);
+      const items = await service.runs.list({ ...scope, ...dateRange, ...actionFilter, limit: limit + 1, offset,
+        view: searchParams.get("view") || undefined, tokenId: searchParams.get("tokenId") || undefined,
+        status, signal: req.signal });
       return success({ items: items.slice(0, limit).map(({ id, packageId, actionId, status, startedAt, durationMs, origin }) => ({
         id, packageId, actionId, status, startedAt, durationMs, origin,
       })), hasMore: items.length > limit });
     }
+    const runMatch = /^\/runs\/([\w-]+)$/.exec(path);
+    if (method === "GET" && runMatch) {
+      const scope = consoleRunScope(url.searchParams, store?.serviceId, local);
+      const run = await service.runs.get(runMatch[1], { signal: req.signal });
+      const owner = run?.origin?.serviceId;
+      if (!run || (owner === undefined ? !scope.unownedOnly && !scope.includeUnowned : owner !== scope.serviceId)) {
+        return failure(404, RUN_NOT_FOUND, "Run not found");
+      }
+      const { id, packageId, actionId, status, startedAt, finishedAt, durationMs, origin,
+        rootRunId, parentRunId, requestId, input, output, error } = run;
+      return success({ id, packageId, actionId, status, startedAt, finishedAt, durationMs, origin,
+        rootRunId, parentRunId, requestId, input, output, error });
+    }
     if (method === "GET" && path === "/tokens") return success(store?.listTokens() ?? []);
     if (method === "GET" && path === "/audit") {
       const { limit, offset } = parsePagination(url.searchParams);
-      const filters = Object.fromEntries(["operation", "target", "result", "since", "until"].flatMap((field) => {
+      const filters = Object.fromEntries(["operation", "target", "result", "actorKind", "sessionId", "since", "until"].flatMap((field) => {
         const value = url.searchParams.get(field);
         return value ? [[field, value]] : [];
       }));
@@ -244,7 +268,7 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
     if (path === "/settings" && method === "PUT") {
       const input = await body(req);
       if (options.publicUrl && Object.hasOwn(input, "publicUrl")) invalid("The public URL is set by --public-url");
-      return success({ ...store.updateSettings(input), publicUrlFromLaunch: options.publicUrl?.href });
+      return success({ ...store.updateSettings(input, actor), publicUrlFromLaunch: options.publicUrl?.href });
     }
 
     if (method === "POST" && path === "/views/import") {
@@ -260,7 +284,7 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
         validateCatalogSelection(policy, packages, actions);
       }
       return success(input.preview ? { views: policies, requiresTokenReissue: true, skippedDefault } :
-        { ...store.importViews(policies), skippedDefault });
+        { ...store.importViews(policies, actor), skippedDefault });
     }
 
     const viewMatch = /^\/views\/([\w-]+)$/.exec(path);
@@ -271,7 +295,7 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
         return success({ actions: view.enabled ? filterActionsByPolicy(actions, view).map(({ id }) => ({ id })) : [] });
       }
       validateCatalogSelection(view, packages, actions);
-      return success(store.createView(view));
+      return success(store.createView(view, actor));
     }
     if (method === "PUT" && viewMatch) {
       const { revision, name, ...patch } = await body(req);
@@ -286,18 +310,18 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
         packageAllowlist: selection.packageAllowlist.filter((id) => !current.packageAllowlist.includes(id)),
         actionAllowlist: selection.actionAllowlist.filter((id) => !current.actionAllowlist.includes(id)),
       }, packages, actions);
-      return success(store.updateView(current.id, { ...patch, revision }));
+      return success(store.updateView(current.id, { ...patch, revision }, actor));
     }
     if (method === "DELETE" && viewMatch) {
       const current = store.listViews().find(({ id }) => id === viewMatch[1]);
       if (current?.tokenCount) return failure(409, "REQUEST_CONFLICT", "Move or delete the associated tokens before deleting this view");
-      store.deleteView(viewMatch[1]);
+      store.deleteView(viewMatch[1], actor);
       return success(null);
     }
     if (method === "POST" && path === "/tokens") {
-      return success(store.createTokens(await body(req)).map(({ token: _secret, ...entry }) => entry));
+      return success(store.createTokens(await body(req), actor).map(({ token: _secret, ...entry }) => entry));
     }
-    if (method === "PUT" && path === "/tokens") return success(store.updateTokens(await body(req)));
+    if (method === "PUT" && path === "/tokens") return success(store.updateTokens(await body(req), actor));
 
     const tokenMatch = /^\/tokens\/([\w-]+)(?:\/(reset|reveal))?$/.exec(path);
     if (tokenMatch) {
@@ -305,15 +329,15 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
       if (method === "POST" && action === "reveal") {
         const input = req.headers.has("content-type") ? await body(req) : undefined;
         if (input && (input.purpose !== "agent-prompt" || Object.keys(input).length !== 1)) invalid("Invalid credential export purpose");
-        return success(store.revealToken(id, input ? "agent-prompt" : undefined));
+        return success(store.revealToken(id, input ? "agent-prompt" : undefined, actor));
       }
       if (method === "POST" && action === "reset") {
-        const { token: _secret, ...entry } = store.resetToken(id);
+        const { token: _secret, ...entry } = store.resetToken(id, actor);
         return success(entry);
       }
-      if (method === "PUT" && !action) return success(store.updateToken(id, await body(req)));
+      if (method === "PUT" && !action) return success(store.updateToken(id, await body(req), actor));
       if (method === "DELETE" && !action) {
-        store.deleteToken(id);
+        store.deleteToken(id, actor);
         return success(null);
       }
     }
@@ -347,7 +371,7 @@ export function createConsoleWeb(options: ConsoleWebOptions): (request: Request)
       }
       const code = error instanceof ActionDockError ? error.code : SERVER_ERROR;
       const statuses: Record<string, number> = {
-        [INVALID_ARGUMENT]: 400, INVALID_JSON: 400, [NOT_FOUND]: 404, [ACCESS_DENIED]: 403,
+        [INVALID_ARGUMENT]: 400, [INVALID_ACTION_REF]: 400, INVALID_JSON: 400, [NOT_FOUND]: 404, [ACCESS_DENIED]: 403,
         [STORAGE_BUSY]: 409, CONFLICT: 409, ALREADY_EXISTS: 409, REQUEST_TOO_LARGE: 413,
         [CONFIG_ENCRYPTION_ERROR]: 503, [CONFIG_DECRYPT_FAILED]: 503,
       };

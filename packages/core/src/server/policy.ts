@@ -313,7 +313,7 @@ export function assertPackageAllowedByPolicy(packageId: string, policy?: Effecti
 
 /** 只记录受信任的执行来源，不能包含令牌原文、片段或摘要。 */
 export function createServerRunOrigin(
-  policy: Pick<EffectiveServerPolicy, "viewName" | "token" | "identity">,
+  policy: Pick<EffectiveServerPolicy, "viewName" | "token" | "identity" | "tokenName">,
   channel: RunOrigin["channel"]
 ): RunOrigin {
   return snapshotRunOrigin({
@@ -321,5 +321,6 @@ export function createServerRunOrigin(
     viewName: policy.viewName || "default",
     authenticated: Boolean(policy.identity || policy.token?.trim()),
     ...policy.identity,
+    ...(policy.identity && { tokenName: policy.tokenName }),
   })!;
 }

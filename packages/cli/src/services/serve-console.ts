@@ -83,11 +83,11 @@ export function createManagedAccessResolver(
       const bearer = extractBearerToken(req);
       const authenticated = bearer ? store.authenticate(bearer, viewName) : null;
       if (!authenticated) return null;
-      const { tokenId, credentialVersion, view, expiresAt } = authenticated;
+      const { tokenId, tokenName, credentialVersion, view, expiresAt } = authenticated;
       const { name, id, revision, packageAllowlist, actionAllowlist, enableManagement, enableMcp } = view;
       const identity = { serviceId: store.serviceId, viewId: id, viewRevision: revision, tokenId, credentialVersion };
       trackExpiry(identity, expiresAt);
-      return { policy: { viewName: name, packageAllowlist, actionAllowlist, enableManagement, identity }, enableMcp };
+      return { policy: { viewName: name, packageAllowlist, actionAllowlist, enableManagement, identity, tokenName }, enableMcp };
     },
   };
   return {

@@ -795,6 +795,8 @@ export interface RunOrigin {
   /** 受管服务、凭据与视图的非秘密标识。 */
   readonly serviceId?: string;
   readonly tokenId?: string;
+  /** 调用受理时的受管令牌名称。旧记录可能缺省。 */
+  readonly tokenName?: string;
   readonly viewId?: string;
   /** 受理执行时的视图修订与凭据版本。 */
   readonly viewRevision?: number;
