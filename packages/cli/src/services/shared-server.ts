@@ -8,6 +8,7 @@ import {
   LOCAL_SHARED_SERVER_NAME,
   probeSharedServer,
   readSharedExecutionCapability,
+  type SharedServerBlockReason,
   resolveServerLogPath,
   sharedServerBlockedError,
   type CheckServerLivenessOptions,
@@ -212,15 +213,23 @@ function isDrainingBlock(err: unknown): boolean {
     (err.details as { reason?: string } | undefined)?.reason === "draining";
 }
 
+/** 切换进行中的瞬时探测结果：旧实例退出中拒绝连接、新实例尚未就绪，都应继续在预算内等待。 */
+const TRANSIENT_SWITCH_BLOCK_REASONS: ReadonlySet<SharedServerBlockReason> = new Set<SharedServerBlockReason>([
+  "pid_alive_unverified",
+  "health_status",
+  "not_ready",
+]);
+
 /**
- * 在剩余预算内等待排空中的实例被替换就绪；期间记录短暂缺失或原进程退出视为切换进行中，继续等待。
- * 其他阻塞状态或预算耗尽时返回 undefined。
+ * 在剩余预算内等待排空中的实例被替换就绪。
+ * 期间记录短暂缺失、原进程退出以及瞬时的连接拒绝或未就绪都视为切换进行中，继续等待；
+ * 只有记录损坏、禁止复用、非回环地址、实例不符这类策略性阻塞才提前结束并带回该探测结果，预算耗尽返回 undefined。
  */
 async function waitForDrainingReplacement(
   name: string,
   request: Pick<SharedServerRequest, "customHome" | "liveness" | "signal">,
   budgetMs: number
-): Promise<ReadyProbe | undefined> {
+): Promise<ReadyProbe | BlockedProbe | undefined> {
   const deadline = Date.now() + budgetMs;
   while (Date.now() < deadline) {
     await delay(PROBE_POLL_MS, undefined, { signal: request.signal });
@@ -231,17 +240,19 @@ async function waitForDrainingReplacement(
     if (probe.state === "ready") {
       return probe;
     }
-    if (probe.state === "blocked" && probe.reason !== "draining") {
-      return undefined;
+    if (probe.state === "blocked" && probe.reason !== "draining" && !TRANSIENT_SWITCH_BLOCK_REASONS.has(probe.reason)) {
+      return probe;
     }
   }
   return undefined;
 }
 
 function drainingTimeoutError(name: string, budgetMs: number, cause?: BlockedProbe): ActionDockError {
+  // 等待被策略性阻塞提前结束时带上原因，排空中的实例本身不作为诊断重点
+  const blocked = cause && cause.reason !== "draining" ? ` (blocked: ${cause.reason}${cause.detail ? `: ${cause.detail}` : ""})` : "";
   return new ActionDockError(
     SERVICE_CLOSED,
-    `Shared server '${name}' is draining or switching versions and no ready replacement appeared within ${budgetMs}ms`,
+    `Shared server '${name}' is draining or switching versions and no ready replacement appeared within ${budgetMs}ms${blocked}`,
     { name, reason: "draining", instanceId: cause?.record?.instanceId, pid: cause?.record?.pid, phase: "control" },
     undefined,
     "Check 'ad serve ps' and 'ad serve status'; in-flight requests are not replayed"
@@ -326,8 +337,8 @@ export async function resolveSharedServer(request: SharedServerRequest): Promise
   if (probe.state === "blocked" && probe.reason === "draining") {
     const drainCause = probe;
     const replaced = await waitForDrainingReplacement(name, request, drainBudgetMs);
-    if (!replaced) {
-      throw drainingTimeoutError(name, drainBudgetMs, drainCause);
+    if (replaced?.state !== "ready") {
+      throw drainingTimeoutError(name, drainBudgetMs, replaced?.state === "blocked" ? replaced : drainCause);
     }
     probe = replaced;
   }
@@ -370,8 +381,8 @@ export async function resolveSharedServer(request: SharedServerRequest): Promise
       throw err;
     }
     const replaced = await waitForDrainingReplacement(name, request, drainBudgetMs);
-    if (!replaced) {
-      throw drainingTimeoutError(name, drainBudgetMs);
+    if (replaced?.state !== "ready") {
+      throw drainingTimeoutError(name, drainBudgetMs, replaced?.state === "blocked" ? replaced : undefined);
     }
     return toConnection(
       { record: replaced.record, reused: true, health: replaced.health },
