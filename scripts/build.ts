@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
@@ -122,6 +122,7 @@ function buildAll(): void {
     rewriteDistImports(distDir);
 
     if (pkg.name === "@actiondock/cli") {
+      copyFileSync(join(rootDir, "CHANGELOG.md"), join(distDir, "CHANGELOG.md"));
       console.log("[BUILD] Bundling ActionDock web entries...");
       const require = createRequire(join(pkg.dir, "package.json"));
       const viteDir = dirname(require.resolve("vite/package.json"));

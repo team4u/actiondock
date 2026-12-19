@@ -66,6 +66,13 @@ interface CommandDeclaration {
 
 const COMMAND_DECLARATIONS: CommandDeclaration[] = [
   {
+    name: "changelog",
+    spec: "changelog [version]",
+    description: "Show release notes shipped with this ActionDock CLI",
+    loader: "./changelog",
+    registerFn: "registerChangelogCommand",
+  },
+  {
     name: "init",
     spec: "init [directory]",
     description: "Initialize a new ActionDock project",

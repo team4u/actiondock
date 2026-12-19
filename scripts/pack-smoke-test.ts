@@ -352,6 +352,27 @@ if (!stopped.ok) throw new Error("Packed CLI could not stop its smoke-test servi
   }
   console.log(`[OK] node ad --version returned ${currentVersion}`);
 
+  const changelogProc = runCli(["changelog"]);
+  if (changelogProc.status !== 0 || !changelogProc.stdout?.startsWith(`## v${currentVersion} (`)) {
+    throw new Error(
+      `'ad changelog' failed to read the installed version's release notes: ${changelogProc.stderr ?? ""}\n${changelogProc.stdout ?? ""}`
+    );
+  }
+  const historyProc = runCli(["changelog", "--limit", "5", "--json"]);
+  if (historyProc.status !== 0) throw new Error(`'ad changelog --limit 5 --json' failed: ${historyProc.stderr}`);
+  const history = JSON.parse(historyProc.stdout);
+  const releases = history.data?.releases;
+  if (history.data?.version !== currentVersion || !Array.isArray(releases) || releases.length < 1 || releases.length > 5 ||
+    releases[0]?.version !== currentVersion || !releases[0]?.markdown) {
+    throw new Error(`Unexpected bundled changelog: ${historyProc.stdout}`);
+  }
+  const previous = releases.at(-1);
+  const previousProc = runCli(["changelog", previous.version]);
+  if (previousProc.status !== 0 || previousProc.stdout?.trim() !== `## v${previous.version} (${previous.date})\n\n${previous.markdown}`) {
+    throw new Error(`'ad changelog ${previous.version}' did not return the requested release: ${previousProc.stderr}`);
+  }
+  console.log(`[OK] ad changelog verified default, history and exact version in the installed package`);
+
   // ad --help
   const helpProc = runCli(["--help"]);
   if (helpProc.status !== 0 || !helpProc.stdout?.includes("ActionDock (ad) 2.0")) {

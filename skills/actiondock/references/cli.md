@@ -29,6 +29,11 @@ ActionDock CLI 遵循确定性的退出码规范。宿主环境、脚本与智�
 
 ## 全量子命令速查
 
+### 发布记录
+
+- 用 `ad changelog` 离线查看当前安装版本的发布说明。用 `ad changelog --limit 5` 查看最近五个随包版本，用 `ad changelog <version>` 查看指定版本。指定版本与 `--limit` 互斥。
+- `--json` 返回标准信封。`data.version` 是安装版本，`data.releases` 包含每个版本的 `version`、`date` 与 `markdown`。找不到指定版本时，`NOT_FOUND` 会指引对应的 GitHub 发布记录。随包文件缺失或损坏时返回 `CHANGELOG_UNAVAILABLE`，请重新安装 CLI 或重新构建源码。
+
 ### 工程脚手架与意图检索
 
 - 项目初始化 (`ad init`)：

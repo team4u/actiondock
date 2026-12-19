@@ -25,6 +25,7 @@ const hasNativeTypeStripping =
   Boolean(process.env.NODE_OPTIONS?.includes("--experimental-transform-types"));
 
 const ROUTINE_COMMANDS = new Set([
+  "changelog",
   "list",
   "info",
   "describe",

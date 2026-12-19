@@ -45,6 +45,13 @@ CLI 顶层调度器对所有子命令统一注入通用控制选项：
 
 ## 全量命令速查
 
+### 发布记录
+
+- `ad changelog` 显示当前安装版本的发布说明。
+- `ad changelog --limit 5` 按发布时间倒序显示随包保留的近五个版本。上限参数必须为正整数，可设为更小的值。
+- `ad changelog 2.22.0` 查看随包记录中的指定版本。版本号可带 `v`，也支持预发布版本号。超出随包范围时提示到 GitHub Releases 查询。
+- 命令在任意目录离线读取 CLI 安装包内的文件。`--json` 通过标准信封返回 `data.version` 和 `data.releases`。每条记录包含 `version`、`date` 与 `markdown`。
+
 ### 项目初始化与体检
 
 - 项目脚手架初始化 (`ad init`)：

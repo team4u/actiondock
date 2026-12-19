@@ -2,20 +2,28 @@
  * 发版编排脚本（本地发起入口）。
  *
  * 与 GitHub Actions 流水线的职责边界：
- * - 本脚本：提炼变更日志、同步版本号、创建规范提交并推送分支，随后创建
+ * - 本脚本：登记审阅过的发布说明、同步版本号、创建规范提交并推送分支，随后创建
  *   GitHub Release；发布触发事实源始终是 GitHub Release 事件本身。
  * - 流水线（.github/workflows/publish.yml）：监听 Release 发布事件，重新校验、
  *   解析版本类型决定分发标签并执行 npm 发布；本脚本不直接触碰 npm。
  * 两层各司其职，正式发布以 GitHub Release 为唯一触发事实源。
  */
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { bumpSemver, parseSemver } from "./lib/semver.ts";
+import { bumpSemver } from "./lib/semver.ts";
 import { createCommandRunner } from "./lib/run-command.ts";
+import {
+  CHANGELOG_RELEASE_LIMIT,
+  RELEASES_URL,
+  parseChangelog,
+  parseChangelogVersion,
+  renderChangelogRelease,
+} from "../packages/cli/src/utils/changelog.ts";
 
 const rootDir = resolve(import.meta.dirname, "..");
 const runCmd = createCommandRunner(rootDir);
+const changelogPath = join(rootDir, "CHANGELOG.md");
 
 interface ReleaseOptions {
   version?: string;
@@ -35,57 +43,36 @@ function getCurrentVersion(): string {
   return rootPkg.version;
 }
 
-function getPreviousVersionRef(): string | null {
-  // 优先以 GitHub Release 作为基准版本事实源
-  const ghRes = runCmd("gh", ["release", "view", "--json", "tagName", "-q", ".tagName"], {
-    allowFailure: true,
-    captureOutput: true,
-  });
-  if (ghRes.status === 0 && ghRes.stdout.trim()) {
-    return ghRes.stdout.trim();
+function prepareChangelog(targetVersion: string, options: ReleaseOptions) {
+  const sources = [options.overview, options.overviewFile, options.customNotes].filter((value) => value !== undefined);
+  if (sources.length > 1) {
+    throw new Error("--overview、--overview-file 与 --notes 只能指定一项。");
   }
 
-  // 回退路径：GitHub Release 不可用时退回本地 git 标签探测。
-  // 这仅是本地开发便利，与「以 GitHub Release 为唯一触发事实源」的规范存在张力：
-  // 本地标签可能与远端 Release 状态漂移，仅影响提炼日志的基准范围，不影响发布事实。
-  // 正式发布流程以 GitHub Release 为准。
-  const gitRes = runCmd("git", ["describe", "--tags", "--abbrev=0"], {
-    allowFailure: true,
-    captureOutput: true,
-  });
-  if (gitRes.status === 0 && gitRes.stdout.trim()) {
-    console.warn(
-      `[告警] 未能通过 GitHub CLI 获取最近 Release，已回退至本地 git 标签 ${gitRes.stdout.trim()} 提炼变更日志。`
-    );
-    console.warn(`[告警] 此为本地开发便利回退，本地标签可能与远端 Release 状态漂移；正式发布以 GitHub Release 为唯一触发事实源。`);
-    return gitRes.stdout.trim();
+  const existing = parseChangelog(readFileSync(changelogPath, "utf8"));
+  let release = existing.find(({ version }) => version === targetVersion);
+  if (release && sources.length) {
+    throw new Error(`CHANGELOG.md 已有 v${targetVersion} 小节，请直接复用该小节或移除后再传入草稿。`);
+  }
+  if (!release) {
+    const markdown = (options.overviewFile !== undefined
+      ? readFileSync(resolve(process.cwd(), options.overviewFile), "utf8")
+      : options.overview ?? options.customNotes ?? "").replace(/\r\n/g, "\n").trim();
+    if (!markdown) {
+      throw new Error(`请先审阅 v${targetVersion} 的发布说明，并写入 CHANGELOG.md 或使用 --overview-file。`);
+    }
+    const entry = { version: targetVersion, date: new Date().toISOString().slice(0, 10), markdown };
+    if (parseChangelog(renderChangelogRelease(entry)).length !== 1) {
+      throw new Error("发布说明应只包含正文，版本标题由发版脚本生成。");
+    }
+    release = entry;
   }
 
-  return null;
-}
-
-function getCommitSummarySince(ref: string | null): string {
-  const range = ref ? `${ref}..HEAD` : "HEAD";
-  const res = runCmd("git", ["log", range, "--pretty=format:%s"], {
-    allowFailure: true,
-    captureOutput: true,
-  });
-
-  if (res.status !== 0 || !res.stdout.trim()) {
-    return "";
-  }
-
-  const lines = res.stdout
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .filter((l) => !l.startsWith("chore(release):"));
-
-  if (lines.length === 0) {
-    return "";
-  }
-
-  return lines.map((l) => `- ${l}`).join("\n");
+  const releases = [release, ...existing.filter(({ version }) => version !== targetVersion)]
+    .slice(0, CHANGELOG_RELEASE_LIMIT);
+  const intro = `本文件保留最近 ${CHANGELOG_RELEASE_LIMIT} 个版本。更早的变更请查阅 [GitHub Releases](${RELEASES_URL})。`;
+  const changelog = ["# Changelog", intro, ...releases.map(renderChangelogRelease)].join("\n\n") + "\n";
+  return { changelog, notes: release.markdown };
 }
 
 function printHelp(): void {
@@ -97,10 +84,10 @@ function printHelp(): void {
   --minor                自增次版本号 (x.Y.0)
   --major                自增主版本号 (X.0.0)
   --prerelease [preId]   自增预发布版本号 (如 beta, alpha)
-  --overview <text>      产品视角解读说明（根据变更体量弹性输入，支持多行文本）
-  --overview-file <path> 产品视角解读文件路径（支持完整 Markdown 文档）
-  --notes <text>         全量发版说明（覆盖模式，忽略提交列表装配）
-  --dry-run              模拟运行模式（不修改文件、不创建提交与 Release）
+  --overview <text>      审阅后的发布说明正文（支持多行文本）
+  --overview-file <path> 审阅后的 Markdown 正文路径（版本标题自动生成）
+  --notes <text>         发布说明正文（等同于 --overview）
+  --dry-run              预览发布说明（不修改文件、不运行质量检验）
   --skip-verify          跳过发布前质量检验套件（类型检查、测试与打包烟雾测试）
   --push                 发布提交后推送到远程仓库
   --allow-dirty          允许工作区存在未提交的更改
@@ -140,21 +127,13 @@ function parseCliArgs(): ReleaseOptions {
         options.preId = args[i + 1];
         i++;
       }
-    } else if (arg === "--notes") {
-      if (args[i + 1]) {
-        options.customNotes = args[i + 1];
-        i++;
-      }
-    } else if (arg === "--overview") {
-      if (args[i + 1]) {
-        options.overview = args[i + 1];
-        i++;
-      }
-    } else if (arg === "--overview-file") {
-      if (args[i + 1]) {
-        options.overviewFile = args[i + 1];
-        i++;
-      }
+    } else if (arg === "--notes" || arg === "--overview" || arg === "--overview-file") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("--")) throw new Error(`${arg} 缺少参数值。`);
+      if (arg === "--notes") options.customNotes = value;
+      else if (arg === "--overview") options.overview = value;
+      else options.overviewFile = value;
+      i++;
     } else if (arg === "--help" || arg === "-h") {
       printHelp();
       process.exit(0);
@@ -192,14 +171,9 @@ async function main() {
   const options = parseCliArgs();
   const currentVersion = getCurrentVersion();
 
-  let targetVersion = options.version;
-  if (!targetVersion) {
-    const bumpType = options.bumpType || "patch";
-    targetVersion = bumpSemver(currentVersion, bumpType, options.preId || "beta");
-  }
-
-  targetVersion = targetVersion.replace(/^v/, "");
-  parseSemver(targetVersion);
+  const requested = options.version ?? bumpSemver(currentVersion, options.bumpType ?? "patch", options.preId ?? "beta");
+  const targetVersion = parseChangelogVersion(requested);
+  if (!targetVersion) throw new Error(`非法的语义化版本号: '${requested}'`);
 
   const isPrerelease = targetVersion.includes("-");
 
@@ -208,7 +182,6 @@ async function main() {
   console.log(`目标版本: ${targetVersion} (预发布: ${isPrerelease ? "是" : "否"})`);
   console.log(`模拟运行模式: ${options.dryRun ? "是" : "否"}`);
 
-  // 1. 工作区状态检查
   if (!options.allowDirty) {
     const statusRes = runCmd("git", ["status", "--porcelain"], { captureOutput: true });
     if (statusRes.stdout.trim()) {
@@ -220,42 +193,17 @@ async function main() {
   const currentBranch = branchRes.stdout.trim();
   console.log(`当前分支: ${currentBranch}`);
 
-  // 2. 变更日志提炼与产品解读装配
-  const previousRef = getPreviousVersionRef();
-  console.log(`基准对照版本: ${previousRef || "初次发布"}`);
-  const rawCommits = getCommitSummarySince(previousRef);
+  const localTags = runCmd("git", ["tag", "--list", targetVersion, `v${targetVersion}`], { captureOutput: true });
+  if (localTags.stdout.trim()) throw new Error(`v${targetVersion} 已有 Git 标签。`);
 
-  let changelog = "";
-  if (options.customNotes) {
-    changelog = options.customNotes;
-  } else {
-    let overview = options.overview?.trim() || "";
-    if (options.overviewFile) {
-      const filePath = resolve(process.cwd(), options.overviewFile);
-      if (!existsSync(filePath)) {
-        throw new Error(`指定的产品解读文件不存在: ${filePath}`);
-      }
-      overview = readFileSync(filePath, "utf8").trim();
-    } else if (overview.includes("\\n") && !overview.includes("\n")) {
-      overview = overview.replace(/\\n/g, "\n");
-    }
-
-    if (overview && rawCommits) {
-      changelog = `${overview}\n\n### 变更明细\n\n${rawCommits}`;
-    } else if (overview) {
-      changelog = overview;
-    } else if (rawCommits) {
-      changelog = rawCommits;
-    } else {
-      changelog = `- chore(release): release ${targetVersion}`;
-    }
+  const { changelog, notes } = prepareChangelog(targetVersion, options);
+  console.log("\n发布说明:\n");
+  console.log(notes);
+  if (options.dryRun) {
+    console.log(`\n[模拟运行] 将更新 CHANGELOG.md，并以同一份正文创建 ${targetVersion} 的发布提交与 GitHub Release。`);
+    return;
   }
 
-  console.log("\n提炼的发版变更日志:");
-  console.log(changelog);
-  console.log("");
-
-  // 3. 发布前全量质量校验
   if (options.skipVerify) {
     console.log("提示: 已指定 --skip-verify，跳过质量检验套件。");
   } else {
@@ -271,28 +219,20 @@ async function main() {
     console.log("质量检验全部通过。\n");
   }
 
-  if (options.dryRun) {
-    console.log("[模拟运行] 模拟模式下不执行实际的文件修改、提交与发布。");
-    console.log(`预期提交说明:\nchore(release): release ${targetVersion}\n\n${changelog}`);
-    console.log(`预期发布命令:\ngh release create ${targetVersion} --title "Release ${targetVersion}" --notes "${changelog.replace(/"/g, '\\"')}" ${isPrerelease ? "--prerelease" : ""}`);
-    return;
-  }
-
-  // 4. 版本同步
+  // 版本同步会重新构建 CLI，先写入将随包分发的变更记录。
+  writeFileSync(changelogPath, changelog, "utf8");
   console.log(`同步 Monorepo 版本号至 ${targetVersion}...`);
   runCmd("node", [join(rootDir, "scripts", "bump-version.ts"), targetVersion]);
 
-  // 5. 创建规范提交（纯提交模式，无需本地打 tag）
   console.log("创建发版提交...");
   runCmd("git", ["add", "-A"]);
-  const commitMsg = `chore(release): release ${targetVersion}\n\n${changelog}`;
-  runCmd("git", ["commit", "-m", commitMsg]);
+  const commitMsg = `chore(release): release ${targetVersion}\n\n${notes}\n`;
+  runCmd("git", ["commit", "--cleanup=verbatim", "-F", "-"], { input: commitMsg });
+  const releaseCommit = runCmd("git", ["rev-parse", "HEAD"], { captureOutput: true }).stdout.trim();
 
-  // 6. 推送分支
   console.log(`推送分支代码至远程仓库...`);
   runCmd("git", ["push", "origin", currentBranch]);
 
-  // 7. 直接创建并发布 GitHub Release
   if (isGhCliAvailable() && isGhAuthenticated()) {
     console.log(`正在通过 GitHub CLI 创建 GitHub Release ${targetVersion}...`);
     const ghArgs = [
@@ -301,21 +241,20 @@ async function main() {
       targetVersion,
       "--title",
       `Release ${targetVersion}`,
-      "--notes",
-      changelog,
+      "--target",
+      releaseCommit,
+      "--notes-file",
+      "-",
     ];
     if (isPrerelease) {
       ghArgs.push("--prerelease");
     }
-    runCmd("gh", ghArgs);
+    runCmd("gh", ghArgs, { input: notes });
     console.log(`GitHub Release 创建成功！已自动触发流水线发布至 npm。`);
   } else {
     console.log(`\n代码与发版提交已成功推送至远程 ${currentBranch} 分支。`);
-    console.log(`请通过以下任一方式发布 GitHub Release（流水线将自动监听到并发布至 npm）：`);
-    console.log(`- 命令行发布：`);
-    console.log(`  gh release create ${targetVersion} --title "Release ${targetVersion}" --notes "${changelog.replace(/"/g, '\\"')}" ${isPrerelease ? "--prerelease" : ""}`);
-    console.log(`- GitHub 网页端发布：`);
-    console.log(`  在 Releases 页面点击 Draft a new release，输入版本号 ${targetVersion} 并粘贴上述更新说明点击发布。`);
+    console.log("请使用发布提交的正文创建 GitHub Release，流水线将自动发布至 npm。");
+    console.log(`  git show -s --format=%b ${releaseCommit} | gh release create ${targetVersion} --target ${releaseCommit} --title "Release ${targetVersion}" --notes-file -${isPrerelease ? " --prerelease" : ""}`);
   }
 }
 

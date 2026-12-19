@@ -7,7 +7,7 @@ description: >-
   调度受管进程与系统命令，使用 defineAction 与 ActionContext。
   编写、校验或执行 Playbook 任务规程。
   使用或排查 ad 命令行工具。
-  支持 ad init、ad action、ad playbook、ad info、ad list 与 ad describe。
+  支持 ad init、ad action、ad playbook、ad info、ad list 与 ad describe。离线查看当前版本与近期发布说明时使用 ad changelog。
   支持 ad run、ad validate、ad generate、ad config、ad state 与 ad runs。
   支持 ad upstream、ad serve、ad mcp、ad build、ad test、ad add 与 ad remove。
   支持 ad pack、ad doctor、ad link、ad unlink、ad export skill 与 ad profile。
@@ -53,6 +53,7 @@ Action 业务继续使用 `ctx.process`。
 
 | 业务意图与需求 | 核心推荐命令 | 决策建议与关键原则 | 详尽参考手册 |
 | :--- | :--- | :--- | :--- |
+| **查阅发布说明** | `ad changelog [version]` 或 `ad changelog --limit 5` | 离线查看当前安装版本和随包发布历史。 | [cli.md](references/cli.md#发布记录) |
 | **生成工程项目** | `ad init [directory] -i <id> -n <name>` | 生成标准工程骨架。包含清单、配置、代码与规程目录。 | [developer.md](references/developer.md) |
 | **生成 Action 工具** | `ad action create <id> [-i <fields...>] [-o <fields...>]` | 脚手架生成代码骨架与基础清单条目。复杂模式在清单中扩展。 | [developer.md](references/developer.md) |
 | **转换已有 CLI 与 HTTP API** | `ad action import <file> --dry-run` | 从动作映射或 OpenAPI JSON 预览转换。确认后去掉 `--dry-run` 生成原生源码。 | [action-import.md](references/action-import.md) |

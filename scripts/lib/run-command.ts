@@ -4,6 +4,7 @@ export interface RunCommandOptions {
   cwd?: string;
   allowFailure?: boolean;
   captureOutput?: boolean;
+  input?: string;
 }
 
 /** 创建绑定默认工作目录的工程脚本命令执行器。 */
@@ -16,8 +17,13 @@ export function createCommandRunner(defaultCwd: string) {
     const result = spawnSync(cmd, args, {
       cwd: options.cwd || defaultCwd,
       encoding: "utf8",
-      stdio: options.captureOutput ? ["ignore", "pipe", "pipe"] : "inherit",
-      shell: process.platform === "win32",
+      input: options.input,
+      stdio: [
+        options.input !== undefined ? "pipe" : options.captureOutput ? "ignore" : "inherit",
+        options.captureOutput ? "pipe" : "inherit",
+        options.captureOutput ? "pipe" : "inherit",
+      ],
+      shell: process.platform === "win32" && options.input === undefined,
     });
 
     if (result.status !== 0 && !options.allowFailure) {

@@ -1,14 +1,19 @@
 # 版本发布与分发规范 - ActionDock 2.x
 
-- **触发事实源**：以 GitHub Release 作为唯一触发源。本地不手工管理 Git 标签。禁止脱离版本发行在本地手工发布。
-- **分发标签隔离**：正式版本使用默认分发标签 `latest`。预发布测试版本使用 `beta` 或 `alpha` 等独立标签。系统严禁测试版本覆盖 `latest` 指针。
-- **版本命名规范**：
-  - 正式版本：采用语义化版本号，如 `2.8.0` 或 `v2.8.0`。
-  - 测试版本：采用预发布版本号，如 `2.8.1-beta.0` 或 `v2.8.1-beta.0`。
-- **多包依赖对齐**：发布测试版本时，所有子包与模板互引依赖须对齐版本号。这可避免 npm 回退加载旧版本。
-- **发布验证与执行流**：
-  - 验证流程：发布前必须通过 `npm test`、`npm run typecheck` 与打包烟雾测试 `npm run test:pack`。
-  - 变更提炼与解读：智能体对比上一版本与当前分支的代码改动。重大版本须撰写包含背景、核心能力与迁移说明的解读。微小改动简要说明变动目的。通过 `--overview` 或 `--overview-file` 参数传给发版脚本。脚本自动将解读与 Git 提交明细装配为发布说明。
-  - 规范发版提交：更新各包版本后创建提交。提交标题统一为 `chore(release): release <version>`。正文附带包含解读与提交明细的发版说明。
-  - 远程发布执行：推送代码至发布分支后创建 GitHub Release。GitHub Actions 监听事件并解析版本类型。系统按依赖拓扑顺序自动化发布。
-- **未发布变更先行登记**：接口新增、删除等需提前向使用方透出的未发布变更，在 [变更登记说明](/release-notes.md) 中登记。正式发版后移除对应条目。
+- **发布触发**。GitHub Release 的发布事件触发 npm 发布。本地发版脚本同步版本号、创建发布提交、推送分支并创建 GitHub Release。标签指向发布提交。
+- **分发渠道**。正式版本使用 `latest`。预发布版本使用 `beta`、`alpha` 等独立标签。
+- **版本命名**。正式版本使用语义化版本号，例如 `2.8.0`。预发布版本附加标记，例如 `2.8.1-beta.0`。
+- **多包版本对齐**。发版时统一更新各包、示例和模板的版本引用，避免分发时加载旧版本。
+
+## 变更日志
+
+- 仓库根目录的 `CHANGELOG.md` 保存最近五个版本，按发布时间倒序。每个版本使用 `## vX.Y.Z (YYYY-MM-DD)` 标题。更早的说明可在 [GitHub Releases](https://github.com/team4u/actiondock/releases) 查阅。
+- 发版前审阅用户可见的变化与迁移步骤。可以将审阅稿预先写入目标版本小节，也可以用 `--overview-file <路径>` 提交 Markdown 正文。目标小节已存在时，直接复用该小节。通过参数传入正文时，脚本生成版本标题和日期。
+- 发版脚本使用目标版本小节的正文创建发布提交和 GitHub Release。构建把 `CHANGELOG.md` 复制进 `@actiondock/cli`。已安装的 CLI 可用 `ad changelog` 离线查看。
+
+## 发布验证
+
+- 用 `npm run release -- <版本> --overview-file <路径> --dry-run` 预览本次发布正文。使用已登记的小节时可以省略 `--overview-file`。
+- 正式发布前通过 `npm run typecheck`、`npm test` 与 `npm run test:pack`。打包烟测安装本地 npm 压缩包，检查 `ad changelog` 的默认版本与 `ad --version` 一致。
+- 发布提交标题写作 `chore(release): release <version>`。GitHub Actions 按包依赖顺序执行 npm 发布。
+- 需要提前告知使用方的未发布接口变化，登记在 [变更登记说明](/release-notes.md)。随版本发布后移除相应登记。
