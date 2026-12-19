@@ -178,7 +178,7 @@ ActionDock 所有失败均输出确定性的结构化错误信封：
   - 边界：不为单个技能启停共享实例，禁止为清理本次任务而停止 `local-shared`。共享路径不安装依赖，技能升级不触发全局 npm 安装。详见 [shared-execution.md](shared-execution.md)。
 - 配置项缺失自愈：
   - 适用现象：执行 Action 报告未注入必填配置。
-  - 自愈流程：执行 `ad config schema [pkg]` 查看所需配置项与模板定义。组装完整配置值再写入。敏感字段可引用已有环境变量：`printf '%s' "$MYSQL_PASSWORD" | ad config set MYSQL_191 -P db.tools --stdin-field password -- host=localhost port:=3306 username=root`。受控完整文件可用 `ad config set MYSQL_191 --stdin < connection.json`。不要把真实密码直接写入命令文本。
+  - 自愈流程：执行 `ad config schema [pkg]` 查看所需配置项与模板定义。组装完整配置值再写入。本地对象可用 `ad config set <key> --browser` 分字段录入。敏感字段可引用已有环境变量：`printf '%s' "$MYSQL_PASSWORD" | ad config set MYSQL_191 -P db.tools --stdin-field password -- host=localhost port:=3306 username=root`。受控完整文件可用 `ad config set MYSQL_191 --stdin < connection.json`。不要把真实密码直接写入命令文本。
 - 配置写入校验失败自愈 (CONFIG_VALUE_INVALID)：
   - 适用现象：执行 `ad config set` 报告 `CONFIG_VALUE_INVALID`。
   - 自愈流程：执行 `ad config schema [pkg]` 查验模式约束与受限字段。修正完整输入，按整键全量替换重新写入。扁平赋值与字段绑定不会合并旧对象。缺少密码等必填字段也会失败并保留旧值。系统不支持掩码回写或部分更新。

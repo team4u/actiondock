@@ -1,7 +1,7 @@
-import { ActionDockError, CAPABILITY_UNAVAILABLE, CONFIG_VALUE_INVALID, type ActionDockService, type ConfigPort } from "@actiondock/core";
+import { ActionDockError, CAPABILITY_UNAVAILABLE, CONFIG_VALUE_INVALID, type ConfigPort } from "@actiondock/core";
 import {
-  assertConcreteConfigKey, isConfigTemplate, isSecretConfigKey, parseJsonWithoutDuplicates, parseValueLiteral,
-  readStdinBounded, resolveConfigDeclaration, type ConfigItemDefinition, type ConfigValueType,
+  assertConcreteConfigKey, isConfigTemplate, parseJsonWithoutDuplicates, parseValueLiteral,
+  readStdinBounded, type ConfigValueType,
 } from "@actiondock/core/project";
 import type { JsonValue } from "@actiondock/sdk";
 import type { Command } from "commander";
@@ -11,11 +11,10 @@ import { writeStdout } from "../../renderer";
 import { promptBrowserConfig } from "../../services/browser-secret-input";
 import type { CliContext } from "../../types";
 import { applyTargetOptions, getEffectiveOptions, withService } from "../../utils";
+import { describeBrowserConfigField, getConfigDeclarations, getConfigFieldType } from "./declared-fields";
 import { resolveLocalConfigScope } from "./local-scope";
 
-type Declaration = { packageId: string; item: ConfigItemDefinition };
 type ConfigValues = Record<string, JsonValue>;
-type PackageInfo = Awaited<ReturnType<ActionDockService["discovery"]["listPackages"]>>[number];
 type Field = Parameters<typeof promptBrowserConfig>[0]["fields"][number];
 
 function assertSetupKeys(keys: readonly string[]): void {
@@ -23,43 +22,22 @@ function assertSetupKeys(keys: readonly string[]): void {
   for (const key of keys) assertConcreteConfigKey(key);
 }
 
-function getDeclarations(packages: readonly PackageInfo[], key: string): Declaration[] {
-  const declarations = packages.flatMap((pkg) => {
-    const item = resolveConfigDeclaration(pkg.config, key)?.item;
-    return item ? [{ packageId: pkg.id, item }] : [];
-  });
+function getDeclarations(packages: Parameters<typeof getConfigDeclarations>[0], key: string) {
+  const declarations = getConfigDeclarations(packages, key);
   if (declarations.length === 0) throw new ArgumentError(`Configuration '${key}' is not declared in the selected scope.`);
   return declarations;
 }
 
-function getFieldType(key: string, declarations: readonly Declaration[]): ConfigValueType {
-  const types = new Set(declarations.flatMap(({ item }) => [item.type, item.schema?.type])
-    .filter((type) => type !== undefined).map((type) => type === "integer" ? "number" : type));
-  if (types.size > 1) throw new ArgumentError(`Configuration '${key}' has conflicting declared types in the selected scope.`);
-  return types.values().next().value ?? "string";
-}
-
 async function getSetupField(
-  config: ConfigPort, packageId: string, key: string, declarations: readonly Declaration[],
+  config: ConfigPort, packageId: string, key: string, declarations: ReturnType<typeof getConfigDeclarations>,
 ): Promise<Field> {
   const view = await config.get(packageId, key);
   const requiredBy = declarations.filter(({ item }) => item.required);
   const missing = packageId === "global" && view.source === null
     ? (await Promise.all(requiredBy.map((entry) => config.get(entry.packageId, key)))).some(({ source }) => source === null)
     : requiredBy.length > 0 && view.source === null;
-  const secret = view.secret || declarations.some(({ item }) => isSecretConfigKey(key, item));
-  const type = getFieldType(key, declarations);
-  return {
-    key,
-    type,
-    ...(type === "string" && secret && { multiline: true }),
-    description: declarations.find(({ item }) => item.description)?.item.description,
-    secret,
-    required: missing,
-    configured: view.configured,
-    source: view.source,
-    ...(!secret && view.value !== undefined && { value: view.value }),
-  };
+  const items = declarations.map(({ item }) => item);
+  return describeBrowserConfigField(view, key, getConfigFieldType(key, items), items, missing);
 }
 
 function assertSetupType(key: string, value: JsonValue, type: ConfigValueType): void {
@@ -139,7 +117,7 @@ export function registerConfigSetupCommand(
         if (options.stdin) {
           const values = await readSetupStdin(context);
           for (const [key, value] of Object.entries(values)) {
-            assertSetupType(key, value, getFieldType(key, getDeclarations(packages, key)));
+            assertSetupType(key, value, getConfigFieldType(key, getDeclarations(packages, key).map(({ item }) => item)));
           }
           context?.control?.signal?.throwIfAborted();
           await save(values);

@@ -1,5 +1,5 @@
 import { loadProjectConfig } from "@actiondock/core";
-import { assertConcreteConfigKey, resolveConfigDeclaration } from "@actiondock/core/project";
+import { assertConcreteConfigKey } from "@actiondock/core/project";
 import { resolvePackageRoot } from "@actiondock/core/registry";
 import type { Command } from "commander";
 import { ArgumentError, ExecutionError, packageNotFoundError } from "../../errors";
@@ -13,8 +13,9 @@ import {
 } from "../../utils";
 import { addStoredValueOptions, splitStoredValueArgs } from "../../utils/value-input";
 import { hasStoredValueInput, resolveStoredValue } from "../../services/value-input";
-import { promptBrowserSecret } from "../../services/browser-secret-input";
+import { promptBrowserConfig, promptBrowserSecret } from "../../services/browser-secret-input";
 import { resolveConfigValueInput } from "../../prompt";
+import { describeBrowserConfigField, getConfigDeclarations, getConfigFieldType } from "./declared-fields";
 import { resolveLocalConfigScope } from "./local-scope";
 import { resolveRemoteConfigScope } from "./remote-helper";
 
@@ -22,7 +23,8 @@ import { resolveRemoteConfigScope } from "./remote-helper";
 export function registerConfigSetCommand(
   configCmd: Command,
   context?: CliContext,
-  promptBrowser: typeof promptBrowserSecret = promptBrowserSecret
+  promptBrowser: typeof promptBrowserSecret = promptBrowserSecret,
+  promptConfig: typeof promptBrowserConfig = promptBrowserConfig,
 ): void {
   addStoredValueOptions(applyTargetOptions(
     configCmd.command("set <key> [values...]")
@@ -31,8 +33,8 @@ export function registerConfigSetCommand(
       .option("-g, --global", "Set in global configuration")
   ))
     .option("--data-dir <path>", "Custom database storage directory")
-    .option("--browser", "Enter secret configuration interactively via a local browser page")
-    .addHelpText("after", "\nExamples:\n  ad config set KEY '{\"value\":1}'\n  ad config set KEY -- host=localhost port:=3306\n  ad config set KEY --stdin-field password -- host=localhost < password.txt\n  ad config set GITHUB_TOKEN -P my-pkg --browser\n  ad config set GITHUB_TOKEN --global --browser\n\nEach command replaces the complete value; existing fields are not merged.")
+    .option("--browser", "Enter a declared object or secret string via a local browser page")
+    .addHelpText("after", "\nExamples:\n  ad config set KEY '{\"value\":1}'\n  ad config set KEY -- host=localhost port:=3306\n  ad config set KEY --stdin-field password -- host=localhost < password.txt\n  ad config set DB_CONNECTION -P my-pkg --browser\n  ad config set GITHUB_TOKEN -P my-pkg --browser\n  ad config set GITHUB_TOKEN --global --browser\n\nEach command replaces the complete value; existing fields are not merged.")
     .action(async (key: string, values: string[], rawOptions: any, cmd: Command) => {
       const options = getEffectiveOptions(rawOptions, cmd);
       assertConcreteConfigKey(key);
@@ -64,47 +66,29 @@ export function registerConfigSetCommand(
             throw new ExecutionError("Configuration management service is unavailable.");
           }
 
-          const packages = await service.discovery.listPackages();
-          const matchingItems = packages
-            .filter((pkg) => isGlobal || pkg.id === scopeId)
-            .flatMap((pkg) => {
-              const item = resolveConfigDeclaration(pkg.config, key)?.item;
-              return item ? [item] : [];
+          const packages = (await service.discovery.listPackages()).filter((pkg) => isGlobal || pkg.id === scopeId);
+          const items = getConfigDeclarations(packages, key).map(({ item }) => item);
+          const type = getConfigFieldType(key, items);
+          const browserOptions = { targetLabel, signal: context?.control?.signal, context };
+          if (type === "object") {
+            const view = await configApi.get(scopeId, key);
+            await promptConfig({
+              ...browserOptions,
+              fields: [describeBrowserConfigField(view, key, type, items, true)],
+              onSubmit: async (entries) => configApi.set(scopeId, key, entries[key]),
             });
-
-          const hasTopLevelSecret = matchingItems.some((item) => item.secret === true);
-          if (!hasTopLevelSecret) {
-            const scopeMsg = isGlobal ? "any loaded package" : `package '${scopeId}'`;
-            throw new ArgumentError(
-              `Configuration '${key}' is not declared as a secret in ${scopeMsg}. '--browser' only supports declared top-level secret configurations.`
-            );
+          } else {
+            if (type !== "string" || !items.some((item) => item.secret === true)) {
+              throw new ArgumentError(
+                `Configuration '${key}' must be declared as an object or a top-level secret string for '--browser'.`
+              );
+            }
+            await promptBrowser({
+              ...browserOptions,
+              key,
+              onSubmit: async (value) => configApi.set(scopeId, key, value),
+            });
           }
-
-          const hasNonString = matchingItems.some((item) => {
-            const declType = item.type;
-            const schemaType = item.schema?.type;
-            return (
-              (declType !== undefined && declType !== "string") ||
-              (schemaType !== undefined && schemaType !== "string")
-            );
-          });
-
-          if (hasNonString) {
-            const scopeMsg = isGlobal ? "loaded package(s)" : `package '${scopeId}'`;
-            throw new ArgumentError(
-              `Configuration '${key}' is declared as a non-string type in ${scopeMsg}. '--browser' only supports string configurations.`
-            );
-          }
-
-          await promptBrowser({
-            targetLabel,
-            key,
-            signal: context?.control?.signal,
-            context,
-            onSubmit: async (secretValue: string) => {
-              await configApi.set(scopeId, key, secretValue);
-            },
-          });
 
           writeStdout(`[OK] Configuration '${key}' updated for ${scopeDesc}`, context);
         }, { localRoot: root, resolvedTarget });

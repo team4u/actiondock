@@ -2,13 +2,13 @@ import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import crypto from "node:crypto";
 import { CAPABILITY_UNAVAILABLE, CONFIG_VALUE_INVALID } from "@actiondock/core";
-import { validateActionInputValue } from "@actiondock/core/project";
+import { validateActionInputValue, type ConfigValueSchema } from "@actiondock/core/project";
 import type { JsonValue } from "@actiondock/sdk";
 import { ArgumentError, ExecutionError, SigintError } from "../errors";
 import { writeStderr } from "../renderer";
 import type { CliContext } from "../types";
 import { launchSystemBrowser } from "./open-browser";
-import { readWebAsset, WEB_SECURITY_HEADERS } from "./web-assets";
+import { readWebAsset, renderWebPage, WEB_SECURITY_HEADERS } from "./web-assets";
 
 interface BrowserInputOptions {
   targetLabel: string;
@@ -35,6 +35,8 @@ export interface BrowserConfigField {
   /** 已从安全视图确认可显示的非敏感值。 */
   value?: JsonValue;
   multiline?: boolean;
+  /** 安全配置声明，仅用于生成对象表单。 */
+  schema?: ConfigValueSchema;
 }
 
 export interface PromptBrowserConfigOptions extends BrowserInputOptions {
@@ -467,8 +469,9 @@ async function handleSecretInputRequest(
   }
 
   if (req.method === "GET" && (urlPath === "/" || urlPath === "")) {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...securityHeaders });
-    res.end(session.page);
+    const { content, headers } = renderWebPage(session.page);
+    res.writeHead(200, headers);
+    res.end(content);
     return;
   }
 
@@ -609,10 +612,10 @@ export function promptBrowserSecret(options: PromptBrowserSecretOptions): Promis
 export async function promptBrowserConfig(options: PromptBrowserConfigOptions): Promise<void> {
   const fields = new Map<string, BrowserConfigField>();
   if (!options.fields.length) throw new ArgumentError("Browser configuration requires at least one field.");
-  for (const { key, description, type, secret, required, configured, source, value, multiline } of options.fields) {
+  for (const { key, description, type, secret, required, configured, source, value, multiline, schema } of options.fields) {
     if (!key || fields.has(key)) throw new ArgumentError("Browser configuration field keys must be nonempty and unique.");
     fields.set(key, {
-      key, description, type, secret, required, configured, source, multiline,
+      key, description, type, secret, required, configured, source, multiline, schema,
       ...(!secret && value !== undefined && matchesConfigType(type, value) && validateActionInputValue(value).valid && { value }),
     });
   }

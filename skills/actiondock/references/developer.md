@@ -116,7 +116,7 @@ Action 包的元数据与契约在 `actiondock.json` 中声明。规范版本号
   - 管理视图不会修改执行原值，也不提供明文读取能力。全局管理脱敏合并各包保护范围。全局写入须通过所有匹配模式。开发者避免将凭据放进清单默认值或枚举约束。对外声明会清理这些敏感内容。
   - `ad config set` 先组装完整值，再按模式校验并整键替换。它不做部分更新或对象合并。缺少密码等必填字段时抛出 `CONFIG_VALUE_INVALID` 并保留旧值。字段绑定不意味着保留其他旧字段。输入规则见 [cli.md](cli.md#运行时配置与状态持久化-ad-config-ad-state)。
   - 上述声明同时驱动静态加密。声明判定敏感的配置键持久化时整键加密（AES-256-GCM）。操作无需迁移命令。升级后首次打开旧版明文库时，系统自动加密存量明文并升级结构（v3）。密钥优先取 `ACTIONDOCK_ENCRYPTION_KEY` 环境变量。若未提供，使用 `~/.actiondock/keys/config.key`（或 `<dataDir>/keys/config.key`）。旧版本程序拒绝打开 v3 库。状态保存不加密。开发者不要把配置原值转存到状态并假定其受保护。
-  - 包用户可用 `ad config setup -P <package> --missing --browser` 在同一页面录入多个配置键。表单由现有声明生成，对象和数组使用 JSON 编辑。`ConfigPort.setMany` 为本地可选能力，在同一作用域完成全批校验与原子持久化。不提供批量能力的存储返回 `CAPABILITY_UNAVAILABLE`。
+  - 包用户可用 `ad config setup -P <package> --missing --browser` 在同一页面录入多个配置键。表单由现有声明生成。具有明确字段的对象支持分字段录入，其他对象及数组使用 JSON 编辑。`ad config set <key> --browser` 可使用同一编辑器录入单个对象。`ConfigPort.setMany` 为本地可选能力，在同一作用域完成全批校验与原子持久化。不提供批量能力的存储返回 `CAPABILITY_UNAVAILABLE`。
   - 底层保存集成：配置管理端口统一解析清单并传递敏感声明。调用 `RuntimeStorage.setConfig(key, value, { declarations })` 时传入有效声明。未传声明的新键按普通配置保存。已加密键保留加密与保护。`SqliteRuntimeStorage` 支持可选 `configDeclarations` 供迁移使用。`createNodePlatform({ configKeyProvider })` 可注入密钥提供器。测试时注入固定 32 字节测试密钥，数据库与密钥文件均放临时目录。
 
 - 清单字段说明：

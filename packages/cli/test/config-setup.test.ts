@@ -148,5 +148,11 @@ describe("ad config setup", () => {
       await onSubmit({ DB_SSL: true });
     });
     assert.equal(stored().DB_SSL, "true");
+    await execute(["SERVICE_ONE", "--browser"], undefined, async ({ fields, onSubmit }) => {
+      assert.equal(fields[0]?.schema?.properties?.pin.secret, true);
+      assert.equal(fields[0]?.value, undefined);
+      await onSubmit({ SERVICE_ONE: { pin: "1234" } });
+    });
+    assert.match(String(stored().SERVICE_ONE), /^adenc:v1:/);
   });
 });

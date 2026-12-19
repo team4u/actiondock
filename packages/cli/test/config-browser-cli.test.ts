@@ -10,7 +10,7 @@ import { createConfigKeyProvider, initProject } from "@actiondock/core";
 import { resolveDatabasePath, SqliteRuntimeStorage } from "@actiondock/core/package";
 import { linkPackage } from "@actiondock/core/registry";
 import { registerConfigSetCommand } from "../src/commands/config/set";
-import { promptBrowserSecret, type PromptBrowserSecretOptions } from "../src/services/browser-secret-input";
+import { promptBrowserConfig, promptBrowserSecret, type PromptBrowserSecretOptions } from "../src/services/browser-secret-input";
 import { runCliAsync } from "./helpers/run-cli";
 import type { CliContext } from "../src/types";
 
@@ -179,8 +179,13 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
           schema: {
             type: "object",
             properties: {
-              password: { type: "string", secret: true },
+              host: { type: "string" },
+              auth: {
+                type: "object", required: ["password"],
+                properties: { password: { type: "string", secret: true, minLength: 8 } },
+              },
             },
+            required: ["host", "auth"],
           },
           description: "Only nested property is secret",
         },
@@ -332,51 +337,13 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
     db2.close();
   });
 
-  it("声明资格：--global 下无匹配声明、无顶层 secret、非字符串均在启动页面前拒绝", async () => {
-    // 1. 无匹配声明
-    const resNoDecl = await runCliAsync(
-      ["config", "set", "COMPLETELY_UNKNOWN_KEY", "--global", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(resNoDecl.exitCode, 2);
-    assert.ok(resNoDecl.stderr.toString().includes("not declared as a secret in any loaded package"));
-
-    // 2. 存在声明但不是 secret
-    const resPublic = await runCliAsync(
-      ["config", "set", "PUBLIC_CONFIG", "--global", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(resPublic.exitCode, 2);
-    assert.ok(resPublic.stderr.toString().includes("not declared as a secret in any loaded package"));
-
-    // 3. 仅嵌套字段 secret（顶层不是 secret）
-    const resNested = await runCliAsync(
-      ["config", "set", "NESTED_ONLY_SECRET", "--global", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(resNested.exitCode, 2);
-    assert.ok(resNested.stderr.toString().includes("not declared as a secret in any loaded package"));
-
-    // 4. 顶层 secret 但类型为 number
-    const resNumber = await runCliAsync(
-      ["config", "set", "NUMBER_SECRET", "--global", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(resNumber.exitCode, 2);
-    assert.ok(resNumber.stderr.toString().includes("declared as a non-string type in loaded package(s)"));
-
-    // 5. 顶层 secret 但 schema.type 为 object
-    const resObject = await runCliAsync(
-      ["config", "set", "OBJECT_SCHEMA_SECRET", "--global", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(resObject.exitCode, 2);
-    assert.ok(resObject.stderr.toString().includes("declared as a non-string type in loaded package(s)"));
+  it("全局拒绝未知键、普通字符串和数字配置", async () => {
+    for (const key of ["COMPLETELY_UNKNOWN_KEY", "PUBLIC_CONFIG", "NUMBER_SECRET"]) {
+      const result = await runCliAsync(["config", "set", key, "--global", "--browser"], tempDir,
+        { ACTIONDOCK_HOME: tempHome });
+      assert.equal(result.exitCode, 2);
+      assert.match(result.stderr.toString(), /declared as an object or a top-level secret string/);
+    }
   });
 
   it("声明资格：--global 下多个包同键声明类型冲突时拒绝，顶层 secret 标记可合并 (union)", async () => {
@@ -428,7 +395,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
         { ACTIONDOCK_HOME: tempHome }
       );
       assert.strictEqual(resConflict.exitCode, 2);
-      assert.ok(resConflict.stderr.toString().includes("declared as a non-string type in loaded package(s)"));
+      assert.ok(resConflict.stderr.toString().includes("conflicting declared types in the selected scope"));
 
       // 包级录入只参考目标包，不受其他已加载包同名声明的类型冲突影响。
       const packageRunner = createInjectableConfigRunner(tempHome, "package-only-token");
@@ -633,7 +600,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
         { ACTIONDOCK_HOME: tempHome }
       );
       assert.strictEqual(resUnknown.exitCode, 2);
-      assert.ok(resUnknown.stderr.toString().includes("not declared as a secret in any loaded package"));
+      assert.ok(resUnknown.stderr.toString().includes("declared as an object or a top-level secret string"));
       assert.ok(!resUnknown.stderr.toString().includes("Not in an ActionDock project"));
 
       // 3. 不带 --global 时在无项目目录执行：明确报 Not in project
@@ -682,7 +649,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
       { ACTIONDOCK_HOME: tempHome }
     );
     assert.strictEqual(res.exitCode, 2);
-    assert.ok(res.stderr.toString().includes("not declared as a secret"));
+    assert.ok(res.stderr.toString().includes("declared as an object or a top-level secret string"));
   });
 
   it("声明校验：已声明但 secret: false 配置被拒绝，退出码 2", async () => {
@@ -692,37 +659,89 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
       { ACTIONDOCK_HOME: tempHome }
     );
     assert.strictEqual(res.exitCode, 2);
-    assert.ok(res.stderr.toString().includes("not declared as a secret"));
+    assert.ok(res.stderr.toString().includes("declared as an object or a top-level secret string"));
   });
 
-  it("声明校验：仅嵌套字段 secret 的对象配置被拒绝，退出码 2", async () => {
-    const res = await runCliAsync(
-      ["config", "set", "NESTED_ONLY_SECRET", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(res.exitCode, 2);
-    assert.ok(res.stderr.toString().includes("not declared as a secret"));
+  it("声明校验：敏感数字被拒绝，退出码 2", async () => {
+    const res = await runCliAsync(["config", "set", "NUMBER_SECRET", "--browser"], tempDir,
+      { ACTIONDOCK_HOME: tempHome });
+    assert.equal(res.exitCode, 2);
+    assert.match(res.stderr.toString(), /declared as an object or a top-level secret string/);
   });
 
-  it("声明校验：非字符串类型声明 (type: number) 被拒绝，退出码 2", async () => {
-    const res = await runCliAsync(
-      ["config", "set", "NUMBER_SECRET", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(res.exitCode, 2);
-    assert.ok(res.stderr.toString().includes("declared as a non-string type"));
-  });
-
-  it("声明校验：非字符串模式声明 (schema.type: object) 被拒绝，退出码 2", async () => {
-    const res = await runCliAsync(
-      ["config", "set", "OBJECT_SCHEMA_SECRET", "--browser"],
-      tempDir,
-      { ACTIONDOCK_HOME: tempHome }
-    );
-    assert.strictEqual(res.exitCode, 2);
-    assert.ok(res.stderr.toString().includes("declared as a non-string type"));
+  it("对象通过浏览器整键替换，校验失败时保留旧值并允许修正", async (t) => {
+    const packageId = "test.browser.pkg";
+    const cases = [
+      { key: "NESTED_ONLY_SECRET", scope: ["-P", tempDir], storageId: packageId,
+        dbPath: resolveDatabasePath(packageId, { customHome: tempHome }),
+        original: { host: "old.example", auth: { password: "previous-test-value" }, obsolete: true },
+        replacement: { host: "new.example", auth: { password: "replacement-test-value" } },
+        invalid: { host: "new.example", auth: { password: "short" } } },
+      { key: "OBJECT_SCHEMA_SECRET", scope: ["--global"], storageId: "__global__",
+        dbPath: join(tempHome, ".actiondock", "global.db"), original: { old: "previous-global-value" },
+        replacement: { new: "replacement-global-value" }, invalid: [] },
+    ];
+    for (const { key, scope, storageId, dbPath, original, replacement, invalid } of cases) {
+      const input = await runCliAsync(["config", "set", key, JSON.stringify(original), ...scope], tempDir,
+        { ACTIONDOCK_HOME: tempHome });
+      assert.equal(input.exitCode, 0, input.stderr.toString());
+      function readRaw() {
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          return db.prepare("SELECT value_json FROM config WHERE package_id = ? AND key = ?")
+            .get(storageId, key)?.value_json;
+        } finally { db.close(); }
+      }
+      const before = readRaw();
+      assert.match(String(before), /^adenc:v1:/);
+      const controller = new AbortController();
+      t.after(() => controller.abort());
+      const { promise: ready, resolve: open } = Promise.withResolvers<string>();
+      const program = new Command().exitOverride();
+      registerConfigSetCommand(program.command("config"), {
+        customHome: tempHome, stdout: () => {}, stderr: () => {}, control: { signal: controller.signal },
+      }, async () => assert.fail("对象不应打开字符串录入页"), (opts) => promptBrowserConfig({
+        ...opts, openBrowser: (url) => { open(url); return true; }, timeoutMs: 5000,
+      }));
+      const previous = process.cwd();
+      process.chdir(tempDir);
+      const command = program.parseAsync(["config", "set", key, ...scope, "--browser"], { from: "user" });
+      try {
+        const url = new URL(await Promise.race([ready, command.then(() => assert.fail("没有打开浏览器录入页"))]));
+        const { host, origin, port } = url;
+        const ticket = new URLSearchParams(url.hash.slice(1)).get("ticket");
+        const response = await makeRawHttpRequest(Number(port), "/context", { Host: host, Authorization: `Bearer ${ticket}` });
+        assert.equal(response.status, 200);
+        assert.doesNotMatch(response.text, /previous-test-value|previous-global-value/);
+        const { fields: [field] } = JSON.parse(response.text);
+        assert.equal(field.key, key);
+        assert.equal(field.type, "object");
+        assert.equal(field.secret, true);
+        assert.equal(field.configured, true);
+        assert.equal(field.value, undefined);
+        if (storageId === packageId) assert.equal(field.schema.properties.auth.properties.password.secret, true);
+        else assert.equal(field.schema, undefined);
+        const submit = (value: unknown) => makeRawHttpRequest(Number(port), "/submit", {
+          Host: host, Origin: origin, "Content-Type": "application/json",
+        }, JSON.stringify({ ticket, entries: [[key, value]] }));
+        const rejected = await submit(invalid);
+        assert.equal(rejected.status, 400);
+        assert.equal(JSON.parse(rejected.text).error.details.key, key);
+        assert.doesNotMatch(rejected.text, /short/);
+        assert.equal(readRaw(), before);
+        assert.equal((await submit(replacement)).status, 200);
+        await command;
+        assert.notEqual(readRaw(), before);
+        assert.match(String(readRaw()), /^adenc:v1:/);
+        const storage = new SqliteRuntimeStorage({ dbPath, packageId: storageId,
+          configKeyProvider: createConfigKeyProvider({ customHome: tempHome }) });
+        try { assert.deepEqual(storage.getConfig(key), replacement); } finally { await storage.close(); }
+      } finally {
+        controller.abort();
+        await command.catch(() => undefined);
+        process.chdir(previous);
+      }
+    }
   });
 
   it("端到端成功：GITHUB_TOKEN 成功通过浏览器录入并完整保留原始字符串", async () => {

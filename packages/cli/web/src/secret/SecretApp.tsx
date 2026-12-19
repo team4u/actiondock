@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { JsonValue } from '@actiondock/sdk';
 import type { BrowserConfigField } from '../../../src/services/browser-secret-input';
 import { takeFragmentTicket } from '../ticket';
@@ -6,10 +6,13 @@ import { Button, Callout, LoadingState } from '../ui';
 import { Entry, Facts } from '../ui/shared';
 import { isImeComposingEvent } from '../vendor/helmx/ui/primitives/primitive-helpers';
 import { ConfigField } from './ConfigField';
+import { buildObjectForm, compileObjectDraft, sameObjectDraft, type ObjectDraft } from './object-values';
 import { formatInitial, parseDraft } from './values';
 
 type Phase = 'loading' | 'ready' | 'saving' | 'cancelling' | 'saved' | 'cancelled' | 'failed' | 'unknown';
 type BrowserContext = { targetLabel: string; fields: readonly BrowserConfigField[]; legacy: boolean };
+type Draft = string | ObjectDraft;
+type FieldError = { message?: string; properties?: ReadonlyMap<string, string> };
 type SubmitValues = { value: string } | { entries: [string, JsonValue][] };
 let initialTicket = takeFragmentTicket();
 
@@ -31,8 +34,10 @@ export function SecretApp() {
   const ticket = useRef(initialTicket);
   const locked = useRef(false);
   const [context, setContext] = useState<BrowserContext>();
-  const [drafts, setDrafts] = useState(new Map<string, string>());
-  const [errors, setErrors] = useState(new Map<string, string>());
+  const [drafts, setDrafts] = useState(new Map<string, Draft>());
+  const [errors, setErrors] = useState(new Map<string, FieldError>());
+  const [rawFields, setRawFields] = useState(new Set<string>());
+  const forms = useMemo(() => new Map(context?.fields.map((field) => [field.key, buildObjectForm(field)])), [context]);
   const [focus, setFocus] = useState<{ index: number }>();
   const [phase, setPhase] = useState<Phase>(ticket.current ? 'loading' : 'failed');
   const [message, setMessage] = useState(ticket.current ? '' : '缺少临时凭据。请在终端重新启动浏览器录入。');
@@ -41,10 +46,12 @@ export function SecretApp() {
   const rows = fields.map((field) => {
     const initial = formatInitial(field);
     const draft = drafts.get(field.key);
-    const changed = draft !== undefined && (field.secret || field.value === undefined || draft !== initial);
-    return { field, initial, draft, changed };
+    const objectForm = forms.get(field.key);
+    const changed = draft !== undefined && (field.required || field.secret || field.value === undefined ||
+      (typeof draft === 'string' ? draft !== initial : !sameObjectDraft(draft, objectForm?.initial)));
+    return { field, initial, draft, changed, objectForm };
   });
-  const updateCount = rows.filter(({ changed }) => changed).length;
+  const updateCount = rows.filter(({ field, changed }) => field.required || changed).length;
 
   function finish(next: Phase, detail: string) {
     setDrafts(new Map());
@@ -78,12 +85,13 @@ export function SecretApp() {
   useEffect(() => {
     if (!focus || phase !== 'ready') return;
     const input = document.getElementById(fieldId(focus.index));
-    const control = input?.querySelector<HTMLElement>('button[aria-selected="true"], button[role="tab"]') ?? input;
+    const invalid = input?.querySelector<HTMLElement>('[data-config-error], [aria-invalid="true"]') ?? input;
+    const control = invalid?.querySelector<HTMLElement>('button[aria-selected="true"], button[role="tab"]') ?? invalid;
     control?.focus();
     control?.scrollIntoView({ block: 'nearest' });
   }, [focus, phase]);
 
-  function change(key: string, draft: string | undefined) {
+  function change(key: string, draft: Draft | undefined) {
     setDrafts((previous) => {
       const next = new Map(previous);
       if (draft === undefined) next.delete(key);
@@ -100,7 +108,17 @@ export function SecretApp() {
     setMessage('');
   }
 
-  function showErrors(next: Map<string, string>) {
+  function toggleRaw(key: string) {
+    change(key, undefined);
+    setRawFields((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function showErrors(next: Map<string, FieldError>) {
     setErrors(next);
     const index = fields.findIndex(({ key }) => next.has(key));
     if (index >= 0) setFocus({ index });
@@ -109,20 +127,33 @@ export function SecretApp() {
   function submit() {
     if (phase !== 'ready' || locked.current || !context) return;
     const entries: [string, JsonValue][] = [];
-    const failures = new Map<string, string>();
-    for (const { field, draft, changed } of rows) {
-      if (draft === undefined) {
-        if (field.required) failures.set(field.key, '请填写此配置项。');
-      } else if (changed) {
+    const failures = new Map<string, FieldError>();
+    for (const { field, draft, changed, objectForm } of rows) {
+      if (!changed && !field.required) continue;
+      if (objectForm && !rawFields.has(field.key)) {
+        const value = typeof draft === 'string' ? undefined : draft ?? objectForm.initial;
+        if (value === undefined) {
+          const { errors } = compileObjectDraft(objectForm.properties, new Map());
+          failures.set(field.key, errors.size ? { properties: errors } : { message: '请添加并填写对象。' });
+          continue;
+        }
+        const compiled = compileObjectDraft(objectForm.properties, value);
+        if (compiled.errors.size) failures.set(field.key, { properties: compiled.errors });
+        else entries.push([field.key, compiled.value]);
+      } else if (typeof draft === 'string') {
         try { entries.push([field.key, parseDraft(field.type, draft)]); }
-        catch { failures.set(field.key, '输入格式与此配置项的类型不符。'); }
-      }
+        catch { failures.set(field.key, { message: '输入格式与此配置项的类型不符。' }); }
+      } else if (field.value !== undefined) entries.push([field.key, field.value]);
+      else failures.set(field.key, { message: '请填写此配置项。' });
     }
     if (failures.size > 0) {
       showErrors(failures);
       return;
     }
-    void send(context.legacy ? { value: drafts.get(fields[0].key)! } : { entries });
+    if (context.legacy) {
+      const value = entries[0]?.[1];
+      if (typeof value === 'string') void send({ value });
+    } else void send({ entries });
   }
 
   async function send(values?: SubmitValues) {
@@ -148,7 +179,7 @@ export function SecretApp() {
         const key = data?.error?.details?.key;
         if (response.status === 413) setMessage('配置值体积超出上限（请求最大 64 KiB）。请缩减内容后重新提交。');
         else if (typeof key === 'string' && fields.some((field) => field.key === key)) {
-          showErrors(new Map([[key, '配置值不符合要求。请修正后重新提交。']]));
+          showErrors(new Map([[key, { message: '配置值不符合要求。请修正后重新提交。' }]]));
         } else setMessage('配置值不符合要求。请修正后重新提交。');
       } else if (data?.error?.code === 'SERVICE_RESULT_UNKNOWN' || data?.code === 'SERVICE_RESULT_UNKNOWN' ||
         response.status === 409 || response.status >= 500 || response.ok) {
@@ -172,8 +203,10 @@ export function SecretApp() {
         }
       }}>
       <fieldset className="ad-fieldset ad-stack" disabled={phase !== 'ready'}>
-        {rows.map(({ field, initial, draft, changed }, index) => <ConfigField key={field.key} field={field} id={fieldId(index)} draft={draft}
-          initial={initial} changed={changed} disabled={phase !== 'ready'} legacy={context?.legacy === true} error={errors.get(field.key)}
+        {rows.map(({ field, initial, draft, changed, objectForm }, index) => <ConfigField key={field.key} field={field} id={fieldId(index)} draft={draft}
+          initial={initial} changed={changed} disabled={phase !== 'ready'} legacy={context?.legacy === true}
+          error={errors.get(field.key)?.message} propertyErrors={errors.get(field.key)?.properties}
+          objectForm={objectForm} raw={rawFields.has(field.key)} onToggleRaw={() => toggleRaw(field.key)}
           onChange={(value) => change(field.key, value)} />)}
         <div className="ad-row">
           {context?.legacy === false && <span className="ad-muted ad-small">将更新 {updateCount} 项配置</span>}

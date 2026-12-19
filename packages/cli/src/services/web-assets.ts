@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 const webRoot = new URL("../../dist/web/", import.meta.url);
@@ -13,6 +14,15 @@ export const WEB_SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
 };
+
+export function renderWebPage(template: Buffer) {
+  const nonce = randomBytes(16).toString("base64");
+  const csp = WEB_SECURITY_HEADERS["Content-Security-Policy"].replace("style-src 'self'", `style-src 'self' 'nonce-${nonce}'`);
+  return {
+    content: template.toString("utf8").replace("__ACTIONDOCK_STYLE_NONCE__", nonce),
+    headers: { ...WEB_SECURITY_HEADERS, "Content-Security-Policy": csp, "Content-Type": "text/html; charset=utf-8" },
+  };
+}
 
 interface ManifestChunk {
   file: string;

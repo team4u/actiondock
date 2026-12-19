@@ -151,6 +151,9 @@ describe("浏览器敏感配置输入底层服务与启动器测试", () => {
       assert.ok(csp.includes("default-src 'none'"));
       assert.ok(csp.includes("script-src 'self'"));
       assert.ok(!csp.includes("unsafe-inline"));
+      const nonce = /style-src 'self' 'nonce-([^']+)'/.exec(csp)?.[1];
+      assert.ok(nonce);
+      assert.ok(res.text.includes(`name="actiondock-style-nonce" content="${nonce}"`));
       assert.ok(String(res.headers["cache-control"]).includes("no-store"));
       assert.strictEqual(res.headers["x-frame-options"], "DENY");
       assert.strictEqual(res.headers["x-content-type-options"], "nosniff");
