@@ -342,7 +342,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
       const result = await runCliAsync(["config", "set", key, "--global", "--browser"], tempDir,
         { ACTIONDOCK_HOME: tempHome });
       assert.equal(result.exitCode, 2);
-      assert.match(result.stderr.toString(), /declared as an object or a top-level secret string/);
+      assert.match(result.stderr.toString(), /declared object, array, formatted field, or top-level secret string/);
     }
   });
 
@@ -600,7 +600,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
         { ACTIONDOCK_HOME: tempHome }
       );
       assert.strictEqual(resUnknown.exitCode, 2);
-      assert.ok(resUnknown.stderr.toString().includes("declared as an object or a top-level secret string"));
+      assert.ok(resUnknown.stderr.toString().includes("declared object, array, formatted field, or top-level secret string"));
       assert.ok(!resUnknown.stderr.toString().includes("Not in an ActionDock project"));
 
       // 3. 不带 --global 时在无项目目录执行：明确报 Not in project
@@ -649,7 +649,7 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
       { ACTIONDOCK_HOME: tempHome }
     );
     assert.strictEqual(res.exitCode, 2);
-    assert.ok(res.stderr.toString().includes("declared as an object or a top-level secret string"));
+    assert.ok(res.stderr.toString().includes("declared object, array, formatted field, or top-level secret string"));
   });
 
   it("声明校验：已声明但 secret: false 配置被拒绝，退出码 2", async () => {
@@ -659,14 +659,14 @@ describe("CLI ad config set --browser 参数、目标、声明与端到端测试
       { ACTIONDOCK_HOME: tempHome }
     );
     assert.strictEqual(res.exitCode, 2);
-    assert.ok(res.stderr.toString().includes("declared as an object or a top-level secret string"));
+    assert.ok(res.stderr.toString().includes("declared object, array, formatted field, or top-level secret string"));
   });
 
   it("声明校验：敏感数字被拒绝，退出码 2", async () => {
     const res = await runCliAsync(["config", "set", "NUMBER_SECRET", "--browser"], tempDir,
       { ACTIONDOCK_HOME: tempHome });
     assert.equal(res.exitCode, 2);
-    assert.match(res.stderr.toString(), /declared as an object or a top-level secret string/);
+    assert.match(res.stderr.toString(), /declared object, array, formatted field, or top-level secret string/);
   });
 
   it("对象通过浏览器整键替换，校验失败时保留旧值并允许修正", async (t) => {

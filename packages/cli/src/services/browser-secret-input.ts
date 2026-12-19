@@ -8,6 +8,8 @@ import { ArgumentError, ExecutionError, SigintError } from "../errors";
 import { writeStderr } from "../renderer";
 import type { CliContext } from "../types";
 import { launchSystemBrowser } from "./open-browser";
+import { getBrowserConfigIssues } from "./config-browser-issues";
+import { hasPathPicker, listConfigPaths } from "./config-browser-paths";
 import { readWebAsset, renderWebPage, WEB_SECURITY_HEADERS } from "./web-assets";
 
 interface BrowserInputOptions {
@@ -41,13 +43,14 @@ export interface BrowserConfigField {
 
 export interface PromptBrowserConfigOptions extends BrowserInputOptions {
   fields: readonly BrowserConfigField[];
+  browseDirectory?: string;
   /** 仅在存在改动时提交本次填写的配置项。 */
   onSubmit: (entries: Record<string, JsonValue>) => Promise<void>;
 }
 
 type BrowserInput =
   | Pick<PromptBrowserSecretOptions, "key" | "onSubmit">
-  | { fields: ReadonlyMap<string, BrowserConfigField>; onSubmit: PromptBrowserConfigOptions["onSubmit"] };
+  | { fields: ReadonlyMap<string, BrowserConfigField>; browseDirectory?: string; onSubmit: PromptBrowserConfigOptions["onSubmit"] };
 
 /**
  * 会话结算响应写出规格。
@@ -314,11 +317,15 @@ function resolveSubmission(input: BrowserInput, body: Record<string, unknown>): 
   } };
 }
 
-function writeValidationFailure(res: http.ServerResponse, input: BrowserInput, message: string, key?: string): void {
+function writeValidationFailure(res: http.ServerResponse, input: BrowserInput, message: string, key?: string, issues?: unknown): void {
   res.writeHead(400, { "Content-Type": "application/json", ...WEB_SECURITY_HEADERS });
   const approvedKey = "fields" in input && key !== undefined && input.fields.has(key) ? key : undefined;
+  const approvedIssues = "fields" in input && approvedKey !== undefined
+    ? getBrowserConfigIssues(input.fields.get(approvedKey)?.schema, issues) : [];
   res.end(JSON.stringify("key" in input ? { error: message } : {
-    error: { code: CONFIG_VALUE_INVALID, message, ...(approvedKey !== undefined && { details: { key: approvedKey } }) },
+    error: { code: CONFIG_VALUE_INVALID, message, ...(approvedKey !== undefined && { details: {
+      key: approvedKey, ...(approvedIssues.length > 0 && { issues: approvedIssues }),
+    } }) },
   }));
 }
 
@@ -357,11 +364,11 @@ async function handleSubmitRequest(
     );
   } catch (err: unknown) {
     // 已知校验失败返回 400
-    const error = err as { code?: string; details?: { key?: unknown } } | null;
+    const error = err as { code?: string; details?: { key?: unknown; issues?: unknown } } | null;
     if (error?.code === CONFIG_VALUE_INVALID) {
       const key = error.details?.key;
       try {
-        writeValidationFailure(res, session.input, "配置值不符合模式要求，请修正后重试。", typeof key === "string" ? key : undefined);
+        writeValidationFailure(res, session.input, "配置值不符合模式要求，请修正后重试。", typeof key === "string" ? key : undefined, error.details?.issues);
       } catch {
         // Ignore response error
       }
@@ -449,7 +456,7 @@ async function handleSecretInputRequest(
 
   const urlPath = req.url?.split("?")[0] || "";
 
-  if (req.method === "GET" && urlPath === "/context") {
+  if (req.method === "GET" && (urlPath === "/context" || urlPath === "/paths")) {
     const authorization = req.headers.authorization;
     if (!authorization?.startsWith("Bearer ") || !matchesTicket(authorization.slice(7)) ||
         (req.headers.origin !== undefined && req.headers.origin !== exactOrigin)) {
@@ -460,6 +467,30 @@ async function handleSecretInputRequest(
     if (session.state !== "WAITING" || Date.now() >= session.deadline) {
       res.writeHead(410, { "Content-Type": "text/plain", ...securityHeaders });
       res.end("Input session is no longer active");
+      return;
+    }
+    if (urlPath === "/paths") {
+      if (!("fields" in input) || !input.browseDirectory) {
+        res.writeHead(404, securityHeaders).end();
+        return;
+      }
+      const query = new URL(req.url ?? "/paths", exactOrigin).searchParams;
+      const path = query.get("path") ?? "";
+      const kind = query.get("mode");
+      if ((kind !== "file" && kind !== "directory") || path.length > 4096 || path.includes("\0")) {
+        res.writeHead(400, securityHeaders).end();
+        return;
+      }
+      const listing = await listConfigPaths(input.browseDirectory, path, kind).catch(() => undefined);
+      if (session.state !== "WAITING" || Date.now() >= session.deadline) {
+        res.writeHead(410, securityHeaders).end();
+        return;
+      }
+      if (!listing) {
+        res.writeHead(400, securityHeaders).end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json", ...securityHeaders }).end(JSON.stringify(listing));
       return;
     }
     res.writeHead(200, { "Content-Type": "application/json", ...securityHeaders });
@@ -619,7 +650,9 @@ export async function promptBrowserConfig(options: PromptBrowserConfigOptions): 
       ...(!secret && value !== undefined && matchesConfigType(type, value) && validateActionInputValue(value).valid && { value }),
     });
   }
-  return promptBrowserInput(options, { fields, onSubmit: options.onSubmit });
+  const browseDirectory = [...fields.values()].some(({ schema }) => hasPathPicker(schema))
+    ? options.browseDirectory ?? process.cwd() : undefined;
+  return promptBrowserInput(options, { fields, browseDirectory, onSubmit: options.onSubmit });
 }
 
 async function promptBrowserInput(options: BrowserInputOptions, input: BrowserInput): Promise<void> {

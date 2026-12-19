@@ -3,7 +3,7 @@ export { UiLocaleProvider } from '../vendor/helmx/ui/UiLocaleProvider';
 export { Button, IconButton } from '../vendor/helmx/ui/primitives/Button';
 export { Input, Textarea } from '../vendor/helmx/ui/primitives/Input';
 export { SearchBox } from '../vendor/helmx/ui/primitives/SearchBox';
-export { Select } from '../vendor/helmx/ui/primitives/Select';
+export { MultiSelect, Select } from '../vendor/helmx/ui/primitives/Select';
 export { ErrorText, Field } from '../vendor/helmx/ui/primitives/Field';
 export { Card } from '../vendor/helmx/ui/primitives/Card';
 export { Checkbox } from '../vendor/helmx/ui/primitives/ToggleControls';

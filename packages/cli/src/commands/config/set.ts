@@ -33,7 +33,7 @@ export function registerConfigSetCommand(
       .option("-g, --global", "Set in global configuration")
   ))
     .option("--data-dir <path>", "Custom database storage directory")
-    .option("--browser", "Enter a declared object or secret string via a local browser page")
+    .option("--browser", "Enter structured or annotated configuration or a secret string via a local browser page")
     .addHelpText("after", "\nExamples:\n  ad config set KEY '{\"value\":1}'\n  ad config set KEY -- host=localhost port:=3306\n  ad config set KEY --stdin-field password -- host=localhost < password.txt\n  ad config set DB_CONNECTION -P my-pkg --browser\n  ad config set GITHUB_TOKEN -P my-pkg --browser\n  ad config set GITHUB_TOKEN --global --browser\n\nEach command replaces the complete value; existing fields are not merged.")
     .action(async (key: string, values: string[], rawOptions: any, cmd: Command) => {
       const options = getEffectiveOptions(rawOptions, cmd);
@@ -70,17 +70,18 @@ export function registerConfigSetCommand(
           const items = getConfigDeclarations(packages, key).map(({ item }) => item);
           const type = getConfigFieldType(key, items);
           const browserOptions = { targetLabel, signal: context?.control?.signal, context };
-          if (type === "object") {
+          if (type === "object" || type === "array" || items.some(({ schema }) => schema?.format || schema?.["x-actiondock"])) {
             const view = await configApi.get(scopeId, key);
             await promptConfig({
               ...browserOptions,
               fields: [describeBrowserConfigField(view, key, type, items, true)],
+              browseDirectory: root ?? process.cwd(),
               onSubmit: async (entries) => configApi.set(scopeId, key, entries[key]),
             });
           } else {
             if (type !== "string" || !items.some((item) => item.secret === true)) {
               throw new ArgumentError(
-                `Configuration '${key}' must be declared as an object or a top-level secret string for '--browser'.`
+                `Configuration '${key}' must have a declared object, array, formatted field, or top-level secret string for '--browser'.`
               );
             }
             await promptBrowser({

@@ -67,6 +67,12 @@
   .ad-page-controls { margin: var(--space-3) 0 0; justify-content: flex-end; }
   .ad-form-actions { width: 100%; }
   .ad-facts { color: var(--fg-muted); font-size: 12px; }
+  .ad-field-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-2); }
+  .ad-collection-row { padding-block: var(--space-2); border-bottom: 1px solid var(--border); }
+  .ad-path-dialog { padding: var(--space-4); gap: var(--space-3); }
+  .ad-path-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
+  .ad-path-list { max-height: 45vh; overflow: auto; align-content: start; padding: var(--space-1); border: 1px solid var(--border); }
+  .ad-path-list button { justify-content: start; overflow-wrap: anywhere; white-space: normal; }
   .ad-object-fields { padding-inline-start: var(--space-3); border-inline-start: 1px solid var(--border); }
   .ad-mask { -webkit-text-security: disc; text-security: disc; }
   .ad-mask-fallback, .ad-mask-fallback::selection { color: transparent; }

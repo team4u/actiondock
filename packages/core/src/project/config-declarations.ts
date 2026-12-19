@@ -1,3 +1,5 @@
+import { isSchemaDateRangeReversed, isSchemaTemporalValue, isSchemaTimezoneValue, schemaDateRangeFormat } from "./config-temporal";
+import { appendJsonPointer } from "../value-validator";
 import type { JsonSchema } from "@actiondock/sdk";
 import type { ConfigItemDefinition, ConfigValueSchema } from "./types";
 import {
@@ -141,10 +143,52 @@ const ALLOWED_SCHEMA_KEYWORDS = new Set([
   "minimum",
   "maximum",
   "secret",
+  "title",
+  "description",
+  "format",
+  "x-actiondock",
 ]);
 
 /** 模板键中严禁声明的保留字段 */
 const FORBIDDEN_TEMPLATE_FIELDS = ["required", "default", "env"] as const;
+
+function isConfigPresentationValid(node: Record<string, unknown>): boolean {
+  const presentation = node["x-actiondock"];
+  if (!presentation || typeof presentation !== "object" || Array.isArray(presentation)) return false;
+  const { widget, unit, ...rest } = presentation as Record<string, unknown>;
+  if (Object.keys(rest).length || (unit !== undefined &&
+    (widget !== "duration" || typeof unit !== "string" || !["ms", "s", "min", "h"].includes(unit)))) return false;
+  if (widget === "duration") return node.type === "integer" || node.type === "number";
+  if (widget === "timezone" || widget === "directory" || widget === "file" || widget === "workspace") {
+    return node.type === "string" && node.format === undefined && node.enum === undefined && node.secret !== true;
+  }
+  const format = schemaDateRangeFormat(widget);
+  const schema = node as ConfigValueSchema;
+  return format !== undefined && node.type === "object" && ["start", "end"].every((key) =>
+    schema.properties?.[key]?.type === "string" && schema.properties[key].format === format);
+}
+
+function configPresentationIssues(schema: ConfigValueSchema, value: unknown, path = ""): { path: string; keyword: string }[] {
+  const widget = schema["x-actiondock"]?.widget;
+  if (typeof value === "string") {
+    if (schema.format && !isSchemaTemporalValue(schema.format, value)) return [{ path, keyword: "format" }];
+    if (widget === "timezone" && !isSchemaTimezoneValue(value)) return [{ path, keyword: "timezone" }];
+  }
+  if (Array.isArray(value) && schema.items) {
+    const items = schema.items;
+    return value.flatMap((entry, index) => configPresentationIssues(items, entry, appendJsonPointer(path, index)));
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const record = value as Record<string, unknown>;
+  const issues = isSchemaDateRangeReversed(widget, record.start, record.end)
+    ? [{ path: appendJsonPointer(path, "end"), keyword: "range" }] : [];
+  for (const [key, entry] of Object.entries(record)) {
+    const child = Object.hasOwn(schema.properties ?? {}, key) ? schema.properties?.[key]
+      : typeof schema.additionalProperties === "object" ? schema.additionalProperties : undefined;
+    if (child) issues.push(...configPresentationIssues(child, entry, appendJsonPointer(path, key)));
+  }
+  return issues;
+}
 
 function validateSchemaNode(
   schemaNode: unknown,
@@ -173,6 +217,19 @@ function validateSchemaNode(
         `Schema at '${path}' property 'type' must be one of "object", "array", "string", "integer", "number", "boolean"`
       );
     }
+  }
+
+  for (const key of ["title", "description"]) {
+    if (node[key] !== undefined && typeof node[key] !== "string") {
+      errors.push(`Schema at '${path}' property '${key}' must be a string`);
+    }
+  }
+  if (node.format !== undefined && (node.type !== "string" || typeof node.format !== "string" ||
+    !["date", "time", "date-time"].includes(node.format))) {
+    errors.push(`Schema at '${path}' requires a supported temporal format on a string`);
+  }
+  if (node["x-actiondock"] !== undefined && !isConfigPresentationValid(node)) {
+    errors.push(`Schema at '${path}' has incompatible or unsupported 'x-actiondock' presentation`);
   }
 
   if (node.properties !== undefined) {
@@ -396,12 +453,16 @@ export function validateConfigValue(
   }
 
   const result = validateSchema(item.schema as JsonSchema, value);
-  if (!result.valid) {
-    const reasons = (result.errors || []).join("; ");
+  const presentationIssues = result.valid ? configPresentationIssues(item.schema, value) : [];
+  if (!result.valid || presentationIssues.length) {
+    const errors = result.errors ?? presentationIssues.map(({ path, keyword }) =>
+      `${path || "/"} ${keyword === "range" ? "must end on or after its start"
+        : keyword === "format" ? "requires a valid date or offset time" : "requires a valid IANA time zone"}`);
+    const reasons = errors.join("; ");
     throw new ActionDockError(
       CONFIG_VALUE_INVALID,
       `Configuration value for '${key}' failed schema validation: ${reasons}`,
-      { key, errors: result.errors }
+      { key, errors, issues: result.issues ?? presentationIssues }
     );
   }
 }

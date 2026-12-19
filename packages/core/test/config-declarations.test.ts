@@ -281,3 +281,39 @@ describe("配置声明与通配模板解析", () => {
     }
   });
 });
+
+it("校验配置表单声明、时区和带偏移量的范围，并返回字段路径", () => {
+  const item = { schema: {
+    type: "object",
+    properties: {
+      "default/zone": { type: "string", title: "默认时区", "x-actiondock": { widget: "timezone" } },
+      period: { type: "object", "x-actiondock": { widget: "date-time-range" }, required: ["start", "end"],
+        properties: { start: { type: "string", format: "date-time" }, end: { type: "string", format: "date-time" } } },
+      workspace: { type: "string", "x-actiondock": { widget: "workspace" } },
+    },
+  } } as const;
+  const config = JSON.parse(JSON.stringify({ SETTINGS: item }));
+  assert.deepEqual(validateConfigDeclarations(config), []);
+  for (const schema of [
+    { type: "string", format: "unknown" }, { type: "string", "x-actiondock": { widget: "duration" } },
+    { type: "string", secret: true, "x-actiondock": { widget: "file" } },
+    { type: "number", "x-actiondock": { widget: "duration", unit: "day" } },
+    { type: "object", "x-actiondock": { widget: "date-range" } }, { type: "string", description: 5 },
+  ]) assert.notEqual(validateConfigDeclarations({ SETTINGS: { schema } }).length, 0);
+  const value = { "default/zone": "Asia/Shanghai", period: { start: "2026-07-01T11:00:00+08:00", end: "2026-07-01T05:00:00Z" } };
+  assert.doesNotThrow(() => validateConfigValue("SETTINGS", value, config.SETTINGS));
+  assert.throws(() => validateConfigValue("SETTINGS", { ...value, "default/zone": "PST", period: { ...value.period, end: "2026-07-01T02:00:00Z" } }, config.SETTINGS),
+    (error: unknown) => {
+      assert.ok(error instanceof ActionDockError && error.code === CONFIG_VALUE_INVALID);
+      assert.deepEqual(error.details?.issues, [
+        { path: "/default~1zone", keyword: "timezone" }, { path: "/period/end", keyword: "range" },
+      ]);
+      return true;
+    });
+  assert.throws(() => validateConfigValue("SETTINGS", { period: { start: value.period.start } }, config.SETTINGS),
+    (error: unknown) => {
+      assert.ok(error instanceof ActionDockError && error.code === CONFIG_VALUE_INVALID);
+      assert.deepEqual(error.details?.issues, [{ path: "/period/end", keyword: "required" }]);
+      return true;
+    });
+});

@@ -418,7 +418,7 @@ export const PROJECT_CONFIG_NOT_FOUND = "PROJECT_CONFIG_NOT_FOUND";
 /** 项目清单加载失败 */
 export const MANIFEST_LOAD_FAILED = "MANIFEST_LOAD_FAILED";
 
-/** 配置项数据值不符合声明。批量写入可通过 details.key 定位失败的键。 */
+/** 配置项数据值不符合声明。details.key 定位配置键，details.issues 提供字段路径和校验类别。 */
 export const CONFIG_VALUE_INVALID = "CONFIG_VALUE_INVALID";
 
 /** 配置加密密钥缺失、无效或与存储域身份不符等加密配置错误 */

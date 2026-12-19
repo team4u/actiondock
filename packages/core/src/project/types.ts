@@ -1,3 +1,5 @@
+import type { SchemaDateRangeWidget, SchemaTemporalFormat } from "./config-temporal";
+
 /**
  * 配置项的值类型枚举。用于自动类型推断与环境变量自动转换。
  */
@@ -7,7 +9,16 @@ export type ConfigValueType = "string" | "number" | "boolean" | "object" | "arra
  * 配置值受限模式定义契约。
  * 仅允许受支持的纯受限关键字集合，禁止动态计算或高级条件指令。
  */
+export interface ConfigFormPresentation {
+  widget?: "timezone" | "duration" | "directory" | "file" | "workspace" | SchemaDateRangeWidget;
+  unit?: "ms" | "s" | "min" | "h";
+}
+
 export interface ConfigValueSchema {
+  title?: string;
+  description?: string;
+  format?: SchemaTemporalFormat;
+  "x-actiondock"?: ConfigFormPresentation;
   /** 节点数据类型 */
   type?: "object" | "array" | "string" | "integer" | "number" | "boolean";
   /** 对象属性字段子模式映射 */

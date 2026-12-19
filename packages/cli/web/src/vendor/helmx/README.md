@@ -5,3 +5,5 @@
 更新时按路径从同一个 Helmx 提交同步，核对依赖闭包和引用，然后执行 ActionDock 的构建、类型校验和安装验证。`src/ui/index.ts` 声明页面使用的入口。Vite 通过 `src/helmx-protocol.ts` 解析界面所需的协议模块。两个网页在 ActionDock 内独立构建。
 
 对象录入页沿用 `SchemaForm` 在 Helmx 提交 `e44a1f4f540f2f87f3943fe60e73d616f780971e` 中的递归分组方式，直接使用本目录同步的 `ScreenSection`、`Field`、`Input`、`Textarea` 和 `Select`。对象字段按 ActionDock 清单解析，录入页和控制台共用样式随机值的注入逻辑。
+
+列表、多选、时区、时长及带偏移量的日期时间沿用 Helmx 提交 `f8880ec0967c1e00a01a55e39b9ac7459e226735` 的共享表单交互。路径弹窗使用已同步的 Helmx 对话框和按钮，目录数据来自 ActionDock 本机录入会话。

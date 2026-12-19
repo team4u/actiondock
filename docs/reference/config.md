@@ -43,11 +43,12 @@ ActionDock 提供多层级回退的配置管理机制。Action 在本地调试�
   printf '%s' "$MYSQL_PASSWORD" | ad config set MYSQL_191 -P db.tools --stdin-field password -- host=localhost port:=3306 username=root
   ad config set MYSQL_191 --stdin < connection.json
   ```
-- 浏览器单项配置录入：`ad config set <key> [-g, --global] [-P <package>] --browser` 通过本地临时页面录入声明为对象的配置或顶层敏感字符串。输入渠道与存储作用域正交。写入后退出，不自动执行 Action。
+- 浏览器单项配置录入：`ad config set <key> [-g, --global] [-P <package>] --browser` 通过本地临时页面录入声明为对象、数组、带格式或专用控件的标量以及顶层敏感字符串。输入渠道与存储作用域正交。写入后退出，不自动执行 Action。
   - 目标与范围约束：支持本地包级目标与全局配置。系统拒绝显式 `--server` 与 `--profile`。包级寻址失败时报告错误，不退回全局存储。包级匹配目标包声明。全局匹配宿主已加载包声明。同名声明的显式类型须一致。全局配置跨包共享。同名包级配置优先。
   - 参数互斥：`--browser` 与位置参数值、`--stdin`、`--stdin-field` 及扁平赋值严格互斥。冲突时以退出码 2 报告错误。
+  - `schema.title` 和 `schema.description` 提供标签与说明。支持日期、时间、范围、可搜索时区、时长、列表、多选、动态键值和本机路径。声明方式见 [浏览器配置表单](../../skills/actiondock/references/developer.md#浏览器配置表单)。
   - 对象录入可使用 `ad config set DB_CONNECTION -P db.tools --browser`。有明确字段时按声明生成表单，也可用 JSON 录入。缺少可用字段模式时使用 JSON。提交完整对象并整键替换。已有敏感对象不会回填，更新时需重新填写必填的敏感字段。
-  - 字符串至少有一项匹配声明顶层标记为 `secret: true`。无显式类型时按字符串录入。支持多行和首尾空白，换行统一为 LF。需要保留 CR 或 CRLF 时，通过 `--stdin` 写入带转义的 JSON 字符串。
+  - 普通字符串录入要求至少一项匹配声明顶层标记为 `secret: true`。无显式类型时按字符串录入。支持多行和首尾空白，换行统一为 LF。需要保留 CR 或 CRLF 时，通过 `--stdin` 写入带转义的 JSON 字符串。
   - 安全与生命周期：仅监听 `127.0.0.1` 随机端口。严格校验 Host、Origin 与一次性凭据。JSON 请求体大小上限为 64KiB。页面无外部资源且不回填已有敏感值。输入等待最长 5 分钟。存储阶段等待实际写入结果。
   - 存储边界：敏感配置一律整键静态加密落盘。非敏感配置保持明文存储。对象中声明为敏感的字段默认遮罩，保存时整个对象加密。URL 片段携带临时提交权限，请勿分享链接。无法自动打开浏览器时，标准错误流提示手动打开链接并继续等待。
 - 输入边界：完整位置值、`--stdin` 与结构化模式互斥。`--stdin-field` 仅能与扁平赋值组合。模式冲突在读取或写入前以参数错误退出，退出码为 2。字段绑定不改变敏感性判定。

@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
@@ -1133,4 +1136,48 @@ describe("浏览器配置表单批量提交", () => {
     assert.equal(result.status, 200);
     await session;
   });
+});
+
+
+it("浏览本机路径需有效录入票据，字段错误携带声明路径且不回显值", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "actiondock-config-picker-"));
+  await mkdir(join(root, "source"));
+  await writeFile(join(root, "sample.txt"), "content-not-for-browser");
+  const ready = createDeferred<string>();
+  const controller = new AbortController();
+  const session = promptBrowserConfig({
+    targetLabel: "fixture", browseDirectory: root, signal: controller.signal, timeoutMs: 3000,
+    openBrowser: (url) => { ready.resolve(url); return true; },
+    fields: [{ key: "OPTIONS", type: "object", secret: false, required: true, configured: false, schema: {
+      type: "object", properties: { root: { type: "string", "x-actiondock": { widget: "workspace" } },
+        period: { type: "object", properties: { end: { type: "string" } } } },
+    } }],
+    onSubmit: async () => { throw new ActionDockError(CONFIG_VALUE_INVALID, "content-not-for-browser", {
+      key: "OPTIONS", issues: [{ path: "/period/end", keyword: "range" },
+        { path: "/content-not-for-browser", keyword: "type" }],
+    }); },
+  });
+  void session.catch(() => undefined);
+  t.after(async () => {
+    controller.abort();
+    await session.catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+  const { host, origin, ticket, port } = extractTicketAndOrigin(await ready.promise);
+  assert.equal((await makeRawHttpRequest(port, "/paths?mode=file", { Host: host })).status, 403);
+  const headers = { Host: host, Authorization: `Bearer ${ticket}` };
+  assert.equal((await makeRawHttpRequest(port, "/paths?mode=file", { ...headers, Origin: "http://example.test" })).status, 403);
+  const directories = await makeRawHttpRequest(port, "/paths?mode=directory", headers);
+  assert.equal(directories.status, 200);
+  assert.deepEqual(JSON.parse(directories.text).entries.map(({ name }: { name: string }) => name), ["source"]);
+  const files = await makeRawHttpRequest(port, "/paths?mode=file", headers);
+  assert.equal(files.status, 200);
+  assert.deepEqual(JSON.parse(files.text).entries.map(({ name }: { name: string }) => name), ["source", "sample.txt"]);
+  assert.doesNotMatch(files.text, /content-not-for-browser/);
+  const rejected = await makeRawHttpRequest(port, "/submit", { Host: host, Origin: origin, "Content-Type": "application/json" },
+    JSON.stringify({ ticket, entries: [["OPTIONS", {}]] }));
+  assert.equal(rejected.status, 400);
+  assert.deepEqual(JSON.parse(rejected.text).error.details.issues,
+    [{ path: "/period/end", keyword: "range" }, { path: "", keyword: "type" }]);
+  assert.doesNotMatch(rejected.text, /content-not-for-browser/);
 });

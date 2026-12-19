@@ -110,14 +110,34 @@ Action 包的元数据与契约在 `actiondock.json` 中声明。规范版本号
 
 - 配置声明规则：
   - 单个 `*` 匹配一个或更多 `[A-Za-z0-9_.-]` 字符。具体键优先，再按模板最长字面前缀与后缀匹配。模板不允许 `required`、`default` 与 `env`。模板不能作为 `get`、`set`、`delete` 的实键。
-  - 配置 `schema` 仅支持特定关键字：`type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`minLength`、`maxLength`、`minimum`、`maximum` 以及扩展 `secret`。配置不支持 `$ref`、组合、条件、`default` 或 `format`。外层 `type` 与根 `schema.type` 保持一致，外层 `number` 可配合 `integer`。
+  - 配置 `schema` 仅支持特定关键字：`type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`minLength`、`maxLength`、`minimum`、`maximum` 以及 `title`、`description`、日期时间 `format`、`x-actiondock` 和扩展 `secret`。配置不支持 `$ref`、组合、条件或模式节点中的 `default`。外层 `type` 与根 `schema.type` 保持一致，外层 `number` 可配合 `integer`。
   - 顶层 `secret: true` 隐藏整项。模式中的 `secret: true` 隐藏对应节点。未知字段和类型不符的节点保守隐藏。整节点隐藏时不要求 `items` 或 `additionalProperties`。
   - Action 的 `ctx.config.get` 对最终生效值执行模式校验。校验失败抛出 `CONFIG_VALUE_INVALID`。错误只包含键名、路径和原因。没有配置时返回 `undefined` 或调用方默认值。外层 `required` 只参与诊断。
   - 管理视图不会修改执行原值，也不提供明文读取能力。全局管理脱敏合并各包保护范围。全局写入须通过所有匹配模式。开发者避免将凭据放进清单默认值或枚举约束。对外声明会清理这些敏感内容。
   - `ad config set` 先组装完整值，再按模式校验并整键替换。它不做部分更新或对象合并。缺少密码等必填字段时抛出 `CONFIG_VALUE_INVALID` 并保留旧值。字段绑定不意味着保留其他旧字段。输入规则见 [cli.md](cli.md#运行时配置与状态持久化-ad-config-ad-state)。
   - 上述声明同时驱动静态加密。声明判定敏感的配置键持久化时整键加密（AES-256-GCM）。操作无需迁移命令。升级后首次打开旧版明文库时，系统自动加密存量明文并升级结构（v3）。密钥优先取 `ACTIONDOCK_ENCRYPTION_KEY` 环境变量。若未提供，使用 `~/.actiondock/keys/config.key`（或 `<dataDir>/keys/config.key`）。旧版本程序拒绝打开 v3 库。状态保存不加密。开发者不要把配置原值转存到状态并假定其受保护。
-  - 包用户可用 `ad config setup -P <package> --missing --browser` 在同一页面录入多个配置键。表单由现有声明生成。具有明确字段的对象支持分字段录入，其他对象及数组使用 JSON 编辑。`ad config set <key> --browser` 可使用同一编辑器录入单个对象。`ConfigPort.setMany` 为本地可选能力，在同一作用域完成全批校验与原子持久化。不提供批量能力的存储返回 `CAPABILITY_UNAVAILABLE`。
+  - 包用户可用 `ad config setup -P <package> --missing --browser` 在同一页面录入多个配置键。表单由现有声明生成。明确字段的对象、带 `items` 的数组和带值模式的动态对象都支持逐项编辑，也可使用 JSON。`ad config set <key> --browser` 可使用同一编辑器录入单个配置项。`ConfigPort.setMany` 为本地可选能力，在同一作用域完成全批校验与原子持久化。不提供批量能力的存储返回 `CAPABILITY_UNAVAILABLE`。
   - 底层保存集成：配置管理端口统一解析清单并传递敏感声明。调用 `RuntimeStorage.setConfig(key, value, { declarations })` 时传入有效声明。未传声明的新键按普通配置保存。已加密键保留加密与保护。`SqliteRuntimeStorage` 支持可选 `configDeclarations` 供迁移使用。`createNodePlatform({ configKeyProvider })` 可注入密钥提供器。测试时注入固定 32 字节测试密钥，数据库与密钥文件均放临时目录。
+
+
+### 浏览器配置表单
+
+在 `actiondock.json` 的 `config.<KEY>.schema` 声明字段。`title` 是表单标签，`description` 是字段说明。`ad config set <KEY> --browser` 与 `ad config setup --browser` 共用这些控件。
+
+| 声明 | 表单与保存值 |
+| --- | --- |
+| `type: "array"`，`items.type: "string"` | 逐条编辑字符串。`items.enum` 为标量枚举时可多选。保存数组。 |
+| `type: "array"`，`items.type: "object"` 且声明 `items.properties` | 每行展开为对象字段，可以添加、移动或移除。保存对象数组。 |
+| `type: "object"`，`additionalProperties` 为值模式，省略 `properties` | 逐条编辑键和值。保存对象。 |
+| `type: "string"`，`format: "date"` | 日期选择器。保存 `YYYY-MM-DD`。 |
+| `type: "string"`，`format: "time"` 或 `"date-time"` | 时间或日期时间控件，附独立偏移量输入。保存含 `Z` 或 `+08:00` 等偏移量的字符串。 |
+| `type: "object"`，`"x-actiondock": { "widget": "date-range" }` | 并排显示 `start` 和 `end`。两属性均声明 `type: "string"` 和 `format: "date"`。`time-range` 和 `date-time-range` 分别使用 `time` 和 `date-time`。结束值必须大于或等于开始值，时间范围按同一天比较。 |
+| `type: "string"`，`"x-actiondock": { "widget": "timezone" }` | 搜索并选择 IANA 时区。保存时区名称，例如 `Asia/Shanghai`。 |
+| `type: "number"` 或 `"integer"`，`"x-actiondock": { "widget": "duration", "unit": "ms" }` | 可以按 `ms`、`s`、`min`、`h` 输入。保存时换算为声明单位。省略 `unit` 时使用 `ms`。 |
+| `type: "string"`，`"x-actiondock": { "widget": "file" }` | 浏览 CLI 所在机器的文件并保存路径字符串。 |
+| `type: "string"`，`"x-actiondock": { "widget": "directory" }` 或 `"workspace"` | 浏览 CLI 所在机器的目录。工作区选择同样保存目录路径。 |
+
+路径浏览可从包根目录或当前目录开始。提交时，日期时间、时区、范围和字段约束统一由核心服务校验。服务端会向表单返回可定位的声明路径和错误类别。复杂值仍可用 JSON 录入，敏感值继续遵循整键加密与录入页遮罩规则。
 
 - 清单字段说明：
   - `schemaVersion`：清单规范版本。读取入口共用同一校验：版本超界报 `UNSUPPORTED_MANIFEST_SCHEMA`；`execution` 声明非法或旧版与缺省版本携带该字段报 `MANIFEST_INVALID` 并定位字段路径。旧运行时读取第三版清单时拒绝且不导入动作，新运行时继续读取旧清单。

@@ -43,12 +43,13 @@ export interface ValidationResult {
   valid: boolean;
   /** 校验失败时的具体错误详情列表 */
   errors?: string[];
+  issues?: { path: string; keyword: string }[];
 }
 
 /**
  * 递归检查数据中是否包含危险的原型污染属性键名（__proto__、constructor、prototype）。
  */
-import { hasDangerousKeys } from "../value-validator";
+import { appendJsonPointer, hasDangerousKeys } from "../value-validator";
 
 export { hasDangerousKeys };
 
@@ -93,6 +94,10 @@ export function validateSchemaOnly(
       return { valid: true };
     }
 
+    const issues = (validate.errors ?? []).map((err) => ({
+      path: err.keyword === "required" ? appendJsonPointer(err.instancePath, String(err.params.missingProperty)) : err.instancePath,
+      keyword: err.keyword,
+    }));
     const errors = (validate.errors || []).map((err) => {
       const path = err.instancePath ? `at '${err.instancePath}' ` : "";
       return `${path}${err.message || "failed validation"}`.trim();
@@ -101,6 +106,7 @@ export function validateSchemaOnly(
     return {
       valid: false,
       errors: errors.length > 0 ? errors : ["Schema validation failed"],
+      issues,
     };
   } catch (err: any) {
     return {

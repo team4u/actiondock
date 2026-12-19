@@ -38,6 +38,6 @@ export function describeBrowserConfigField(
     configured: view.configured,
     source: view.source,
     ...(!secret && view.value !== undefined && { value: view.value }),
-    ...(type === "object" && sharedSchema && (!view.secret || declaredSecret) && { schema }),
+    ...(sharedSchema && (!view.secret || declaredSecret) && { schema }),
   };
 }

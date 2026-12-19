@@ -136,7 +136,7 @@ export function registerConfigSetupCommand(
             return;
           }
           if (options.browser) {
-            await promptBrowser({ targetLabel, fields, signal: context?.control?.signal, context, onSubmit: save });
+            await promptBrowser({ targetLabel, fields, browseDirectory: root ?? process.cwd(), signal: context?.control?.signal, context, onSubmit: save });
           } else {
             const values = await readSetupTerminal(fields, context);
             context?.control?.signal?.throwIfAborted();

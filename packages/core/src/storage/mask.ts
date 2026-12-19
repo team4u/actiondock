@@ -344,6 +344,8 @@ function sanitizeSchemaNode(schema: ConfigValueSchema, inheritedSecret = false):
   const copy: ConfigValueSchema = { ...schema };
   const hidden = inheritedSecret || schema.secret === true;
 
+  if (hidden) delete copy["x-actiondock"];
+
   // 祖先枚举也可能携带子字段秘密，未知结构同样不可借约束回显。
   if (hidden || schemaHasSecret(schema) || schema.enum?.some((value) => redactNode(value, schema, "").redacted)) {
     delete copy.enum;

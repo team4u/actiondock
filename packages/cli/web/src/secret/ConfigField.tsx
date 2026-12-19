@@ -4,7 +4,8 @@ import { Badge, Button, Field, Input, SegmentedControl, Textarea } from '../ui';
 import { JsonPreview } from '../ui/CodePreview';
 import { ObjectFields } from './ObjectFields';
 import { maskedTextareaClass } from './masked-textarea';
-import type { ObjectDraft, ObjectFormModel } from './object-values';
+import type { FormDraft, buildConfigForm } from './object-values';
+import type { BrowsePaths } from './PathPicker';
 import { parseDraft } from './values';
 
 const sourceLabels = new Map<string, string>([
@@ -14,8 +15,9 @@ const sourceLabels = new Map<string, string>([
 interface Props {
   field: BrowserConfigField;
   id: string;
-  draft: string | ObjectDraft | undefined;
-  objectForm?: ObjectFormModel;
+  draft: FormDraft | undefined;
+  objectForm?: ReturnType<typeof buildConfigForm>;
+  browse: BrowsePaths;
   raw: boolean;
   onToggleRaw: () => void;
   propertyErrors?: ReadonlyMap<string, string>;
@@ -24,11 +26,11 @@ interface Props {
   disabled: boolean;
   error?: string;
   legacy: boolean;
-  onChange: (draft: string | ObjectDraft | undefined) => void;
+  onChange: (draft: FormDraft | undefined) => void;
 }
 
 export function ConfigField({ field, id, draft, initial, changed, disabled, error, legacy, onChange,
-  objectForm, raw, onToggleRaw, propertyErrors }: Props) {
+  objectForm, raw, onToggleRaw, propertyErrors, browse }: Props) {
   const [revealed, setRevealed] = useState(false);
   const [preview, setPreview] = useState(false);
   useEffect(() => {
@@ -39,7 +41,7 @@ export function ConfigField({ field, id, draft, initial, changed, disabled, erro
   const multiline = structured || field.multiline === true || initial.includes('\n');
   const masked = field.secret && (!revealed || disabled);
   const value = typeof draft === 'string' ? draft : initial;
-  const label = legacy ? '新的配置值' : field.description || field.key;
+  const label = legacy ? '新的配置值' : field.schema?.title || field.description || field.key;
   const hint = legacy ? '敏感配置会加密保存。支持多行，换行按 LF 保存。' : field.description && <code>{field.key}</code>;
   const useBooleanButtons = field.type === 'boolean' && !field.secret;
   const initialStatus = field.source ? sourceLabels.get(field.source) : undefined;
@@ -52,10 +54,9 @@ export function ConfigField({ field, id, draft, initial, changed, disabled, erro
   };
   return <div className="ad-tight">
     {showObjectForm ? <div id={id} tabIndex={-1} className="ad-tight">
-      <ObjectFields label={<span className="ad-wrap">{label}</span>} properties={objectForm.properties}
-        draft={typeof draft === 'string' ? objectForm.initial : draft ?? objectForm.initial} path=""
-        disabled={disabled} required={field.required} error={error} errors={propertyErrors} onChange={onChange} />
-      {field.description && <code className="ad-muted ad-small">{field.key}</code>}
+      <ObjectFields field={{ ...objectForm.spec, name: label }} draft={draft ?? objectForm.initial} path=""
+        disabled={disabled} browse={browse} errors={propertyErrors ?? (error ? new Map([['', error]]) : undefined)} onChange={onChange} />
+      {label !== field.key && <code className="ad-muted ad-small">{field.key}</code>}
     </div> : <Field label={<span className="ad-wrap">{label}</span>} hint={hint} error={error} required={field.required} htmlFor={useBooleanButtons ? false : id}>
       {useBooleanButtons ? <div id={id} tabIndex={-1} aria-invalid={!!error}>
         <SegmentedControl aria-label={label} value={value} onValueChange={onChange} disabled={disabled} items={[
@@ -77,11 +78,11 @@ export function ConfigField({ field, id, draft, initial, changed, disabled, erro
         onClick={() => setRevealed(!revealed)}>{revealed ? '遮罩内容' : '显示明文'}</Button>}
       {structured && !field.secret && !showObjectForm && <Button size="xs" variant="ghost" aria-pressed={preview} disabled={disabled}
         onClick={() => setPreview(!preview)}>{preview ? '隐藏 JSON 预览' : 'JSON 预览'}</Button>}
-      {field.type === 'string' && value === '' && draft === undefined && <Button size="xs" variant="ghost" disabled={disabled}
+      {!showObjectForm && field.type === 'string' && value === '' && draft === undefined && <Button size="xs" variant="ghost" disabled={disabled}
         onClick={() => onChange('')}>写入空字符串</Button>}
       {objectForm && draft === undefined && <Button size="xs" variant="ghost" disabled={disabled}
-        onClick={() => { setRevealed(false); setPreview(false); onToggleRaw(); }}>{raw ? '按字段录入' : '以 JSON 录入'}</Button>}
-      {draft !== undefined && (changed || objectForm) && (!field.required || field.type === 'object') &&
+        onClick={() => { setRevealed(false); setPreview(false); onToggleRaw(); }}>{raw ? '按字段录入' : structured ? '以 JSON 录入' : '手动输入'}</Button>}
+      {draft !== undefined && (changed || objectForm) && (!field.required || !!objectForm || structured) &&
         <Button size="xs" variant="ghost" disabled={disabled} onClick={() => onChange(undefined)}>撤销修改</Button>}
       {changed && value === '' && field.type === 'string' && <span className="ad-muted ad-small">将写入空字符串</span>}
     </div>
