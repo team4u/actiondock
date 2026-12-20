@@ -407,3 +407,109 @@ describe("陈旧单文件回收所有权仲裁确定性测试", () => {
     }
   });
 });
+
+describe("陈旧目录锁接管竞争确定性测试", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "ad-file-lock-reactivate-"));
+  });
+
+  afterEach(() => {
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // 忽略临时目录清理异常
+    }
+  });
+
+  it("守卫间隙内主锁被其他等待者抢先接管时，异步回收者回到退避等待并在对方释放后获取，不误报持有者冲突", async () => {
+    const lockPath = join(tempDir, "reactivated.lock");
+    const reclaimPath = `${lockPath}.reclaim`;
+    const acquireTimeoutMs = 1000;
+    const retryDelayMs = 50;
+
+    // 持有者进程已死的目录锁：满足陈旧回收条件，对应硬终止后遗留的孤儿启动锁
+    mkdirSync(lockPath, { recursive: true });
+    writeFileSync(
+      join(lockPath, "metadata.json"),
+      JSON.stringify({ pid: 99999998, token: "{{SECRET_6jsl8z8}}", createdAt: new Date().toISOString() }, null, 2)
+    );
+
+    const originalMkdir = asyncLockDriver.mkdir;
+    let reactivated = false;
+    let acquiredHandle: FileLockHandle | undefined;
+    try {
+      // 回收者通过首次陈旧复核、创建回收守卫的瞬间，模拟另一等待者抢先完成接管并发布存活持有者元数据
+      asyncLockDriver.mkdir = (path: string, opts?: { mode?: number; recursive?: boolean }) => {
+        if (path === reclaimPath && !reactivated) {
+          reactivated = true;
+          writeFileSync(
+            join(lockPath, "metadata.json"),
+            JSON.stringify(
+              { pid: FOREIGN_LIVE_PID, token: "winner-token", createdAt: new Date().toISOString() },
+              null,
+              2
+            )
+          );
+        }
+        return originalMkdir(path, opts);
+      };
+
+      const clock = new DeterministicTestClock();
+      let settled = false;
+      let caughtError: any;
+      const acquirePromise = acquireFileLock(lockPath, {
+        heartbeatMs: 0,
+        acquireTimeoutMs,
+        retryDelayMs,
+        clock,
+      }).then(
+        (handle) => {
+          settled = true;
+          acquiredHandle = handle;
+        },
+        (err) => {
+          settled = true;
+          caughtError = err;
+        }
+      );
+
+      // 回收者停靠到虚拟时钟的休眠前要经过多次异步 IO，轮询等待（上限 2 秒防御性退出）
+      const waitStart = Date.now();
+      while (!settled && !clock.hasPendingSleeps() && Date.now() - waitStart < 2000) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      assert.strictEqual(reactivated, true, "回收者必须进入守卫回收分支");
+      assert.strictEqual(settled, false, `接管者持锁期间回收者不得失败: ${caughtError?.message}`);
+      assert.strictEqual(clock.hasPendingSleeps(), true, "回收者必须回到退避等待");
+      assert.strictEqual(readLockMetadataSync(lockPath)?.token, "winner-token", "回收者不得覆盖接管者元数据");
+      assert.strictEqual(existsSync(reclaimPath), false, "放弃接管后必须清理自己的守卫");
+      assert.deepStrictEqual(readdirSync(lockPath).filter((name) => name.startsWith("meta.tmp.")), []);
+
+      // 接管者完成临界区后释放锁，推进虚拟时钟唤醒回收者：其随后正常获取
+      rmSync(lockPath, { recursive: true, force: true });
+      const settleStart = Date.now();
+      while (!settled && Date.now() - settleStart < 2000) {
+        if (clock.hasPendingSleeps()) clock.advance(retryDelayMs);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await acquirePromise;
+
+      assert.strictEqual(settled, true, "接管者释放后回收者未在唤醒后获取锁");
+      assert.strictEqual(caughtError, undefined, caughtError?.message);
+      assert.ok(acquiredHandle);
+      assert.strictEqual(readLockMetadataSync(lockPath)?.token, acquiredHandle.metadata.token);
+      await acquiredHandle.release();
+      assert.strictEqual(existsSync(lockPath), false);
+    } finally {
+      asyncLockDriver.mkdir = originalMkdir;
+      try {
+        await acquiredHandle?.release();
+      } catch {
+        // 忽略收尾释放异常
+      }
+    }
+  });
+});

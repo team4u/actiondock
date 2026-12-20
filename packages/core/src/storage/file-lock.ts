@@ -617,15 +617,11 @@ function* acquireLockMachine(
           activeLockPaths.add(resolvedPath);
           reclaimMetadataWritten = true;
           acquired = true;
-        } else if (reclaim.reason === "lock_reactivated") {
-          // 守卫间隙内主锁被真实重新激活：与既有行为一致，双模式下均快速失败，
-          // 不退避重试掩盖活跃持有者的存在。
-          throw createBusyError(
-            options,
-            `Lock '${lockPath}' is currently held by another active process`
-          );
         } else if (!isAsync) {
-          // 同步语义：守卫争用或主锁被他人重建时当轮快速失败。
+          // 同步语义：守卫争用、主锁被他人重建或被重新激活时当轮快速失败。
+          // 异步语义下三种原因都只是普通的活跃持有者：持有者死锁被多个等待者同时回收时，
+          // 抢先完成接管的同样是等待者，落后方必须回到退避等待直至对方释放或获取超时，
+          // 不得把等待者之间的接管竞争误报为持有者冲突而失败。
           throw createBusyError(
             options,
             `Lock '${lockPath}' is currently held by another active process`
