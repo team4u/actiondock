@@ -680,8 +680,9 @@ describe("Host 本地包运行前准备生命周期测试 (host-package-preparat
       "pkg-budget-partial",
       async (_input, ctx) => {
         handlerStarted = true;
+        // 休眠远长于剩余预算：handler 只能被总期限中止，不可能自行完成
         await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, 100);
+          const timer = setTimeout(resolve, 5_000);
           ctx.signal.addEventListener("abort", () => {
             clearTimeout(timer);
             reject(ctx.signal.reason);
@@ -691,18 +692,19 @@ describe("Host 本地包运行前准备生命周期测试 (host-package-preparat
         return { ok: true };
       },
       {
-        // 消耗 30ms
+        // 只消耗总预算的一小部分；总预算须为慢速运行器上的计时器抖动留出足够余量，
+        // 否则准备阶段偶发拖过截止时间，handler 按设计根本不会启动
         prepareLocalPackage: async () => {
           await new Promise<void>((resolve) => setTimeout(resolve, 30));
         },
       }
     );
 
-    const result = await host.runAction("pkg.partial/act", {}, { timeoutMs: 60 });
+    const result = await host.runAction("pkg.partial/act", {}, { timeoutMs: 400 });
     assert.strictEqual(result.ok, false);
     if (!result.ok) {
       assert.strictEqual(result.error.code, ACTION_TIMEOUT);
-      assert.match(result.error.message, /60ms/);
+      assert.match(result.error.message, /400ms/);
     }
     assert.strictEqual(handlerStarted, true, "handler 应当在剩余预算内启动");
     assert.strictEqual(handlerCompleted, false, "handler 受到总期限约束应超时中止");
