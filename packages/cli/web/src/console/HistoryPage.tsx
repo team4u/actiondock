@@ -1,5 +1,5 @@
 import { useCallback, useState, type FormEvent, type ReactNode } from 'react';
-import { Badge, Button, Callout, Checkbox, DetailDrawer, EmptyState, Input, List, ListRow, LoadingState, MonoId, Screen, ScreenToolbar, SearchBox, Tabs, TabsContent, TabsList, TabsTrigger } from '../ui';
+import { Badge, Button, Callout, Checkbox, EmptyState, Input, List, ListRow, LoadingState, ModalDialog, MonoId, Screen, ScreenToolbar, SearchBox, Tabs, TabsContent, TabsList, TabsTrigger } from '../ui';
 import { JsonPreview } from '../ui/CodePreview';
 import { Facts, SelectValue } from '../ui/shared';
 import { useApi, type Audit, type Page, type Run, type RunDetail, type Session, type Token, type View } from './api';
@@ -148,17 +148,17 @@ function RunsPage({ session, topbarEnd }: { session: Session; topbarEnd: ReactNo
       })}
     </List>}
     <Pager page={page} loading={history.loading} offset={history.data?.applied.offset ?? 0} move={history.move} />
-    {selected && <RunDrawer key={selected.id} run={selected} tokens={tokenById} unowned={actualScope} close={() => setSelected(undefined)} />}
+    {selected && <RunDialog key={selected.id} run={selected} tokens={tokenById} unowned={actualScope} close={() => setSelected(undefined)} />}
   </Screen>;
 }
 
-function RunDrawer({ run, unowned, tokens, close }: { run: Run; unowned: boolean; tokens: Map<string, Token>; close: () => void }) {
+function RunDialog({ run, unowned, tokens, close }: { run: Run; unowned: boolean; tokens: Map<string, Token>; close: () => void }) {
   const api = useApi();
   const details = useResource(useCallback(() => api.get<RunDetail>(`/runs/${encodeURIComponent(run.id)}${unowned ? '?includeUnowned=true' : ''}`), [api, run.id, unowned]));
   const record = details.data ?? run;
   const source = runSource(record, tokens);
   const detail = details.data;
-  return <DetailDrawer open title={`${record.packageId}/${record.actionId}`} titleExtra={<RunStatus status={record.status} />}
+  return <ModalDialog open size="lg" fullscreenOnMobile title={`${record.packageId}/${record.actionId}`} titleExtra={<RunStatus status={record.status} />}
     meta={<MonoId value={record.id} />} onClose={close}>
     <div className="ad-stack">
       <Facts rows={[
@@ -178,7 +178,7 @@ function RunDrawer({ run, unowned, tokens, close }: { run: Run; unowned: boolean
         <TabsContent value="input"><JsonPreview value={detail.input} /></TabsContent>
       </Tabs>}
     </div>
-  </DetailDrawer>;
+  </ModalDialog>;
 }
 
 function auditObject(value: unknown): Record<string, unknown> | undefined {
@@ -260,7 +260,7 @@ function AuditPage({ topbarEnd }: { topbarEnd: ReactNode }) {
       })}
     </List>}
     <Pager page={page} loading={history.loading} offset={history.data?.applied.offset ?? 0} move={history.move} />
-    {selected && <DetailDrawer open title={operations[selected.operation] ?? selected.operation} onClose={() => setSelected(undefined)}>
+    {selected && <ModalDialog open size="lg" fullscreenOnMobile title={operations[selected.operation] ?? selected.operation} onClose={() => setSelected(undefined)}>
       <div className="ad-stack">
         <Facts rows={[
           ['操作时间', formatDate(selected.at)], ['操作者', selected.actor ? actorKinds[selected.actor.kind] : '未记录'],
@@ -280,6 +280,6 @@ function AuditPage({ topbarEnd }: { topbarEnd: ReactNode }) {
         </div>
         <section className="ad-tight"><h2 className="ad-section-title">变更详情</h2><JsonPreview value={selected.detail} /></section>
       </div>
-    </DetailDrawer>}
+    </ModalDialog>}
   </Screen>;
 }

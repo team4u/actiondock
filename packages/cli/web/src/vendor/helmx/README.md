@@ -7,3 +7,5 @@
 对象录入页沿用 `SchemaForm` 在 Helmx 提交 `e44a1f4f540f2f87f3943fe60e73d616f780971e` 中的递归分组方式，直接使用本目录同步的 `ScreenSection`、`Field`、`Input`、`Textarea` 和 `Select`。对象字段按 ActionDock 清单解析，录入页和控制台共用样式随机值的注入逻辑。
 
 列表、多选、时区、时长及带偏移量的日期时间沿用 Helmx 提交 `f8880ec0967c1e00a01a55e39b9ac7459e226735` 的共享表单交互。路径弹窗使用已同步的 Helmx 对话框和按钮，目录数据来自 ActionDock 本机录入会话。
+
+控制台的业务详情与表单弹窗沿用 Helmx 提交 `d64f19de50036e8f6a9b5ba48e4fbf552499293d` 的 `ModalDialog` 及其依赖闭包（`Dialog`、`DialogFrame`、`close-watcher`、`window-viewport` 与 `modal-window-model`），按同一提交同步。详情抽屉原语已随上游废弃移除，`tokens.css` 只同步弹窗遮罩依赖的窗口变量，不再保留抽屉专属变量。

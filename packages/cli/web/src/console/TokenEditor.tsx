@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Badge, Button, Callout, Checkbox, ConfirmDialog, DetailDrawer, Field, Input, MonoId, Textarea } from '../ui';
+import { Badge, Button, Callout, Checkbox, ConfirmDialog, Field, Input, ModalDialog, MonoId, Textarea } from '../ui';
 import { Facts, FormActions, SelectValue } from '../ui/shared';
 import { useApi, type Token, type View } from './api';
 import { formatDate, localDateTime, tokenState, tokenStates } from './format';
@@ -50,8 +50,8 @@ export function TokenEditor({ type, token, views, ids, close, changed }: Props) 
     });
   }
 
-  return <DetailDrawer open title={title} meta={token && <MonoId value={token.id} />} titleExtra={status && <Badge>{tokenStates[status]}</Badge>}
-    initialFocus="first-field" onClose={() => { if (!mutation.busy) close(); }} onSubmit={() => form.current?.requestSubmit()}
+  return <ModalDialog open fullscreenOnMobile title={title} meta={token && <MonoId value={token.id} />} titleExtra={status && <Badge>{tokenStates[status]}</Badge>}
+    initialFocus="first-field" closeDisabled={mutation.busy} onClose={close} onSubmit={() => form.current?.requestSubmit()}
     footer={<FormActions busy={mutation.busy} cancel={close} submit={() => form.current?.requestSubmit()} submitLabel={type === 'create' ? '创建令牌' : '保存调整'}
       danger={token && <Button size="sm" variant="danger" disabled={mutation.busy} onClick={() => setConfirmation('delete')}>删除令牌</Button>} />}>
     <form className="ad-stack" ref={form} onSubmit={(event) => { event.preventDefault(); save(); }}>
@@ -84,5 +84,5 @@ export function TokenEditor({ type, token, views, ids, close, changed }: Props) 
         if (confirmation === 'reset') { await api.post(`${path}/reset`); changed('令牌已重置。通过「连接与复制」获取新的凭据。'); }
         else { await api.remove(path); changed('令牌已删除。'); }
       })}>{mutation.error && <Callout tone="err">{mutation.error}</Callout>}</ConfirmDialog>}
-  </DetailDrawer>;
+  </ModalDialog>;
 }

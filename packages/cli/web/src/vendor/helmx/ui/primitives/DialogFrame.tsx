@@ -1,3 +1,4 @@
+import { useWindowHeader } from './window-viewport.js'
 import React, { type CSSProperties, type ReactNode } from 'react'
 import type * as RadixDialog from '@radix-ui/react-dialog'
 import { HelmxIcon } from '../icons.js'
@@ -7,8 +8,9 @@ type InteractOutsideHandler = React.ComponentPropsWithoutRef<typeof RadixDialog.
 type PointerDownOutsideEvent = Parameters<NonNullable<PointerDownOutsideHandler>>[0]
 type InteractOutsideEvent = Parameters<NonNullable<InteractOutsideHandler>>[0]
 import { joinClass } from '../join-class.js'
-import { hasRenderable } from '../has-renderable.js'
+import { assignRef, hasRenderable } from '../has-renderable.js'
 import { useUiScopeId } from '../ui-scope-context.js'
+import { dispatchCloseWatcherEscape, isNonTooltipPopper, useCloseWatcher } from './close-watcher.js'
 import { FloatingPortalContainerContext } from './floating-portal-container.js'
 import {
   isImeComposingEvent,
@@ -19,6 +21,7 @@ import {
 } from './primitive-helpers.js'
 
 const DialogInlineContext = React.createContext<boolean>(false)
+const DialogCloseWatcherContext = React.createContext<boolean>(false)
 
 function isInsideElement(container: HTMLElement | null, target: EventTarget | null): boolean {
   return container !== null && target instanceof Node && container.contains(target)
@@ -28,7 +31,7 @@ function isExemptOutsideTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
   if (target.closest('[data-helmx-toast-overlay]') !== null) return true
   const popper = target.closest('[data-radix-popper-content-wrapper]')
-  return popper !== null && popper.querySelector('[role="tooltip"]') === null
+  return popper !== null && isNonTooltipPopper(popper)
 }
 
 function shouldExemptOutsideEvent(
@@ -52,6 +55,7 @@ export interface DialogFrameRootProps {
   Root: React.ElementType
   inline?: boolean
   overlayActive?: boolean
+  closeWatcher?: boolean
   open?: boolean
   defaultOpen?: boolean
   onOpenChange?: (open: boolean) => void
@@ -63,6 +67,7 @@ export function DialogFrameRoot({
   Root,
   inline = false,
   overlayActive,
+  closeWatcher = true,
   open,
   defaultOpen,
   onOpenChange,
@@ -70,7 +75,8 @@ export function DialogFrameRoot({
   restProps,
 }: DialogFrameRootProps): ReactNode {
   const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen ?? false)
-  const layer = useOverlayLayer(overlayActive ?? (open ?? uncontrolledOpen))
+  const isOverlayOpen = overlayActive ?? (open ?? uncontrolledOpen)
+  const layer = useOverlayLayer(isOverlayOpen)
   const handleOpenChange = React.useCallback(
     (nextOpen: boolean) => {
       if (open === undefined) setUncontrolledOpen(nextOpen)
@@ -80,9 +86,11 @@ export function DialogFrameRoot({
   )
   return (
     <DialogInlineContext.Provider value={inline}>
-      <Root {...restProps} {...(open === undefined ? { defaultOpen } : { open })} onOpenChange={handleOpenChange}>
-        <OverlayLayerContext.Provider value={layer}>{children}</OverlayLayerContext.Provider>
-      </Root>
+      <DialogCloseWatcherContext.Provider value={closeWatcher && isOverlayOpen}>
+        <Root {...restProps} {...(open === undefined ? { defaultOpen } : { open })} onOpenChange={handleOpenChange}>
+          <OverlayLayerContext.Provider value={layer}>{children}</OverlayLayerContext.Provider>
+        </Root>
+      </DialogCloseWatcherContext.Provider>
     </DialogInlineContext.Provider>
   )
 }
@@ -159,15 +167,16 @@ export const DialogFrameContent = React.forwardRef<
   ref,
 ) {
   const layer = React.useContext(OverlayLayerContext)
+  const closeWatcherActive = React.useContext(DialogCloseWatcherContext)
   const pluginScopeId = useUiScopeId()
   const contentRef = React.useRef<HTMLDivElement | null>(null)
   const focusReturn = useDialogFocusReturn({ onOpenAutoFocus, onCloseAutoFocus, focusContainerOnOpen, contentRef })
   useRegisterFloatingLayer(contentRef)
-  const assignRef = React.useCallback(
+  useCloseWatcher(closeWatcherActive, () => { dispatchCloseWatcherEscape(contentRef.current) })
+  const attach = React.useCallback(
     (node: HTMLDivElement | null) => {
       contentRef.current = node
-      if (typeof ref === 'function') ref(node)
-      else if (ref !== null) (ref as React.MutableRefObject<HTMLDivElement | null>).current = node
+      assignRef(ref, node)
     },
     [ref],
   )
@@ -185,7 +194,7 @@ export const DialogFrameContent = React.forwardRef<
     : {}
   return (
     <Content
-      ref={assignRef}
+      ref={attach}
       tabIndex={tabIndex ?? -1}
       data-plugin-id={pluginScopeId}
       className={className ?? 'helmx-modal'}
@@ -209,7 +218,9 @@ export interface ModalShellProps {
   title: ReactNode
   icon?: string | ReactNode
   titleExtra?: ReactNode
+  meta?: ReactNode
   description?: ReactNode
+  headerDetails?: ReactNode
   headerActions?: ReactNode
   windowControls?: ReactNode
   close?: ReactNode
@@ -224,7 +235,9 @@ export function ModalShell({
   title,
   icon,
   titleExtra,
+  meta,
   description,
+  headerDetails,
   headerActions,
   windowControls,
   close,
@@ -242,16 +255,18 @@ export function ModalShell({
       : hasRenderable(icon)
         ? icon
         : null
-  const hasDescription = hasRenderable(description)
+  const hasDetails = hasRenderable(meta) || hasRenderable(description) || hasRenderable(headerDetails)
   const hasHeaderTools = hasRenderable(headerActions)
+  const headerRef = useWindowHeader()
   const hasHeaderChrome = hasRenderable(windowControls) || hasRenderable(close)
 
   return (
     <>
       <div
+        ref={headerRef}
         className={joinClass(
           'helmx-modal-header',
-          hasDescription ? 'helmx-modal-header-has-desc' : undefined,
+          hasDetails ? 'helmx-modal-header-has-desc' : undefined,
           hasHeaderTools ? 'helmx-modal-header-has-tools' : undefined,
           hasHeaderChrome ? 'helmx-modal-header-has-actions' : undefined,
         )}
@@ -267,7 +282,9 @@ export function ModalShell({
               {title}
               {titleExtra}
             </div>
-            {hasDescription && description}
+            {hasRenderable(meta) && <div className="helmx-modal-meta mono">{meta}</div>}
+            {description}
+            {headerDetails}
           </div>
         </div>
         {hasHeaderTools && <div className="helmx-modal-header-tools">{headerActions}</div>}

@@ -10,6 +10,8 @@
 :root {
   --conversation-max-width: 960px;
   --conversation-gutter: 24px;
+  --helmx-window-top: 0px;
+  --helmx-window-height: calc(100dvh - var(--helmx-window-top));
   --helmx-modal-dock-width: clamp(360px, 42vw, 760px);
   --space-1: 4px;
   --space-2: 8px;
@@ -43,8 +45,6 @@
   --screen-gutter: 24px;
   --screen-gap: 14px;
   --screen-pad-y: 20px;
-  --drawer-body-pad: 20px;
-  --drawer-body-gap: 16px;
   --modal-body-pad: 16px;
   --modal-body-gap: 12px;
   /* 正文字号与行高令牌（默认 md = 15px / 1.7） */
@@ -67,7 +67,6 @@
   --z-banner: 65;
   --z-mobile-nav: 70;
   --z-mobile-backdrop: 71;
-  --z-mobile-drawer: 72;
   --z-popover: 80;
   --z-loading-overlay: 95;
   --z-modal: 100;
@@ -94,8 +93,6 @@
   --screen-gutter: 28px;
   --screen-gap: 18px;
   --screen-pad-y: 24px;
-  --drawer-body-pad: 24px;
-  --drawer-body-gap: 18px;
   --modal-body-pad: 18px;
   --modal-body-gap: 14px;
 }
@@ -117,8 +114,6 @@
   --screen-gutter: 18px;
   --screen-gap: 10px;
   --screen-pad-y: 14px;
-  --drawer-body-pad: 16px;
-  --drawer-body-gap: 12px;
   --modal-body-pad: 13px;
   --modal-body-gap: 10px;
 }
@@ -272,7 +267,6 @@
   --shadow-sm: 0 1px 2px rgba(20, 22, 30, 0.04), 0 0 0 0.5px rgba(20, 22, 30, 0.03);
   --shadow-md: 0 2px 8px rgba(20, 22, 30, 0.06), 0 0 0 0.5px rgba(20, 22, 30, 0.1);
   --shadow-lg: 0 16px 44px rgba(20, 22, 30, 0.16), 0 2px 8px rgba(20, 22, 30, 0.06), 0 0 0 0.5px rgba(20, 22, 30, 0.1);
-  --shadow-drawer: -8px 0 28px rgba(20, 22, 30, 0.10), -1px 0 0 rgba(20, 22, 30, 0.04);
   --shadow-modal: 0 0 0 1px var(--border), 0 20px 48px rgba(20, 22, 30, 0.16), 0 2px 8px rgba(20, 22, 30, 0.06);
   --shadow-toast: 0 10px 28px rgba(20, 22, 30, 0.11), 0 2px 6px rgba(20, 22, 30, 0.05), 0 0 0 0.5px rgba(20, 22, 30, 0.06);
   --pop-bg: rgba(255, 255, 255, 0.94);
@@ -421,7 +415,6 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32), inset 0 0.5px 0 rgba(255, 255, 255, 0.04);
   --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.4), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
   --shadow-lg: 0 16px 44px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(255, 255, 255, 0.1);
-  --shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.48), -1px 0 0 rgba(255, 255, 255, 0.06);
   --shadow-modal: 0 0 0 1px var(--border), 0 24px 60px rgba(0, 0, 0, 0.55), 0 2px 10px rgba(0, 0, 0, 0.3);
   --shadow-toast: inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
   --pop-bg: rgba(38, 38, 43, 0.96);

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Button, Callout, Card, DetailDrawer, Field, List, ListRow, Textarea } from '../ui';
+import { Button, Callout, Card, Field, List, ListRow, ModalDialog, Textarea } from '../ui';
 import { FormActions } from '../ui/shared';
 import { useApi, type ViewDraft } from './api';
 import { useMutation } from './use-resource';
@@ -31,7 +31,7 @@ export function ViewImport({ close, changed }: { close: () => void; changed: (me
       changed(`已导入 ${result.views.length} 个角色视图。请为导入的视图重新签发令牌。`);
     });
   }
-  return <DetailDrawer open title="导入角色视图" initialFocus="first-field" onClose={() => { if (!mutation.busy) close(); }}
+  return <ModalDialog open fullscreenOnMobile title="导入角色视图" initialFocus="first-field" closeDisabled={mutation.busy} onClose={close}
     onSubmit={() => { if (stage) apply(); else form.current?.requestSubmit(); }}
     footer={<FormActions busy={mutation.busy} cancel={close}
       submitLabel={stage ? '确认导入' : '预览导入'} submit={stage ? apply : () => form.current?.requestSubmit()} />}>
@@ -50,5 +50,5 @@ export function ViewImport({ close, changed }: { close: () => void; changed: (me
         <div><Button size="sm" onClick={preview} disabled={mutation.busy}>重新预览</Button></div>
       </div></Card>}
     </form>
-  </DetailDrawer>;
+  </ModalDialog>;
 }

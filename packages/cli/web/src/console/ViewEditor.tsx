@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import { Badge, Button, Callout, Card, Checkbox, ConfirmDialog, DetailDrawer, Field, Input, LoadingState, MonoId, SearchBox } from '../ui';
+import { Badge, Button, Callout, Card, Checkbox, ConfirmDialog, Field, Input, LoadingState, ModalDialog, MonoId, SearchBox } from '../ui';
 import { Facts, FormActions } from '../ui/shared';
 import { useApi, type Catalog, type View, type ViewDraft } from './api';
 import { matches } from './format';
@@ -11,13 +11,13 @@ export function ViewEditor(props: Props) {
   if (props.managed) return <ManagedEditor {...props} />;
   const { view, close } = props;
   if (!view) return null;
-  return <DetailDrawer open title={view.name} onClose={close}>
+  return <ModalDialog open fullscreenOnMobile title={view.name} onClose={close}>
     <Facts rows={[
       ['描述', view.description || '无'], ['整包规则', view.packageAllowlist.includes('*') ? '全部包' : view.packageAllowlist.join('、') || '无'],
       ['单独动作', view.actionAllowlist.join('、') || '无'], ['MCP', view.enableMcp ? '允许' : '关闭'],
       ['配置与状态管理', view.enableManagement ? '允许' : '关闭'],
     ]} />
-  </DetailDrawer>;
+  </ModalDialog>;
 }
 
 function ManagedEditor({ view, template, close, changed }: Props) {
@@ -64,8 +64,8 @@ function ManagedEditor({ view, template, close, changed }: Props) {
       setPreview({ signature, ...result });
     });
   }
-  return <DetailDrawer open title={view?.name ?? (template ? '复制角色视图' : '新建角色视图')}
-    meta={view && <MonoId value={view.id} />} initialFocus="first-field" onClose={() => { if (!mutation.busy) close(); }}
+  return <ModalDialog open size="lg" fullscreenOnMobile title={view?.name ?? (template ? '复制角色视图' : '新建角色视图')}
+    meta={view && <MonoId value={view.id} />} initialFocus="first-field" closeDisabled={mutation.busy} onClose={close}
     onSubmit={() => form.current?.requestSubmit()}
     footer={<FormActions busy={mutation.busy} cancel={close} submit={() => form.current?.requestSubmit()}
       submitLabel={view ? '保存视图' : '创建视图'} danger={view && <Button size="sm" variant="danger" disabled={mutation.busy || view.tokenCount > 0} onClick={() => setConfirm(true)}>删除视图</Button>} />}>
@@ -152,5 +152,5 @@ function ManagedEditor({ view, template, close, changed }: Props) {
       onConfirm={() => void mutation.execute(async () => { await api.remove(path); changed('视图已删除。'); })}>
       {mutation.error && <Callout tone="err">{mutation.error}</Callout>}
     </ConfirmDialog>}
-  </DetailDrawer>;
+  </ModalDialog>;
 }

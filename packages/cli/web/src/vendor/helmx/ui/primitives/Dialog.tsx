@@ -12,14 +12,17 @@ export interface DialogProps extends RadixDialog.DialogProps {
   inline?: boolean
   /** Override whether this dialog occupies a modal z-index slot in `overlayStack`. */
   overlayActive?: boolean
+  /** Bind a mobile `CloseWatcher` while open. Disable for URL-hash-driven overlays. */
+  closeWatcher?: boolean
 }
 
-export function Dialog({ inline = false, overlayActive, children, open, defaultOpen, onOpenChange, ...restProps }: DialogProps) {
+export function Dialog({ inline = false, overlayActive, closeWatcher, children, open, defaultOpen, onOpenChange, ...restProps }: DialogProps) {
   return (
     <DialogFrameRoot
       Root={RadixDialog.Root}
       inline={inline}
       overlayActive={overlayActive}
+      closeWatcher={closeWatcher}
       open={open}
       defaultOpen={defaultOpen}
       onOpenChange={onOpenChange}

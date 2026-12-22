@@ -10,7 +10,7 @@ export { Checkbox } from '../vendor/helmx/ui/primitives/ToggleControls';
 export { List, ListRow } from '../vendor/helmx/ui/primitives/List';
 export { LoadingState, EmptyState } from '../vendor/helmx/ui/primitives/FeedbackPrimitives';
 export { Badge, MonoId } from '../vendor/helmx/ui/primitives/InlineTags';
-export { DetailDrawer } from '../vendor/helmx/ui/primitives/DetailDrawer';
+export { ModalDialog } from '../vendor/helmx/ui/primitives/ModalDialog';
 export { ConfirmDialog } from '../vendor/helmx/ui/primitives/AlertDialog';
 export { PaneToolbar } from '../vendor/helmx/ui/primitives/PaneToolbar';
 export { Tabs, TabsList, TabsTrigger, TabsContent, SegmentedControl } from '../vendor/helmx/ui/primitives/Tabs';

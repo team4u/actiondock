@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Callout, Checkbox, DetailDrawer, Field, MonoId, Tabs, TabsContent, TabsList, TabsTrigger, Textarea, copyToClipboard } from '../ui';
+import { Button, Callout, Checkbox, Field, ModalDialog, MonoId, Tabs, TabsContent, TabsList, TabsTrigger, Textarea, copyToClipboard } from '../ui';
 import { CodePreview } from '../ui/CodePreview';
 import { Facts } from '../ui/shared';
 import { useApi, type Overview, type Token, type View } from './api';
@@ -57,7 +57,7 @@ export function ConnectionPanel({ token, view, overview, refreshOverview, close 
       else setManual(content);
     });
   }
-  return <DetailDrawer open title={`连接与复制 · ${token.name}`} meta={<MonoId value={token.id} />} onClose={() => { if (!mutation.busy) close(); }}>
+  return <ModalDialog open fullscreenOnMobile title={`连接与复制 · ${token.name}`} meta={<MonoId value={token.id} />} closeDisabled={mutation.busy} onClose={close}>
     <div className="ad-stack">
       <Facts rows={[[ '角色视图', view?.name ?? '角色不可用' ], [ '令牌状态', tokenStates[state] ], [ '连接地址', overview?.publicUrl ? <code>{overview.publicUrl}</code> : '未配置' ]]} />
       {state !== 'enabled' ? <Callout tone="warn">{tokenStates[state]}，恢复可用后可生成接入配置。</Callout> : !config ?
@@ -81,5 +81,5 @@ export function ConnectionPanel({ token, view, overview, refreshOverview, close 
         <Textarea value={manual} readOnly mono autoComplete="off" spellCheck={false} rows={4} />
       </Field>}
     </div>
-  </DetailDrawer>;
+  </ModalDialog>;
 }
