@@ -1,6 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,7 +19,6 @@ export interface StartServeOptions {
   cwd: string;
   env?: Record<string, string | undefined>;
   host?: string;
-  port?: number;
   healthToken?: string;
   healthPath?: string;
   readyWhen?: (stdout: string, stderr: string) => boolean;
@@ -68,16 +66,12 @@ export interface ServePackageSpec {
   linkToHome?: string;
 }
 
-export function getAvailablePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address !== null ? address.port : 0;
-      server.close((err) => (err ? reject(err) : resolvePort(port)));
-    });
-    server.on("error", reject);
-  });
+const LISTENING_PORT = /\* Listening on:\s+https?:\/\/\S+:(\d+)/;
+
+/** 从 ad serve 启动横幅回读实际监听端口；尚未打印横幅时返回 undefined。 */
+export function readListeningPort(stdout: string): number | undefined {
+  const match = LISTENING_PORT.exec(stdout);
+  return match ? Number(match[1]) : undefined;
 }
 
 export async function stopChildProcess(proc?: ChildProcess, killAfterMs = 500): Promise<void> {
@@ -289,10 +283,16 @@ export async function cleanupSharedFixture(dir: string, home: string, children: 
   if (errors.length > 1) throw new AggregateError(errors, "fixture cleanup failed");
 }
 
+/**
+ * 拉起 ad serve 子进程并等待就绪。
+ *
+ * 端口始终由服务以 --port 0 在绑定时向内核申请，并发用例各自拿到互不冲突的端口，
+ * 夹具再从启动横幅回读实际端口。此前由夹具先探测空闲端口、关闭后再交给子进程监听，
+ * 探测与监听之间的间隙会让并发用例拿到同一端口：一方 EADDRINUSE，
+ * 另一方的模拟服务则收到外来的就绪探测。
+ */
 export async function startServeProcess(options: StartServeOptions): Promise<ServeHandle> {
   const host = options.host ?? "127.0.0.1";
-  const port = options.port ?? (await getAvailablePort());
-  const url = `http://${host}:${port}`;
   const timeoutMs = options.timeoutMs ?? 15_000;
 
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -305,7 +305,7 @@ export async function startServeProcess(options: StartServeOptions): Promise<Ser
 
   const proc = spawn(
     process.execPath,
-    [CLI_PATH, "serve", "--port", String(port), "--host", host, ...options.args],
+    [CLI_PATH, "serve", "--port", "0", "--host", host, ...options.args],
     { cwd: options.cwd, env, stdio: ["ignore", "pipe", "pipe"] }
   );
 
@@ -339,6 +339,7 @@ export async function startServeProcess(options: StartServeOptions): Promise<Ser
     : {};
   const deadline = Date.now() + timeoutMs;
   let lastStatus = 0;
+  let port: number | undefined;
 
   while (Date.now() < deadline) {
     if (state.spawnErr) {
@@ -351,22 +352,26 @@ export async function startServeProcess(options: StartServeOptions): Promise<Ser
         `ad serve exited before ready (${state.exitInfo}).\nstdout: ${stdoutBuf.slice(-800)}\nstderr: ${stderrBuf.slice(-800)}`
       );
     }
+    port ??= readListeningPort(stdoutBuf);
     let healthStatus = 0;
-    try {
-      const remaining = Math.max(500, deadline - Date.now());
-      const res = await fetch(`${url}${options.healthPath ?? "/api/v2/health"}`, {
-        headers,
-        signal: AbortSignal.timeout(Math.min(2000, remaining)),
-      });
-      healthStatus = res.status;
-      lastStatus = healthStatus;
-      await res.body?.cancel().catch(() => {});
-    } catch {
-      // 服务尚未就绪，继续轮询
+    if (port !== undefined) {
+      try {
+        const remaining = Math.max(500, deadline - Date.now());
+        const res = await fetch(`http://${host}:${port}${options.healthPath ?? "/api/v2/health"}`, {
+          headers,
+          signal: AbortSignal.timeout(Math.min(2000, remaining)),
+        });
+        healthStatus = res.status;
+        lastStatus = healthStatus;
+        await res.body?.cancel().catch(() => {});
+      } catch {
+        // 服务尚未就绪，继续轮询
+      }
     }
-    if (healthStatus === 200) {
+    if (healthStatus === 200 && port !== undefined) {
       try {
         if (!options.readyWhen || options.readyWhen(stdoutBuf, stderrBuf)) {
+          const url = `http://${host}:${port}`;
           return { url, port, proc, stdout: () => stdoutBuf, stderr: () => stderrBuf, stop };
         }
       } catch (err) {
@@ -378,8 +383,9 @@ export async function startServeProcess(options: StartServeOptions): Promise<Ser
   }
 
   await stop();
+  const progress = port === undefined ? "no listening banner" : `last health status=${lastStatus}`;
   throw new Error(
-    `ad serve not ready within ${timeoutMs}ms (last health status=${lastStatus}).\nstdout: ${stdoutBuf.slice(-800)}\nstderr: ${stderrBuf.slice(-800)}`
+    `ad serve not ready within ${timeoutMs}ms (${progress}).\nstdout: ${stdoutBuf.slice(-800)}\nstderr: ${stderrBuf.slice(-800)}`
   );
 }
 

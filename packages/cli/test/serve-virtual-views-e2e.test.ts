@@ -7,7 +7,6 @@ import {
   CLI_PATH,
   cleanupTempDirs,
   createTempDir,
-  getAvailablePort,
   initMcpHttp,
   sendMcpRpc,
   startServeProcess,
@@ -378,11 +377,10 @@ describe("ad serve 命令行虚拟投影视图（Virtual Views）端到端集成
 
   it("当通过 --views-file 指定的文件不存在时抛出错误并以非零状态码退出", async () => {
     const invalidPath = join(tempHome, "non-existent-views.json");
-    const port = await getAvailablePort();
 
     const proc = spawn(
       process.execPath,
-      [CLI_PATH, "serve", "--port", String(port), "--host", "127.0.0.1", "--views-file", invalidPath, "--data-dir", tempDataDir],
+      [CLI_PATH, "serve", "--port", "0", "--host", "127.0.0.1", "--views-file", invalidPath, "--data-dir", tempDataDir],
       {
         cwd: tempHome,
         env: { ...process.env, ACTIONDOCK_HOME: tempHome },

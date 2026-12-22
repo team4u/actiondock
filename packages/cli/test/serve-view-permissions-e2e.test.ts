@@ -7,7 +7,6 @@ import {
   CLI_PATH,
   cleanupTempDirs,
   createTempDir,
-  getAvailablePort,
   initMcpHttp,
   sendMcpRpc,
   startServeProcess,
@@ -221,10 +220,9 @@ describe("ad serve 视图并集授权端到端集成测试", () => {
         views: { invalid: { token: "invalid-token", actionAllowlist: ["read"] } },
       })
     );
-    const port = await getAvailablePort();
     const proc = spawn(
       process.execPath,
-      [CLI_PATH, "serve", "--port", String(port), "--views-file", viewsFilePath, "--data-dir", tempDataDir],
+      [CLI_PATH, "serve", "--port", "0", "--views-file", viewsFilePath, "--data-dir", tempDataDir],
       {
         cwd: tempHome,
         env: { ...process.env, ACTIONDOCK_HOME: tempHome },
